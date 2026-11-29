@@ -4132,9 +4132,26 @@ const App: React.FC = () => {
         pec_loyalty_requested: isPecRequestedForOrder,
       };
 
-      await saveOrderByTenant(currentTenant.id, newOrder);
-      knownOrderIdsRef.current.add(newOrder.id);
-      setOrders((prev) => [newOrder, ...prev]);
+      const saveResult = await saveOrderByTenant(currentTenant.id, newOrder);
+      const resolvedCustomer: CustomerInfo = saveResult?.customer
+        ? {
+            ...sanitizedCustomer,
+            ...saveResult.customer,
+            useSavedCustomerData: false,
+            maskedFields: undefined,
+            ...(isPecRequestedForOrder
+              ? { cpf: cleanPecCpf, pecLoyaltyRequested: true }
+              : { cpf: undefined, pecLoyaltyRequested: false }),
+          }
+        : sanitizedCustomer;
+
+      const persistedOrder: Order = {
+        ...newOrder,
+        customer: resolvedCustomer,
+      };
+
+      knownOrderIdsRef.current.add(persistedOrder.id);
+      setOrders((prev) => [persistedOrder, ...prev]);
 
       if (uploadedPrescriptionUrl) {
         fetch(`/api/v1/store/${currentTenant.id}/prescriptions/link`, {
@@ -4158,8 +4175,8 @@ const App: React.FC = () => {
       }
       msg += `────────────────\n`;
       msg += `*👤 DADOS DO CLIENTE*\n`;
-      msg += `*Nome:* ${customer.name}\n`;
-      msg += `*Tel:* ${customer.phone}\n`;
+      msg += `*Nome:* ${resolvedCustomer.name}\n`;
+      msg += `*Tel:* ${resolvedCustomer.phone}\n`;
       if (isPecRequestedForOrder) {
         const pecProgramName =
           String(currentTenant.pecLoyaltyName || "").trim() ||
@@ -4178,16 +4195,31 @@ const App: React.FC = () => {
           msg += `*Endereço de Retirada:* ${currentTenant.fullAddress}\n`;
         }
         msg += `\n────────────────\n`;
-      } else if (customer.address) {
+      } else if (resolvedCustomer.address) {
         msg += `*📍 ENTREGA*\n`;
-        msg += `${customer.address}, ${customer.addressNumber}\n`;
-        if (customer.complement) msg += `*Comp:* ${customer.complement}\n`;
-        msg += `${customer.neighborhood} - ${customer.city}\n`;
-        if (customer.useSavedCustomerData) {
-          msg += `🔒 _Endereço do cadastro confirmado — consulte os dados completos no painel do pedido #${newId}_\n`;
+        msg += `${resolvedCustomer.address}${resolvedCustomer.addressNumber ? `, ${resolvedCustomer.addressNumber}` : ""}\n`;
+        if (resolvedCustomer.complement) msg += `*Comp:* ${resolvedCustomer.complement}\n`;
+        msg += `${resolvedCustomer.neighborhood} - ${resolvedCustomer.city}\n`;
+
+        const mapLocationUrl =
+          resolvedCustomer.locationUrl ||
+          (resolvedCustomer.address &&
+          !resolvedCustomer.address.includes("*") &&
+          resolvedCustomer.city
+            ? `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
+                [
+                  resolvedCustomer.address,
+                  resolvedCustomer.addressNumber,
+                  resolvedCustomer.neighborhood,
+                  resolvedCustomer.city,
+                ]
+                  .filter((part) => String(part || "").trim().length > 0)
+                  .join(", "),
+              )}`
+            : "");
+        if (mapLocationUrl) {
+          msg += `\n🗺️ *Ver no Mapa:*\n${mapLocationUrl}\n`;
         }
-        if (customer.locationUrl)
-          msg += `\n🗺️ *Ver no Mapa:*\n${customer.locationUrl}\n`;
         msg += `\n────────────────\n`;
       }
 
@@ -4204,7 +4236,7 @@ const App: React.FC = () => {
       if (appliedCoupon) {
         msg += `*🏷️ CUPOM APLICADO: ${appliedCoupon.code}*\n`;
       }
-      if (currentTenant.deliverySettings?.enabled && customer.address) {
+      if (currentTenant.deliverySettings?.enabled && resolvedCustomer.address) {
         let feeDisplay = "Grátis";
         if (deliveryFee === -1) {
           feeDisplay = "A combinar";
@@ -4213,9 +4245,9 @@ const App: React.FC = () => {
         }
         msg += `*🚚 Taxa de Entrega:* ${feeDisplay}\n`;
       }
-      msg += `*💰 TOTAL: R$ ${newOrder.total.toFixed(2)}*\n`;
-      msg += `💳 *Pagamento:* ${customer.paymentMethod}\n`;
-      if (customer.changeFor) msg += `💵 *Troco para:* ${customer.changeFor}\n`;
+      msg += `*💰 TOTAL: R$ ${persistedOrder.total.toFixed(2)}*\n`;
+      msg += `💳 *Pagamento:* ${resolvedCustomer.paymentMethod}\n`;
+      if (resolvedCustomer.changeFor) msg += `💵 *Troco para:* ${resolvedCustomer.changeFor}\n`;
 
       window.open(
         `https://wa.me/${pharmacyNumber}?text=${encodeURIComponent(msg)}`,

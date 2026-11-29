@@ -3,6 +3,7 @@ export { isSupabaseConfigured };
 import {
   Product,
   Order,
+  CustomerInfo,
   PharmacyConfig,
   AppReview,
   PromotionRule,
@@ -1809,7 +1810,10 @@ const isMissingOptionalOrderColumnError = (error: any): boolean => {
   );
 };
 
-export const saveOrderByTenant = async (tenantId: string, order: Order) => {
+export const saveOrderByTenant = async (
+  tenantId: string,
+  order: Order,
+): Promise<{ success: boolean; orderId?: string; customer?: Partial<CustomerInfo> }> => {
   try {
     const response = await fetch("/api/checkout/orders", {
       method: "POST",
@@ -1821,6 +1825,7 @@ export const saveOrderByTenant = async (tenantId: string, order: Order) => {
     if (!response.ok || !data?.success) {
       throw new Error(data?.message || data?.error || "Erro ao finalizar pedido.");
     }
+    return data;
   } catch (e) {
     handleNetworkError(e, "Finalizar Pedido");
     throw e;

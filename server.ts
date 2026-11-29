@@ -11576,13 +11576,28 @@ app.post("/api/checkout/orders", async (req, res) => {
     }
 
     let resolvedLocationUrl = String(incomingCustomer.locationUrl || "");
+    let isLocationUrlMasked = false;
+    if (resolvedLocationUrl) {
+      try {
+        isLocationUrlMasked = looksMaskedValue(decodeURIComponent(resolvedLocationUrl));
+      } catch {
+        isLocationUrlMasked = looksMaskedValue(resolvedLocationUrl);
+      }
+    }
     if (
       deliveryMode === "delivery" &&
-      (!resolvedLocationUrl || looksMaskedValue(decodeURIComponent(resolvedLocationUrl))) &&
+      (!resolvedLocationUrl || isLocationUrlMasked) &&
       resolvedAddress &&
       resolvedCity
     ) {
-      const mapQuery = `${resolvedAddress}, ${resolvedNumber}, ${resolvedNeighborhood}, ${resolvedCity}`;
+      const mapQuery = [
+        resolvedAddress,
+        resolvedNumber,
+        resolvedNeighborhood,
+        resolvedCity,
+      ]
+        .filter((part) => String(part || "").trim().length > 0)
+        .join(", ");
       resolvedLocationUrl = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(mapQuery)}`;
     }
 
@@ -11735,7 +11750,12 @@ app.post("/api/checkout/orders", async (req, res) => {
       }
     }
 
-    return res.json({ success: true, orderId: order.id });
+    const { cpf: _omitCpf, ...resolvedCustomerSafe } = finalCustomerPayload;
+    return res.json({
+      success: true,
+      orderId: order.id,
+      customer: resolvedCustomerSafe,
+    });
   } catch (err: any) {
     console.error("[Checkout Orders] Falha:", err);
     return res.status(500).json({ error: err?.message || "Erro ao finalizar pedido." });
