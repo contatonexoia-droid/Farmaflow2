@@ -1,4 +1,4 @@
-import { Type, GenerateContentResponse } from "@google/genai";
+import { Type } from "@google/genai";
 import { DepartmentConfig } from "../types.js";
 import {
   OFFICIAL_DEPARTMENTS,
@@ -10,24 +10,23 @@ import { classifyProductCategory, normalizeForCategoryClassifier } from "./categ
 import {
   AiConfidenceLevel,
   AnvisaMatchInfo,
-  cleanJsonResponse,
   createProductAiError,
   doesAnvisaTarjaRequirePrescription,
   formatAnvisaSubstanceToDcb,
-  getServerGeminiClient,
   getSupabaseAdmin,
   isMatchedProductNameValid,
   lookupEanReferenceBatch,
   mapAnvisaTipoProdutoToDrugType,
-  mapGeminiException,
   normalizeCompareText,
   normalizeEanDigits,
-  retryWithBackoff,
   sanitizeTextHint,
 } from "./productAiService.js";
+import {
+  AiEnginePreference,
+  generateStructuredJsonWithCascade,
+} from "./aiProviderService.js";
 
-const DEFAULT_CATEGORIZE_MODEL = "gemini-4-hydrogen";
-const MAX_CATEGORIZE_BATCH_SIZE = 20;
+const MAX_CATEGORIZE_BATCH_SIZE = 30;
 
 export interface ProductCategorizeInput {
   id: string;
@@ -46,6 +45,7 @@ export interface CategorizeBatchOptions {
   tenantId: string;
   departments?: DepartmentConfig[];
   persist?: boolean;
+  aiEnginePreference?: AiEnginePreference | string;
 }
 
 export interface CategorizeItemOutcome {
@@ -442,12 +442,20 @@ function buildNonMedicationFallback(
   return null;
 }
 
+function normalizeCategorizeRefKey(rawRef: unknown): string {
+  const raw = String(rawRef || "").trim().toUpperCase();
+  if (!raw) return "";
+  const m = raw.match(/^ITEM[_\s-]*(\d+)$/);
+  if (m) return `ITEM_${m[1]}`;
+  return raw;
+}
+
 export async function categorizeProductsBatchWithAi(
   products: ProductCategorizeInput[],
   options: CategorizeBatchOptions
-): Promise<{ outcomes: CategorizeItemOutcome[]; resolvedWithoutAi: number }> {
+): Promise<{ outcomes: CategorizeItemOutcome[]; resolvedWithoutAi: number; providerUsed: string; recommendedDelayMs: number }> {
   if (!Array.isArray(products) || products.length === 0) {
-    return { outcomes: [], resolvedWithoutAi: 0 };
+    return { outcomes: [], resolvedWithoutAi: 0, providerUsed: "none", recommendedDelayMs: 0 };
   }
   if (products.length > MAX_CATEGORIZE_BATCH_SIZE) {
     throw createProductAiError(
@@ -540,116 +548,202 @@ export async function categorizeProductsBatchWithAi(
     };
   });
 
-  // Camada 3: Chamada estruturada ao Gemini em mini-lotes de até 10 itens
-  const ai = getServerGeminiClient();
+  // Camada 0 (0 Tokens): Resolução determinística prévia via ANVISA CMED + Regras Farmacêuticas FarmaFlow
+  const rawEnginePref = String(options.aiEnginePreference || "auto").toLowerCase().trim();
+  const enginePref: AiEnginePreference =
+    rawEnginePref === "openai"
+      ? "openai"
+      : rawEnginePref === "deterministic"
+      ? "deterministic"
+      : "auto";
 
-  const departmentTreeSummary = effectiveTree.map((d) => ({
-    department: d.name,
-    categories: d.categories,
-  }));
+  const preResolvedById = new Map<
+    string,
+    {
+      chosenDepartment: string;
+      chosenCategory: string;
+      confidence: AiConfidenceLevel;
+      reason: string;
+    }
+  >();
 
-  const payloadForPrompt = contexts.map((ctx) => ({
-    id: ctx.prod.id,
-    name: sanitizeTextHint(ctx.prod.name, 160),
-    barcode: ctx.cleanEan || "",
-    manufacturer: sanitizeTextHint(ctx.prod.manufacturer, 80),
-    current_department: ctx.oldDepartment,
-    current_category: ctx.oldCategory,
-    active_principle: sanitizeTextHint(ctx.prod.activePrinciple, 120),
-    drug_type: sanitizeTextHint(ctx.prod.drugType, 60),
-    requires_prescription: Boolean(ctx.prod.requires_prescription),
-    anvisa_cmed: ctx.anvisa.found
-      ? {
-          matched: true,
-          nome_comercial: ctx.anvisa.productName || "",
-          principio_ativo: ctx.anvisa.activePrinciple || "",
-          classe_terapeutica: ctx.anvisa.therapeuticClass || "",
-          tipo_produto: ctx.anvisa.drugType || "",
-          tarja: ctx.anvisa.tarja || "",
-          suggested_atc_category: ctx.atcHint?.suggestedSubcategory || "",
+  for (const ctx of contexts) {
+    const { prod, anvisa, oldDepartment, mustBeMedication, atcHint } = ctx;
+
+    // 0A. ANVISA CMED por EAN + ATC mapeado na árvore de Medicamentos
+    if (anvisa.found && medDeptObj && atcHint?.suggestedSubcategory) {
+      const safeMedCat = findUnambiguousSubcategoryInDepartment(
+        medDeptObj,
+        atcHint.suggestedSubcategory,
+        effectiveConfigs,
+        true
+      );
+      if (
+        safeMedCat &&
+        (normalizeTaxonomyText(safeMedCat) !== "outros medicamentos" ||
+          !isMedicationDepartmentName(oldDepartment) ||
+          enginePref === "deterministic")
+      ) {
+        const resolvedDept = getDepartmentForCategory(safeMedCat, effectiveConfigs);
+        if (isMedicationDepartmentName(resolvedDept)) {
+          preResolvedById.set(prod.id, {
+            chosenDepartment: resolvedDept,
+            chosenCategory: safeMedCat,
+            confidence: "high",
+            reason: `CMED oficial (${atcHint.atcCode || anvisa.therapeuticClass || "EAN validado"} • 0 tokens)`,
+          });
+          continue;
         }
-      : { matched: false },
-    anti_mix_rule: ctx.mustBeMedication
-      ? "LOCKED_TO_MEDICATION_DEPARTMENT"
-      : ctx.forbiddenInMedication
-      ? "FORBIDDEN_IN_MEDICATION_DEPARTMENT"
-      : "STANDARD",
-  }));
+      }
+    }
 
-  const prompt = `Você é um Farmacêutico Auditor sênior especialista em taxonomia de farmácias e drogarias brasileiras (CMED/ANVISA + Varejo Farma).
+    // 0B. Regra determinística de alta precisão (Perfumaria/Higiene/Bebê/Solar/Suplementos/Primeiros Socorros ou Medicamentos específicos)
+    const det = classifyProductCategory(
+      prod.name || "",
+      prod.manufacturer || "",
+      "",
+      anvisa.activePrinciple || prod.activePrinciple || "",
+      prod.description || "",
+      anvisa.drugType || prod.drugType || ""
+    );
+
+    const detIsMed = isMedicationDepartmentName(det.department);
+    if (!mustBeMedication && !detIsMed) {
+      const targetDept = effectiveTree.find(
+        (d) => normalizeTaxonomyText(d.name) === normalizeTaxonomyText(det.department)
+      );
+      if (targetDept) {
+        const safeCat = findUnambiguousSubcategoryInDepartment(
+          targetDept,
+          det.subcategory,
+          effectiveConfigs,
+          false
+        );
+        if (safeCat && !isGenericOrAmbiguousCategoryName(safeCat)) {
+          const resolvedDept = getDepartmentForCategory(safeCat, effectiveConfigs);
+          preResolvedById.set(prod.id, {
+            chosenDepartment: resolvedDept,
+            chosenCategory: safeCat,
+            confidence: "high",
+            reason: `Regra determinística FarmaFlow (0 tokens): ${safeCat}`,
+          });
+          continue;
+        }
+      }
+    } else if (
+      mustBeMedication &&
+      detIsMed &&
+      normalizeTaxonomyText(det.subcategory) !== "outros medicamentos" &&
+      medDeptObj
+    ) {
+      const safeMedCat = findUnambiguousSubcategoryInDepartment(
+        medDeptObj,
+        det.subcategory,
+        effectiveConfigs,
+        true
+      );
+      if (safeMedCat && normalizeTaxonomyText(safeMedCat) !== "outros medicamentos") {
+        const resolvedDept = getDepartmentForCategory(safeMedCat, effectiveConfigs);
+        preResolvedById.set(prod.id, {
+          chosenDepartment: resolvedDept,
+          chosenCategory: safeMedCat,
+          confidence: "high",
+          reason: `Regra medicamentosa determinística (0 tokens): ${safeMedCat}`,
+        });
+        continue;
+      }
+    }
+  }
+
+  const pendingForAi = contexts.filter((ctx) => !preResolvedById.has(ctx.prod.id));
+  const aiById = new Map<string, any>();
+  let providerUsed = "deterministic";
+  let recommendedDelayMs = 0;
+
+  if (pendingForAi.length > 0 && enginePref !== "deterministic") {
+    const departmentTreeSummary = effectiveTree.map((d) => ({
+      department: d.name,
+      categories: d.categories,
+    }));
+
+    const refToCtx = new Map<string, PreparedCategorizeContext>();
+    const payloadForPrompt = pendingForAi.map((ctx, idx) => {
+      const ref = `ITEM_${idx + 1}`;
+      refToCtx.set(ref, ctx);
+      return {
+        ref,
+        name: sanitizeTextHint(ctx.prod.name, 140),
+        currentDept: ctx.oldDepartment,
+        currentCategory: ctx.oldCategory,
+        ...(ctx.prod.manufacturer ? { manufacturer: sanitizeTextHint(ctx.prod.manufacturer, 60) } : {}),
+        ...(ctx.prod.drugType ? { drugType: sanitizeTextHint(ctx.prod.drugType, 40) } : {}),
+        antiMixRule: ctx.mustBeMedication
+          ? "LOCKED_TO_MEDICATION_DEPARTMENT"
+          : ctx.forbiddenInMedication
+          ? "FORBIDDEN_IN_MEDICATION_DEPARTMENT"
+          : "STANDARD",
+        ...(ctx.anvisa.found
+          ? {
+              cmedHint: `${ctx.anvisa.productName || ""} | ${ctx.anvisa.activePrinciple || ""} | ${ctx.anvisa.therapeuticClass || ""} | sug: ${ctx.atcHint?.suggestedSubcategory || ""}`,
+            }
+          : {}),
+      };
+    });
+
+    const prompt = `Você é um Farmacêutico Auditor sênior especialista em taxonomia de farmácias e drogarias brasileiras (CMED/ANVISA + Varejo Farma).
 Classifique os produtos abaixo utilizando EXCLUSIVAMENTE os departamentos e subcategorias permitidos pela loja.
 
 ÁRVORE OFICIAL DA LOJA (use os nomes EXATOS de department e category):
-${JSON.stringify(departmentTreeSummary, null, 2)}
+${JSON.stringify(departmentTreeSummary)}
 
 REGRAS CRÍTICAS ANTI-MISTURA:
-1. Se anvisa_cmed.matched === true ou anti_mix_rule === "LOCKED_TO_MEDICATION_DEPARTMENT":
+1. Se cmedHint estiver presente ou antiMixRule === "LOCKED_TO_MEDICATION_DEPARTMENT":
    - O produto é OFICIALMENTE UM MEDICAMENTO. O "department" DEVE ser o departamento de Medicamentos da loja (nunca Perfumaria, Higiene, Beleza, Cabelos ou Mamãe e Bebê).
-   - Use "anvisa_cmed.classe_terapeutica" (código ATC) e "anvisa_cmed.suggested_atc_category" como guia prioritário para escolher a subcategoria mais exata em Medicamentos.
-2. Se anti_mix_rule === "FORBIDDEN_IN_MEDICATION_DEPARTMENT" ou o item for claramente de perfumaria, higiene pessoal, beleza, cosmético, bebê, fralda, desodorante, protetor solar, maquiagem, spray fixador, sabonete, creme dental ou preservativo:
-   - NUNCA coloque no departamento de Medicamentos nem em "Outros Medicamentos". Escolha o departamento/subcategoria corretos de Perfumaria/Higiene/Beleza/Mamãe e Bebê/Primeiros Socorros.
+2. Se antiMixRule === "FORBIDDEN_IN_MEDICATION_DEPARTMENT" ou o item for claramente de perfumaria, higiene pessoal, beleza, cosmético, bebê, fralda, desodorante, protetor solar, maquiagem, spray fixador, sabonete, creme dental ou preservativo:
+   - NUNCA coloque no departamento de Medicamentos nem em "Outros Medicamentos".
 3. NUNCA use "Outros Medicamentos" como depósito genérico para itens que NÃO são medicamentos!
-4. Retorne o "id" EXATO de cada produto recebido e copie o nome recebido no campo "matched_product_name".
-5. Use confidence = "low" se o nome for ambíguo, código interno indecifrável ou se não houver segurança para escolher a categoria exata.
-6. Em "reason", informe um motivo curto (ex: "CMED ATC N02BA01 - Analgésico" ou "Desodorante antitranspirante aerossol").
+4. Retorne o campo "ref" EXATO recebido ("ITEM_1"...) e copie o nome recebido no campo "matched_product_name".
+5. Use confidence = "low" se o nome for ambíguo ou código interno indecifrável.
+6. Em "reason", informe um motivo curto.
 
 PRODUTOS PARA CLASSIFICAR:
-${JSON.stringify(payloadForPrompt, null, 2)}`;
+${JSON.stringify(payloadForPrompt)}`;
 
-  let aiResults: any[] = [];
-  try {
-    const response = await retryWithBackoff<GenerateContentResponse>(() =>
-      ai.models.generateContent({
-        model: DEFAULT_CATEGORIZE_MODEL,
-        contents: prompt,
-        config: {
-          temperature: 0.1,
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                id: { type: Type.STRING },
-                matched_product_name: { type: Type.STRING },
-                department: {
-                  type: Type.STRING,
-                  enum: allowedDeptNames,
-                },
-                category: { type: Type.STRING },
-                confidence: {
-                  type: Type.STRING,
-                  enum: ["high", "medium", "low"],
-                },
-                reason: { type: Type.STRING },
-              },
-              required: [
-                "id",
-                "matched_product_name",
-                "department",
-                "category",
-                "confidence",
-                "reason",
-              ],
-            },
-          },
+    const categorizeSchema = {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          ref: { type: Type.STRING },
+          matched_product_name: { type: Type.STRING },
+          department: { type: Type.STRING, enum: allowedDeptNames },
+          category: { type: Type.STRING },
+          confidence: { type: Type.STRING, enum: ["high", "medium", "low"] },
+          reason: { type: Type.STRING },
         },
-      })
-    );
+        required: ["ref", "matched_product_name", "department", "category", "confidence", "reason"],
+      },
+    };
 
-    const parsed = JSON.parse(cleanJsonResponse(response.text || "[]"));
-    if (Array.isArray(parsed)) {
-      aiResults = parsed;
-    }
-  } catch (err: any) {
-    throw mapGeminiException(err, "Erro ao classificar categorias com IA no servidor.");
-  }
+    const cascadeRes = await generateStructuredJsonWithCascade<any[]>({
+      prompt,
+      geminiSchema: categorizeSchema,
+      expectedType: "array",
+      maxOutputTokens: 8192,
+      enginePreference: enginePref,
+      openAiFormatInstruction: `Responda estritamente em JSON válido no formato {"results": [...]}, contendo um objeto para cada "ref" recebido ("ITEM_1"...) com as chaves: ref, matched_product_name, department (um de: ${JSON.stringify(allowedDeptNames)}), category, confidence ("high"|"medium"|"low"), reason.`,
+    });
 
-  // Casamento ESTRITO por `id` (nunca por posição do array)
-  const aiById = new Map<string, any>();
-  for (const item of aiResults) {
-    if (item && typeof item.id === "string" && item.id.trim()) {
-      aiById.set(item.id.trim(), item);
+    providerUsed = cascadeRes.providerUsed;
+    recommendedDelayMs = cascadeRes.recommendedDelayMs;
+
+    for (const item of cascadeRes.data) {
+      if (!item) continue;
+      const refKey = normalizeCategorizeRefKey(item.ref || item.id);
+      const matchedCtx = refToCtx.get(refKey);
+      if (matchedCtx && !aiById.has(matchedCtx.prod.id)) {
+        aiById.set(matchedCtx.prod.id, item);
+      }
     }
   }
 
@@ -659,6 +753,42 @@ ${JSON.stringify(payloadForPrompt, null, 2)}`;
   for (const ctx of contexts) {
     const { prod, anvisa, oldCategory, oldDepartment, mustBeMedication, forbiddenInMedication } =
       ctx;
+
+    const preResolved = preResolvedById.get(prod.id);
+    if (preResolved) {
+      const outcome = await finalizeAndPersistCategorizeOutcome({
+        ctx,
+        chosenDepartment: preResolved.chosenDepartment,
+        chosenCategory: preResolved.chosenCategory,
+        confidence: preResolved.confidence,
+        reason: preResolved.reason,
+        shouldPersist,
+        tenantId,
+        supabaseAdmin,
+      });
+      outcomes.push(outcome);
+      continue;
+    }
+
+    if (enginePref === "deterministic") {
+      outcomes.push({
+        id: prod.id,
+        name: prod.name,
+        barcode: prod.barcode,
+        status: "skipped_low_confidence",
+        oldDepartment,
+        oldCategory,
+        newDepartment: oldDepartment,
+        newCategory: oldCategory,
+        confidence: "low",
+        reason:
+          "Modo 0 Tokens: sem regra determinística/CMED conclusiva; mantido intacto para revisão ou auditoria com IA.",
+        anvisaMatched: anvisa.found,
+        updatedFields: [],
+        patch: {},
+      });
+      continue;
+    }
 
     const aiItem = aiById.get(String(prod.id).trim());
     if (!aiItem) {
@@ -696,7 +826,7 @@ ${JSON.stringify(payloadForPrompt, null, 2)}`;
         newDepartment: oldDepartment,
         newCategory: oldCategory,
         confidence: "low",
-        reason: "A IA não retornou o ID exato deste produto; mantido intacto para revisão manual.",
+        reason: "A IA não retornou a referência exata deste produto; mantido intacto para revisão manual.",
         anvisaMatched: anvisa.found,
         updatedFields: [],
         patch: {},
@@ -940,8 +1070,8 @@ ${JSON.stringify(payloadForPrompt, null, 2)}`;
     outcomes.push(outcome);
   }
 
-  const resolvedWithoutAi = outcomes.filter(o => o.status === "updated" && (o.reason?.includes("CMED") || o.reason?.includes("regra"))).length;
-  return { outcomes, resolvedWithoutAi };
+  const resolvedWithoutAi = preResolvedById.size;
+  return { outcomes, resolvedWithoutAi, providerUsed, recommendedDelayMs };
 }
 
 async function finalizeAndPersistCategorizeOutcome(params: {

@@ -9,8 +9,13 @@ import {
   isMedicationProduct,
   isShallowOrDuplicateDescription,
 } from "../utils/productCompleteness.js";
+import {
+  AiEnginePreference,
+  createAiCascadeError,
+  extractAiErrorDetails,
+  generateStructuredJsonWithCascade,
+} from "./aiProviderService.js";
 
-const DEFAULT_ENRICH_MODEL = "gemini-2.5-flash";
 const DEFAULT_IMAGE_MODEL = "gemini-2.5-flash-image";
 const MAX_BATCH_SIZE = 5;
 
@@ -46,6 +51,7 @@ export interface ProductAiEnrichInput {
   activePrinciple?: string;
   drugType?: string;
   requires_prescription?: boolean;
+  aiEnginePreference?: AiEnginePreference;
 }
 
 export interface ProductAiEnrichResult {
@@ -92,6 +98,7 @@ export interface CatalogBatchEnrichOptions {
   overwriteExisting?: boolean;
   persist?: boolean;
   propagateToOtherStores?: boolean;
+  aiEnginePreference?: AiEnginePreference;
 }
 
 export interface EanPropagationSummary {
@@ -223,26 +230,35 @@ export function sanitizeTextHint(val: unknown, maxLen = 240): string {
 
 export function mapGeminiException(err: any, fallbackMessage: string): Error & { statusCode: number } {
   if (err?.statusCode) return err;
-  const msg = String(err?.message || "");
-  if (msg.includes("429") || msg.includes("RESOURCE_EXHAUSTED") || msg.toLowerCase().includes("quota")) {
-    return createProductAiError(
-      "A cota da IA foi atingida temporariamente. Tente novamente em alguns instantes.",
-      429
+  const details = extractAiErrorDetails(err);
+  if (details.kind === "rpm_limit" || details.kind === "quota_exhausted") {
+    return createAiCascadeError(
+      details.kind === "quota_exhausted"
+        ? "Cota diária ou saldo da IA esgotado."
+        : "Limite temporário de requisições à IA atingido (429). Tente novamente em instantes.",
+      429,
+      {
+        providerDiagnostics: [details.sanitizedDetail],
+        isQuotaExhausted: details.kind === "quota_exhausted",
+        isRpmLimit: details.kind === "rpm_limit",
+        recommendedDelayMs: details.retryAfterMs || 12000,
+      }
     );
   }
-  if (msg.includes("403") || msg.includes("PERMISSION_DENIED")) {
-    return createProductAiError(
-      "A chave de API do servidor não tem permissão para usar este modelo de IA.",
-      403
+  if (details.kind === "auth_error") {
+    return createAiCascadeError(
+      details.statusCode === 403
+        ? "A chave de API do servidor não tem permissão para usar este modelo de IA."
+        : "A chave de API configurada no servidor é inválida.",
+      details.statusCode,
+      { providerDiagnostics: [details.sanitizedDetail] }
     );
   }
-  if (msg.includes("401") || msg.includes("API_KEY_INVALID") || msg.includes("API key not valid")) {
-    return createProductAiError(
-      "A chave GEMINI_API_KEY configurada no servidor é inválida.",
-      502
-    );
-  }
-  return createProductAiError(fallbackMessage, 500);
+  return createAiCascadeError(
+    fallbackMessage || details.message,
+    details.statusCode || 502,
+    { providerDiagnostics: [details.sanitizedDetail] }
+  );
 }
 
 export function normalizeEanDigits(barcode?: string | null): string {
@@ -287,18 +303,32 @@ export function normalizeCompareText(str?: string | null): string {
     .trim();
 }
 
+function normalizeSkuMatchTokens(str?: string | null): string {
+  return normalizeCompareText(str)
+    .replace(/(\d+)\s*(mg|mcg|ug|ml|ui|g|kg|l)\b/g, "$1 $2")
+    .replace(/\bcx\b/g, "caixa")
+    .replace(/\b(?:cpr|comp|comprimido|comprimidos)\b/g, "comprimidos")
+    .replace(/\b(?:cap|caps|capsula|capsulas)\b/g, "capsulas")
+    .replace(/\b(?:fr|frasco|frascos)\b/g, "frasco")
+    .replace(/\b(?:sol|solucao)\b/g, "solucao")
+    .replace(/\b(?:adu|ad|adulto)\b/g, "adulto")
+    .replace(/\b(?:ped|pediatrico|inf|infantil)\b/g, "pediatrico")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 /**
  * Camada 2: Verifica se `matched_product_name` retornado pela IA corresponde realmente ao nome original enviado.
  */
 export function isMatchedProductNameValid(originalName: string, matchedName?: string | null): boolean {
-  const origNorm = normalizeCompareText(originalName);
-  const matchNorm = normalizeCompareText(matchedName);
+  const origNorm = normalizeSkuMatchTokens(originalName);
+  const matchNorm = normalizeSkuMatchTokens(matchedName);
   if (!origNorm || !matchNorm) return false;
   if (origNorm === matchNorm) return true;
   if (origNorm.includes(matchNorm) || matchNorm.includes(origNorm)) {
     const minLen = Math.min(origNorm.length, matchNorm.length);
     const maxLen = Math.max(origNorm.length, matchNorm.length);
-    if (minLen / maxLen >= 0.65) return true;
+    if (minLen / maxLen >= 0.6) return true;
   }
   const origTokens = new Set(origNorm.split(" ").filter((t) => t.length >= 2));
   const matchTokens = new Set(matchNorm.split(" ").filter((t) => t.length >= 2));
@@ -309,7 +339,7 @@ export function isMatchedProductNameValid(originalName: string, matchedName?: st
   });
   const recall = intersection / origTokens.size;
   const precision = intersection / matchTokens.size;
-  return recall >= 0.75 && precision >= 0.65;
+  return recall >= 0.7 && precision >= 0.55;
 }
 
 /**
@@ -793,13 +823,8 @@ export async function enrichProductWithAi(input: ProductAiEnrichInput): Promise<
     );
   }
 
-  const ai = getServerGeminiClient();
-
   try {
-    const response = await retryWithBackoff<GenerateContentResponse>(() =>
-      ai.models.generateContent({
-        model: DEFAULT_ENRICH_MODEL,
-        contents: `Você é um Farmacêutico Especialista em Catálogo Farmacêutico e Conversão de E-commerce (FarmaFlow).
+    const singlePrompt = `Você é um Farmacêutico Especialista em Catálogo Farmacêutico e Conversão de E-commerce (FarmaFlow).
 Analise o produto abaixo com rigor técnico máximo em PT-BR:
 ${hints.join("\n")}
 
@@ -824,79 +849,67 @@ REGRAS CRÍTICAS ANTI-ERRO E QUALIDADE:
    - Mamãe e Bebê: ['Fraldas', 'Higiene do Bebê', 'Alimentação Infantil', 'Amamentação', 'Cuidados com a Mamãe']
    - Saúde, Ortopedia e Primeiros Socorros: ['Primeiros Socorros', 'Aparelhos de Saúde', 'Ortopédicos', 'Cuidados para Idosos', 'Outros Acessórios de Saúde']
    - Conveniência: ['Alimentos e Bebidas', 'Snacks', 'Produtos para o Dia a Dia', 'Acessórios', 'Utilidades']
-Retorne apenas JSON válido.`,
-        config: {
-          maxOutputTokens: 4096,
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              confidence: { type: Type.STRING, enum: ["high", "medium", "low"] },
-              confidence_reason: { type: Type.STRING },
-              is_medication: { type: Type.BOOLEAN },
-              description: { type: Type.STRING },
-              suggestedCode: { type: Type.STRING },
-              activePrinciple: { type: Type.STRING },
-              drugType: {
-                type: Type.STRING,
-                enum: [
-                  "Referência",
-                  "Genérico",
-                  "Similar",
-                  "Fitoterápico",
-                  "Biológico",
-                  "Específico",
-                  "Cosmético",
-                  "Higiene",
-                  "Suplemento",
-                  "Correlato",
-                  "Outros",
-                ],
-              },
-              department: { type: Type.STRING, enum: [...OFFICIAL_DEPARTMENTS] },
-              category: { type: Type.STRING },
-              manufacturer: { type: Type.STRING },
-              presentation: { type: Type.STRING },
-              indications: { type: Type.STRING },
-              usage: { type: Type.STRING },
-              sideEffects: { type: Type.STRING },
-              contraindications: { type: Type.STRING },
-              requiresPrescription: { type: Type.BOOLEAN },
-            },
-            required: [
-              "confidence",
-              "confidence_reason",
-              "is_medication",
-              "description",
-              "department",
-              "category",
-              "drugType",
-              "indications",
-              "usage",
-            ],
-          },
+Retorne apenas JSON válido.`;
+
+    const singleSchema = {
+      type: Type.OBJECT,
+      properties: {
+        confidence: { type: Type.STRING, enum: ["high", "medium", "low"] },
+        confidence_reason: { type: Type.STRING },
+        is_medication: { type: Type.BOOLEAN },
+        description: { type: Type.STRING },
+        suggestedCode: { type: Type.STRING },
+        activePrinciple: { type: Type.STRING },
+        drugType: {
+          type: Type.STRING,
+          enum: [
+            "Referência",
+            "Genérico",
+            "Similar",
+            "Fitoterápico",
+            "Biológico",
+            "Específico",
+            "Cosmético",
+            "Higiene",
+            "Suplemento",
+            "Correlato",
+            "Outros",
+          ],
         },
-      })
-    );
+        department: { type: Type.STRING, enum: [...OFFICIAL_DEPARTMENTS] },
+        category: { type: Type.STRING },
+        manufacturer: { type: Type.STRING },
+        presentation: { type: Type.STRING },
+        indications: { type: Type.STRING },
+        usage: { type: Type.STRING },
+        sideEffects: { type: Type.STRING },
+        contraindications: { type: Type.STRING },
+        requiresPrescription: { type: Type.BOOLEAN },
+      },
+      required: [
+        "confidence",
+        "confidence_reason",
+        "is_medication",
+        "description",
+        "department",
+        "category",
+        "drugType",
+        "indications",
+        "usage",
+      ],
+    };
 
-    if (!response.text) {
-      throw createProductAiError("A IA retornou uma resposta vazia. Tente novamente.", 502);
-    }
+    const cascadeRes = await generateStructuredJsonWithCascade<Record<string, any>>({
+      prompt: singlePrompt,
+      geminiSchema: singleSchema,
+      expectedType: "object",
+      maxOutputTokens: 4096,
+      enginePreference: input.aiEnginePreference || "auto",
+      openAiFormatInstruction:
+        'Responda estritamente em JSON (objeto único) com as chaves: confidence ("high"|"medium"|"low"), confidence_reason, is_medication (boolean), description, suggestedCode, activePrinciple, drugType, department, category, manufacturer, presentation, indications, usage, sideEffects, contraindications, requiresPrescription (boolean).',
+    });
 
-    const jsonStr = cleanJsonResponse(response.text);
-    let parsed: any;
-    try {
-      parsed = JSON.parse(jsonStr);
-    } catch (parseError) {
-      const fixes = ['"}', "}", '"]}', "]}"];
-      for (const fix of fixes) {
-        try {
-          parsed = JSON.parse(jsonStr + fix);
-          break;
-        } catch (_) {}
-      }
-      if (!parsed) throw parseError;
-    }
+    const parsed: any = cascadeRes.data;
 
     let rawConfidence: AiConfidenceLevel =
       parsed.confidence === "low" || parsed.confidence === "medium" || parsed.confidence === "high"
@@ -1174,10 +1187,13 @@ function normalizeBatchRefKey(rawRef: unknown): string {
  * e reconvertendo para o UUID real no servidor via Map (evita erros de eco de UUID de 36 chars).
  */
 async function invokeGeminiEnrichMiniBatch(
-  entries: PendingBatchAiEntry[]
-): Promise<Map<string, any>> {
+  entries: PendingBatchAiEntry[],
+  enginePreference: AiEnginePreference = "auto"
+): Promise<{ aiById: Map<string, any>; providerUsed: string; recommendedDelayMs: number }> {
   const aiById = new Map<string, any>();
-  if (entries.length === 0) return aiById;
+  if (entries.length === 0) {
+    return { aiById, providerUsed: "none", recommendedDelayMs: 0 };
+  }
 
   const refToEntry = new Map<string, PendingBatchAiEntry>();
   const aiPayload = entries.map((entry, idx) => {
@@ -1200,12 +1216,7 @@ async function invokeGeminiEnrichMiniBatch(
     };
   });
 
-  const ai = getServerGeminiClient();
-
-  const response = await retryWithBackoff<GenerateContentResponse>(() =>
-    ai.models.generateContent({
-      model: DEFAULT_ENRICH_MODEL,
-      contents: `Você é um Farmacêutico Sênior Especialista em Catálogo Farmacêutico e Conversão de Vendas Online (FarmaFlow).
+  const batchPrompt = `Você é um Farmacêutico Sênior Especialista em Catálogo Farmacêutico e Conversão de Vendas Online (FarmaFlow).
 Processe rigorosamente TODOS os ${aiPayload.length} itens abaixo e retorne um array JSON contendo um objeto para CADA "batch_ref" recebido (${aiPayload.map((p) => p.batch_ref).join(", ")}):
 ${JSON.stringify(aiPayload)}
 
@@ -1237,91 +1248,72 @@ REGRAS OBRIGATÓRIAS DAS 5 CAMADAS DE SEGURANÇA:
      * Higiene e Cuidados Pessoais: ['Higiene Bucal', 'Banho e Corpo', 'Desodorantes', 'Higiene Íntima', 'Cuidados Masculinos', 'Absorventes e Cuidados Femininos', 'Lenços e Algodão']
      * Mamãe e Bebê: ['Fraldas', 'Higiene do Bebê', 'Alimentação Infantil', 'Amamentação', 'Cuidados com a Mamãe']
      * Saúde, Ortopedia e Primeiros Socorros: ['Primeiros Socorros', 'Aparelhos de Saúde', 'Ortopédicos', 'Cuidados para Idosos', 'Outros Acessórios de Saúde']
-     * Conveniência: ['Alimentos e Bebidas', 'Snacks', 'Produtos para o Dia a Dia', 'Acessórios', 'Utilidades']`,
-      config: {
-        maxOutputTokens: 8192,
-        responseMimeType: "application/json",
-        responseSchema: {
-          type: Type.ARRAY,
-          items: {
-            type: Type.OBJECT,
-            properties: {
-              batch_ref: { type: Type.STRING },
-              matched_product_name: { type: Type.STRING },
-              confidence: { type: Type.STRING, enum: ["high", "medium", "low"] },
-              confidence_reason: { type: Type.STRING },
-              is_medication: { type: Type.BOOLEAN },
-              description: { type: Type.STRING },
-              activePrinciple: { type: Type.STRING },
-              drugType: {
-                type: Type.STRING,
-                enum: [
-                  "Referência",
-                  "Genérico",
-                  "Similar",
-                  "Fitoterápico",
-                  "Biológico",
-                  "Específico",
-                  "Cosmético",
-                  "Higiene",
-                  "Suplemento",
-                  "Correlato",
-                  "Outros",
-                ],
-              },
-              department: { type: Type.STRING, enum: [...OFFICIAL_DEPARTMENTS] },
-              category: { type: Type.STRING },
-              manufacturer: { type: Type.STRING },
-              presentation: { type: Type.STRING },
-              indications: { type: Type.STRING },
-              usage: { type: Type.STRING },
-              requiresPrescription: { type: Type.BOOLEAN },
-            },
-            required: [
-              "batch_ref",
-              "matched_product_name",
-              "confidence",
-              "confidence_reason",
-              "is_medication",
-            ],
-          },
+     * Conveniência: ['Alimentos e Bebidas', 'Snacks', 'Produtos para o Dia a Dia', 'Acessórios', 'Utilidades']`;
+
+  const batchSchema = {
+    type: Type.ARRAY,
+    items: {
+      type: Type.OBJECT,
+      properties: {
+        batch_ref: { type: Type.STRING },
+        matched_product_name: { type: Type.STRING },
+        confidence: { type: Type.STRING, enum: ["high", "medium", "low"] },
+        confidence_reason: { type: Type.STRING },
+        is_medication: { type: Type.BOOLEAN },
+        description: { type: Type.STRING },
+        activePrinciple: { type: Type.STRING },
+        drugType: {
+          type: Type.STRING,
+          enum: [
+            "Referência",
+            "Genérico",
+            "Similar",
+            "Fitoterápico",
+            "Biológico",
+            "Específico",
+            "Cosmético",
+            "Higiene",
+            "Suplemento",
+            "Correlato",
+            "Outros",
+          ],
         },
+        department: { type: Type.STRING, enum: [...OFFICIAL_DEPARTMENTS] },
+        category: { type: Type.STRING },
+        manufacturer: { type: Type.STRING },
+        presentation: { type: Type.STRING },
+        indications: { type: Type.STRING },
+        usage: { type: Type.STRING },
+        requiresPrescription: { type: Type.BOOLEAN },
       },
-    })
-  );
+      required: [
+        "batch_ref",
+        "matched_product_name",
+        "confidence",
+        "confidence_reason",
+        "is_medication",
+      ],
+    },
+  };
 
-  if (!response.text) {
-    throw createProductAiError("A IA retornou uma resposta vazia.", 502);
+  const cascadeRes = await generateStructuredJsonWithCascade<any[]>({
+    prompt: batchPrompt,
+    geminiSchema: batchSchema,
+    expectedType: "array",
+    maxOutputTokens: 8192,
+    enginePreference,
+    openAiFormatInstruction:
+      'Responda estritamente em JSON válido no formato {"results": [ ... ]}, onde cada item do array "results" corresponde exatamente a um batch_ref recebido ("ITEM_1"...) e contém: batch_ref, matched_product_name, confidence ("high"|"medium"|"low"), confidence_reason, is_medication (boolean), description, activePrinciple, drugType, department, category, manufacturer, presentation, indications, usage, requiresPrescription (boolean).',
+  });
+
+  const parsed = cascadeRes.data;
+  if (!Array.isArray(parsed) || parsed.length === 0) {
+    throw createAiCascadeError(
+      "A IA retornou uma lista vazia para este mini-lote.",
+      502,
+      { providerDiagnostics: cascadeRes.diagnostics }
+    );
   }
-
-  const jsonStr = cleanJsonResponse(response.text);
-  let parsed: any[] = [];
-  try {
-    parsed = JSON.parse(jsonStr);
-  } catch (parseError) {
-    const fixes = ['"]}', "]}", "]", '"}', "}", '"]', '"} ]', '"}]'];
-    for (const fix of fixes) {
-      try {
-        const repaired = JSON.parse(jsonStr + fix);
-        if (Array.isArray(repaired)) {
-          parsed = repaired;
-          break;
-        }
-      } catch (_) {}
-    }
-    if (!parsed || parsed.length === 0) {
-      try {
-        const lastBraceIndex = jsonStr.lastIndexOf("}");
-        if (lastBraceIndex > 0) {
-          const repaired = JSON.parse(jsonStr.substring(0, lastBraceIndex + 1) + "]");
-          if (Array.isArray(repaired)) parsed = repaired;
-        }
-      } catch (_) {}
-    }
-    if (!parsed || parsed.length === 0) throw parseError;
-  }
-
-  if (!Array.isArray(parsed)) return aiById;
 
   // Camada 2: Indexa resposta ESTRITAMENTE por `batch_ref` e reconverte para o UUID real via Map
   for (const row of parsed) {
@@ -1333,7 +1325,19 @@ REGRAS OBRIGATÓRIAS DAS 5 CAMADAS DE SEGURANÇA:
     }
   }
 
-  return aiById;
+  if (aiById.size === 0) {
+    throw createAiCascadeError(
+      "A resposta da IA não correspondeu a nenhum batch_ref válido deste mini-lote.",
+      502,
+      { providerDiagnostics: cascadeRes.diagnostics }
+    );
+  }
+
+  return {
+    aiById,
+    providerUsed: cascadeRes.providerUsed,
+    recommendedDelayMs: cascadeRes.recommendedDelayMs,
+  };
 }
 
 /**
@@ -1347,6 +1351,8 @@ async function processMiniBatchInternal(
   items: Record<string, any>[];
   outcomes: CatalogBatchItemOutcome[];
   propagation: EanPropagationSummary;
+  providerUsed: string;
+  recommendedDelayMs: number;
 }> {
   const targetFields: EnrichableFieldKey[] =
     Array.isArray(options.targetFields) && options.targetFields.length > 0
@@ -1552,42 +1558,26 @@ async function processMiniBatchInternal(
     pendingForAi.push({ input: inp, authRow, eanInfo });
   }
 
-  // Chama Gemini apenas para os itens restantes (máx 5 por requisição)
-  if (pendingForAi.length > 0) {
-    let aiById = new Map<string, any>();
-    try {
-      aiById = await invokeGeminiEnrichMiniBatch(pendingForAi);
-    } catch (batchErr: any) {
-      if (batchErr?.statusCode && [401, 403, 429, 502, 503].includes(batchErr.statusCode)) {
-        throw batchErr;
-      }
-      if (pendingForAi.length === 1) {
-        throw batchErr;
-      }
-      console.warn(
-        `[ProductAiService] Falha no parse/resposta do mini-lote (${pendingForAi.length} itens); tentando retentativa individual:`,
-        batchErr?.message || batchErr
-      );
-    }
+  // Chama cascata de IA apenas para os itens restantes (máx 5 por requisição)
+  // IMPORTANTE: Falhas de provedor (429/502/401/403/503/timeout/JSON inválido) NUNCA são engolidas como skipped_low_confidence!
+  let providerUsed = "cache";
+  let recommendedDelayMs = 350;
 
-    // 1 retentativa individual automática para itens omitidos na resposta do mini-lote
+  if (pendingForAi.length > 0) {
+    const enginePref: AiEnginePreference = options.aiEnginePreference || "auto";
+    const batchRes = await invokeGeminiEnrichMiniBatch(pendingForAi, enginePref);
+    const aiById = batchRes.aiById;
+    providerUsed = batchRes.providerUsed;
+    recommendedDelayMs = batchRes.recommendedDelayMs;
+
+    // 1 retentativa individual automática APENAS para itens pontualmente omitidos em resposta parcial válida
     const missingFromBatch = pendingForAi.filter((entry) => !aiById.has(entry.input.id));
     if (missingFromBatch.length > 0) {
       for (const missingEntry of missingFromBatch) {
-        try {
-          const singleRetryMap = await invokeGeminiEnrichMiniBatch([missingEntry]);
-          const retriedRow = singleRetryMap.get(missingEntry.input.id);
-          if (retriedRow) {
-            aiById.set(missingEntry.input.id, retriedRow);
-          }
-        } catch (retryErr: any) {
-          if (retryErr?.statusCode && [401, 403, 429, 503].includes(retryErr.statusCode)) {
-            throw retryErr;
-          }
-          console.warn(
-            `[ProductAiService] Falha na retentativa individual de "${missingEntry.input.name}":`,
-            retryErr?.message || retryErr
-          );
+        const singleRes = await invokeGeminiEnrichMiniBatch([missingEntry], enginePref);
+        const retriedRow = singleRes.aiById.get(missingEntry.input.id);
+        if (retriedRow) {
+          aiById.set(missingEntry.input.id, retriedRow);
         }
       }
     }
@@ -1899,11 +1889,17 @@ async function processMiniBatchInternal(
   );
 
   const orderedItems = normalizedInputs.map((inp) => legacyItemById.get(inp.id) || {});
-  return { items: orderedItems, outcomes: orderedOutcomes, propagation };
+  return {
+    items: orderedItems,
+    outcomes: orderedOutcomes,
+    propagation,
+    providerUsed,
+    recommendedDelayMs,
+  };
 }
 
 /**
- * Processa um lote com segurança em mini-lotes de até 5 itens por chamada ao Gemini.
+ * Processa um lote com segurança em mini-lotes de até 5 itens por chamada à IA.
  */
 export async function enrichProductsBatchDetailedWithAi(
   productsToEnrich: ProductAiBatchInput[],
@@ -1912,12 +1908,16 @@ export async function enrichProductsBatchDetailedWithAi(
   items: Record<string, any>[];
   outcomes: CatalogBatchItemOutcome[];
   propagation: EanPropagationSummary;
+  providerUsed?: string;
+  recommendedDelayMs?: number;
 }> {
   if (!Array.isArray(productsToEnrich) || productsToEnrich.length === 0) {
     return {
       items: [],
       outcomes: [],
       propagation: { updatedProducts: 0, updatedStores: 0, fieldsFilled: 0, eansPropagated: 0 },
+      providerUsed: "none",
+      recommendedDelayMs: 0,
     };
   }
 
@@ -1929,14 +1929,19 @@ export async function enrichProductsBatchDetailedWithAi(
     fieldsFilled: 0,
     eansPropagated: 0,
   };
+  let lastProviderUsed = "cache";
+  let lastRecommendedDelayMs = 350;
 
   try {
     const capped = productsToEnrich.slice(0, 25);
     for (let i = 0; i < capped.length; i += MAX_BATCH_SIZE) {
       const slice = capped.slice(i, i + MAX_BATCH_SIZE);
-      const { items, outcomes, propagation } = await processMiniBatchInternal(slice, options);
+      const { items, outcomes, propagation, providerUsed, recommendedDelayMs } =
+        await processMiniBatchInternal(slice, options);
       allItems.push(...items);
       allOutcomes.push(...outcomes);
+      lastProviderUsed = providerUsed;
+      lastRecommendedDelayMs = recommendedDelayMs;
       if (propagation) {
         propagationAgg.updatedProducts += propagation.updatedProducts;
         propagationAgg.updatedStores = Math.max(
@@ -1947,7 +1952,13 @@ export async function enrichProductsBatchDetailedWithAi(
         propagationAgg.eansPropagated += propagation.eansPropagated;
       }
     }
-    return { items: allItems, outcomes: allOutcomes, propagation: propagationAgg };
+    return {
+      items: allItems,
+      outcomes: allOutcomes,
+      propagation: propagationAgg,
+      providerUsed: lastProviderUsed,
+      recommendedDelayMs: lastRecommendedDelayMs,
+    };
   } catch (err: any) {
     console.error("[ProductAiService enrichProductsBatchDetailedWithAi Error]:", err?.message || err);
     throw mapGeminiException(err, "Não foi possível enriquecer o lote de produtos com a IA.");

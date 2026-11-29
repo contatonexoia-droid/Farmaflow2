@@ -54,6 +54,9 @@ import {
   categorizeProductsBatchWithAi,
 } from "./services/productCategorizerService.js";
 import {
+  checkAiProvidersHealth,
+} from "./services/aiProviderService.js";
+import {
   evolutionApiService,
   safeUpdateWhatsappInstance,
   syncStoreInboxesToConnectedInstance,
@@ -20221,7 +20224,7 @@ const requireProductAiAuth = async (req: any, res: any, next: any) => {
     }
 
     const requestedTenantId = String(
-      req.body?.tenantId || req.headers["x-tenant-id"] || ""
+      req.body?.tenantId || req.query?.tenantId || req.headers["x-tenant-id"] || ""
     ).trim();
 
     let resolvedRole = String(user.user_metadata?.role || "").toLowerCase().trim();
@@ -20256,9 +20259,11 @@ const requireProductAiAuth = async (req: any, res: any, next: any) => {
       });
     }
 
+    const superAdmins = ["contato.nexoia@gmail.com", "admin@drogaria.com"];
+    const userEmail = String(user.email || "").toLowerCase().trim();
+    let isMatchedStoreAdminEmail = false;
+
     if (requestedTenantId) {
-      const superAdmins = ["contato.nexoia@gmail.com", "admin@drogaria.com"];
-      const userEmail = String(user.email || "").toLowerCase().trim();
       const metaTenantId = String(user.user_metadata?.tenant_id || user.user_metadata?.store_id || "").trim();
 
       let isTenantAuthorized =
@@ -20278,6 +20283,7 @@ const requireProductAiAuth = async (req: any, res: any, next: any) => {
           if (targetStore) {
             if (targetStore.admin_email && targetStore.admin_email.toLowerCase() === userEmail) {
               isTenantAuthorized = true;
+              isMatchedStoreAdminEmail = true;
             } else {
               let userStore: any = null;
               const lookupId = metaTenantId || userTenantIdFromTable;
@@ -20321,8 +20327,17 @@ const requireProductAiAuth = async (req: any, res: any, next: any) => {
       }
     }
 
+    const adminRoles = ["admin", "super_admin", "owner", "matriz", "admin_matriz", "network_admin", "gerente"];
     req.user = user;
     req.resolvedTenantId = requestedTenantId || undefined;
+    req.resolvedRole = resolvedRole;
+    req.isAdminOrSuperAdmin = Boolean(
+      (userEmail && superAdmins.includes(userEmail)) ||
+        adminRoles.includes(resolvedRole) ||
+        isMatchedStoreAdminEmail ||
+        (requestedTenantId && user.id === requestedTenantId) ||
+        (!resolvedRole && requestedTenantId)
+    );
     return next();
   } catch (err: any) {
     console.warn("[requireProductAiAuth] Falha na verificação:", err?.message || err);
@@ -20331,6 +20346,28 @@ const requireProductAiAuth = async (req: any, res: any, next: any) => {
     });
   }
 };
+
+// Diagnóstico de Saúde dos Provedores de IA (Gemini Flash / Lite / OpenAI) - Admin / Super Admin
+app.get(
+  ["/api/ai/health-check", "/api/v1/ai/health-check"],
+  requireProductAiAuth,
+  async (req: any, res) => {
+    try {
+      if (!req.isAdminOrSuperAdmin) {
+        return res.status(403).json({
+          error: "Acesso restrito a administradores da loja ou Super Admin.",
+        });
+      }
+      const report = await checkAiProvidersHealth();
+      return res.json({ success: true, ...report });
+    } catch (err: any) {
+      console.error("[API /api/ai/health-check Error]:", err?.message || err);
+      return res.status(500).json({
+        error: err?.message || "Erro ao verificar status dos provedores de IA.",
+      });
+    }
+  }
+);
 
 // Enriquecimento individual de produto com IA (Server-Side)
 app.post(["/api/ai/enrich-product", "/api/v1/ai/enrich-product"], requireProductAiAuth, async (req: any, res) => {
@@ -20348,6 +20385,7 @@ app.post(["/api/ai/enrich-product", "/api/v1/ai/enrich-product"], requireProduct
       requires_prescription,
       tenantId,
       propagateToOtherStores,
+      aiEnginePreference,
     } = req.body || {};
 
     if (!name || typeof name !== "string" || !name.trim()) {
@@ -20365,6 +20403,7 @@ app.post(["/api/ai/enrich-product", "/api/v1/ai/enrich-product"], requireProduct
       activePrinciple,
       drugType,
       requires_prescription,
+      aiEnginePreference: aiEnginePreference === "openai" ? "openai" : "auto",
     });
 
     // Propagação automática assíncrona em background (0 tokens) para outras drogarias com mesmo EAN válido
@@ -20401,6 +20440,10 @@ app.post(["/api/ai/enrich-product", "/api/v1/ai/enrich-product"], requireProduct
     const status = Number(err?.statusCode) || 500;
     return res.status(status).json({
       error: err?.message || "Erro ao enriquecer produto com IA no servidor.",
+      providerDiagnostics: err?.providerDiagnostics || [err?.message || String(err)],
+      isQuotaExhausted: Boolean(err?.isQuotaExhausted),
+      isRpmLimit: Boolean(err?.isRpmLimit),
+      recommendedDelayMs: Number(err?.recommendedDelayMs) || 12000,
     });
   }
 });
@@ -20423,6 +20466,7 @@ app.post(
         overwriteExisting,
         persist,
         propagateToOtherStores,
+        aiEnginePreference,
       } = req.body || {};
       if (!Array.isArray(products) || products.length === 0) {
         return res.status(400).json({ error: "Envie uma lista válida em 'products'." });
@@ -20431,20 +20475,33 @@ app.post(
       const resolvedTenantId = String(tenantId || req.resolvedTenantId || "").trim() || undefined;
       const shouldPersist = Boolean(persist && resolvedTenantId);
 
-      const { items, outcomes, propagation } = await enrichProductsBatchDetailedWithAi(products, {
-        tenantId: resolvedTenantId,
-        targetFields: Array.isArray(targetFields) ? targetFields : undefined,
-        overwriteExisting: Boolean(overwriteExisting),
-        persist: shouldPersist,
-        propagateToOtherStores: propagateToOtherStores !== false,
-      });
+      const { items, outcomes, propagation, providerUsed, recommendedDelayMs } =
+        await enrichProductsBatchDetailedWithAi(products, {
+          tenantId: resolvedTenantId,
+          targetFields: Array.isArray(targetFields) ? targetFields : undefined,
+          overwriteExisting: Boolean(overwriteExisting),
+          persist: shouldPersist,
+          propagateToOtherStores: propagateToOtherStores !== false,
+          aiEnginePreference: aiEnginePreference === "openai" ? "openai" : "auto",
+        });
 
-      return res.json({ success: true, items, outcomes, propagation });
+      return res.json({
+        success: true,
+        items,
+        outcomes,
+        propagation,
+        providerUsed,
+        recommendedDelayMs,
+      });
     } catch (err: any) {
       console.error("[API /api/ai/enrich-batch Error]:", err?.message || err);
       const status = Number(err?.statusCode) || 500;
       return res.status(status).json({
         error: err?.message || "Erro ao enriquecer lote de produtos com IA no servidor.",
+        providerDiagnostics: err?.providerDiagnostics || [err?.message || String(err)],
+        isQuotaExhausted: Boolean(err?.isQuotaExhausted),
+        isRpmLimit: Boolean(err?.isRpmLimit),
+        recommendedDelayMs: Number(err?.recommendedDelayMs) || 15000,
       });
     }
   }
@@ -20487,7 +20544,7 @@ app.post(
   requireProductAiAuth,
   async (req: any, res) => {
     try {
-      const { products, tenantId, departments, persist } = req.body || {};
+      const { products, tenantId, departments, persist, aiEnginePreference } = req.body || {};
       const resolvedTenantId = String(tenantId || req.resolvedTenantId || "").trim();
 
       if (!resolvedTenantId) {
@@ -20500,9 +20557,9 @@ app.post(
         return res.status(400).json({ error: "Envie uma lista válida em 'products'." });
       }
 
-      if (products.length > 20) {
+      if (products.length > 30) {
         return res.status(400).json({
-          error: "Envie no máximo 20 produtos por mini-lote de categorização.",
+          error: "Envie no máximo 30 produtos por mini-lote de categorização.",
         });
       }
 
@@ -20510,14 +20567,25 @@ app.post(
         tenantId: resolvedTenantId,
         departments: Array.isArray(departments) ? departments : undefined,
         persist: persist !== false,
+        aiEnginePreference,
       });
 
-      return res.json({ success: true, outcomes: result.outcomes, resolvedWithoutAi: result.resolvedWithoutAi || 0 });
+      return res.json({
+        success: true,
+        outcomes: result.outcomes,
+        resolvedWithoutAi: result.resolvedWithoutAi || 0,
+        providerUsed: result.providerUsed,
+        recommendedDelayMs: result.recommendedDelayMs,
+      });
     } catch (err: any) {
       console.error("[API /api/ai/categorize-batch Error]:", err?.message || err);
-      const status = Number(err?.statusCode) || 500;
+      const status = Number(err?.statusCode) || Number(err?.status) || 500;
       return res.status(status).json({
         error: err?.message || "Erro ao organizar categorias com IA no servidor.",
+        providerDiagnostics: err?.providerDiagnostics || [err?.message || String(err)],
+        isQuotaExhausted: Boolean(err?.isQuotaExhausted),
+        isRpmLimit: Boolean(err?.isRpmLimit),
+        recommendedDelayMs: err?.recommendedDelayMs || 15000,
       });
     }
   }

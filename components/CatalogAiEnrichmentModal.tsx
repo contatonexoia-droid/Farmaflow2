@@ -1,5 +1,6 @@
 import React, { useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   Sparkles,
   X,
   CheckCircle2,
@@ -28,7 +29,9 @@ import {
   resolveProductOfficialDepartment,
 } from '../utils/productCompleteness';
 import {
+  AiProvidersHealthResponse,
   CatalogMiniBatchOutcome,
+  checkCatalogAiHealth,
   enrichCatalogMiniBatch,
   hydrateCatalogByEanBase,
 } from '../services/gemini';
@@ -69,6 +72,12 @@ export const CatalogAiEnrichmentModal: React.FC<CatalogAiEnrichmentModalProps> =
     ...ALL_ENRICHABLE_FIELDS,
   ]);
   const [quantityLimit, setQuantityLimit] = useState<number>(50);
+  const [aiEnginePreference, setAiEnginePreference] = useState<'auto' | 'openai'>('auto');
+
+  // Health check state
+  const [isCheckingHealth, setIsCheckingHealth] = useState<boolean>(false);
+  const [healthReport, setHealthReport] = useState<AiProvidersHealthResponse | null>(null);
+  const [healthError, setHealthError] = useState<string | null>(null);
 
   // Instant 0-token EAN hydration state
   const [isHydratingByEan, setIsHydratingByEan] = useState<boolean>(false);
@@ -86,9 +95,13 @@ export const CatalogAiEnrichmentModal: React.FC<CatalogAiEnrichmentModalProps> =
   const [propagatedFieldsCount, setPropagatedFieldsCount] = useState<number>(0);
   const [wasCancelled, setWasCancelled] = useState<boolean>(false);
   const [fatalError, setFatalError] = useState<string | null>(null);
+  const [errorDiagnostics, setErrorDiagnostics] = useState<string[]>([]);
+  const [waitCountdownSec, setWaitCountdownSec] = useState<number | null>(null);
+  const [activeProviderLabel, setActiveProviderLabel] = useState<string>('');
 
   const abortControllerRef = useRef<AbortController | null>(null);
   const cancelledFlagRef = useRef<boolean>(false);
+  const activeRunListRef = useRef<Product[]>([]);
 
   const stats = useMemo(() => getCatalogCompletenessStats(products), [products]);
 
@@ -170,7 +183,9 @@ export const CatalogAiEnrichmentModal: React.FC<CatalogAiEnrichmentModalProps> =
     let anvisaHits = 0;
 
     for (const o of outcomes) {
-      if (o.anvisaMatched) anvisaHits++;
+      if (o.anvisaMatched && (o.status === 'updated' || o.status === 'reused_cache')) {
+        anvisaHits++;
+      }
       if (o.status === 'updated') updated++;
       else if (o.status === 'reused_cache') reusedCache++;
       else if (o.status === 'skipped_low_confidence') skippedLow++;
@@ -252,27 +267,70 @@ export const CatalogAiEnrichmentModal: React.FC<CatalogAiEnrichmentModalProps> =
     }
   };
 
-  const handleStartEnrichment = async () => {
-    if (targetFields.length === 0 || queueToRun.length === 0) return;
+  const handleCheckProvidersHealth = async () => {
+    if (isCheckingHealth) return;
+    setIsCheckingHealth(true);
+    setHealthError(null);
+    try {
+      const report = await checkCatalogAiHealth(tenantId);
+      setHealthReport(report);
+    } catch (err: any) {
+      setHealthError(err?.message || 'Não foi possível verificar os provedores de IA.');
+    } finally {
+      setIsCheckingHealth(false);
+    }
+  };
 
-    const batchList = [...queueToRun];
+  const sleepWithCountdown = async (totalMs: number, showCountdown: boolean) => {
+    const totalSec = Math.max(1, Math.ceil(totalMs / 1000));
+    if (!showCountdown) {
+      await new Promise((resolve) => setTimeout(resolve, totalMs));
+      return;
+    }
+    for (let s = totalSec; s > 0; s--) {
+      if (cancelledFlagRef.current) break;
+      setWaitCountdownSec(s);
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+    }
+    setWaitCountdownSec(null);
+  };
+
+  const executeEnrichmentLoop = async (startIndex = 0) => {
+    if (targetFields.length === 0) return;
+
+    const batchList =
+      startIndex === 0 || activeRunListRef.current.length === 0
+        ? [...queueToRun]
+        : activeRunListRef.current;
+
+    if (batchList.length === 0 || startIndex >= batchList.length) return;
+    activeRunListRef.current = batchList;
+
     cancelledFlagRef.current = false;
     abortControllerRef.current = new AbortController();
 
     setStage('running');
-    setTotalQueued(batchList.length);
-    setProcessedCount(0);
-    setOutcomes([]);
-    setPropagatedProductsCount(0);
-    setPropagatedFieldsCount(0);
-    setWasCancelled(false);
+    setWaitCountdownSec(null);
     setFatalError(null);
+    setErrorDiagnostics([]);
+    setWasCancelled(false);
+
+    if (startIndex === 0) {
+      setTotalQueued(batchList.length);
+      setProcessedCount(0);
+      setOutcomes([]);
+      setPropagatedProductsCount(0);
+      setPropagatedFieldsCount(0);
+      setActiveProviderLabel('');
+    }
 
     const productById = new Map<string, Product>();
     batchList.forEach((p) => productById.set(p.id, p));
 
+    let adaptiveDelayMs = 600;
+
     try {
-      for (let i = 0; i < batchList.length; i += MINI_BATCH_SIZE) {
+      for (let i = startIndex; i < batchList.length; i += MINI_BATCH_SIZE) {
         if (cancelledFlagRef.current) {
           setWasCancelled(true);
           break;
@@ -301,15 +359,66 @@ export const CatalogAiEnrichmentModal: React.FC<CatalogAiEnrichmentModalProps> =
           isAiEnriched: Boolean(p.isAiEnriched),
         }));
 
-        const response = await enrichCatalogMiniBatch({
-          tenantId,
-          products: payload,
-          targetFields,
-          overwriteExisting,
-          persist: true,
-          propagateToOtherStores: isNetworkMaster ? propagateToOtherStores : true,
-          signal: abortControllerRef.current?.signal,
-        });
+        let response: Awaited<ReturnType<typeof enrichCatalogMiniBatch>> | null = null;
+        let rpmAttempt = 0;
+        const MAX_RPM_RETRIES = 3;
+
+        while (!response) {
+          if (cancelledFlagRef.current) {
+            setWasCancelled(true);
+            break;
+          }
+          try {
+            response = await enrichCatalogMiniBatch({
+              tenantId,
+              products: payload,
+              targetFields,
+              overwriteExisting,
+              persist: true,
+              propagateToOtherStores: isNetworkMaster ? propagateToOtherStores : true,
+              aiEnginePreference,
+              signal: abortControllerRef.current?.signal,
+            });
+          } catch (batchErr: any) {
+            if (batchErr?.name === 'AbortError' || cancelledFlagRef.current) {
+              throw batchErr;
+            }
+            const isTransientRpm =
+              Number(batchErr?.statusCode) === 429 &&
+              !batchErr?.isQuotaExhausted &&
+              rpmAttempt < MAX_RPM_RETRIES;
+
+            if (isTransientRpm) {
+              rpmAttempt++;
+              const waitMs = Math.min(Math.max(Number(batchErr?.recommendedDelayMs) || 15000, 5000), 25000);
+              adaptiveDelayMs = Math.max(adaptiveDelayMs, 10000);
+              await sleepWithCountdown(waitMs, true);
+              continue;
+            }
+            throw batchErr;
+          }
+        }
+
+        if (!response || cancelledFlagRef.current) {
+          if (cancelledFlagRef.current) setWasCancelled(true);
+          break;
+        }
+
+        if (response.providerUsed) {
+          setActiveProviderLabel(
+            response.providerUsed === 'openai'
+              ? 'OpenAI (gpt-4o-mini)'
+              : response.providerUsed === 'gemini-lite'
+              ? 'Gemini 2.5 Flash-Lite'
+              : response.providerUsed === 'cache'
+              ? 'Cache EAN (0 Tokens)'
+              : 'Gemini 2.5 Flash'
+          );
+        }
+
+        if (response.recommendedDelayMs && response.providerUsed !== 'cache') {
+          adaptiveDelayMs = Math.max(adaptiveDelayMs, response.recommendedDelayMs);
+        }
 
         const batchOutcomes = response.outcomes || [];
         setOutcomes((prev) => [...prev, ...batchOutcomes]);
@@ -358,28 +467,45 @@ export const CatalogAiEnrichmentModal: React.FC<CatalogAiEnrichmentModalProps> =
         setProcessedCount(Math.min(i + slice.length, batchList.length));
 
         if (i + MINI_BATCH_SIZE < batchList.length && !cancelledFlagRef.current) {
-          await new Promise((resolve) => setTimeout(resolve, 350));
+          const delayToUse = response.providerUsed === 'cache' ? 200 : adaptiveDelayMs;
+          await new Promise((resolve) => setTimeout(resolve, delayToUse));
         }
       }
     } catch (err: any) {
       if (err?.name === 'AbortError' || cancelledFlagRef.current) {
         setWasCancelled(true);
       } else {
-        const msg =
-          err?.message === 'LIMITE_IA_ATINGIDO'
-            ? 'Limite temporário da API de IA atingido. Os lotes anteriores já foram salvos com segurança.'
-            : err?.message || 'Erro durante o processamento em lote com IA.';
-        setFatalError(msg);
+        const diags: string[] = Array.isArray(err?.providerDiagnostics)
+          ? err.providerDiagnostics
+          : [];
+        setErrorDiagnostics(diags);
+        setFatalError(
+          err?.message ||
+            (Number(err?.statusCode) === 429
+              ? 'Limite temporário de requisições da IA atingido (429). Os mini-lotes concluídos foram salvos.'
+              : 'Erro durante o processamento em lote com IA.')
+        );
       }
     } finally {
+      setWaitCountdownSec(null);
       setCurrentBatchNames([]);
       abortControllerRef.current = null;
       setStage('report');
     }
   };
 
+  const handleStartEnrichment = async () => {
+    await executeEnrichmentLoop(0);
+  };
+
+  const handleResumeEnrichment = async () => {
+    if (processedCount >= totalQueued) return;
+    await executeEnrichmentLoop(processedCount);
+  };
+
   const handlePauseOrCancel = () => {
     cancelledFlagRef.current = true;
+    setWaitCountdownSec(null);
     abortControllerRef.current?.abort();
   };
 
@@ -759,12 +885,107 @@ export const CatalogAiEnrichmentModal: React.FC<CatalogAiEnrichmentModalProps> =
                 </div>
               </div>
 
+              {/* Motor de IA e Diagnóstico Rápido */}
+              <div className="bg-slate-50 border border-slate-200 rounded-3xl p-5 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <label className="block text-xs font-black uppercase tracking-widest text-gray-600">
+                      5. Motor de IA e Diagnóstico dos Provedores
+                    </label>
+                    <p className="text-[11px] font-medium text-gray-500 mt-0.5">
+                      Cascata automática: Gemini 2.5 Flash → Gemini 2.5 Flash-Lite → OpenAI gpt-4o-mini
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleCheckProvidersHealth}
+                    disabled={isCheckingHealth}
+                    className="px-3.5 py-2 rounded-xl bg-white border border-gray-200 hover:border-indigo-300 text-xs font-black text-gray-700 flex items-center gap-2 transition-all cursor-pointer disabled:opacity-60"
+                  >
+                    {isCheckingHealth ? (
+                      <Loader2 size={14} className="animate-spin text-indigo-600" />
+                    ) : (
+                      <Activity size={14} className="text-indigo-600" />
+                    )}
+                    {isCheckingHealth ? 'Testando provedores...' : 'Diagnosticar Provedores IA'}
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setAiEnginePreference('auto')}
+                    className={`p-3 rounded-2xl border-2 text-left transition-all cursor-pointer ${
+                      aiEnginePreference === 'auto'
+                        ? 'border-indigo-600 bg-indigo-50/70'
+                        : 'border-gray-200 bg-white hover:border-gray-300'
+                    }`}
+                  >
+                    <span className="block text-xs font-black text-gray-900">
+                      Automático (Gemini → OpenAI)
+                    </span>
+                    <span className="block text-[11px] text-gray-500 font-medium">
+                      Usa Gemini 2.5 Flash primeiro e cai para Lite / OpenAI se der 429
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAiEnginePreference('openai')}
+                    className={`p-3 rounded-2xl border-2 text-left transition-all cursor-pointer ${
+                      aiEnginePreference === 'openai'
+                        ? 'border-indigo-600 bg-indigo-50/70'
+                        : 'border-gray-200 bg-white hover:border-gray-300'
+                    }`}
+                  >
+                    <span className="block text-xs font-black text-gray-900">
+                      Priorizar OpenAI (gpt-4o-mini)
+                    </span>
+                    <span className="block text-[11px] text-gray-500 font-medium">
+                      Processa direto pela OpenAI com fallback para Gemini se necessário
+                    </span>
+                  </button>
+                </div>
+
+                {healthError && (
+                  <div className="p-3 rounded-2xl bg-red-50 border border-red-200 text-xs font-bold text-red-700">
+                    {healthError}
+                  </div>
+                )}
+
+                {healthReport && (
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-1">
+                    {healthReport.providers.map((prov) => (
+                      <div
+                        key={prov.provider}
+                        className={`p-3 rounded-2xl border text-xs ${
+                          prov.ok
+                            ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                            : prov.status === '429 RPM'
+                            ? 'bg-amber-50 border-amber-200 text-amber-900'
+                            : 'bg-red-50 border-red-200 text-red-800'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-1 font-black">
+                          <span>{prov.model}</span>
+                          <span className="px-2 py-0.5 rounded-md text-[10px] uppercase bg-white/80 border border-current/20">
+                            {prov.status}
+                          </span>
+                        </div>
+                        <p className="text-[11px] font-medium mt-1 opacity-90 line-clamp-2">
+                          {prov.detail}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
               {/* Aviso anti-erro */}
               <div className="flex items-start gap-3 p-4 rounded-2xl bg-gray-50 border border-gray-200 text-xs text-gray-600 font-medium">
                 <ShieldCheck size={18} className="text-emerald-600 shrink-0 mt-0.5" />
                 <span>
                   <strong className="text-gray-900">Proteção Anti-Erro em 5 Camadas:</strong>{' '}
-                  cruzamento por EAN na base ANVISA e cache validado (0 tokens), verificação rígida de ID e nome por mini-lote de 5 itens, bloqueio automático de confiança baixa e preservação de dados manuais.
+                  cruzamento por EAN na base ANVISA e cache validado (0 tokens), verificação rígida de batch_ref e nome por mini-lote de 5 itens, bloqueio automático de confiança baixa e preservação de dados manuais.
                 </span>
               </div>
 
@@ -798,10 +1019,13 @@ export const CatalogAiEnrichmentModal: React.FC<CatalogAiEnrichmentModalProps> =
                     <Loader2 size={24} className="animate-spin text-purple-600" />
                     <div>
                       <h4 className="text-base font-black text-gray-900">
-                        Processando Mini-Lotes Seguros (5 por vez)
+                        {waitCountdownSec !== null
+                          ? `Aguardando janela da API (${waitCountdownSec}s)...`
+                          : 'Processando Mini-Lotes Seguros (5 por vez)'}
                       </h4>
                       <p className="text-xs font-bold text-purple-700">
                         {processedCount} de {totalQueued} produtos analisados ({progressPercent}%)
+                        {activeProviderLabel ? ` • Motor: ${activeProviderLabel}` : ''}
                       </p>
                     </div>
                   </div>
@@ -820,6 +1044,12 @@ export const CatalogAiEnrichmentModal: React.FC<CatalogAiEnrichmentModalProps> =
                   max={100}
                   className="w-full h-3 rounded-full overflow-hidden [&::-webkit-progress-bar]:bg-purple-100 [&::-webkit-progress-value]:bg-purple-600"
                 />
+
+                {waitCountdownSec !== null && (
+                  <div className="text-xs font-bold text-amber-900 bg-amber-50 p-3 rounded-2xl border border-amber-200">
+                    Limite temporário de requisições por minuto atingido (429). Retomando automaticamente o mesmo mini-lote em {waitCountdownSec}s...
+                  </div>
+                )}
 
                 {currentBatchNames.length > 0 && (
                   <div className="text-xs font-medium text-gray-600 bg-white/80 p-3 rounded-2xl border border-purple-100">
@@ -900,7 +1130,7 @@ export const CatalogAiEnrichmentModal: React.FC<CatalogAiEnrichmentModalProps> =
                 ) : (
                   <PackageCheck size={22} className="shrink-0 mt-0.5 text-emerald-600" />
                 )}
-                <div>
+                <div className="flex-1 min-w-0">
                   <h4 className="font-black text-base">
                     {fatalError
                       ? 'Processamento Interrompido'
@@ -912,6 +1142,13 @@ export const CatalogAiEnrichmentModal: React.FC<CatalogAiEnrichmentModalProps> =
                     {fatalError ||
                       `${processedCount} de ${totalQueued} itens avaliados (${summary.anvisaHits} validados diretamente por EAN na base ANVISA${propagatedProductsCount > 0 ? ` • ${propagatedProductsCount} produto(s) propagado(s) para outras lojas com 0 tokens` : ''}). Todos os mini-lotes concluídos foram salvos no banco.`}
                   </p>
+                  {fatalError && errorDiagnostics.length > 0 && (
+                    <ul className="mt-2.5 space-y-1 bg-white/70 border border-red-200 rounded-xl p-3 text-[11px] font-mono text-red-900">
+                      {errorDiagnostics.map((diag, idx) => (
+                        <li key={idx}>• {diag}</li>
+                      ))}
+                    </ul>
+                  )}
                 </div>
               </div>
 
@@ -1015,7 +1252,17 @@ export const CatalogAiEnrichmentModal: React.FC<CatalogAiEnrichmentModalProps> =
                 </div>
               )}
 
-              <div className="flex items-center justify-end gap-3 pt-2">
+              <div className="flex flex-wrap items-center justify-end gap-3 pt-2">
+                {processedCount < totalQueued && (
+                  <button
+                    type="button"
+                    onClick={handleResumeEnrichment}
+                    className="px-6 py-3.5 rounded-2xl font-black text-xs uppercase tracking-wide bg-gradient-to-r from-indigo-600 to-purple-600 text-white shadow-lg hover:opacity-95 transition-all flex items-center gap-2"
+                  >
+                    <Play size={15} />
+                    Continuar de onde parou ({totalQueued - processedCount} restantes)
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => setStage('config')}

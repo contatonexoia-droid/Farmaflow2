@@ -5,6 +5,30 @@ import type { DepartmentConfig } from "../types.js";
 
 export type AiConfidenceLevel = "high" | "medium" | "low";
 
+export type AiEnginePreferenceOption = "auto" | "openai" | "deterministic";
+
+export interface AiProviderHealthEntry {
+  provider: "gemini" | "gemini-lite" | "openai";
+  label: string;
+  model: string;
+  status:
+    | "OK"
+    | "429 RPM"
+    | "Cota/Saldo Esgotado"
+    | "Chave Inválida"
+    | "Não Configurada"
+    | "Indisponível";
+  ok: boolean;
+  latencyMs: number;
+  detail: string;
+}
+
+export interface AiProvidersHealthResponse {
+  checkedAt: string;
+  anyHealthy: boolean;
+  providers: AiProviderHealthEntry[];
+}
+
 export interface ProductDetailsAiRequest {
   id?: string;
   name: string;
@@ -17,6 +41,7 @@ export interface ProductDetailsAiRequest {
   drugType?: string;
   requires_prescription?: boolean;
   tenantId?: string;
+  aiEnginePreference?: "auto" | "openai";
 }
 
 export interface ProductDetailsAiBatchItem {
@@ -61,6 +86,8 @@ export interface CatalogMiniBatchResponse {
   items: Record<string, any>[];
   outcomes: CatalogMiniBatchOutcome[];
   propagation?: EanPropagationSummary;
+  providerUsed?: string;
+  recommendedDelayMs?: number;
 }
 
 export interface TenantEanHydrationResponse {
@@ -107,6 +134,48 @@ async function parseJsonSafe(response: Response): Promise<any> {
   }
 }
 
+function buildAiRequestError(status: number, data: any, fallbackMessage: string): Error {
+  const err = new Error(data?.error || fallbackMessage) as Error & {
+    statusCode: number;
+    providerDiagnostics: string[];
+    isQuotaExhausted: boolean;
+    isRpmLimit: boolean;
+    recommendedDelayMs: number;
+  };
+  err.statusCode = status;
+  err.providerDiagnostics = Array.isArray(data?.providerDiagnostics)
+    ? data.providerDiagnostics
+    : data?.error
+    ? [String(data.error)]
+    : [];
+  err.isQuotaExhausted = Boolean(data?.isQuotaExhausted);
+  err.isRpmLimit = Boolean(data?.isRpmLimit || (status === 429 && !data?.isQuotaExhausted));
+  err.recommendedDelayMs = Number(data?.recommendedDelayMs) || (status === 429 ? 15000 : 8000);
+  return err;
+}
+
+export const checkCatalogAiHealth = async (
+  tenantId?: string
+): Promise<AiProvidersHealthResponse> => {
+  const headers = await getAiRequestHeaders(tenantId);
+  const url = tenantId
+    ? `/api/ai/health-check?tenantId=${encodeURIComponent(tenantId)}`
+    : "/api/ai/health-check";
+  const response = await fetch(url, {
+    method: "GET",
+    headers,
+  });
+  const data = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw buildAiRequestError(response.status, data, "Falha ao diagnosticar provedores de IA.");
+  }
+  return {
+    checkedAt: String(data?.checkedAt || new Date().toISOString()),
+    anyHealthy: Boolean(data?.anyHealthy),
+    providers: Array.isArray(data?.providers) ? data.providers : [],
+  };
+};
+
 export const enrichCatalogMiniBatch = async (params: {
   tenantId: string;
   products: ProductDetailsAiBatchItem[];
@@ -114,6 +183,7 @@ export const enrichCatalogMiniBatch = async (params: {
   overwriteExisting?: boolean;
   persist?: boolean;
   propagateToOtherStores?: boolean;
+  aiEnginePreference?: "auto" | "openai";
   signal?: AbortSignal;
 }): Promise<CatalogMiniBatchResponse> => {
   const {
@@ -123,6 +193,7 @@ export const enrichCatalogMiniBatch = async (params: {
     overwriteExisting = false,
     persist = true,
     propagateToOtherStores = true,
+    aiEnginePreference = "auto",
     signal,
   } = params;
 
@@ -142,16 +213,20 @@ export const enrichCatalogMiniBatch = async (params: {
       overwriteExisting,
       persist,
       propagateToOtherStores,
+      aiEnginePreference,
     }),
   });
 
   const data = await parseJsonSafe(response);
 
   if (!response.ok) {
-    if (response.status === 429) {
-      throw new Error("LIMITE_IA_ATINGIDO");
-    }
-    throw new Error(data?.error || "Falha ao enriquecer mini-lote de produtos com IA.");
+    throw buildAiRequestError(
+      response.status,
+      data,
+      response.status === 429
+        ? "Limite temporário de requisições à IA atingido (429)."
+        : "Falha ao enriquecer mini-lote de produtos com IA."
+    );
   }
 
   const rawItems = Array.isArray(data?.items) ? data.items : [];
@@ -182,6 +257,8 @@ export const enrichCatalogMiniBatch = async (params: {
     items: normalizedItems,
     outcomes: rawOutcomes,
     propagation: data?.propagation,
+    providerUsed: data?.providerUsed,
+    recommendedDelayMs: Number(data?.recommendedDelayMs) || 350,
   };
 };
 
@@ -251,9 +328,15 @@ export const categorizeCatalogMiniBatch = async (params: {
   products: ProductCategorizeBatchItem[];
   departments?: DepartmentConfig[];
   persist?: boolean;
+  aiEnginePreference?: AiEnginePreferenceOption;
   signal?: AbortSignal;
-}): Promise<{ outcomes: CatalogCategorizeOutcome[]; resolvedWithoutAi: number }> => {
-  const { tenantId, products, departments, persist = true, signal } = params;
+}): Promise<{
+  outcomes: CatalogCategorizeOutcome[];
+  resolvedWithoutAi: number;
+  providerUsed?: string;
+  recommendedDelayMs?: number;
+}> => {
+  const { tenantId, products, departments, persist = true, aiEnginePreference = "auto", signal } = params;
 
   if (!Array.isArray(products) || products.length === 0) {
     return { outcomes: [], resolvedWithoutAi: 0 };
@@ -269,21 +352,27 @@ export const categorizeCatalogMiniBatch = async (params: {
       products,
       departments,
       persist,
+      aiEnginePreference,
     }),
   });
 
   const data = await parseJsonSafe(response);
 
   if (!response.ok) {
-    if (response.status === 429) {
-      throw new Error("LIMITE_IA_ATINGIDO");
-    }
-    throw new Error(data?.error || "Falha ao organizar categorias do mini-lote com IA.");
+    throw buildAiRequestError(
+      response.status,
+      data,
+      response.status === 429
+        ? "Limite temporário de requisições à IA atingido (429)."
+        : "Falha ao organizar categorias com IA no servidor."
+    );
   }
 
   return {
     outcomes: Array.isArray(data?.outcomes) ? data.outcomes : [],
     resolvedWithoutAi: Number(data?.resolvedWithoutAi) || 0,
+    providerUsed: data?.providerUsed,
+    recommendedDelayMs: Number(data?.recommendedDelayMs) || 2000,
   };
 };
 
