@@ -44,6 +44,7 @@ import { PushOptInPrompt } from "./components/PushOptInPrompt";
 import { silentSyncPushSubscription } from "./lib/webPushClient";
 
 import { OrderAlert } from "./components/OrderAlert";
+import { playOrderAlertChime, initAudioUnlockListeners } from "./utils/orderAlertAudio";
 
 import { ChatCentral } from "./components/ChatCentral";
 
@@ -901,6 +902,25 @@ const App: React.FC = () => {
   }, [orders]);
   const [recentAlerts, setRecentAlerts] = useState<any[]>([]);
   const [unacknowledgedOrders, setUnacknowledgedOrders] = useState<Order[]>([]);
+  const notifiedOrderIdsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    initAudioUnlockListeners();
+  }, []);
+
+  useEffect(() => {
+    if (unacknowledgedOrders.length === 0) {
+      document.title = currentTenant?.name ? `${currentTenant.name} — FarmaFlow` : "FarmaFlow";
+      return;
+    }
+    document.title = `🔴 (${unacknowledgedOrders.length}) NOVO PEDIDO! — FarmaFlow`;
+    
+    playOrderAlertChime(0.8);
+    const interval = setInterval(() => {
+      playOrderAlertChime(0.8);
+    }, 8000);
+    return () => clearInterval(interval);
+  }, [unacknowledgedOrders.length, currentTenant?.name]);
   const [cart, setCart] = useState<CartItem[]>([]);
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(null);
   const [showAddedFeedback, setShowAddedFeedback] = useState(false);
@@ -1538,7 +1558,23 @@ const App: React.FC = () => {
           const newOrderApp = mapDbOrderToApp(newOrderDb);
 
           if (newOrderApp.status === "pending") {
-            setUnacknowledgedOrders((prev) => [...prev, newOrderApp]);
+            if (notifiedOrderIdsRef.current.has(newOrderApp.id)) {
+              // Já notificado
+              setOrders((prev) => {
+                if (!prev.find((o) => o.id === newOrderApp.id)) {
+                  return [newOrderApp, ...prev];
+                }
+                return prev;
+              });
+              return;
+            }
+            notifiedOrderIdsRef.current.add(newOrderApp.id);
+            playOrderAlertChime(0.9);
+
+            setUnacknowledgedOrders((prev) => {
+              if (prev.find((o) => o.id === newOrderApp.id)) return prev;
+              return [...prev, newOrderApp];
+            });
 
             // Força disparo de evento visual (Toast) em toda a tela para qualquer perfil
             toast("🚨 Novo Pedido Recebido!", {
@@ -6098,8 +6134,6 @@ const App: React.FC = () => {
           setAdminTab("orders");
         }}
         primaryColor={currentTenant?.primaryColor}
-        notificationSound={currentTenant?.notificationSound}
-        notificationVolume={currentTenant?.notificationVolume}
       />
     </div>
   );
