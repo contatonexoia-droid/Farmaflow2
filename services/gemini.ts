@@ -26,6 +26,9 @@ export interface AiProviderHealthEntry {
 export interface AiProvidersHealthResponse {
   checkedAt: string;
   anyHealthy: boolean;
+  availableGeminiFlashModels?: string[];
+  resolvedPrimaryModel?: string | null;
+  resolvedSecondaryModel?: string | null;
   providers: AiProviderHealthEntry[];
 }
 
@@ -87,6 +90,7 @@ export interface CatalogMiniBatchResponse {
   outcomes: CatalogMiniBatchOutcome[];
   propagation?: EanPropagationSummary;
   providerUsed?: string;
+  providerModel?: string;
   recommendedDelayMs?: number;
 }
 
@@ -172,6 +176,11 @@ export const checkCatalogAiHealth = async (
   return {
     checkedAt: String(data?.checkedAt || new Date().toISOString()),
     anyHealthy: Boolean(data?.anyHealthy),
+    availableGeminiFlashModels: Array.isArray(data?.availableGeminiFlashModels)
+      ? data.availableGeminiFlashModels
+      : [],
+    resolvedPrimaryModel: data?.resolvedPrimaryModel || null,
+    resolvedSecondaryModel: data?.resolvedSecondaryModel || null,
     providers: Array.isArray(data?.providers) ? data.providers : [],
   };
 };
@@ -258,6 +267,7 @@ export const enrichCatalogMiniBatch = async (params: {
     outcomes: rawOutcomes,
     propagation: data?.propagation,
     providerUsed: data?.providerUsed,
+    providerModel: data?.providerModel,
     recommendedDelayMs: Number(data?.recommendedDelayMs) || 350,
   };
 };
@@ -334,6 +344,7 @@ export const categorizeCatalogMiniBatch = async (params: {
   outcomes: CatalogCategorizeOutcome[];
   resolvedWithoutAi: number;
   providerUsed?: string;
+  providerModel?: string;
   recommendedDelayMs?: number;
 }> => {
   const { tenantId, products, departments, persist = true, aiEnginePreference = "auto", signal } = params;
@@ -372,6 +383,7 @@ export const categorizeCatalogMiniBatch = async (params: {
     outcomes: Array.isArray(data?.outcomes) ? data.outcomes : [],
     resolvedWithoutAi: Number(data?.resolvedWithoutAi) || 0,
     providerUsed: data?.providerUsed,
+    providerModel: data?.providerModel,
     recommendedDelayMs: Number(data?.recommendedDelayMs) || 2000,
   };
 };

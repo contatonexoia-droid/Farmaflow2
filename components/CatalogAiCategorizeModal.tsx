@@ -1,5 +1,6 @@
 import React, { useMemo, useRef, useState, useEffect } from 'react';
 import {
+  Activity,
   Wand2,
   X,
   CheckCircle2,
@@ -23,8 +24,10 @@ import {
   normalizeTaxonomyText,
 } from '../lib/departments';
 import {
+  AiProvidersHealthResponse,
   CatalogCategorizeOutcome,
   categorizeCatalogMiniBatch,
+  checkCatalogAiHealth,
 } from '../services/gemini';
 import { patchCachedProductsForTenant } from '../services/storage';
 import { supabase } from '../services/supabase';
@@ -123,6 +126,9 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
   const [errorDiagnostics, setErrorDiagnostics] = useState<string[]>([]);
   const [waitCountdownSec, setWaitCountdownSec] = useState<number | null>(null);
   const [activeProviderLabel, setActiveProviderLabel] = useState<string>('');
+  const [isCheckingHealth, setIsCheckingHealth] = useState<boolean>(false);
+  const [healthReport, setHealthReport] = useState<AiProvidersHealthResponse | null>(null);
+  const [healthError, setHealthError] = useState<string | null>(null);
 
   const [knownAnvisaEans, setKnownAnvisaEans] = useState<Set<string>>(() => new Set());
   const [isAnvisaLoading, setIsAnvisaLoading] = useState<boolean>(false);
@@ -499,10 +505,10 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
             res.providerUsed === 'deterministic'
               ? 'CMED + Regras (0 Tokens)'
               : res.providerUsed === 'openai'
-              ? 'OpenAI (gpt-4o-mini)'
-              : res.providerUsed === 'gemini-lite'
-              ? 'Gemini 2.5 Flash-Lite'
-              : 'Gemini 2.5 Flash'
+              ? `OpenAI (${res.providerModel || 'gpt-4o-mini'})`
+              : res.providerModel
+              ? `Gemini (${res.providerModel})`
+              : 'Gemini Flash (Ativo na Chave)'
           );
         }
 
@@ -584,6 +590,20 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
   const handleResume = async () => {
     if (processedCount >= totalQueued) return;
     await runCategorizationExecution(aiEnginePreference === 'deterministic', processedCount);
+  };
+
+  const handleCheckProvidersHealth = async () => {
+    if (isCheckingHealth) return;
+    setIsCheckingHealth(true);
+    setHealthError(null);
+    try {
+      const report = await checkCatalogAiHealth(tenantId);
+      setHealthReport(report);
+    } catch (err: any) {
+      setHealthError(err?.message || 'Falha ao diagnosticar provedores de IA.');
+    } finally {
+      setIsCheckingHealth(false);
+    }
   };
 
   const handleCancel = () => {
@@ -855,18 +875,38 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
               {/* Motor de IA e Memória */}
               <div className="bg-slate-50 border border-slate-200 rounded-2xl p-4 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <label className="text-xs font-black uppercase tracking-widest text-gray-600">
-                    4. Motor de Classificação
-                  </label>
-                  {confirmedCorrectIds.size > 0 && (
+                  <div>
+                    <label className="text-xs font-black uppercase tracking-widest text-gray-600">
+                      4. Motor de Classificação
+                    </label>
+                    <p className="text-[11px] font-medium text-gray-500 mt-0.5">
+                      Cascata dinâmica: CMED 0-tokens + Gemini Flash ativo na chave → Flash-Lite → OpenAI
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {confirmedCorrectIds.size > 0 && (
+                      <button
+                        type="button"
+                        onClick={handleClearMemory}
+                        className="text-[11px] font-black text-indigo-700 hover:text-indigo-900 underline cursor-pointer"
+                      >
+                        Limpar memória ({confirmedCorrectIds.size})
+                      </button>
+                    )}
                     <button
                       type="button"
-                      onClick={handleClearMemory}
-                      className="text-[11px] font-black text-indigo-700 hover:text-indigo-900 underline cursor-pointer"
+                      onClick={handleCheckProvidersHealth}
+                      disabled={isCheckingHealth}
+                      className="px-3 py-1.5 rounded-xl bg-white border border-gray-200 hover:border-indigo-300 text-xs font-black text-gray-700 flex items-center gap-1.5 transition-all cursor-pointer disabled:opacity-60"
                     >
-                      Limpar memória de itens auditados ({confirmedCorrectIds.size})
+                      {isCheckingHealth ? (
+                        <Loader2 size={13} className="animate-spin text-indigo-600" />
+                      ) : (
+                        <Activity size={13} className="text-indigo-600" />
+                      )}
+                      {isCheckingHealth ? 'Testando...' : 'Diagnosticar Provedores IA'}
                     </button>
-                  )}
+                  </div>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
@@ -883,7 +923,7 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
                       Automático (Gemini → OpenAI)
                     </span>
                     <span className="block text-[11px] text-gray-500 font-medium">
-                      CMED 0-tokens + Gemini Flash/Lite + fallback OpenAI
+                      Usa o modelo Gemini Flash ativo na chave com fallback automático para Flash-Lite / OpenAI
                     </span>
                   </button>
 
@@ -921,13 +961,64 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
                     </span>
                   </button>
                 </div>
+
+                {healthError && (
+                  <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs font-bold text-red-700">
+                    {healthError}
+                  </div>
+                )}
+
+                {healthReport && (
+                  <div className="space-y-2 pt-1">
+                    {Array.isArray(healthReport.availableGeminiFlashModels) &&
+                      healthReport.availableGeminiFlashModels.length > 0 && (
+                        <div className="p-2.5 rounded-xl bg-white border border-slate-200 text-[11px] font-medium text-slate-600 flex flex-wrap items-center gap-1.5">
+                          <span className="font-black text-slate-800">
+                            Modelos Gemini Flash disponíveis na chave:
+                          </span>
+                          {healthReport.availableGeminiFlashModels.slice(0, 6).map((mName) => (
+                            <span
+                              key={mName}
+                              className="px-2 py-0.5 rounded-md bg-indigo-50 border border-indigo-200 text-indigo-800 font-mono text-[10px] font-bold"
+                            >
+                              {mName}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      {healthReport.providers.map((prov) => (
+                        <div
+                          key={prov.provider}
+                          className={`p-2.5 rounded-xl border text-xs ${
+                            prov.ok
+                              ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                              : prov.status === '429 RPM'
+                              ? 'bg-amber-50 border-amber-200 text-amber-900'
+                              : 'bg-red-50 border-red-200 text-red-800'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-1 font-black">
+                            <span className="truncate">{prov.model}</span>
+                            <span className="px-1.5 py-0.5 rounded-md text-[10px] uppercase bg-white/80 border border-current/20 shrink-0">
+                              {prov.status}
+                            </span>
+                          </div>
+                          <p className="text-[11px] font-medium mt-1 opacity-90 line-clamp-2">
+                            {prov.detail}
+                          </p>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* Aviso de travas */}
               <div className="flex items-start gap-3 p-4 rounded-2xl bg-teal-50 border border-teal-200 text-xs text-teal-900 font-medium">
                 <ShieldCheck size={18} className="text-teal-700 shrink-0 mt-0.5" />
                 <span>
-                  <strong>Camadas 0 Token + Cascata IA:</strong> Regras determinísticas e cruzamento CMED via EAN resolvem milhares de itens instantaneamente sem gasto de API. Mini-lotes de até {MINI_BATCH_SIZE} itens com cadência adaptativa, espera automática em 429 e fallback entre Gemini 2.5 Flash → Lite → OpenAI.
+                  <strong>Camadas 0 Token + Cascata IA:</strong> Regras determinísticas e cruzamento CMED via EAN resolvem milhares de itens instantaneamente sem gasto de API. Mini-lotes de até {MINI_BATCH_SIZE} itens com cadência adaptativa, espera automática em 429 e fallback automático entre Gemini Flash ativo na chave → Flash-Lite → OpenAI.
                 </span>
               </div>
 

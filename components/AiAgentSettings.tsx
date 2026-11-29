@@ -135,13 +135,20 @@ export const AiAgentSettings: React.FC<AiAgentSettingsProps> = ({ config, onConf
           : String(savedPrompt))
       : (savedPrompt || DEFAULT_UNIVERSAL_PROMPT);
 
+    const resolvedProvider = saved.provider || 'gemini';
+    const normalizedModel =
+      resolvedProvider === 'gemini' &&
+      (!saved.model || /^gemini-(?:1\.5|2\.0|2\.5)-/i.test(saved.model))
+        ? 'auto'
+        : saved.model || (resolvedProvider === 'openai' ? 'gpt-4o-mini' : 'auto');
+
     return {
       ...saved,
       enabled: resolvedEnabled,
       active: resolvedEnabled,
-      provider: saved.provider || 'gemini',
+      provider: resolvedProvider,
       apiKey: saved.apiKey || '',
-      model: saved.model || (saved.provider === 'openai' ? 'gpt-4o-mini' : 'gemini-2.5-flash'),
+      model: normalizedModel,
       systemPrompt: effectivePrompt,
       temperature: saved.temperature ?? 0.7,
       maxTokens: saved.maxTokens || 500,
@@ -453,7 +460,7 @@ export const AiAgentSettings: React.FC<AiAgentSettingsProps> = ({ config, onConf
                       setAgentConfig({
                         ...agentConfig,
                         provider: prov,
-                        model: prov === 'gemini' ? 'gemini-2.5-flash' : 'gpt-4o-mini'
+                        model: prov === 'gemini' ? 'auto' : 'gpt-4o-mini'
                       });
                     }}
                     className="w-full bg-gray-50 border-2 border-gray-200 rounded-2xl p-3.5 text-sm font-bold text-gray-800 outline-none focus:border-purple-500 transition-colors"
@@ -466,14 +473,15 @@ export const AiAgentSettings: React.FC<AiAgentSettingsProps> = ({ config, onConf
                 <div className="space-y-2">
                   <label className="text-xs font-black uppercase text-gray-500">Modelo</label>
                   <select
-                    value={agentConfig.model || (agentConfig.provider === 'gemini' ? 'gemini-2.5-flash' : 'gpt-4o-mini')}
+                    value={agentConfig.model || (agentConfig.provider === 'gemini' ? 'auto' : 'gpt-4o-mini')}
                     onChange={(e) => setAgentConfig({ ...agentConfig, model: e.target.value })}
                     className="w-full bg-gray-50 border-2 border-gray-200 rounded-2xl p-3.5 text-sm font-bold text-gray-800 outline-none focus:border-purple-500 transition-colors"
                   >
                     {agentConfig.provider === 'gemini' ? (
                       <>
-                        <option value="gemini-2.5-flash">Gemini 2.5 Flash (Ultra Rápido & Econômico)</option>
-                        <option value="gemini-2.5-pro">Gemini 2.5 Pro (Máximo Raciocínio)</option>
+                        <option value="auto">Automático (Melhor Gemini Flash Ativo na Chave)</option>
+                        <option value="gemini-flash-latest">Gemini Flash Latest (Alta Velocidade)</option>
+                        <option value="gemini-pro-latest">Gemini Pro Latest (Máximo Raciocínio)</option>
                       </>
                     ) : (
                       <>

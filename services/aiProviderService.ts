@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { GoogleGenAI, GenerateContentResponse } from "@google/genai";
 
 export type AiEnginePreference = "auto" | "openai" | "deterministic";
@@ -7,6 +8,7 @@ export type AiFailureKind =
   | "rpm_limit"
   | "quota_exhausted"
   | "auth_error"
+  | "model_unavailable"
   | "transient"
   | "invalid_response"
   | "not_configured"
@@ -45,15 +47,115 @@ export interface AiProviderHealthEntry {
   detail: string;
 }
 
-export const PRIMARY_GEMINI_MODEL = "gemini-2.5-flash";
-export const SECONDARY_GEMINI_MODEL = "gemini-2.5-flash-lite";
+export interface AiProvidersHealthReport {
+  checkedAt: string;
+  anyHealthy: boolean;
+  availableGeminiFlashModels: string[];
+  resolvedPrimaryModel: string | null;
+  resolvedSecondaryModel: string | null;
+  providers: AiProviderHealthEntry[];
+}
+
 export const OPENAI_FALLBACK_MODEL = "gpt-4o-mini";
 const MAX_RETRY_DELAY_MS = 20000;
+const MODEL_DISCOVERY_TTL_MS = 60 * 60 * 1000; // 1 hora
+const MODEL_BLACKLIST_TTL_MS = 6 * 60 * 60 * 1000; // 6 horas
+
+// Fallback seguro apenas quando models.list falhar ou retornar vazio (sem modelos legados 1.5/2.0/2.5)
+const SAFE_STATIC_GEMINI_FALLBACKS = [
+  "gemini-3-flash-preview",
+  "gemini-flash-latest",
+  "gemini-3.1-flash-lite-preview",
+  "gemini-flash-lite-latest",
+  "gemini-4-hydrogen",
+  "gemini-3.1-flash-lite",
+];
+
+const SAFE_STATIC_IMAGE_FALLBACKS = [
+  "gemini-3.1-flash-lite-image",
+  "gemini-3-pro-image-preview",
+];
+
+interface CachedModelDiscovery {
+  fetchedAt: number;
+  textModels: string[];
+  flashModels: string[];
+  imageModels: string[];
+}
+
+interface BlacklistedModelEntry {
+  reason: string;
+  expiresAt: number;
+}
+
+const discoveryCacheByKeyHash = new Map<string, CachedModelDiscovery>();
+const unavailableModelCache = new Map<string, BlacklistedModelEntry>();
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+function getApiKeyFingerprint(apiKey?: string): string {
+  const clean = String(apiKey || process.env.GEMINI_API_KEY || "").trim();
+  if (!clean) return "none";
+  return createHash("sha256").update(clean).digest("hex").slice(0, 16);
+}
+
+export function extractGeminiShortModelName(rawName?: string | null): string {
+  const clean = String(rawName || "").trim();
+  if (!clean) return "";
+  return clean
+    .replace(/^publishers\/[^/]+\/models\//i, "")
+    .replace(/^models\//i, "")
+    .trim();
+}
+
+export function isLegacyOrDeprecatedGeminiName(shortName: string): boolean {
+  const lower = extractGeminiShortModelName(shortName).toLowerCase();
+  if (!lower) return true;
+  if (lower === "auto") return true;
+  if (/^gemini-1\.[05]/.test(lower)) return true;
+  if (/^gemini-2\.0/.test(lower)) return true;
+  if (lower === "gemini-pro" || lower === "gemini-pro-vision") return true;
+  return false;
+}
+
+export function blacklistUnavailableGeminiModel(
+  modelName: string,
+  reason: string,
+  apiKey?: string
+): void {
+  const shortName = extractGeminiShortModelName(modelName);
+  if (!shortName) return;
+  const cacheKey = `${getApiKeyFingerprint(apiKey)}:${shortName.toLowerCase()}`;
+  unavailableModelCache.set(cacheKey, {
+    reason: sanitizeDiagnosticMessage(reason),
+    expiresAt: Date.now() + MODEL_BLACKLIST_TTL_MS,
+  });
+}
+
+export function isGeminiModelBlacklisted(modelName: string, apiKey?: string): boolean {
+  const shortName = extractGeminiShortModelName(modelName);
+  if (!shortName) return true;
+  const cacheKey = `${getApiKeyFingerprint(apiKey)}:${shortName.toLowerCase()}`;
+  const entry = unavailableModelCache.get(cacheKey);
+  if (!entry) return false;
+  if (Date.now() > entry.expiresAt) {
+    unavailableModelCache.delete(cacheKey);
+    return false;
+  }
+  return true;
+}
+
+export function clearGeminiModelDiscoveryCache(apiKey?: string): void {
+  if (apiKey) {
+    discoveryCacheByKeyHash.delete(getApiKeyFingerprint(apiKey));
+  } else {
+    discoveryCacheByKeyHash.clear();
+  }
+}
+
 export function sanitizeDiagnosticMessage(raw: string): string {
   return String(raw || "")
+    .replace(/([?&](?:key|api_key)=)[^&\s]+/gi, "$1[REDACTED_KEY]")
     .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, "Bearer [REDACTED]")
     .replace(/\bAIza[0-9A-Za-z_-]{10,}\b/g, "[REDACTED_KEY]")
     .replace(/\bsk-(?:proj-|svcacct-)?[0-9A-Za-z_-]{10,}\b/g, "[REDACTED_KEY]")
@@ -101,8 +203,8 @@ export function createAiCascadeError(
   return err;
 }
 
-function getGeminiClient(): GoogleGenAI | null {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
+function getGeminiClient(overrideApiKey?: string): GoogleGenAI | null {
+  const apiKey = (overrideApiKey || process.env.GEMINI_API_KEY || "").trim();
   if (!apiKey) return null;
   return new GoogleGenAI({
     apiKey,
@@ -136,7 +238,6 @@ function tryParseJsonPayload(text: string): any | null {
 }
 
 function parseRetryDelayMs(err: any, combinedText: string): number | null {
-  // 1. Header Retry-After (segundos)
   const retryAfterHeader =
     err?.headers?.["retry-after"] ||
     err?.response?.headers?.["retry-after"] ||
@@ -148,7 +249,6 @@ function parseRetryDelayMs(err: any, combinedText: string): number | null {
     }
   }
 
-  // 2. Campo retryDelay do payload Gemini (ex: "12s" ou "12.4s")
   const delayMatch = combinedText.match(
     /(?:"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"|retry\s+in\s+(\d+(?:\.\d+)?)s|try\s+again\s+in\s+(\d+(?:\.\d+)?)s)/i
   );
@@ -225,6 +325,31 @@ export function extractAiErrorDetails(err: any): ExtractedAiErrorDetails {
     };
   }
 
+  // Modelo descontinuado, indisponível para novos usuários ou não encontrado (404 / NOT_FOUND)
+  if (
+    numericStatus === 404 ||
+    lower.includes("no longer available") ||
+    lower.includes("model_not_found") ||
+    lower.includes("is not found") ||
+    lower.includes("not_found") ||
+    lower.includes("not supported for generatecontent") ||
+    lower.includes("deprecated") ||
+    (lower.includes("models/") && lower.includes("not found")) ||
+    lower.includes("does not exist")
+  ) {
+    return {
+      statusCode: 404,
+      kind: "model_unavailable",
+      rawCode: rawCode || "404",
+      retryAfterMs: null,
+      message:
+        nestedError?.message ||
+        rawMessage ||
+        "Modelo de IA descontinuado ou indisponível para esta chave.",
+      sanitizedDetail: sanitizeDiagnosticMessage(nestedError?.message || rawMessage || "404"),
+    };
+  }
+
   // Diferenciação clara entre Cota Diária/Billing Esgotada vs RPM (requisições por minuto)
   const isRpmIndicator =
     lower.includes("per minute") ||
@@ -240,11 +365,12 @@ export function extractAiErrorDetails(err: any): ExtractedAiErrorDetails {
     lower.includes("limit:0") ||
     lower.includes("insufficient_quota") ||
     lower.includes("exceeded your current quota") ||
+    lower.includes("no credits remaining") ||
     lower.includes("billing") ||
     lower.includes("per day") ||
     lower.includes("per_day") ||
     lower.includes("daily limit") ||
-    lower.includes("free_tier_requests") && lower.includes("limit: 0");
+    (lower.includes("free_tier_requests") && lower.includes("limit: 0"));
 
   if (
     numericStatus === 429 ||
@@ -255,7 +381,19 @@ export function extractAiErrorDetails(err: any): ExtractedAiErrorDetails {
     isRpmIndicator ||
     isHardQuotaIndicator
   ) {
-    const kind: AiFailureKind = isHardQuotaIndicator && !isRpmIndicator ? "quota_exhausted" : isHardQuotaIndicator && lower.includes("limit: 0") ? "quota_exhausted" : !isRpmIndicator && (lower.includes("insufficient_quota") || lower.includes("exceeded your current quota") || lower.includes("billing") || lower.includes("per day")) ? "quota_exhausted" : "rpm_limit";
+    const kind: AiFailureKind =
+      isHardQuotaIndicator && !isRpmIndicator
+        ? "quota_exhausted"
+        : isHardQuotaIndicator && lower.includes("limit: 0")
+        ? "quota_exhausted"
+        : !isRpmIndicator &&
+          (lower.includes("insufficient_quota") ||
+            lower.includes("exceeded your current quota") ||
+            lower.includes("no credits remaining") ||
+            lower.includes("billing") ||
+            lower.includes("per day"))
+        ? "quota_exhausted"
+        : "rpm_limit";
 
     return {
       statusCode: 429,
@@ -303,8 +441,313 @@ export function extractAiErrorDetails(err: any): ExtractedAiErrorDetails {
     rawCode: rawCode || String(numericStatus || 502),
     retryAfterMs: null,
     message: nestedError?.message || rawMessage || "Falha na comunicação com o provedor de IA.",
-    sanitizedDetail: sanitizeDiagnosticMessage(nestedError?.message || rawMessage || "Erro desconhecido"),
+    sanitizedDetail: sanitizeDiagnosticMessage(
+      nestedError?.message || rawMessage || "Erro desconhecido"
+    ),
   };
+}
+
+function isNonTextUtilityModel(shortName: string): boolean {
+  const lower = shortName.toLowerCase();
+  return (
+    !lower.startsWith("gemini-") ||
+    lower.includes("embedding") ||
+    lower.includes("imagen") ||
+    lower.includes("veo") ||
+    lower.includes("tts") ||
+    lower.includes("aqa") ||
+    lower.includes("robotics") ||
+    lower.includes("computer-use") ||
+    lower.includes("native-audio") ||
+    lower.includes("-audio") ||
+    lower.includes("-live") ||
+    lower.includes("transcribe") ||
+    lower.includes("lyria") ||
+    lower.includes("genie") ||
+    lower.includes("deep-research") ||
+    lower.includes("image") ||
+    lower.includes("vision") ||
+    lower.includes("bisociate") ||
+    isLegacyOrDeprecatedGeminiName(lower)
+  );
+}
+
+function scoreGeminiTextModel(shortName: string): number {
+  const lower = shortName.toLowerCase();
+  let score = 0;
+
+  // Preferir modelos Flash para tarefas rápidas/lote, depois Flash-Lite, depois Pro
+  const isFlash = lower.includes("flash");
+  const isLite = lower.includes("lite");
+  const isPro = lower.includes("-pro") && !isFlash;
+
+  if (isFlash && !isLite) score += 10000;
+  else if (isFlash && isLite) score += 6000;
+  else if (isPro) score += 2000;
+
+  // Extrai versão (ex: 4, 3.1, 3, 2.5)
+  const verMatch = lower.match(/^gemini-(\d+(?:\.\d+)?)/);
+  if (verMatch) {
+    const version = parseFloat(verMatch[1]);
+    if (Number.isFinite(version)) {
+      score += Math.round(version * 400);
+    }
+  } else if (lower.includes("-latest")) {
+    // Aliases oficiais *-latest ficam logo após versões explícitas 3.x/4.x e acima de 2.x
+    score += 1100;
+  }
+
+  // Modelos estáveis / aliases -latest antes de snapshots experimentais com data
+  if (lower === "gemini-flash-latest" || lower === "gemini-flash-lite-latest") {
+    score += 40;
+  }
+  if (!lower.includes("-exp")) {
+    score += 80;
+  }
+  if (!lower.includes("preview")) {
+    score += 40;
+  }
+  if (/-\d{2}-\d{4}$/.test(lower) || /-\d{3}$/.test(lower)) {
+    score -= 25;
+  }
+
+  return score;
+}
+
+async function fetchModelsListRaw(apiKey: string): Promise<Array<{ name: string; supportedActions: string[] }>> {
+  const collected: Array<{ name: string; supportedActions: string[] }> = [];
+  const seen = new Set<string>();
+
+  const ai = getGeminiClient(apiKey);
+  if (ai) {
+    try {
+      const pager = await withTimeout(
+        ai.models.list({ config: { pageSize: 100 } }),
+        12000,
+        "Gemini models.list"
+      );
+      for await (const m of pager) {
+        const short = extractGeminiShortModelName(m?.name);
+        if (!short || seen.has(short.toLowerCase())) continue;
+        seen.add(short.toLowerCase());
+        const actions = Array.isArray(m?.supportedActions)
+          ? m.supportedActions.map((a) => String(a))
+          : [];
+        collected.push({ name: short, supportedActions: actions });
+        if (collected.length >= 200) break;
+      }
+      if (collected.length > 0) return collected;
+    } catch (_) {
+      // Fallback via REST v1beta com header x-goog-api-key (sem expor chave na URL)
+    }
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12000);
+  try {
+    const resp = await fetch("https://generativelanguage.googleapis.com/v1beta/models?pageSize=100", {
+      method: "GET",
+      headers: {
+        "x-goog-api-key": apiKey,
+      },
+      signal: controller.signal,
+    });
+    if (!resp.ok) return collected;
+    const json: any = await resp.json().catch(() => null);
+    const list = Array.isArray(json?.models) ? json.models : [];
+    for (const m of list) {
+      const short = extractGeminiShortModelName(m?.name);
+      if (!short || seen.has(short.toLowerCase())) continue;
+      seen.add(short.toLowerCase());
+      const actions = Array.isArray(m?.supportedGenerationMethods)
+        ? m.supportedGenerationMethods.map((a: any) => String(a))
+        : Array.isArray(m?.supportedActions)
+        ? m.supportedActions.map((a: any) => String(a))
+        : [];
+      collected.push({ name: short, supportedActions: actions });
+    }
+  } catch (_) {
+    // Silencioso: retorna vazio para acionar fallback estático seguro
+  } finally {
+    clearTimeout(timer);
+  }
+
+  return collected;
+}
+
+export async function discoverAvailableGeminiModels(options?: {
+  apiKey?: string;
+  forceRefresh?: boolean;
+  includePro?: boolean;
+}): Promise<{
+  textModels: string[];
+  flashModels: string[];
+  imageModels: string[];
+}> {
+  const resolvedKey = (options?.apiKey || process.env.GEMINI_API_KEY || "").trim();
+  if (!resolvedKey) {
+    return { textModels: [], flashModels: [], imageModels: [] };
+  }
+
+  const keyHash = getApiKeyFingerprint(resolvedKey);
+  const cached = discoveryCacheByKeyHash.get(keyHash);
+  if (
+    cached &&
+    !options?.forceRefresh &&
+    Date.now() - cached.fetchedAt < MODEL_DISCOVERY_TTL_MS
+  ) {
+    const filterActive = (arr: string[]) =>
+      arr.filter((m) => !isGeminiModelBlacklisted(m, resolvedKey));
+    const activeFlash = filterActive(cached.flashModels);
+    const activeText = filterActive(cached.textModels).filter(
+      (m) => options?.includePro || m.toLowerCase().includes("flash")
+    );
+    const activeImage = filterActive(cached.imageModels);
+    return {
+      textModels: activeText.length > 0 ? activeText : filterActive(cached.textModels),
+      flashModels: activeFlash,
+      imageModels: activeImage,
+    };
+  }
+
+  const rawModels = await fetchModelsListRaw(resolvedKey);
+
+  const supportsGenerateContent = (actions: string[]) =>
+    actions.length === 0 ||
+    actions.some((a) => a.toLowerCase() === "generatecontent");
+
+  const textCandidates = rawModels
+    .filter((m) => supportsGenerateContent(m.supportedActions) && !isNonTextUtilityModel(m.name))
+    .map((m) => m.name)
+    .sort((a, b) => scoreGeminiTextModel(b) - scoreGeminiTextModel(a));
+
+  const flashCandidates = textCandidates.filter((name) =>
+    name.toLowerCase().includes("flash")
+  );
+
+  const imageCandidates = rawModels
+    .filter(
+      (m) =>
+        supportsGenerateContent(m.supportedActions) &&
+        m.name.toLowerCase().startsWith("gemini-") &&
+        m.name.toLowerCase().includes("image") &&
+        !isLegacyOrDeprecatedGeminiName(m.name)
+    )
+    .map((m) => m.name)
+    .sort((a, b) => {
+      const aVer = parseFloat(a.match(/^gemini-(\d+(?:\.\d+)?)/)?.[1] || "0");
+      const bVer = parseFloat(b.match(/^gemini-(\d+(?:\.\d+)?)/)?.[1] || "0");
+      return bVer - aVer;
+    });
+
+  if (textCandidates.length > 0 || imageCandidates.length > 0) {
+    discoveryCacheByKeyHash.set(keyHash, {
+      fetchedAt: Date.now(),
+      textModels: textCandidates,
+      flashModels: flashCandidates,
+      imageModels: imageCandidates,
+    });
+  }
+
+  const activeText = textCandidates.filter(
+    (m) =>
+      !isGeminiModelBlacklisted(m, resolvedKey) &&
+      (options?.includePro || m.toLowerCase().includes("flash"))
+  );
+  const allActiveText = textCandidates.filter(
+    (m) => !isGeminiModelBlacklisted(m, resolvedKey)
+  );
+
+  return {
+    textModels: activeText.length > 0 ? activeText : allActiveText,
+    flashModels: flashCandidates.filter((m) => !isGeminiModelBlacklisted(m, resolvedKey)),
+    imageModels: imageCandidates.filter((m) => !isGeminiModelBlacklisted(m, resolvedKey)),
+  };
+}
+
+export async function resolveGeminiCandidateModels(options?: {
+  apiKey?: string;
+  preferredModel?: string | null;
+  includePro?: boolean;
+  forceRefresh?: boolean;
+}): Promise<string[]> {
+  const resolvedKey = (options?.apiKey || process.env.GEMINI_API_KEY || "").trim();
+  if (!resolvedKey) return [];
+
+  const envPrimary = extractGeminiShortModelName(process.env.GEMINI_MODEL);
+  const envFallback = extractGeminiShortModelName(process.env.GEMINI_FALLBACK_MODEL);
+  const explicitPref = extractGeminiShortModelName(options?.preferredModel);
+
+  const discovery = await discoverAvailableGeminiModels({
+    apiKey: resolvedKey,
+    forceRefresh: options?.forceRefresh,
+    includePro: options?.includePro,
+  });
+
+  const ordered: string[] = [];
+  const seen = new Set<string>();
+
+  const pushIfValid = (raw: string, allowUnlisted = false) => {
+    const short = extractGeminiShortModelName(raw);
+    if (!short) return;
+    const lower = short.toLowerCase();
+    if (lower === "auto" || isLegacyOrDeprecatedGeminiName(lower)) return;
+    if (!allowUnlisted && isGeminiModelBlacklisted(short, resolvedKey)) return;
+    if (isGeminiModelBlacklisted(short, resolvedKey)) return;
+    if (seen.has(lower)) return;
+    seen.add(lower);
+    ordered.push(short);
+  };
+
+  // 1. Preferência explícita (se não for legado nem "auto")
+  if (explicitPref && !/^gemini-2\.5-/i.test(explicitPref)) {
+    pushIfValid(explicitPref, true);
+  }
+
+  // 2. Variáveis de ambiente opcionais (Easypanel)
+  if (envPrimary) pushIfValid(envPrimary, true);
+  if (envFallback) pushIfValid(envFallback, true);
+
+  // 3. Modelos ativos descobertos na chave (ordenados por mais recente Flash -> Lite -> Pro)
+  for (const m of discovery.textModels) {
+    pushIfValid(m);
+  }
+
+  // 4. Fallback estático não-legado apenas se models.list falhar ou vier vazio
+  if (ordered.length === 0) {
+    for (const fallback of SAFE_STATIC_GEMINI_FALLBACKS) {
+      pushIfValid(fallback);
+    }
+  }
+
+  return ordered;
+}
+
+export async function resolveGeminiImageModelCandidates(apiKey?: string): Promise<string[]> {
+  const resolvedKey = (apiKey || process.env.GEMINI_API_KEY || "").trim();
+  if (!resolvedKey) return [];
+
+  const envImageModel = extractGeminiShortModelName(process.env.GEMINI_IMAGE_MODEL);
+  const discovery = await discoverAvailableGeminiModels({ apiKey: resolvedKey });
+
+  const ordered: string[] = [];
+  const seen = new Set<string>();
+  const push = (name: string) => {
+    const short = extractGeminiShortModelName(name);
+    if (!short) return;
+    const lower = short.toLowerCase();
+    if (seen.has(lower) || isGeminiModelBlacklisted(short, resolvedKey)) return;
+    seen.add(lower);
+    ordered.push(short);
+  };
+
+  if (envImageModel) push(envImageModel);
+  for (const m of discovery.imageModels) push(m);
+  if (ordered.length === 0) {
+    for (const fallback of SAFE_STATIC_IMAGE_FALLBACKS) push(fallback);
+  }
+
+  return ordered;
 }
 
 function parseStructuredOutput(
@@ -513,6 +956,11 @@ async function invokeOpenAiSingleAttempt(params: {
   }
 }
 
+interface CascadeStep {
+  provider: AiProviderKey;
+  modelName: string;
+}
+
 export async function generateStructuredJsonWithCascade<T = any>(params: {
   prompt: string;
   systemInstruction?: string;
@@ -526,22 +974,43 @@ export async function generateStructuredJsonWithCascade<T = any>(params: {
   const timeoutMs = params.timeoutMs || 45000;
   const preference = params.enginePreference || "auto";
   const diagnostics: string[] = [];
-  const failures: Array<{ provider: AiProviderKey; details: ExtractedAiErrorDetails }> = [];
+  const failures: Array<{ provider: AiProviderKey; modelName: string; details: ExtractedAiErrorDetails }> = [];
 
   const hasGemini = Boolean(process.env.GEMINI_API_KEY?.trim());
   const hasOpenAi = Boolean(process.env.OPENAI_API_KEY?.trim());
 
-  const sequence: AiProviderKey[] =
-    preference === "openai"
-      ? ["openai", "gemini", "gemini-lite"]
-      : ["gemini", "gemini-lite", "openai"];
+  const geminiModels = hasGemini ? await resolveGeminiCandidateModels() : [];
+  const geminiSteps: CascadeStep[] = geminiModels.map((modelName) => ({
+    provider: modelName.toLowerCase().includes("lite") ? "gemini-lite" : "gemini",
+    modelName,
+  }));
 
-  for (const provider of sequence) {
-    if ((provider === "gemini" || provider === "gemini-lite") && !hasGemini) {
-      if (provider === "gemini") {
+  const steps: CascadeStep[] = [];
+  if (preference === "openai") {
+    steps.push({ provider: "openai", modelName: OPENAI_FALLBACK_MODEL });
+    steps.push(...geminiSteps);
+  } else {
+    if (geminiSteps.length > 0) {
+      steps.push(...geminiSteps);
+    } else {
+      steps.push({ provider: "gemini", modelName: "gemini-auto" });
+    }
+    steps.push({ provider: "openai", modelName: OPENAI_FALLBACK_MODEL });
+  }
+
+  let geminiAuthAborted = false;
+  let geminiRateLimitedModelsTried = 0;
+  const MAX_GEMINI_RATE_LIMITED_CANDIDATES = 4;
+
+  for (const step of steps) {
+    const { provider, modelName } = step;
+
+    if (provider !== "openai") {
+      if (!hasGemini) {
         diagnostics.push("Gemini: GEMINI_API_KEY não configurada no servidor.");
         failures.push({
           provider,
+          modelName,
           details: {
             statusCode: 503,
             kind: "not_configured",
@@ -551,14 +1020,19 @@ export async function generateStructuredJsonWithCascade<T = any>(params: {
             sanitizedDetail: "GEMINI_API_KEY não configurada",
           },
         });
+        continue;
       }
-      continue;
+
+      if (geminiAuthAborted) continue;
+      if (isGeminiModelBlacklisted(modelName)) continue;
+      if (geminiRateLimitedModelsTried >= MAX_GEMINI_RATE_LIMITED_CANDIDATES) continue;
     }
 
     if (provider === "openai" && !hasOpenAi) {
-      diagnostics.push("OpenAI (gpt-4o-mini): OPENAI_API_KEY não configurada no servidor.");
+      diagnostics.push(`OpenAI (${OPENAI_FALLBACK_MODEL}): OPENAI_API_KEY não configurada no servidor.`);
       failures.push({
         provider,
+        modelName,
         details: {
           statusCode: 503,
           kind: "not_configured",
@@ -571,16 +1045,8 @@ export async function generateStructuredJsonWithCascade<T = any>(params: {
       continue;
     }
 
-    const modelName =
-      provider === "gemini"
-        ? PRIMARY_GEMINI_MODEL
-        : provider === "gemini-lite"
-        ? SECONDARY_GEMINI_MODEL
-        : OPENAI_FALLBACK_MODEL;
     const providerLabel =
-      provider === "openai"
-        ? `OpenAI (${modelName})`
-        : `Gemini (${modelName})`;
+      provider === "openai" ? `OpenAI (${modelName})` : `Gemini (${modelName})`;
 
     let lastDetails: ExtractedAiErrorDetails | null = null;
     const maxAttempts = 2;
@@ -619,6 +1085,16 @@ export async function generateStructuredJsonWithCascade<T = any>(params: {
         const details = extractAiErrorDetails(err);
         lastDetails = details;
 
+        if (provider !== "openai" && details.kind === "model_unavailable") {
+          blacklistUnavailableGeminiModel(modelName, details.sanitizedDetail);
+          break;
+        }
+
+        if (provider !== "openai" && details.kind === "auth_error") {
+          geminiAuthAborted = true;
+          break;
+        }
+
         const isRetryableOnSameProvider =
           attempt < maxAttempts &&
           (details.kind === "rpm_limit" || details.kind === "transient" || details.kind === "unknown") &&
@@ -638,6 +1114,9 @@ export async function generateStructuredJsonWithCascade<T = any>(params: {
     }
 
     if (lastDetails) {
+      if (provider !== "openai" && lastDetails.kind !== "model_unavailable") {
+        geminiRateLimitedModelsTried++;
+      }
       const tag =
         lastDetails.kind === "quota_exhausted"
           ? "Cota/Saldo Esgotado"
@@ -645,25 +1124,29 @@ export async function generateStructuredJsonWithCascade<T = any>(params: {
           ? "429 RPM"
           : lastDetails.kind === "auth_error"
           ? "Chave Inválida"
+          : lastDetails.kind === "model_unavailable"
+          ? "Modelo Indisponível"
           : lastDetails.rawCode || "Erro";
       diagnostics.push(`${providerLabel}: [${tag}] ${lastDetails.sanitizedDetail}`);
-      failures.push({ provider, details: lastDetails });
+      failures.push({ provider, modelName, details: lastDetails });
     }
   }
 
-  // Consolida diagnóstico final quando TODOS os provedores falharam
   const configuredFailures = failures.filter((f) => f.details.kind !== "not_configured");
   const hasRpmFailure = configuredFailures.some((f) => f.details.kind === "rpm_limit");
   const hasQuotaExhaustedFailure = configuredFailures.some(
     (f) => f.details.kind === "quota_exhausted"
   );
-  const allConfiguredExhaustedOrAuth =
+  const onlyModelUnavailableAndQuota =
     configuredFailures.length > 0 &&
     configuredFailures.every(
-      (f) => f.details.kind === "quota_exhausted" || f.details.kind === "auth_error"
+      (f) =>
+        f.details.kind === "quota_exhausted" ||
+        f.details.kind === "auth_error" ||
+        f.details.kind === "model_unavailable"
     );
 
-  const isQuotaExhausted = allConfiguredExhaustedOrAuth && hasQuotaExhaustedFailure;
+  const isQuotaExhausted = onlyModelUnavailableAndQuota && hasQuotaExhaustedFailure;
   const isRpmLimit = hasRpmFailure && !isQuotaExhausted;
 
   let statusCode = 502;
@@ -687,10 +1170,14 @@ export async function generateStructuredJsonWithCascade<T = any>(params: {
       "Nenhuma chave de IA (GEMINI_API_KEY ou OPENAI_API_KEY) está configurada no servidor.";
   } else if (isQuotaExhausted) {
     userMessage =
-      "Cota diária ou saldo esgotado em todos os provedores de IA configurados. Verifique o faturamento/cota das chaves antes de continuar.";
+      "Cota diária ou saldo esgotado nos provedores de IA disponíveis. Verifique o faturamento/cota das chaves antes de continuar.";
   } else if (isRpmLimit) {
     userMessage =
       "Limite temporário de requisições por minuto atingido (429) nos provedores de IA. Os lotes concluídos já foram salvos.";
+  } else if (configuredFailures.every((f) => f.details.kind === "model_unavailable")) {
+    statusCode = 502;
+    userMessage =
+      "Nenhum modelo Gemini compatível respondeu com esta chave. Verifique as permissões da GEMINI_API_KEY ou defina GEMINI_MODEL no servidor.";
   } else {
     userMessage =
       "Todos os provedores de IA falharam ao processar este mini-lote. Veja os detalhes no diagnóstico abaixo.";
@@ -704,148 +1191,221 @@ export async function generateStructuredJsonWithCascade<T = any>(params: {
   });
 }
 
-export async function checkAiProvidersHealth(): Promise<{
-  checkedAt: string;
-  anyHealthy: boolean;
-  providers: AiProviderHealthEntry[];
-}> {
-  const checks: Array<{
-    provider: AiProviderKey;
-    label: string;
-    model: string;
-    run: () => Promise<void>;
-    isConfigured: boolean;
-  }> = [
-    {
-      provider: "gemini",
-      label: "Gemini Principal",
-      model: PRIMARY_GEMINI_MODEL,
-      isConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
-      run: async () => {
-        const ai = getGeminiClient()!;
-        const res = await withTimeout(
-          ai.models.generateContent({
-            model: PRIMARY_GEMINI_MODEL,
-            contents: "Responda apenas OK",
-            config: { maxOutputTokens: 16 },
-          }),
-          15000,
-          PRIMARY_GEMINI_MODEL
-        );
-        if (!res?.text) throw new Error("Resposta vazia do modelo.");
-      },
-    },
-    {
-      provider: "gemini-lite",
-      label: "Gemini Lite (Cota Independente)",
-      model: SECONDARY_GEMINI_MODEL,
-      isConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
-      run: async () => {
-        const ai = getGeminiClient()!;
-        const res = await withTimeout(
-          ai.models.generateContent({
-            model: SECONDARY_GEMINI_MODEL,
-            contents: "Responda apenas OK",
-            config: { maxOutputTokens: 16 },
-          }),
-          15000,
-          SECONDARY_GEMINI_MODEL
-        );
-        if (!res?.text) throw new Error("Resposta vazia do modelo.");
-      },
-    },
-    {
-      provider: "openai",
-      label: "OpenAI Fallback",
-      model: OPENAI_FALLBACK_MODEL,
-      isConfigured: Boolean(process.env.OPENAI_API_KEY?.trim()),
-      run: async () => {
-        const apiKey = process.env.OPENAI_API_KEY!.trim();
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 15000);
-        try {
-          const resp = await fetch("https://api.openai.com/v1/chat/completions", {
-            method: "POST",
-            headers: {
-              Authorization: `Bearer ${apiKey}`,
-              "Content-Type": "application/json",
-            },
-            signal: controller.signal,
-            body: JSON.stringify({
-              model: OPENAI_FALLBACK_MODEL,
-              messages: [{ role: "user", content: "Responda apenas OK" }],
-              max_tokens: 5,
-            }),
-          });
-          const rawText = await resp.text();
-          let payload: any = null;
-          try {
-            payload = rawText ? JSON.parse(rawText) : null;
-          } catch (_) {}
-          if (!resp.ok) {
-            const err = new Error(payload?.error?.message || rawText || `HTTP ${resp.status}`) as any;
-            err.status = resp.status;
-            err.error = payload?.error;
-            throw err;
-          }
-        } finally {
-          clearTimeout(timer);
-        }
-      },
-    },
-  ];
+async function probeSingleGeminiModel(model: string): Promise<void> {
+  const ai = getGeminiClient()!;
+  const res = await withTimeout(
+    ai.models.generateContent({
+      model,
+      contents: "Responda apenas OK",
+      config: { maxOutputTokens: 16 },
+    }),
+    15000,
+    model
+  );
+  if (!res?.text) throw new Error("Resposta vazia do modelo.");
+}
 
-  const results = await Promise.all(
-    checks.map(async (item): Promise<AiProviderHealthEntry> => {
-      if (!item.isConfigured) {
-        return {
-          provider: item.provider,
-          label: item.label,
-          model: item.model,
-          status: "Não Configurada",
-          ok: false,
-          latencyMs: 0,
-          detail:
-            item.provider === "openai"
-              ? "Variável OPENAI_API_KEY ausente no servidor."
-              : "Variável GEMINI_API_KEY ausente no servidor.",
-        };
+async function probeGeminiSlotWithAutoAdvance(
+  provider: AiProviderKey,
+  label: string,
+  candidates: string[],
+  alreadyClaimed: Set<string>,
+  hasGemini: boolean
+): Promise<AiProviderHealthEntry> {
+  if (!hasGemini) {
+    return {
+      provider,
+      label,
+      model: "Não configurado",
+      status: "Não Configurada",
+      ok: false,
+      latencyMs: 0,
+      detail: "Variável GEMINI_API_KEY ausente no servidor.",
+    };
+  }
+
+  const remaining = candidates.filter(
+    (m) => !alreadyClaimed.has(m.toLowerCase()) && !isGeminiModelBlacklisted(m)
+  );
+  if (remaining.length === 0) {
+    return {
+      provider,
+      label,
+      model: "Não detectado",
+      status: "Indisponível",
+      ok: false,
+      latencyMs: 0,
+      detail: "Nenhum modelo Gemini compatível adicional listado nesta chave.",
+    };
+  }
+
+  let lastEntry: AiProviderHealthEntry | null = null;
+  const maxProbes = Math.min(remaining.length, 3);
+
+  for (let idx = 0; idx < maxProbes; idx++) {
+    const model = remaining[idx];
+    alreadyClaimed.add(model.toLowerCase());
+    const startedAt = Date.now();
+    try {
+      await probeSingleGeminiModel(model);
+      return {
+        provider,
+        label,
+        model,
+        status: "OK",
+        ok: true,
+        latencyMs: Date.now() - startedAt,
+        detail: "Operacional e respondendo normalmente.",
+      };
+    } catch (err: any) {
+      const details = extractAiErrorDetails(err);
+      let status: AiProviderHealthEntry["status"] = "Indisponível";
+      if (details.kind === "rpm_limit") status = "429 RPM";
+      else if (details.kind === "quota_exhausted") status = "Cota/Saldo Esgotado";
+      else if (details.kind === "auth_error") status = "Chave Inválida";
+
+      lastEntry = {
+        provider,
+        label,
+        model,
+        status,
+        ok: false,
+        latencyMs: Date.now() - startedAt,
+        detail: details.sanitizedDetail || details.message,
+      };
+
+      if (details.kind === "model_unavailable") {
+        blacklistUnavailableGeminiModel(model, details.sanitizedDetail);
+        continue;
       }
+      break;
+    }
+  }
 
-      const startedAt = Date.now();
+  return (
+    lastEntry || {
+      provider,
+      label,
+      model: remaining[0],
+      status: "Indisponível",
+      ok: false,
+      latencyMs: 0,
+      detail: "Modelo Gemini indisponível nesta chave.",
+    }
+  );
+}
+
+export async function checkAiProvidersHealth(): Promise<AiProvidersHealthReport> {
+  const hasGemini = Boolean(process.env.GEMINI_API_KEY?.trim());
+  const hasOpenAi = Boolean(process.env.OPENAI_API_KEY?.trim());
+
+  const discovery = hasGemini
+    ? await discoverAvailableGeminiModels({ forceRefresh: true })
+    : { textModels: [], flashModels: [], imageModels: [] };
+
+  const candidates = hasGemini ? await resolveGeminiCandidateModels() : [];
+  const claimedModels = new Set<string>();
+
+  const primaryEntry = await probeGeminiSlotWithAutoAdvance(
+    "gemini",
+    "Gemini Principal (Ativo)",
+    candidates,
+    claimedModels,
+    hasGemini
+  );
+
+  const secondaryEntry = await probeGeminiSlotWithAutoAdvance(
+    "gemini-lite",
+    "Gemini Secundário (Fallback)",
+    candidates,
+    claimedModels,
+    hasGemini
+  );
+
+  const openAiPromise: Promise<AiProviderHealthEntry> = (async () => {
+    if (!hasOpenAi) {
+      return {
+        provider: "openai",
+        label: "OpenAI Fallback",
+        model: OPENAI_FALLBACK_MODEL,
+        status: "Não Configurada",
+        ok: false,
+        latencyMs: 0,
+        detail: "Variável OPENAI_API_KEY ausente no servidor.",
+      };
+    }
+    const startedAt = Date.now();
+    const apiKey = process.env.OPENAI_API_KEY!.trim();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15000);
+    try {
+      const resp = await fetch("https://api.openai.com/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          "Content-Type": "application/json",
+        },
+        signal: controller.signal,
+        body: JSON.stringify({
+          model: OPENAI_FALLBACK_MODEL,
+          messages: [{ role: "user", content: "Responda apenas OK" }],
+          max_tokens: 5,
+        }),
+      });
+      const rawText = await resp.text();
+      let payload: any = null;
       try {
-        await item.run();
-        return {
-          provider: item.provider,
-          label: item.label,
-          model: item.model,
-          status: "OK",
-          ok: true,
-          latencyMs: Date.now() - startedAt,
-          detail: "Operacional e respondendo normalmente.",
-        };
-      } catch (err: any) {
-        const details = extractAiErrorDetails(err);
-        let status: AiProviderHealthEntry["status"] = "Indisponível";
-        if (details.kind === "rpm_limit") status = "429 RPM";
-        else if (details.kind === "quota_exhausted") status = "Cota/Saldo Esgotado";
-        else if (details.kind === "auth_error") status = "Chave Inválida";
-        return {
-          provider: item.provider,
-          label: item.label,
-          model: item.model,
-          status,
-          ok: false,
-          latencyMs: Date.now() - startedAt,
-          detail: details.sanitizedDetail || details.message,
-        };
+        payload = rawText ? JSON.parse(rawText) : null;
+      } catch (_) {}
+      if (!resp.ok) {
+        const err = new Error(payload?.error?.message || rawText || `HTTP ${resp.status}`) as any;
+        err.status = resp.status;
+        err.error = payload?.error;
+        throw err;
       }
-    })
+      return {
+        provider: "openai",
+        label: "OpenAI Fallback",
+        model: OPENAI_FALLBACK_MODEL,
+        status: "OK",
+        ok: true,
+        latencyMs: Date.now() - startedAt,
+        detail: "Operacional e respondendo normalmente.",
+      };
+    } catch (err: any) {
+      const details = extractAiErrorDetails(err);
+      let status: AiProviderHealthEntry["status"] = "Indisponível";
+      if (details.kind === "rpm_limit") status = "429 RPM";
+      else if (details.kind === "quota_exhausted") status = "Cota/Saldo Esgotado";
+      else if (details.kind === "auth_error") status = "Chave Inválida";
+      return {
+        provider: "openai",
+        label: "OpenAI Fallback",
+        model: OPENAI_FALLBACK_MODEL,
+        status,
+        ok: false,
+        latencyMs: Date.now() - startedAt,
+        detail: details.sanitizedDetail || details.message,
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  })();
+
+  const openAiEntry = await openAiPromise;
+  const results = [primaryEntry, secondaryEntry, openAiEntry];
+
+  const activeFlashAfterProbe = discovery.flashModels.filter(
+    (m) => !isGeminiModelBlacklisted(m)
   );
 
   return {
     checkedAt: new Date().toISOString(),
     anyHealthy: results.some((r) => r.ok),
+    availableGeminiFlashModels: activeFlashAfterProbe.slice(0, 12),
+    resolvedPrimaryModel: primaryEntry.ok ? primaryEntry.model : primaryEntry.model,
+    resolvedSecondaryModel: secondaryEntry.ok ? secondaryEntry.model : secondaryEntry.model,
     providers: results,
   };
 }
+

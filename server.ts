@@ -6556,7 +6556,7 @@ app.post("/api/v1/tenants/admin", async (req, res) => {
         active: resolvedStoreType === "manipulacao" ? false : true,
         enabled: resolvedStoreType === "manipulacao" ? false : undefined,
         provider: 'gemini',
-        model: 'gemini-2.5-flash',
+        model: process.env.GEMINI_MODEL?.trim() || 'auto',
         systemPrompt: resolvedStoreType === "manipulacao" ? DEFAULT_MANIPULACAO_PROMPT : DEFAULT_AI_AGENT_PROMPT,
         fallbackMessage: "Desculpe, estou com uma instabilidade momentânea. Um de nossos atendentes humanos responderá sua mensagem em breve!",
         transitionToHumanMessage: resolvedStoreType === "manipulacao"
@@ -20578,7 +20578,7 @@ app.post(
       const resolvedTenantId = String(tenantId || req.resolvedTenantId || "").trim() || undefined;
       const shouldPersist = Boolean(persist && resolvedTenantId);
 
-      const { items, outcomes, propagation, providerUsed, recommendedDelayMs } =
+      const { items, outcomes, propagation, providerUsed, providerModel, recommendedDelayMs } =
         await enrichProductsBatchDetailedWithAi(products, {
           tenantId: resolvedTenantId,
           targetFields: Array.isArray(targetFields) ? targetFields : undefined,
@@ -20594,6 +20594,7 @@ app.post(
         outcomes,
         propagation,
         providerUsed,
+        providerModel,
         recommendedDelayMs,
       });
     } catch (err: any) {
@@ -20678,6 +20679,7 @@ app.post(
         outcomes: result.outcomes,
         resolvedWithoutAi: result.resolvedWithoutAi || 0,
         providerUsed: result.providerUsed,
+        providerModel: result.providerModel,
         recommendedDelayMs: result.recommendedDelayMs,
       });
     } catch (err: any) {

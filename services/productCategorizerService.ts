@@ -453,9 +453,21 @@ function normalizeCategorizeRefKey(rawRef: unknown): string {
 export async function categorizeProductsBatchWithAi(
   products: ProductCategorizeInput[],
   options: CategorizeBatchOptions
-): Promise<{ outcomes: CategorizeItemOutcome[]; resolvedWithoutAi: number; providerUsed: string; recommendedDelayMs: number }> {
+): Promise<{
+  outcomes: CategorizeItemOutcome[];
+  resolvedWithoutAi: number;
+  providerUsed: string;
+  providerModel?: string;
+  recommendedDelayMs: number;
+}> {
   if (!Array.isArray(products) || products.length === 0) {
-    return { outcomes: [], resolvedWithoutAi: 0, providerUsed: "none", recommendedDelayMs: 0 };
+    return {
+      outcomes: [],
+      resolvedWithoutAi: 0,
+      providerUsed: "none",
+      providerModel: undefined,
+      recommendedDelayMs: 0,
+    };
   }
   if (products.length > MAX_CATEGORIZE_BATCH_SIZE) {
     throw createProductAiError(
@@ -658,6 +670,7 @@ export async function categorizeProductsBatchWithAi(
   const pendingForAi = contexts.filter((ctx) => !preResolvedById.has(ctx.prod.id));
   const aiById = new Map<string, any>();
   let providerUsed = "deterministic";
+  let providerModel: string | undefined;
   let recommendedDelayMs = 0;
 
   if (pendingForAi.length > 0 && enginePref !== "deterministic") {
@@ -735,6 +748,7 @@ ${JSON.stringify(payloadForPrompt)}`;
     });
 
     providerUsed = cascadeRes.providerUsed;
+    providerModel = cascadeRes.providerModel;
     recommendedDelayMs = cascadeRes.recommendedDelayMs;
 
     for (const item of cascadeRes.data) {
@@ -1071,7 +1085,7 @@ ${JSON.stringify(payloadForPrompt)}`;
   }
 
   const resolvedWithoutAi = preResolvedById.size;
-  return { outcomes, resolvedWithoutAi, providerUsed, recommendedDelayMs };
+  return { outcomes, resolvedWithoutAi, providerUsed, providerModel, recommendedDelayMs };
 }
 
 async function finalizeAndPersistCategorizeOutcome(params: {

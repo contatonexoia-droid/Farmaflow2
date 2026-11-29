@@ -22,6 +22,11 @@ import {
   routeManipulacaoConversation,
   DEFAULT_MANIPULACAO_FORWARD_MESSAGE
 } from "./manipulacaoRouter.js";
+import {
+  blacklistUnavailableGeminiModel,
+  extractAiErrorDetails,
+  resolveGeminiCandidateModels,
+} from "./aiProviderService.js";
 
 export { DEFAULT_MANIPULACAO_FORWARD_MESSAGE };
 
@@ -1297,7 +1302,7 @@ export class AiAgentService {
     tenant.ai_agent_config = {
       ...rawConfig,
       provider: resolvedProvider,
-      model: rawConfig.model || (resolvedProvider === 'openai' ? 'gpt-4o-mini' : 'gemini-2.5-flash'),
+      model: rawConfig.model || (resolvedProvider === 'openai' ? 'gpt-4o-mini' : 'auto'),
       apiKey: resolvedApiKey,
       openai_api_key: rawConfig.openai_api_key || (resolvedProvider === 'openai' ? resolvedApiKey : undefined),
       systemPrompt: resolvedSystemPrompt,
@@ -1348,7 +1353,7 @@ export class AiAgentService {
     const dbConfig: AiAgentConfig = tenant.ai_agent_config || tenant.aiagentconfig || {
       active: false,
       provider: 'gemini',
-      model: 'gemini-2.5-flash',
+      model: 'auto',
       systemPrompt: DEFAULT_AI_AGENT_PROMPT
     };
 
@@ -1710,8 +1715,8 @@ Esta é a última resposta permitida nesta sessão antes do transbordo para o at
     if (provider === 'openai') {
       rawResult = await this.callOpenAi(apiKey, effectiveConfig.model || 'gpt-4o-mini', fullSystemInstruction, incomingMessage, chatHistory, storeLink, tenant, { disableTools: isManipulacao });
     } else {
-    // Default: Google Gemini
-      rawResult = await this.callGemini(apiKey, effectiveConfig.model || 'gemini-2.5-flash', fullSystemInstruction, incomingMessage, chatHistory, storeLink, tenant, { disableTools: isManipulacao });
+    // Default: Google Gemini (resolução dinâmica de modelo)
+      rawResult = await this.callGemini(apiKey, effectiveConfig.model || 'auto', fullSystemInstruction, incomingMessage, chatHistory, storeLink, tenant, { disableTools: isManipulacao });
     }
 
     if (isManipulacao) {
@@ -3088,7 +3093,7 @@ Esta é a última resposta permitida nesta sessão antes do transbordo para o at
       enabled: true,
       provider: 'gemini',
       apiKey: '',
-      model: 'gemini-2.5-flash'
+      model: 'auto'
     };
 
     if (tenant.ai_agent_config) {
@@ -3141,7 +3146,7 @@ ${taskInstruction}`;
       const res = await this.callOpenAi(apiKey, effectiveConfig.model || 'gpt-4o-mini', systemPrompt, incomingMessage, [], '');
       resultText = res.reply;
     } else {
-      const res = await this.callGemini(apiKey, effectiveConfig.model || 'gemini-2.5-flash', systemPrompt, incomingMessage, [], '');
+      const res = await this.callGemini(apiKey, effectiveConfig.model || 'auto', systemPrompt, incomingMessage, [], '');
       resultText = res.reply;
     }
 
@@ -3714,146 +3719,170 @@ ${taskInstruction}`;
     tenant?: any,
     options?: { disableTools?: boolean }
   ): Promise<AiAgentExecutionResult> {
-    try {
-      const ai = new GoogleGenAI({ apiKey });
-      
-      // Normalizar histórico para formato Gemini
-      const contents: any[] = [];
+    const ai = new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        headers: {
+          "User-Agent": "aistudio-build",
+        },
+      },
+    });
 
-      // Adicionar últimas 15 mensagens anteriores para manter contexto contínuo
-      for (const msg of chatHistory.slice(-15)) {
-        const role = (msg.role === 'user') ? 'user' : 'model';
-        contents.push({
-          role,
-          parts: [{ text: msg.content }]
-        });
-      }
-
-      // Adicionar mensagem atual do usuário
-      contents.push({
-        role: 'user',
-        parts: [{ text: incomingMessage }]
+    const baseContents: any[] = [];
+    for (const msg of chatHistory.slice(-15)) {
+      const role = (msg.role === 'user') ? 'user' : 'model';
+      baseContents.push({
+        role,
+        parts: [{ text: msg.content }]
       });
+    }
+    baseContents.push({
+      role: 'user',
+      parts: [{ text: incomingMessage }]
+    });
 
-      const targetModel = modelName || 'gemini-2.5-flash';
-
-      const tools: any[] = [];
-      if (tenant && !options?.disableTools) {
-        tools.push({
-          functionDeclarations: [
-            {
-              name: "consultar_dados_loja",
-              description: "Retorna o nome oficial, link da loja online, horários de atendimento/delivery, endereço e WhatsApp da drogaria atual.",
-              parameters: {
-                type: Type.OBJECT,
-                properties: {}
-              }
-            },
-            {
-              name: "buscar_produtos",
-              description: "Consulta estoque, dosagens e preços em tempo real no banco de dados da drogaria.",
-              parameters: {
-                type: Type.OBJECT,
-                properties: {
-                  termo: {
-                    type: Type.STRING,
-                    description: "Nome do produto, medicamento ou princípio ativo a ser consultado."
-                  }
-                },
-                required: ["termo"]
-              }
+    const tools: any[] = [];
+    if (tenant && !options?.disableTools) {
+      tools.push({
+        functionDeclarations: [
+          {
+            name: "consultar_dados_loja",
+            description: "Retorna o nome oficial, link da loja online, horários de atendimento/delivery, endereço e WhatsApp da drogaria atual.",
+            parameters: {
+              type: Type.OBJECT,
+              properties: {}
             }
-          ]
-        });
-      }
-
-      const geminiConfig: any = {
-        systemInstruction,
-        temperature: 0.4,
-        maxOutputTokens: 1000
-      };
-      if (tools.length > 0) {
-        geminiConfig.tools = tools;
-      }
-
-      let response = await ai.models.generateContent({
-        model: targetModel,
-        contents,
-        config: geminiConfig
+          },
+          {
+            name: "buscar_produtos",
+            description: "Consulta estoque, dosagens e preços em tempo real no banco de dados da drogaria.",
+            parameters: {
+              type: Type.OBJECT,
+              properties: {
+                termo: {
+                  type: Type.STRING,
+                  description: "Nome do produto, medicamento ou princípio ativo a ser consultado."
+                }
+              },
+              required: ["termo"]
+            }
+          }
+        ]
       });
+    }
 
-      // Loop de execução autônoma de ferramentas
-      let rounds = 0;
-      while (response.functionCalls && response.functionCalls.length > 0 && rounds < 3) {
-        rounds++;
-        const functionCalls = response.functionCalls;
-        const candidateContent = response.candidates?.[0]?.content;
-        if (candidateContent) {
-          contents.push(candidateContent);
-        } else {
-          contents.push({
-            role: 'model',
-            parts: functionCalls.map(c => ({ functionCall: c }))
-          });
-        }
+    const geminiConfig: any = {
+      systemInstruction,
+      temperature: 0.4,
+      maxOutputTokens: 1000
+    };
+    if (tools.length > 0) {
+      geminiConfig.tools = tools;
+    }
 
-        const responseParts: any[] = [];
-        for (const call of functionCalls) {
-          const toolResult = await this.executeToolCall(call.name, call.args, tenant, storeLink, incomingMessage);
-          responseParts.push({
-            functionResponse: {
-              name: call.name,
-              response: { result: toolResult }
-            }
-          });
-        }
+    const candidateModels = await resolveGeminiCandidateModels({
+      apiKey,
+      preferredModel: modelName,
+      includePro: true,
+    });
+    const modelsToTry = candidateModels.slice(0, 4);
 
-        contents.push({
-          role: 'user',
-          parts: responseParts
-        });
+    let lastErr: any = null;
+    for (const targetModel of modelsToTry) {
+      try {
+        const contents: any[] = baseContents.map((item) => ({
+          role: item.role,
+          parts: [...item.parts],
+        }));
 
-        response = await ai.models.generateContent({
+        let response = await ai.models.generateContent({
           model: targetModel,
           contents,
           config: geminiConfig
         });
+
+        let rounds = 0;
+        while (response.functionCalls && response.functionCalls.length > 0 && rounds < 3) {
+          rounds++;
+          const functionCalls = response.functionCalls;
+          const candidateContent = response.candidates?.[0]?.content;
+          if (candidateContent) {
+            contents.push(candidateContent);
+          } else {
+            contents.push({
+              role: 'model',
+              parts: functionCalls.map(c => ({ functionCall: c }))
+            });
+          }
+
+          const responseParts: any[] = [];
+          for (const call of functionCalls) {
+            const toolResult = await this.executeToolCall(call.name, call.args, tenant, storeLink, incomingMessage);
+            responseParts.push({
+              functionResponse: {
+                name: call.name,
+                response: { result: toolResult }
+              }
+            });
+          }
+
+          contents.push({
+            role: 'user',
+            parts: responseParts
+          });
+
+          response = await ai.models.generateContent({
+            model: targetModel,
+            contents,
+            config: geminiConfig
+          });
+        }
+
+        const rawReply = response.text || "Desculpe, não consegui processar a resposta no momento. Por favor, tente novamente.";
+        const cleanedReply = rawReply
+          .replace(/\[(https?:\/\/[^\s\]]+)\]\(\1\)/gi, '$1')
+          .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/gi, '$1 ($2)');
+
+        return {
+          reply: cleanedReply.trim(),
+          provider: 'gemini',
+          model: targetModel,
+          storeLinkUsed: storeLink
+        };
+      } catch (err: any) {
+        lastErr = err;
+        const details = extractAiErrorDetails(err);
+        if (details.kind === "model_unavailable") {
+          blacklistUnavailableGeminiModel(targetModel, details.sanitizedDetail, apiKey);
+          continue;
+        }
+        if (details.kind === "rpm_limit" || details.kind === "quota_exhausted") {
+          continue;
+        }
+        break;
       }
-
-      const rawReply = response.text || "Desculpe, não consegui processar a resposta no momento. Por favor, tente novamente.";
-      // Limpa links com sintaxe markdown duplicada [url](url) para texto limpo e direto no WhatsApp
-      const cleanedReply = rawReply
-        .replace(/\[(https?:\/\/[^\s\]]+)\]\(\1\)/gi, '$1')
-        .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/gi, '$1 ($2)');
-
-      return {
-        reply: cleanedReply.trim(),
-        provider: 'gemini',
-        model: targetModel,
-        storeLinkUsed: storeLink
-      };
-    } catch (err: any) {
-      const errMsg = err?.message || String(err);
-      console.error("[AiAgentService] Gemini Error:", errMsg);
-
-      if (errMsg.includes("API_KEY_SERVICE_BLOCKED") || errMsg.includes("blocked") || errMsg.includes("PERMISSION_DENIED")) {
-        throw new Error("A Chave de API informada está com o serviço de IA bloqueado ou possui restrições de API no Google Cloud. Crie uma chave nova e irrestrita no Google AI Studio (https://aistudio.google.com/app/apikey).");
-      }
-
-      if (errMsg.includes("API key not valid") || errMsg.includes("API_KEY_INVALID") || errMsg.includes("401")) {
-        throw new Error("A Chave de API do Google Gemini é inválida. Verifique se copiou a chave completa sem espaços.");
-      }
-
-      if (errMsg.includes("RESOURCE_EXHAUSTED") || errMsg.includes("429") || errMsg.includes("quota")) {
-        throw new Error("Limite de requisições ou cota do Google Gemini atingida temporariamente. Aguarde 1 minuto ou utilize outra chave de API.");
-      }
-
-      if (errMsg.includes("models/") || errMsg.includes("not found") || errMsg.includes("404")) {
-        throw new Error(`O modelo de IA selecionado (${modelName}) não está disponível para esta chave. Tente selecionar 'Gemini 2.5 Flash'.`);
-      }
-
-      throw new Error(`Erro no Google Gemini: ${errMsg.slice(0, 180)}`);
     }
+
+    const errMsg = lastErr?.message || String(lastErr || "Erro desconhecido");
+    console.error("[AiAgentService] Gemini Error:", errMsg);
+
+    if (errMsg.includes("API_KEY_SERVICE_BLOCKED") || errMsg.includes("blocked") || errMsg.includes("PERMISSION_DENIED")) {
+      throw new Error("A Chave de API informada está com o serviço de IA bloqueado ou possui restrições de API no Google Cloud. Crie uma chave nova e irrestrita no Google AI Studio (https://aistudio.google.com/app/apikey).");
+    }
+
+    if (errMsg.includes("API key not valid") || errMsg.includes("API_KEY_INVALID") || errMsg.includes("401")) {
+      throw new Error("A Chave de API do Google Gemini é inválida. Verifique se copiou a chave completa sem espaços.");
+    }
+
+    if (errMsg.includes("RESOURCE_EXHAUSTED") || errMsg.includes("429") || errMsg.includes("quota")) {
+      throw new Error("Limite de requisições ou cota do Google Gemini atingida temporariamente. Aguarde 1 minuto ou utilize outra chave de API.");
+    }
+
+    if (errMsg.includes("models/") || errMsg.includes("not found") || errMsg.includes("no longer available") || errMsg.includes("404")) {
+      throw new Error(`Nenhum modelo Gemini compatível respondeu com esta chave (${modelsToTry.join(', ') || modelName}). Selecione o modo Automático nas configurações.`);
+    }
+
+    throw new Error(`Erro no Google Gemini: ${errMsg.slice(0, 180)}`);
   }
 
   private async callOpenAi(

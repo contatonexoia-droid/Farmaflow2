@@ -407,12 +407,12 @@ export const CatalogAiEnrichmentModal: React.FC<CatalogAiEnrichmentModalProps> =
         if (response.providerUsed) {
           setActiveProviderLabel(
             response.providerUsed === 'openai'
-              ? 'OpenAI (gpt-4o-mini)'
-              : response.providerUsed === 'gemini-lite'
-              ? 'Gemini 2.5 Flash-Lite'
+              ? `OpenAI (${response.providerModel || 'gpt-4o-mini'})`
               : response.providerUsed === 'cache'
               ? 'Cache EAN (0 Tokens)'
-              : 'Gemini 2.5 Flash'
+              : response.providerModel
+              ? `Gemini (${response.providerModel})`
+              : 'Gemini Flash (Ativo na Chave)'
           );
         }
 
@@ -893,7 +893,7 @@ export const CatalogAiEnrichmentModal: React.FC<CatalogAiEnrichmentModalProps> =
                       5. Motor de IA e Diagnóstico dos Provedores
                     </label>
                     <p className="text-[11px] font-medium text-gray-500 mt-0.5">
-                      Cascata automática: Gemini 2.5 Flash → Gemini 2.5 Flash-Lite → OpenAI gpt-4o-mini
+                      Cascata dinâmica: Gemini Flash ativo na chave → Flash-Lite / fallback Gemini → OpenAI gpt-4o-mini
                     </p>
                   </div>
                   <button
@@ -925,7 +925,7 @@ export const CatalogAiEnrichmentModal: React.FC<CatalogAiEnrichmentModalProps> =
                       Automático (Gemini → OpenAI)
                     </span>
                     <span className="block text-[11px] text-gray-500 font-medium">
-                      Usa Gemini 2.5 Flash primeiro e cai para Lite / OpenAI se der 429
+                      Usa o modelo Gemini Flash ativo na chave com fallback automático para Flash-Lite / OpenAI
                     </span>
                   </button>
                   <button
@@ -953,29 +953,47 @@ export const CatalogAiEnrichmentModal: React.FC<CatalogAiEnrichmentModalProps> =
                 )}
 
                 {healthReport && (
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-1">
-                    {healthReport.providers.map((prov) => (
-                      <div
-                        key={prov.provider}
-                        className={`p-3 rounded-2xl border text-xs ${
-                          prov.ok
-                            ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
-                            : prov.status === '429 RPM'
-                            ? 'bg-amber-50 border-amber-200 text-amber-900'
-                            : 'bg-red-50 border-red-200 text-red-800'
-                        }`}
-                      >
-                        <div className="flex items-center justify-between gap-1 font-black">
-                          <span>{prov.model}</span>
-                          <span className="px-2 py-0.5 rounded-md text-[10px] uppercase bg-white/80 border border-current/20">
-                            {prov.status}
+                  <div className="space-y-2.5 pt-1">
+                    {Array.isArray(healthReport.availableGeminiFlashModels) &&
+                      healthReport.availableGeminiFlashModels.length > 0 && (
+                        <div className="p-2.5 rounded-2xl bg-white border border-slate-200 text-[11px] font-medium text-slate-600 flex flex-wrap items-center gap-1.5">
+                          <span className="font-black text-slate-800">
+                            Modelos Gemini Flash disponíveis na chave:
                           </span>
+                          {healthReport.availableGeminiFlashModels.slice(0, 6).map((mName) => (
+                            <span
+                              key={mName}
+                              className="px-2 py-0.5 rounded-md bg-indigo-50 border border-indigo-200 text-indigo-800 font-mono text-[10px] font-bold"
+                            >
+                              {mName}
+                            </span>
+                          ))}
                         </div>
-                        <p className="text-[11px] font-medium mt-1 opacity-90 line-clamp-2">
-                          {prov.detail}
-                        </p>
-                      </div>
-                    ))}
+                      )}
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                      {healthReport.providers.map((prov) => (
+                        <div
+                          key={prov.provider}
+                          className={`p-3 rounded-2xl border text-xs ${
+                            prov.ok
+                              ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                              : prov.status === '429 RPM'
+                              ? 'bg-amber-50 border-amber-200 text-amber-900'
+                              : 'bg-red-50 border-red-200 text-red-800'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-1 font-black">
+                            <span className="truncate">{prov.model}</span>
+                            <span className="px-2 py-0.5 rounded-md text-[10px] uppercase bg-white/80 border border-current/20 shrink-0">
+                              {prov.status}
+                            </span>
+                          </div>
+                          <p className="text-[11px] font-medium mt-1 opacity-90 line-clamp-2">
+                            {prov.detail}
+                          </p>
+                        </div>
+                      ))}
+                    </div>
                   </div>
                 )}
               </div>

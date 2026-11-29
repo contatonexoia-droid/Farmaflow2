@@ -11,12 +11,13 @@ import {
 } from "../utils/productCompleteness.js";
 import {
   AiEnginePreference,
+  blacklistUnavailableGeminiModel,
   createAiCascadeError,
   extractAiErrorDetails,
   generateStructuredJsonWithCascade,
+  resolveGeminiImageModelCandidates,
 } from "./aiProviderService.js";
 
-const DEFAULT_IMAGE_MODEL = "gemini-2.5-flash-image";
 const MAX_BATCH_SIZE = 5;
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -1189,10 +1190,15 @@ function normalizeBatchRefKey(rawRef: unknown): string {
 async function invokeGeminiEnrichMiniBatch(
   entries: PendingBatchAiEntry[],
   enginePreference: AiEnginePreference = "auto"
-): Promise<{ aiById: Map<string, any>; providerUsed: string; recommendedDelayMs: number }> {
+): Promise<{
+  aiById: Map<string, any>;
+  providerUsed: string;
+  providerModel?: string;
+  recommendedDelayMs: number;
+}> {
   const aiById = new Map<string, any>();
   if (entries.length === 0) {
-    return { aiById, providerUsed: "none", recommendedDelayMs: 0 };
+    return { aiById, providerUsed: "none", providerModel: undefined, recommendedDelayMs: 0 };
   }
 
   const refToEntry = new Map<string, PendingBatchAiEntry>();
@@ -1336,6 +1342,7 @@ REGRAS OBRIGATÓRIAS DAS 5 CAMADAS DE SEGURANÇA:
   return {
     aiById,
     providerUsed: cascadeRes.providerUsed,
+    providerModel: cascadeRes.providerModel,
     recommendedDelayMs: cascadeRes.recommendedDelayMs,
   };
 }
@@ -1352,6 +1359,7 @@ async function processMiniBatchInternal(
   outcomes: CatalogBatchItemOutcome[];
   propagation: EanPropagationSummary;
   providerUsed: string;
+  providerModel?: string;
   recommendedDelayMs: number;
 }> {
   const targetFields: EnrichableFieldKey[] =
@@ -1561,6 +1569,7 @@ async function processMiniBatchInternal(
   // Chama cascata de IA apenas para os itens restantes (máx 5 por requisição)
   // IMPORTANTE: Falhas de provedor (429/502/401/403/503/timeout/JSON inválido) NUNCA são engolidas como skipped_low_confidence!
   let providerUsed = "cache";
+  let providerModel: string | undefined;
   let recommendedDelayMs = 350;
 
   if (pendingForAi.length > 0) {
@@ -1568,6 +1577,7 @@ async function processMiniBatchInternal(
     const batchRes = await invokeGeminiEnrichMiniBatch(pendingForAi, enginePref);
     const aiById = batchRes.aiById;
     providerUsed = batchRes.providerUsed;
+    providerModel = batchRes.providerModel;
     recommendedDelayMs = batchRes.recommendedDelayMs;
 
     // 1 retentativa individual automática APENAS para itens pontualmente omitidos em resposta parcial válida
@@ -1894,6 +1904,7 @@ async function processMiniBatchInternal(
     outcomes: orderedOutcomes,
     propagation,
     providerUsed,
+    providerModel,
     recommendedDelayMs,
   };
 }
@@ -1909,6 +1920,7 @@ export async function enrichProductsBatchDetailedWithAi(
   outcomes: CatalogBatchItemOutcome[];
   propagation: EanPropagationSummary;
   providerUsed?: string;
+  providerModel?: string;
   recommendedDelayMs?: number;
 }> {
   if (!Array.isArray(productsToEnrich) || productsToEnrich.length === 0) {
@@ -1917,6 +1929,7 @@ export async function enrichProductsBatchDetailedWithAi(
       outcomes: [],
       propagation: { updatedProducts: 0, updatedStores: 0, fieldsFilled: 0, eansPropagated: 0 },
       providerUsed: "none",
+      providerModel: undefined,
       recommendedDelayMs: 0,
     };
   }
@@ -1930,17 +1943,19 @@ export async function enrichProductsBatchDetailedWithAi(
     eansPropagated: 0,
   };
   let lastProviderUsed = "cache";
+  let lastProviderModel: string | undefined;
   let lastRecommendedDelayMs = 350;
 
   try {
     const capped = productsToEnrich.slice(0, 25);
     for (let i = 0; i < capped.length; i += MAX_BATCH_SIZE) {
       const slice = capped.slice(i, i + MAX_BATCH_SIZE);
-      const { items, outcomes, propagation, providerUsed, recommendedDelayMs } =
+      const { items, outcomes, propagation, providerUsed, providerModel, recommendedDelayMs } =
         await processMiniBatchInternal(slice, options);
       allItems.push(...items);
       allOutcomes.push(...outcomes);
       lastProviderUsed = providerUsed;
+      if (providerModel) lastProviderModel = providerModel;
       lastRecommendedDelayMs = recommendedDelayMs;
       if (propagation) {
         propagationAgg.updatedProducts += propagation.updatedProducts;
@@ -1957,6 +1972,7 @@ export async function enrichProductsBatchDetailedWithAi(
       outcomes: allOutcomes,
       propagation: propagationAgg,
       providerUsed: lastProviderUsed,
+      providerModel: lastProviderModel,
       recommendedDelayMs: lastRecommendedDelayMs,
     };
   } catch (err: any) {
@@ -2718,38 +2734,53 @@ export async function generateProductImageWithAi(productName: string): Promise<{
   }
 
   const ai = getServerGeminiClient();
+  const imageCandidates = await resolveGeminiImageModelCandidates();
 
-  try {
-    const response = await retryWithBackoff<GenerateContentResponse>(() =>
-      ai.models.generateContent({
-        model: DEFAULT_IMAGE_MODEL,
-        contents: {
-          parts: [
-            {
-              text: `Professional commercial product photography of a pharmaceutical box for "${cleanName}", isolated on clean white background, studio lighting, high resolution, realistic style.`,
-            },
-          ],
-        },
-        config: {
-          imageConfig: {
-            aspectRatio: "1:1",
+  let lastErr: any = null;
+  for (const imageModel of imageCandidates) {
+    try {
+      const response = await retryWithBackoff<GenerateContentResponse>(() =>
+        ai.models.generateContent({
+          model: imageModel,
+          contents: {
+            parts: [
+              {
+                text: `Professional commercial product photography of a pharmaceutical box for "${cleanName}", isolated on clean white background, studio lighting, high resolution, realistic style.`,
+              },
+            ],
           },
-        },
-      })
-    );
+          config: {
+            imageConfig: {
+              aspectRatio: "1:1",
+            },
+          },
+        })
+      );
 
-    if (response.candidates?.[0]?.content?.parts) {
-      for (const part of response.candidates[0].content.parts) {
-        if (part.inlineData?.data) {
-          const mimeType = part.inlineData.mimeType || "image/png";
-          return { image: `data:${mimeType};base64,${part.inlineData.data}` };
+      if (response.candidates?.[0]?.content?.parts) {
+        for (const part of response.candidates[0].content.parts) {
+          if (part.inlineData?.data) {
+            const mimeType = part.inlineData.mimeType || "image/png";
+            return { image: `data:${mimeType};base64,${part.inlineData.data}` };
+          }
         }
       }
-    }
 
-    throw createProductAiError("Nenhuma imagem foi gerada para este produto.", 502);
-  } catch (err: any) {
-    console.error("[ProductAiService generateProductImageWithAi Error]:", err?.message || err);
-    throw mapGeminiException(err, "Não foi possível gerar a imagem do produto com a IA no momento.");
+      throw createProductAiError("Nenhuma imagem foi gerada para este produto.", 502);
+    } catch (err: any) {
+      lastErr = err;
+      const details = extractAiErrorDetails(err);
+      if (details.kind === "model_unavailable") {
+        blacklistUnavailableGeminiModel(imageModel, details.sanitizedDetail);
+        continue;
+      }
+      if (details.kind === "rpm_limit" || details.kind === "quota_exhausted") {
+        continue;
+      }
+      break;
+    }
   }
+
+  console.error("[ProductAiService generateProductImageWithAi Error]:", lastErr?.message || lastErr);
+  throw mapGeminiException(lastErr, "Não foi possível gerar a imagem do produto com a IA no momento.");
 }
