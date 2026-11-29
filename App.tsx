@@ -45,7 +45,7 @@ import { silentSyncPushSubscription } from "./lib/webPushClient";
 
 import { OrderAlert } from "./components/OrderAlert";
 import {
-  playOrderAlertChime,
+  playTenantOrderAlert,
   initAudioUnlockListeners,
   unlockAudio,
   isAudioUnlocked,
@@ -855,9 +855,20 @@ const App: React.FC = () => {
   const knownOrderIdsRef = useRef<Set<string>>(new Set());
   const initialOrdersLoadedRef = useRef<boolean>(false);
   const monitoredTenantIdRef = useRef<string | null>(currentTenant?.id || null);
+  const tenantSoundConfigRef = useRef<{ soundType: string; volume: number }>({
+    soundType: currentTenant?.notificationSound || "classic",
+    volume: currentTenant?.notificationVolume ?? 0.5,
+  });
   const [audioBlocked, setAudioBlocked] = useState<boolean>(
     () => !isAudioUnlocked() && !isAudioMuted(),
   );
+
+  useEffect(() => {
+    tenantSoundConfigRef.current = {
+      soundType: currentTenant?.notificationSound || "classic",
+      volume: currentTenant?.notificationVolume ?? 0.5,
+    };
+  }, [currentTenant?.notificationSound, currentTenant?.notificationVolume]);
 
   const isOrderMonitorActive =
     view === ViewMode.ADMIN_PHARMACY && Boolean(currentTenant?.id);
@@ -1036,7 +1047,12 @@ const App: React.FC = () => {
     if (isAudioMuted()) {
       setAudioMuted(false);
     }
-    const played = await playOrderAlertChime(0.9, { bypassMute: true });
+    const { soundType, volume } = tenantSoundConfigRef.current;
+    const played = await playTenantOrderAlert({
+      soundType,
+      volume,
+      bypassMute: true,
+    });
     setAudioBlocked(!played && !unlocked && !isAudioMuted());
 
     const testOrderId = `TEST-${Date.now().toString().slice(-4)}`;
@@ -1175,7 +1191,11 @@ const App: React.FC = () => {
 
     let cancelled = false;
     const playAttempt = async () => {
-      const played = await playOrderAlertChime(0.85);
+      const { soundType, volume } = tenantSoundConfigRef.current;
+      const played = await playTenantOrderAlert({
+        soundType,
+        volume,
+      });
       if (!cancelled) {
         setAudioBlocked(!played && !isAudioMuted());
       }
@@ -3799,6 +3819,10 @@ const App: React.FC = () => {
         delete safeUpdates.pec_loyalty_notice;
       }
       const newConfig = { ...currentTenant, ...safeUpdates };
+      tenantSoundConfigRef.current = {
+        soundType: newConfig.notificationSound || "classic",
+        volume: newConfig.notificationVolume ?? 0.5,
+      };
       await saveTenant(newConfig);
       const allTenants = await getTenants();
       const freshConfig = allTenants.find((t) => t.id === newConfig.id);
@@ -6428,6 +6452,8 @@ const App: React.FC = () => {
           setUnacknowledgedOrders([]);
         }}
         primaryColor={currentTenant?.primaryColor}
+        soundType={currentTenant?.notificationSound}
+        soundVolume={currentTenant?.notificationVolume}
       />
     </>
   );

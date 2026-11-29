@@ -5,7 +5,7 @@ import {
   isAudioMuted,
   setAudioMuted,
   unlockAudio,
-  playOrderAlertChime,
+  playTenantOrderAlert,
   initAudioUnlockListeners,
   subscribeAudioState,
 } from '../utils/orderAlertAudio';
@@ -14,12 +14,16 @@ interface OrderAudioControlsProps {
   onTestOrderAlert?: () => void;
   audioBlocked?: boolean;
   compact?: boolean;
+  soundType?: string;
+  soundVolume?: number;
 }
 
 export const OrderAudioControls: React.FC<OrderAudioControlsProps> = ({
   onTestOrderAlert,
   audioBlocked = false,
   compact = false,
+  soundType,
+  soundVolume,
 }) => {
   const [unlocked, setUnlocked] = useState(isAudioUnlocked());
   const [muted, setMuted] = useState(isAudioMuted());
@@ -40,7 +44,10 @@ export const OrderAudioControls: React.FC<OrderAudioControlsProps> = ({
     if (needsActivation) {
       const ok = await unlockAudio();
       if (ok) {
-        await playOrderAlertChime(0.8);
+        await playTenantOrderAlert({
+          soundType,
+          volume: soundVolume,
+        });
       }
       return;
     }
@@ -51,7 +58,10 @@ export const OrderAudioControls: React.FC<OrderAudioControlsProps> = ({
     if (!nextMuted) {
       const ok = await unlockAudio();
       if (ok) {
-        await playOrderAlertChime(0.75);
+        await playTenantOrderAlert({
+          soundType,
+          volume: soundVolume,
+        });
       }
     }
   };
@@ -65,7 +75,11 @@ export const OrderAudioControls: React.FC<OrderAudioControlsProps> = ({
     if (onTestOrderAlert) {
       onTestOrderAlert();
     } else {
-      await playOrderAlertChime(0.9, { bypassMute: true });
+      await playTenantOrderAlert({
+        soundType,
+        volume: soundVolume,
+        bypassMute: true,
+      });
     }
   };
 
@@ -94,17 +108,17 @@ export const OrderAudioControls: React.FC<OrderAudioControlsProps> = ({
         {needsActivation ? (
           <>
             <BellRing size={14} className="text-amber-700 shrink-0" />
-            <span>🔇 Ativar som de pedidos</span>
+            <span>Ativar som de pedidos</span>
           </>
         ) : muted ? (
           <>
             <VolumeX size={14} className="text-gray-500 shrink-0" />
-            <span>🔇 Som OFF</span>
+            <span>Som OFF</span>
           </>
         ) : (
           <>
             <Volume2 size={14} className="text-emerald-600 shrink-0" />
-            <span>🔊 Som ON</span>
+            <span>Som ON</span>
           </>
         )}
       </button>

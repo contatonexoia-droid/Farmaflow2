@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { Order } from '../types';
 import { BellRing, Check, Volume2, VolumeX, Play, Clock, Eye } from 'lucide-react';
 import {
-  playOrderAlertChime,
+  playTenantOrderAlert,
   isAudioMuted,
   setAudioMuted,
   unlockAudio,
@@ -16,6 +16,8 @@ interface OrderAlertProps {
   onAcknowledge: () => void;
   onSilence?: () => void;
   primaryColor?: string;
+  soundType?: string;
+  soundVolume?: number;
 }
 
 export const OrderAlert: React.FC<OrderAlertProps> = ({
@@ -23,6 +25,8 @@ export const OrderAlert: React.FC<OrderAlertProps> = ({
   onAcknowledge,
   onSilence,
   primaryColor = '#10b981',
+  soundType,
+  soundVolume,
 }) => {
   const [muted, setMuted] = useState(isAudioMuted());
   const [unlocked, setUnlocked] = useState(isAudioUnlocked());
@@ -45,7 +49,12 @@ export const OrderAlert: React.FC<OrderAlertProps> = ({
     setMuted(next);
     setAudioMuted(next);
     if (!next) {
-      unlockAudio().then(() => playOrderAlertChime(0.85));
+      unlockAudio().then(() =>
+        playTenantOrderAlert({
+          soundType,
+          volume: soundVolume,
+        }),
+      );
     }
   };
 
@@ -54,7 +63,13 @@ export const OrderAlert: React.FC<OrderAlertProps> = ({
     if (isAudioMuted()) {
       setAudioMuted(false);
     }
-    unlockAudio().then(() => playOrderAlertChime(0.9, { bypassMute: true }));
+    unlockAudio().then(() =>
+      playTenantOrderAlert({
+        soundType,
+        volume: soundVolume,
+        bypassMute: true,
+      }),
+    );
   };
 
   if (unacknowledgedOrders.length === 0) return null;
@@ -114,12 +129,19 @@ export const OrderAlert: React.FC<OrderAlertProps> = ({
           {!unlocked && !muted && (
             <button
               type="button"
-              onClick={() => unlockAudio().then(() => playOrderAlertChime(0.85))}
+              onClick={() =>
+                unlockAudio().then(() =>
+                  playTenantOrderAlert({
+                    soundType,
+                    volume: soundVolume,
+                  }),
+                )
+              }
               className="w-full bg-amber-50 border-2 border-amber-300 text-amber-900 p-3 rounded-2xl text-xs font-bold flex items-center justify-between gap-2 cursor-pointer hover:bg-amber-100 transition-colors text-left"
             >
               <span className="flex items-center gap-2">
                 <BellRing size={16} className="text-amber-600 shrink-0" />
-                <span>🔇 Clique aqui para ativar o som de pedidos neste aparelho</span>
+                <span>Clique aqui para ativar o som de pedidos neste aparelho</span>
               </span>
               <span className="bg-amber-600 text-white px-2.5 py-1 rounded-xl text-[10px] font-black uppercase tracking-wider shrink-0">
                 Ativar Som

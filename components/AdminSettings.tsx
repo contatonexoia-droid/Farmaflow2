@@ -19,6 +19,7 @@ import {
   buildOperatingHoursSummary,
   resolveTenantOperatingHours,
 } from '../utils/operatingHours';
+import { playTenantOrderAlert, unlockAudio } from '../utils/orderAlertAudio';
 import {
   triggerInovafarmaSync,
   triggerInovafarmaConnectivityTest,
@@ -2649,10 +2650,10 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
                      <label className="text-[11px] font-black text-gray-400 uppercase tracking-widest">Selecione o Som</label>
                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                         {[
-                          { id: 'classic', name: 'Alarme Curto', url: 'https://actions.google.com/sounds/v1/alarms/beep_short.ogg' },
-                          { id: 'digital', name: 'Alerta Duplo', url: 'https://actions.google.com/sounds/v1/alarms/alarm_clock.ogg' },
-                          { id: 'siren', name: 'Campainha', url: 'https://actions.google.com/sounds/v1/alarms/bugle_tune.ogg' },
-                          { id: 'beep', name: 'Sino Digital', url: 'https://actions.google.com/sounds/v1/alarms/digital_watch_alarm_long.ogg' },
+                          { id: 'classic', name: 'Alarme Curto' },
+                          { id: 'digital', name: 'Alerta Duplo' },
+                          { id: 'siren', name: 'Campainha' },
+                          { id: 'beep', name: 'Sino Digital' },
                         ].map((sound) => (
                            <div key={sound.id} className={`flex items-center justify-between p-3 rounded-2xl border-2 transition-all ${formData.notificationSound === sound.id || (!formData.notificationSound && sound.id === 'classic') ? 'border-brand bg-brand/5' : 'border-gray-200 bg-white hover:border-brand/30'}`}>
                                <label className="flex items-center gap-3 cursor-pointer flex-1">
@@ -2669,9 +2670,13 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
                                <button 
                                   type="button" 
                                   onClick={() => {
-                                      const audio = new Audio(sound.url);
-                                      audio.volume = formData.notificationVolume ?? 0.5;
-                                      audio.play();
+                                      void unlockAudio().then(() =>
+                                        playTenantOrderAlert({
+                                          soundType: sound.id,
+                                          volume: formData.notificationVolume ?? 0.5,
+                                          bypassMute: true,
+                                        })
+                                      );
                                   }}
                                   className="p-2 text-gray-400 hover:text-brand hover:bg-brand/10 rounded-xl transition-all"
                                   title="Testar Som"
@@ -2699,9 +2704,13 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
                                     <button 
                                         type="button" 
                                         onClick={() => {
-                                            const audio = new Audio(formData.notificationSound);
-                                            audio.volume = formData.notificationVolume ?? 0.5;
-                                            audio.play();
+                                            void unlockAudio().then(() =>
+                                              playTenantOrderAlert({
+                                                customSoundUrl: formData.notificationSound,
+                                                volume: formData.notificationVolume ?? 0.5,
+                                                bypassMute: true,
+                                              })
+                                            );
                                         }}
                                         className="p-2 text-emerald-600 hover:bg-emerald-100 rounded-xl transition-all"
                                         title="Ouvir"

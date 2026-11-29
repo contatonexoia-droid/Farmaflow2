@@ -236,6 +236,8 @@ export const Navbar: React.FC<NavbarProps> = ({
           <OrderAudioControls
             onTestOrderAlert={onTestOrderAlert}
             audioBlocked={audioBlocked}
+            soundType={config?.notificationSound}
+            soundVolume={config?.notificationVolume}
             compact
           />
         </div>

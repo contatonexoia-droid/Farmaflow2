@@ -470,7 +470,12 @@ export const mapDbTenantToApp = (t: any): PharmacyConfig => {
     couponBannerColor: t.coupon_banner_color || t.couponbannercolor || "",
     minimumOrderValue: t.minimum_order_value || t.minimumordervalue || 0,
     notificationSound: t.notification_sound || t.notificationsound || "",
-    notificationVolume: t.notification_volume || t.notificationvolume || 0.5,
+    notificationVolume: (() => {
+      const raw = t.notification_volume ?? t.notificationvolume;
+      if (raw === undefined || raw === null || raw === "") return 0.5;
+      const num = Number(raw);
+      return Number.isFinite(num) ? num : 0.5;
+    })(),
     isNetworkMaster: t.is_network_master || t.isnetworkmaster === true,
     networkId: t.network_id || t.networkid || "",
     deliverySettings: t.delivery_settings || t.deliverysettings || fallbackSettings,

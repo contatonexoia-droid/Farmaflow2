@@ -1101,6 +1101,8 @@ export const AdminOrderManager: React.FC<AdminOrderManagerProps> = ({
           <OrderAudioControls
             onTestOrderAlert={onTestOrderAlert}
             audioBlocked={audioBlocked}
+            soundType={tenant?.notificationSound}
+            soundVolume={tenant?.notificationVolume}
           />
         </div>
 
