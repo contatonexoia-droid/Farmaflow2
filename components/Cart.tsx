@@ -355,33 +355,49 @@ export const Cart: React.FC<CartProps> = ({
     String(tenant?.pecLoyaltyName || "").trim() || DEFAULT_PEC_LOYALTY_NAME;
   const pecLoyaltyNotice =
     String(tenant?.pecLoyaltyNotice || "").trim() || DEFAULT_PEC_LOYALTY_NOTICE;
-  const pecCpfStorageKey = tenant?.id ? `ff_pec_cpf_${tenant.id}` : "";
 
   const [pecLoyaltyRequested, setPecLoyaltyRequested] = useState(false);
   const [pecCpf, setPecCpf] = useState("");
   const [pecCpfError, setPecCpfError] = useState("");
-  const [hasSavedPecCpf, setHasSavedPecCpf] = useState(false);
 
+  // LGPD: Nunca ler nem memorizar CPF no navegador; limpar silenciosamente qualquer resíduo antigo
   useEffect(() => {
-    if (!isPecLoyaltyEnabled || !pecCpfStorageKey) {
-      setPecLoyaltyRequested(false);
-      setPecCpf("");
-      setPecCpfError("");
-      setHasSavedPecCpf(false);
-      return;
-    }
+    setPecLoyaltyRequested(false);
+    setPecCpf("");
+    setPecCpfError("");
+
+    const purgeStorage = (storage: Storage | undefined) => {
+      if (!storage) return;
+      try {
+        if (tenant?.id) {
+          storage.removeItem(`ff_pec_cpf_${tenant.id}`);
+        }
+        const keysToRemove: string[] = [];
+        for (let i = 0; i < storage.length; i++) {
+          const k = storage.key(i);
+          if (!k) continue;
+          const lower = k.toLowerCase();
+          if (
+            lower.startsWith("ff_pec_cpf") ||
+            lower.includes("pec_cpf") ||
+            lower.includes("customer_cpf") ||
+            lower.includes("farmaflow_cpf") ||
+            lower.includes("ff_cpf")
+          ) {
+            keysToRemove.push(k);
+          }
+        }
+        keysToRemove.forEach((k) => storage.removeItem(k));
+      } catch {}
+    };
+
     try {
-      const savedCpf = sanitizeCpf(localStorage.getItem(pecCpfStorageKey));
-      if (savedCpf.length === 11 && isValidCpf(savedCpf)) {
-        setPecCpf(formatCpf(savedCpf));
-        setHasSavedPecCpf(true);
-      } else {
-        setHasSavedPecCpf(false);
+      if (typeof window !== "undefined") {
+        purgeStorage(window.localStorage);
+        purgeStorage(window.sessionStorage);
       }
-    } catch {
-      setHasSavedPecCpf(false);
-    }
-  }, [isPecLoyaltyEnabled, pecCpfStorageKey]);
+    } catch {}
+  }, [isPecLoyaltyEnabled, tenant?.id]);
   
   // Delivery Fee States
   const [deliveryFee, setDeliveryFee] = useState<number>(0);
@@ -669,6 +685,12 @@ export const Cart: React.FC<CartProps> = ({
       }
       return { ...prev, phone: raw };
     });
+
+    if (raw !== customer.phone) {
+      setPecCpf("");
+      setPecCpfError("");
+      setErrors((prev) => ({ ...prev, pecCpf: false }));
+    }
 
     if (shouldResetRecognized) {
       setDataRecovered(false);
@@ -1309,13 +1331,6 @@ export const Cart: React.FC<CartProps> = ({
       isPecLoyaltyEnabled && pecLoyaltyRequested && cleanPecCpf.length === 11
     );
 
-    if (shouldRequestPec && pecCpfStorageKey) {
-      try {
-        localStorage.setItem(pecCpfStorageKey, cleanPecCpf);
-        setHasSavedPecCpf(true);
-      } catch {}
-    }
-
     const finalCustomerData: CustomerInfo = {
       ...customer,
       name: cName,
@@ -1426,6 +1441,10 @@ export const Cart: React.FC<CartProps> = ({
       localStorage.removeItem("farmaflow_coupon_code");
       setActiveProductCoupon(null);
       setCouponCode("");
+      setPecLoyaltyRequested(false);
+      setPecCpf("");
+      setPecCpfError("");
+      setErrors((prev) => ({ ...prev, pecCpf: false }));
     } catch (error) {
       console.error("Erro no processo de finalização:", error);
     } finally {
@@ -2057,6 +2076,7 @@ export const Cart: React.FC<CartProps> = ({
                         const checked = e.target.checked;
                         setPecLoyaltyRequested(checked);
                         if (!checked) {
+                          setPecCpf("");
                           setPecCpfError("");
                           setErrors((prev) => ({ ...prev, pecCpf: false }));
                         } else {
@@ -2070,28 +2090,6 @@ export const Cart: React.FC<CartProps> = ({
                     </span>
                   </label>
 
-                  {!pecLoyaltyRequested && hasSavedPecCpf && isValidCpf(pecCpf) && (
-                    <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-amber-100/60 border border-amber-200 text-[11px] text-amber-900 font-bold">
-                      <span>CPF salvo neste aparelho: {pecCpf}</span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setPecCpf("");
-                          setPecCpfError("");
-                          setHasSavedPecCpf(false);
-                          if (pecCpfStorageKey) {
-                            try {
-                              localStorage.removeItem(pecCpfStorageKey);
-                            } catch {}
-                          }
-                        }}
-                        className="text-amber-800 underline hover:text-red-600 shrink-0 font-black"
-                      >
-                        Apagar
-                      </button>
-                    </div>
-                  )}
-
                   {pecLoyaltyRequested && (
                     <div className="space-y-3 pt-1 animate-in fade-in slide-in-from-top-2">
                       <div className="space-y-1.5">
@@ -2100,34 +2098,18 @@ export const Cart: React.FC<CartProps> = ({
                             CPF do titular{" "}
                             <span className="text-red-500">*</span>
                           </label>
-                          {(pecCpf || hasSavedPecCpf) && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setPecCpf("");
-                                setPecCpfError("");
-                                setHasSavedPecCpf(false);
-                                setErrors((prev) => ({ ...prev, pecCpf: false }));
-                                if (pecCpfStorageKey) {
-                                  try {
-                                    localStorage.removeItem(pecCpfStorageKey);
-                                  } catch {}
-                                }
-                                inputRefs.current["pecCpf"]?.focus();
-                              }}
-                              className="text-[11px] font-bold text-gray-500 hover:text-red-600 underline"
-                            >
-                              Apagar / Alterar CPF
-                            </button>
-                          )}
                         </div>
                         <input
                           ref={(el) => {
                             inputRefs.current["pecCpf"] = el;
                           }}
                           type="tel"
+                          name="pec_doc_input"
                           inputMode="numeric"
                           autoComplete="off"
+                          data-lpignore="true"
+                          data-form-type="other"
+                          data-1p-ignore="true"
                           maxLength={14}
                           placeholder="000.000.000-00"
                           className={`w-full bg-white border-2 rounded-2xl py-3.5 px-5 outline-none text-black transition-all font-bold placeholder:font-medium placeholder:text-gray-300 ${
@@ -2149,12 +2131,6 @@ export const Cart: React.FC<CartProps> = ({
                               if (isValidCpf(digits)) {
                                 setPecCpfError("");
                                 setErrors((prev) => ({ ...prev, pecCpf: false }));
-                                if (pecCpfStorageKey) {
-                                  try {
-                                    localStorage.setItem(pecCpfStorageKey, digits);
-                                    setHasSavedPecCpf(true);
-                                  } catch {}
-                                }
                               } else {
                                 setPecCpfError("CPF inválido. Confira os 11 dígitos informados.");
                                 setErrors((prev) => ({ ...prev, pecCpf: true }));

@@ -11239,7 +11239,7 @@ app.get("/api/checkout/address-lookup", async (req, res) => {
     const hasComplement = Boolean(record.complement && record.complement.trim());
     const hasNumber = Boolean(record.number && record.number.trim());
 
-    // LGPD: NUNCA retornar nome, CEP, rua, número ou complemento em texto puro nesta rota pública
+    // LGPD: NUNCA retornar nome, CEP, rua, número, complemento em texto puro nem CPF (mesmo mascarado) nesta rota pública
     return res.json({
       found: true,
       hasName: hasValidName,
