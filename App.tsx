@@ -44,7 +44,15 @@ import { PushOptInPrompt } from "./components/PushOptInPrompt";
 import { silentSyncPushSubscription } from "./lib/webPushClient";
 
 import { OrderAlert } from "./components/OrderAlert";
-import { playOrderAlertChime, initAudioUnlockListeners } from "./utils/orderAlertAudio";
+import {
+  playOrderAlertChime,
+  initAudioUnlockListeners,
+  unlockAudio,
+  isAudioUnlocked,
+  isAudioMuted,
+  setAudioMuted,
+  subscribeAudioState,
+} from "./utils/orderAlertAudio";
 
 import { ChatCentral } from "./components/ChatCentral";
 
@@ -836,9 +844,251 @@ const App: React.FC = () => {
     session?.originalTenantId
   ]);
 
+  const [products, setProducts] = useState<Product[]>([]);
+  const [matrizProducts, setMatrizProducts] = useState<Product[]>([]);
+  const [promotions, setPromotions] = useState<PromotionRule[]>([]);
+  const [coupons, setCoupons] = useState<CouponRule[]>([]);
+  const [orders, setOrders] = useState<Order[]>([]);
+  const [recentAlerts, setRecentAlerts] = useState<any[]>([]);
+  const [unacknowledgedOrders, setUnacknowledgedOrders] = useState<Order[]>([]);
+  const notifiedOrderIdsRef = useRef<Set<string>>(new Set());
+  const knownOrderIdsRef = useRef<Set<string>>(new Set());
+  const initialOrdersLoadedRef = useRef<boolean>(false);
+  const monitoredTenantIdRef = useRef<string | null>(currentTenant?.id || null);
+  const [audioBlocked, setAudioBlocked] = useState<boolean>(
+    () => !isAudioUnlocked() && !isAudioMuted(),
+  );
+
+  const isOrderMonitorActive =
+    view === ViewMode.ADMIN_PHARMACY && Boolean(currentTenant?.id);
+
+  const resetOrderMonitorState = useCallback((nextTenantId: string | null) => {
+    monitoredTenantIdRef.current = nextTenantId;
+    knownOrderIdsRef.current = new Set();
+    notifiedOrderIdsRef.current = new Set();
+    initialOrdersLoadedRef.current = false;
+    setUnacknowledgedOrders([]);
+  }, []);
+
+  useEffect(() => {
+    const nextId = currentTenant?.id || null;
+    if (monitoredTenantIdRef.current !== nextId) {
+      resetOrderMonitorState(nextId);
+    }
+  }, [currentTenant?.id, resetOrderMonitorState]);
+
+  const applyFetchedOrders = useCallback(
+    (
+      tenantId: string,
+      fetchedOrders: Order[] | null | undefined,
+      options?: { mergeOnly?: boolean },
+    ) => {
+      if (!tenantId || !Array.isArray(fetchedOrders)) return;
+
+      if (monitoredTenantIdRef.current !== tenantId) {
+        monitoredTenantIdRef.current = tenantId;
+        knownOrderIdsRef.current = new Set();
+        notifiedOrderIdsRef.current = new Set();
+        initialOrdersLoadedRef.current = false;
+      }
+
+      if (!initialOrdersLoadedRef.current) {
+        fetchedOrders.forEach((o) => {
+          if (o?.id) knownOrderIdsRef.current.add(o.id);
+        });
+        initialOrdersLoadedRef.current = true;
+        console.log(
+          `[OrderAlert] Carga inicial de pedidos para ${tenantId}: ${fetchedOrders.length} itens.`,
+        );
+      }
+
+      if (options?.mergeOnly) {
+        setOrders((prev) => {
+          const map = new Map<string, Order>();
+          fetchedOrders.forEach((o) => {
+            if (o?.id) map.set(o.id, o);
+          });
+          prev.forEach((o) => {
+            if (o?.id && !map.has(o.id)) {
+              map.set(o.id, o);
+            }
+          });
+          return Array.from(map.values()).sort(
+            (a, b) =>
+              new Date(b.date || 0).getTime() - new Date(a.date || 0).getTime(),
+          );
+        });
+      } else {
+        setOrders(fetchedOrders);
+      }
+    },
+    [],
+  );
+
+  const isInitialOrRecentOrder = useCallback((order: Order): boolean => {
+    if (!order || !order.id) return false;
+    const status = String(order.status || "").toLowerCase().trim();
+    if (status === "cancelled" || status === "cancelado" || status === "canceled") {
+      return false;
+    }
+    const initialStatuses = new Set(["pending", "novo", "new", "pending_erp"]);
+    const createdMs = order.date ? new Date(order.date).getTime() : NaN;
+    const now = Date.now();
+    const fifteenMinutesMs = 15 * 60 * 1000;
+    const twentyFourHoursMs = 24 * 60 * 60 * 1000;
+
+    if (!Number.isNaN(createdMs) && now - createdMs <= fifteenMinutesMs) {
+      return true;
+    }
+    if (initialStatuses.has(status)) {
+      if (Number.isNaN(createdMs)) return true;
+      return now - createdMs <= twentyFourHoursMs;
+    }
+    return false;
+  }, []);
+
+  const triggerNewOrderAlert = useCallback(
+    (order: Order, source: "Realtime" | "Polling/State") => {
+      if (!isOrderMonitorActive || !currentTenant?.id) return;
+      if (!order || !order.id) return;
+      if (order.tenantId && order.tenantId !== currentTenant.id) return;
+
+      knownOrderIdsRef.current.add(order.id);
+      if (notifiedOrderIdsRef.current.has(order.id)) {
+        return;
+      }
+      notifiedOrderIdsRef.current.add(order.id);
+
+      console.log(
+        `[OrderAlert] Novo pedido detectado via ${source}:`,
+        order.id,
+        { status: order.status, total: order.total },
+      );
+
+      setUnacknowledgedOrders((prev) => {
+        if (prev.some((o) => o.id === order.id)) return prev;
+        return [...prev, order];
+      });
+
+      toast("🚨 Novo Pedido Recebido!", {
+        description: `Cliente: ${order.customer?.name || "Cliente"} • R$ ${Number(order.total || 0).toFixed(2)}`,
+        duration: 8000,
+        style: {
+          background: "#ef4444",
+          color: "#fff",
+          fontWeight: "bold",
+        },
+      });
+
+      if (
+        typeof window !== "undefined" &&
+        "serviceWorker" in navigator &&
+        typeof Notification !== "undefined" &&
+        Notification.permission === "granted"
+      ) {
+        navigator.serviceWorker.ready
+          .then((registration) => {
+            const options: any = {
+              body: `Cliente: ${order.customer?.name || "Cliente"} - Valor: R$ ${Number(order.total || 0).toFixed(2)}. Clique para ver os itens.`,
+              icon: "/icon-192.png",
+              badge: "/icon-192.png",
+              vibrate: [200, 100, 200, 100, 200],
+              data: window.location.href,
+              requireInteraction: true,
+            };
+            return registration.showNotification(
+              "📦 Novo Pedido Recebido!",
+              options,
+            );
+          })
+          .catch(() => {});
+      } else if (
+        typeof window !== "undefined" &&
+        "Notification" in window &&
+        Notification.permission === "granted"
+      ) {
+        try {
+          new Notification("📦 Novo Pedido Recebido!", {
+            body: `Cliente: ${order.customer?.name || "Cliente"} - Valor: R$ ${Number(order.total || 0).toFixed(2)}. Clique para ver os itens.`,
+            icon: "/favicon.ico",
+          });
+        } catch {}
+      }
+
+      setRecentAlerts((prev) =>
+        [
+          {
+            id: `${Date.now()}-${order.id}`,
+            title: "Novo Pedido",
+            message: `Cliente: ${order.customer?.name || "Cliente"} - Valor: R$ ${Number(order.total || 0).toFixed(2)}`,
+            time: new Date().toISOString(),
+            orderId: order.id,
+          },
+          ...prev,
+        ].slice(0, 50),
+      );
+    },
+    [isOrderMonitorActive, currentTenant?.id],
+  );
+
+  const handleTestOrderAlert = useCallback(async () => {
+    const unlocked = await unlockAudio();
+    if (isAudioMuted()) {
+      setAudioMuted(false);
+    }
+    const played = await playOrderAlertChime(0.9, { bypassMute: true });
+    setAudioBlocked(!played && !unlocked && !isAudioMuted());
+
+    const testOrderId = `TEST-${Date.now().toString().slice(-4)}`;
+    const simulatedOrder: Order = {
+      id: testOrderId,
+      tenantId: currentTenant?.id || "test",
+      items: [
+        {
+          id: "test-item-1",
+          tenantId: currentTenant?.id || "test",
+          name: "Pedido Simulado — Teste de Alerta",
+          price: 49.9,
+          quantity: 1,
+          category: "Teste",
+          stock: 10,
+          image: "",
+          description: "",
+        } as CartItem,
+      ],
+      customer: {
+        name: "Cliente Teste (Balcão)",
+        phone: "(00) 00000-0000",
+        address: "Teste do Sistema de Alertas",
+        addressNumber: "S/N",
+        neighborhood: "Centro",
+        city: "Balcão",
+        paymentMethod: "Pix",
+      },
+      total: 49.9,
+      date: new Date().toISOString(),
+      status: "pending",
+      deliveryMode: "delivery",
+    };
+
+    knownOrderIdsRef.current.add(testOrderId);
+    notifiedOrderIdsRef.current.add(testOrderId);
+    setUnacknowledgedOrders((prev) => [...prev, simulatedOrder]);
+    toast("🔔 Teste de alerta disparado!", {
+      duration: 4000,
+      style: {
+        background: "#059669",
+        color: "#fff",
+        fontWeight: "bold",
+      },
+    });
+  }, [currentTenant?.id]);
+
   const handleSelectTenant = useCallback(async (selected: PharmacyConfig) => {
     if (!selected || selected.id === currentTenant?.id) return;
     setIsSwitchingTenant(true);
+    resetOrderMonitorState(selected.id);
+    setOrders([]);
     setCurrentTenant(selected);
     localStorage.setItem("ff_tenant", JSON.stringify(selected));
 
@@ -866,7 +1116,7 @@ const App: React.FC = () => {
         getCouponsByTenant(selected.id, selected.networkId),
       ]);
       setProducts(prods);
-      setOrders(ords);
+      applyFetchedOrders(selected.id, ords);
       setPromotions(promos);
       setCoupons(coups);
       window.dispatchEvent(new CustomEvent("ff_tenant_switched", { detail: selected.id }));
@@ -875,22 +1125,25 @@ const App: React.FC = () => {
     } finally {
       setIsSwitchingTenant(false);
     }
-  }, [currentTenant?.id, currentTenant?.isNetworkMaster, currentTenant?.networkId, isMatrixAdmin]);
+  }, [currentTenant?.id, currentTenant?.isNetworkMaster, currentTenant?.networkId, isMatrixAdmin, resetOrderMonitorState, applyFetchedOrders]);
 
-  const [products, setProducts] = useState<Product[]>([]);
-  const [matrizProducts, setMatrizProducts] = useState<Product[]>([]);
-  const [promotions, setPromotions] = useState<PromotionRule[]>([]);
-  const [coupons, setCoupons] = useState<CouponRule[]>([]);
-  const [orders, setOrders] = useState<Order[]>([]);
-  useSWR(currentTenant ? `orders-trigger-${currentTenant.id}` : null, async () => {
-    try {
-      const ords = await getOrdersByTenant(currentTenant.id);
-      if (ords) setOrders(ords);
-    } catch (e) {
-      console.warn("[Orders SWR] Ignored non-fatal orders fetch error:", e);
-    }
-    return true;
-  });
+  useSWR(
+    currentTenant && (isOrderMonitorActive || session?.type !== "GUEST")
+      ? `orders-trigger-${currentTenant.id}`
+      : null,
+    async () => {
+      if (!currentTenant?.id) return true;
+      try {
+        const ords = await getOrdersByTenant(currentTenant.id);
+        if (ords) {
+          applyFetchedOrders(currentTenant.id, ords, { mergeOnly: true });
+        }
+      } catch (e) {
+        console.warn("[Orders SWR] Ignored non-fatal orders fetch error:", e);
+      }
+      return true;
+    },
+  );
   const uniqueOrders = useMemo(() => {
     const uniqueMap = new Map<string, Order>();
     (orders || []).forEach((o) => {
@@ -900,12 +1153,17 @@ const App: React.FC = () => {
     });
     return Array.from(uniqueMap.values());
   }, [orders]);
-  const [recentAlerts, setRecentAlerts] = useState<any[]>([]);
-  const [unacknowledgedOrders, setUnacknowledgedOrders] = useState<Order[]>([]);
-  const notifiedOrderIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
-    initAudioUnlockListeners();
+    const syncAudioState = () => {
+      setAudioBlocked(!isAudioUnlocked() && !isAudioMuted());
+    };
+    initAudioUnlockListeners(syncAudioState);
+    const unsubscribe = subscribeAudioState(syncAudioState);
+    syncAudioState();
+    return () => {
+      unsubscribe();
+    };
   }, []);
 
   useEffect(() => {
@@ -914,19 +1172,29 @@ const App: React.FC = () => {
       return;
     }
     document.title = `🔴 (${unacknowledgedOrders.length}) NOVO PEDIDO! — FarmaFlow`;
-    
-    playOrderAlertChime(0.8);
+
+    let cancelled = false;
+    const playAttempt = async () => {
+      const played = await playOrderAlertChime(0.85);
+      if (!cancelled) {
+        setAudioBlocked(!played && !isAudioMuted());
+      }
+    };
+
+    void playAttempt();
     const interval = setInterval(() => {
-      playOrderAlertChime(0.8);
+      void playAttempt();
     }, 8000);
-    return () => clearInterval(interval);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
   }, [unacknowledgedOrders.length, currentTenant?.name]);
   const [cart, setCart] = useState<CartItem[]>([]);
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(null);
   const [showAddedFeedback, setShowAddedFeedback] = useState(false);
   const [productShareCopied, setProductShareCopied] = useState(false);
   const [globalToast, setGlobalToast] = useState<string | null>(null);
-  const [audioBlocked, setAudioBlocked] = useState(false);
 
   const [previewImage, setPreviewImage] = useState<string | null>(null);
   const [zoomImage, setZoomImage] = useState<string | null>(null);
@@ -1429,6 +1697,7 @@ const App: React.FC = () => {
       if (newView === ViewMode.ADMIN_SUPER) {
         setProducts([]);
         setOrders([]);
+        resetOrderMonitorState(null);
         setCurrentTenant(null);
       }
 
@@ -1510,12 +1779,18 @@ const App: React.FC = () => {
     if (!tenantId || isLoading) return;
 
     getProductsByTenant(tenantId, setProducts).then(setProducts);
-    if (session?.type === "PHARMACY_ADMIN" || session?.type === "SUPER_ADMIN") {
-      getOrdersByTenant(tenantId).then(setOrders);
+    if (
+      isOrderMonitorActive ||
+      session?.type === "PHARMACY_ADMIN" ||
+      session?.type === "SUPER_ADMIN"
+    ) {
+      getOrdersByTenant(tenantId).then((ords) =>
+        applyFetchedOrders(tenantId, ords),
+      );
     }
     getPromotionsByTenant(tenantId, currentTenant.networkId).then(setPromotions);
     getCouponsByTenant(tenantId, currentTenant.networkId).then(setCoupons);
-  }, [currentTenant?.id, isLoading]);
+  }, [currentTenant?.id, isLoading, isOrderMonitorActive, applyFetchedOrders]);
 
   useEffect(() => {
     const tenantId = currentTenant?.id;
@@ -1535,99 +1810,89 @@ const App: React.FC = () => {
     }
   }, [currentTenant?.id, currentTenant?.networkId]);
 
-  // Realtime subscription for orders
+  // Observador reativo do array de pedidos: garante disparo mesmo quando o pedido entra via SWR/Polling/Realtime
   useEffect(() => {
-    if (
-      !currentTenant ||
-      (session?.type !== "PHARMACY_ADMIN" && session?.type !== "SUPER_ADMIN")
-    )
-      return;
+    if (!isOrderMonitorActive || !currentTenant?.id) return;
+    if (!initialOrdersLoadedRef.current) return;
+
+    const unseenOrders: Order[] = [];
+    for (const order of orders) {
+      if (!order || !order.id) continue;
+      if (order.tenantId && order.tenantId !== currentTenant.id) continue;
+      if (knownOrderIdsRef.current.has(order.id)) continue;
+
+      knownOrderIdsRef.current.add(order.id);
+      if (isInitialOrRecentOrder(order)) {
+        unseenOrders.push(order);
+      }
+    }
+
+    if (unseenOrders.length > 0) {
+      unseenOrders
+        .slice()
+        .reverse()
+        .forEach((order) => triggerNewOrderAlert(order, "Polling/State"));
+    }
+  }, [orders, isOrderMonitorActive, currentTenant?.id, isInitialOrRecentOrder, triggerNewOrderAlert]);
+
+  // Monitor blindado: Polling de segurança a cada 10s + Realtime INSERT em orders (para qualquer perfil dentro de ADMIN_PHARMACY)
+  useEffect(() => {
+    const tenantId = currentTenant?.id;
+    if (!isOrderMonitorActive || !tenantId) return;
+
+    console.log("[OrderAlert] Monitor iniciado", {
+      view,
+      sessionType: session?.type,
+      sessionRole: session?.role,
+      tenantId,
+      audioUnlocked: isAudioUnlocked(),
+    });
+
+    let cancelled = false;
+
+    const pollRecentOrders = async () => {
+      if (cancelled) return;
+      try {
+        if (!initialOrdersLoadedRef.current) {
+          const full = await getOrdersByTenant(tenantId);
+          if (!cancelled) applyFetchedOrders(tenantId, full);
+        } else {
+          const recent = await getOrdersByTenant(tenantId, 15);
+          if (!cancelled) {
+            applyFetchedOrders(tenantId, recent, { mergeOnly: true });
+          }
+        }
+      } catch (err) {
+        console.warn("[OrderAlert] Polling error:", err);
+      }
+    };
+
+    if (!initialOrdersLoadedRef.current) {
+      void pollRecentOrders();
+    }
+
+    const pollInterval = setInterval(() => {
+      void pollRecentOrders();
+    }, 10000);
 
     const channel = supabase
-      .channel(`public:orders:tenant_id=eq.${currentTenant.id}`)
+      .channel(`public:orders:tenant_id=eq.${tenantId}`)
       .on(
         "postgres_changes",
         {
           event: "INSERT",
           schema: "public",
           table: "orders",
-          filter: `tenant_id=eq.${currentTenant.id}`,
+          filter: `tenant_id=eq.${tenantId}`,
         },
         (payload) => {
           const newOrderDb = payload.new;
           const newOrderApp = mapDbOrderToApp(newOrderDb);
 
-          if (newOrderApp.status === "pending") {
-            if (notifiedOrderIdsRef.current.has(newOrderApp.id)) {
-              // Já notificado
-              setOrders((prev) => {
-                if (!prev.find((o) => o.id === newOrderApp.id)) {
-                  return [newOrderApp, ...prev];
-                }
-                return prev;
-              });
-              return;
-            }
-            notifiedOrderIdsRef.current.add(newOrderApp.id);
-            playOrderAlertChime(0.9);
-
-            setUnacknowledgedOrders((prev) => {
-              if (prev.find((o) => o.id === newOrderApp.id)) return prev;
-              return [...prev, newOrderApp];
-            });
-
-            // Força disparo de evento visual (Toast) em toda a tela para qualquer perfil
-            toast("🚨 Novo Pedido Recebido!", {
-              duration: 8000,
-              style: {
-                background: "#ef4444",
-                color: "#fff",
-                fontWeight: "bold",
-              },
-            });
-
-            // Show browser notification using service worker if available
-            if (
-              "serviceWorker" in navigator &&
-              Notification.permission === "granted"
-            ) {
-              navigator.serviceWorker.ready.then((registration) => {
-                const options: any = {
-                  body: `Cliente: ${newOrderApp.customer.name} - Valor: R$ ${newOrderApp.total.toFixed(2)}. Clique para ver os itens.`,
-                  icon: "/icon-192.png",
-                  badge: "/icon-192.png",
-                  vibrate: [200, 100, 200, 100, 200],
-                  data: window.location.href, // Or build a specific URL if needed
-                  requireInteraction: true,
-                };
-                registration.showNotification(
-                  "📦 Novo Pedido Recebido!",
-                  options,
-                );
-              });
-            } else if (
-              "Notification" in window &&
-              Notification.permission === "granted"
-            ) {
-              new Notification("📦 Novo Pedido Recebido!", {
-                body: `Cliente: ${newOrderApp.customer.name} - Valor: R$ ${newOrderApp.total.toFixed(2)}. Clique para ver os itens.`,
-                icon: "/favicon.ico",
-              });
-            }
-
-            // Add to recent alerts
-            setRecentAlerts((prev) =>
-              [
-                {
-                  id: Date.now().toString(),
-                  title: "Novo Pedido",
-                  message: `Cliente: ${newOrderApp.customer.name} - Valor: R$ ${newOrderApp.total.toFixed(2)}`,
-                  time: new Date().toISOString(),
-                  orderId: newOrderApp.id,
-                },
-                ...prev,
-              ].slice(0, 50),
-            ); // Keep last 50
+          if (isInitialOrRecentOrder(newOrderApp)) {
+            triggerNewOrderAlert(newOrderApp, "Realtime");
+          } else {
+            knownOrderIdsRef.current.add(newOrderApp.id);
           }
 
           setOrders((prev) => {
@@ -1638,12 +1903,25 @@ const App: React.FC = () => {
           });
         },
       )
-      .subscribe();
+      .subscribe((status, err) => {
+        console.log("[OrderAlert] Realtime status:", status, err || "");
+      });
 
     return () => {
+      cancelled = true;
+      clearInterval(pollInterval);
       supabase.removeChannel(channel);
     };
-  }, [currentTenant?.id, session?.type]);
+  }, [
+    isOrderMonitorActive,
+    currentTenant?.id,
+    view,
+    session?.type,
+    session?.role,
+    applyFetchedOrders,
+    isInitialOrRecentOrder,
+    triggerNewOrderAlert,
+  ]);
 
   // Realtime subscription for products
   const lastGlowTimeRef = React.useRef<number>(0);
@@ -2986,7 +3264,7 @@ const App: React.FC = () => {
                 getCouponsByTenant(targetTenant.id, targetTenant.networkId),
               ]);
               setProducts(prods);
-              setOrders(ords);
+              applyFetchedOrders(targetTenant.id, ords);
               setPromotions(promos);
               setCoupons(coups);
               const targetTab = isChatOnlyRole(session.role) ? "chat" : adminTab;
@@ -3039,7 +3317,7 @@ const App: React.FC = () => {
                     getCouponsByTenant(tenant.id, tenant.networkId),
                   ]);
                   setProducts(prods);
-                  setOrders(ords);
+                  applyFetchedOrders(tenant.id, ords);
                   setPromotions(promos);
                   setCoupons(coups);
                 }
@@ -3109,7 +3387,7 @@ const App: React.FC = () => {
                   getCouponsByTenant(tenant.id, tenant.networkId),
                 ]);
                 setProducts(prods);
-                setOrders(ords);
+                applyFetchedOrders(tenant.id, ords);
                 setPromotions(promos);
                 setCoupons(coups);
                 const targetTab = isChatOnlyRole(session.role) ? "chat" : adminTab;
@@ -3239,7 +3517,7 @@ const App: React.FC = () => {
                 getCouponsByTenant(targetId, adminTenant?.networkId),
               ]);
               setProducts(prods);
-              setOrders(ords);
+              if (targetId) applyFetchedOrders(targetId, ords);
               setPromotions(promos);
               setCoupons(coups);
             }
@@ -3299,7 +3577,7 @@ const App: React.FC = () => {
               session.tenantId === tenant.id
             ) {
               const ords = await getOrdersByTenant(tenant.id);
-              setOrders(ords);
+              applyFetchedOrders(tenant.id, ords);
             }
 
             setView(ViewMode.CATALOG);
@@ -3339,7 +3617,7 @@ const App: React.FC = () => {
               getCouponsByTenant(currentTenant.id, currentTenant.networkId),
             ]);
             setProducts(prods);
-            setOrders(ords);
+            applyFetchedOrders(currentTenant.id, ords);
             setPromotions(promos);
             setCoupons(coups);
             const targetTab = isChatOnlyRole(session.role) ? "chat" : adminTab;
@@ -3598,7 +3876,7 @@ const App: React.FC = () => {
           getCouponsByTenant(tenant.id, tenant.networkId),
         ]);
         setProducts(prods);
-        setOrders(ords);
+        applyFetchedOrders(tenant.id, ords);
         setPromotions(promos);
         setCoupons(coups);
         setView(ViewMode.ADMIN_PHARMACY);
@@ -3623,6 +3901,7 @@ const App: React.FC = () => {
     const abortController = new AbortController();
     abortControllerRef.current = abortController;
 
+    resetOrderMonitorState(tenant.id);
     setProducts([]);
     setOrders([]);
     setPromotions([]);
@@ -3651,7 +3930,7 @@ const App: React.FC = () => {
       if (abortController.signal.aborted) return;
 
       setProducts(prods);
-      setOrders(ords);
+      applyFetchedOrders(tenant.id, ords);
       setPromotions(promos);
       setCoupons(coups);
     } catch (error: any) {
@@ -3830,6 +4109,7 @@ const App: React.FC = () => {
       };
 
       await saveOrderByTenant(currentTenant.id, newOrder);
+      knownOrderIdsRef.current.add(newOrder.id);
       setOrders((prev) => [newOrder, ...prev]);
 
       if (uploadedPrescriptionUrl) {
@@ -4151,33 +4431,36 @@ const App: React.FC = () => {
     Boolean(currentTenant?.isChatEnabled);
 
   return (
-    <div className={isChatWorkspace ? "h-[100dvh] overflow-hidden flex flex-col bg-[#fcfdfe]" : "min-h-screen bg-[#fcfdfe]"}>
-      <Toaster position="top-right" richColors />
-      {view !== ViewMode.LOGIN && view !== ViewMode.CATALOG && (
-        <Navbar
-          currentView={view}
-          onViewChange={handleViewChange}
-          cartCount={cart.reduce((a, c) => a + c.quantity, 0)}
-          config={
-            currentTenant ||
-            ({
-              name: "FarmaFlow",
-              whatsapp: "",
-              primaryColor: "#059669",
-              id: "",
-            } as PharmacyConfig)
-          }
-          session={session}
-          onToggleSidebar={
-            view === ViewMode.ADMIN_PHARMACY || view === ViewMode.ADMIN_SUPER
-              ? () => setIsSidebarOpen(true)
-              : undefined
-          }
-          networkTenants={networkTenants}
-          onSelectTenant={handleSelectTenant}
-          isMatrixUser={isMatrixAdmin}
-        />
-      )}
+    <>
+      <div className={isChatWorkspace ? "h-[100dvh] overflow-hidden flex flex-col bg-[#fcfdfe]" : "min-h-screen bg-[#fcfdfe]"}>
+        <Toaster position="top-right" richColors />
+        {view !== ViewMode.LOGIN && view !== ViewMode.CATALOG && (
+          <Navbar
+            currentView={view}
+            onViewChange={handleViewChange}
+            cartCount={cart.reduce((a, c) => a + c.quantity, 0)}
+            config={
+              currentTenant ||
+              ({
+                name: "FarmaFlow",
+                whatsapp: "",
+                primaryColor: "#059669",
+                id: "",
+              } as PharmacyConfig)
+            }
+            session={session}
+            onToggleSidebar={
+              view === ViewMode.ADMIN_PHARMACY || view === ViewMode.ADMIN_SUPER
+                ? () => setIsSidebarOpen(true)
+                : undefined
+            }
+            networkTenants={networkTenants}
+            onSelectTenant={handleSelectTenant}
+            isMatrixUser={isMatrixAdmin}
+            onTestOrderAlert={handleTestOrderAlert}
+            audioBlocked={audioBlocked}
+          />
+        )}
 
       {isSidebarOpen && (
         <div className="fixed inset-0 z-[100] md:hidden">
@@ -5201,6 +5484,8 @@ const App: React.FC = () => {
                     coupons={coupons}
                     matrizProducts={matrizProducts}
                     isDelivererMode={isDeliverer}
+                    onTestOrderAlert={handleTestOrderAlert}
+                    audioBlocked={audioBlocked}
                   />
                 )}
                 {!isChatOnlyUser && adminTab === "prescriptions" && (
@@ -6123,6 +6408,7 @@ const App: React.FC = () => {
           {globalToast}
         </div>
       )}
+      </div>
 
       <OrderAlert
         unacknowledgedOrders={unacknowledgedOrders}
@@ -6131,11 +6417,16 @@ const App: React.FC = () => {
           if (view !== ViewMode.ADMIN_PHARMACY) {
             handleViewChange(ViewMode.ADMIN_PHARMACY);
           }
-          setAdminTab("orders");
+          if (!isChatOnlyUser) {
+            setAdminTab("orders");
+          }
+        }}
+        onSilence={() => {
+          setUnacknowledgedOrders([]);
         }}
         primaryColor={currentTenant?.primaryColor}
       />
-    </div>
+    </>
   );
 };
 

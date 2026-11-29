@@ -40,6 +40,7 @@ import {
 } from "lucide-react";
 import { OrderConferenceModal } from "./OrderConferenceModal";
 import { SmartNumberInput } from "./SmartNumberInput";
+import { OrderAudioControls } from "./OrderAudioControls";
 import { getOrderOriginMeta } from "../lib/orderOrigin";
 import {
   DEFAULT_PEC_LOYALTY_NAME,
@@ -64,6 +65,8 @@ interface AdminOrderManagerProps {
   coupons?: CouponRule[];
   matrizProducts?: Product[];
   isDelivererMode?: boolean;
+  onTestOrderAlert?: () => void;
+  audioBlocked?: boolean;
 }
 
 export const AdminOrderManager: React.FC<AdminOrderManagerProps> = ({
@@ -79,6 +82,8 @@ export const AdminOrderManager: React.FC<AdminOrderManagerProps> = ({
   coupons = [],
   matrizProducts = [],
   isDelivererMode = false,
+  onTestOrderAlert,
+  audioBlocked = false,
 }) => {
   const [searchTerm, setSearchTerm] = useState("");
   const [debouncedSearchTerm, setDebouncedSearchTerm] = useState("");
@@ -1084,13 +1089,19 @@ export const AdminOrderManager: React.FC<AdminOrderManagerProps> = ({
   return (
     <div className="space-y-6 animate-in fade-in duration-500 px-4 md:px-0">
       <div className="flex flex-col lg:flex-row justify-between items-start lg:items-center gap-6 bg-white p-6 rounded-[2rem] shadow-sm border border-gray-100">
-        <div>
-          <h2 className="text-2xl font-black text-gray-900 tracking-tight">
-            Gerenciar Pedidos
-          </h2>
-          <p className="text-gray-500 text-sm font-medium">
-            {filteredOrders.length} pedidos encontrados
-          </p>
+        <div className="space-y-3">
+          <div>
+            <h2 className="text-2xl font-black text-gray-900 tracking-tight">
+              Gerenciar Pedidos
+            </h2>
+            <p className="text-gray-500 text-sm font-medium">
+              {filteredOrders.length} pedidos encontrados
+            </p>
+          </div>
+          <OrderAudioControls
+            onTestOrderAlert={onTestOrderAlert}
+            audioBlocked={audioBlocked}
+          />
         </div>
 
         <div className="flex flex-col md:flex-row gap-4 w-full lg:w-auto items-stretch md:items-center">

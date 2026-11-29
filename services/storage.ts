@@ -1740,12 +1740,14 @@ export const deleteProducts = async (productIds: string[]) => {
   }
 };
 
-export const getOrdersByTenant = async (tenantId: string): Promise<Order[]> => {
+export const getOrdersByTenant = async (tenantId: string, limit?: number): Promise<Order[]> => {
   if (!tenantId || tenantId === "undefined" || tenantId === "null" || !String(tenantId).trim()) {
     return [];
   }
+  const safeLimit = Number.isFinite(Number(limit)) && Number(limit) > 0 ? Math.min(Math.floor(Number(limit)), 200) : undefined;
   try {
-    const res = await fetch(`/api/v1/tenants/${encodeURIComponent(tenantId)}/orders`);
+    const query = safeLimit ? `?limit=${safeLimit}&t=${Date.now()}` : `?t=${Date.now()}`;
+    const res = await fetch(`/api/v1/tenants/${encodeURIComponent(tenantId)}/orders${query}`);
     if (res.ok) {
       const json = await res.json();
       return (json || []).map(mapDbOrderToApp);
@@ -1756,10 +1758,15 @@ export const getOrdersByTenant = async (tenantId: string): Promise<Order[]> => {
 
   try {
     return await retryRequest(async () => {
-      const { data, error } = await supabase
+      let query = supabase
         .from("orders")
         .select("*")
-        .eq("tenant_id", tenantId);
+        .eq("tenant_id", tenantId)
+        .order("created_at", { ascending: false });
+      if (safeLimit) {
+        query = query.limit(safeLimit);
+      }
+      const { data, error } = await query;
       if (error) throw error;
       return (data || []).map(mapDbOrderToApp);
     });

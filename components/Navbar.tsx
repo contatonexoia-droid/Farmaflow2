@@ -3,6 +3,7 @@ import React from 'react';
 import { ViewMode, PharmacyConfig, AuthSession } from '../types';
 import { LogOut, ArrowLeft, Menu, Lock, ShoppingBag, Shield, ShoppingCart } from 'lucide-react';
 import { TenantSelector } from './TenantSelector';
+import { OrderAudioControls } from './OrderAudioControls';
 
 interface NavbarProps {
   currentView: ViewMode;
@@ -14,6 +15,8 @@ interface NavbarProps {
   networkTenants?: PharmacyConfig[];
   onSelectTenant?: (tenant: PharmacyConfig) => void;
   isMatrixUser?: boolean;
+  onTestOrderAlert?: () => void;
+  audioBlocked?: boolean;
 }
 
 export const Navbar: React.FC<NavbarProps> = ({ 
@@ -25,7 +28,9 @@ export const Navbar: React.FC<NavbarProps> = ({
   onToggleSidebar,
   networkTenants = [],
   onSelectTenant,
-  isMatrixUser: isMatrixUserProp
+  isMatrixUser: isMatrixUserProp,
+  onTestOrderAlert,
+  audioBlocked = false
 }) => {
   const isStoreContext = !!config.id;
   // Agora consideramos tanto o Catálogo quanto o Carrinho como visualizações da "Loja" (Branding da Drogaria)
@@ -222,6 +227,19 @@ export const Navbar: React.FC<NavbarProps> = ({
           </div>
         </div>
       </div>
+
+      {currentView === ViewMode.ADMIN_PHARMACY && isStoreContext && (
+        <div className="border-t border-gray-100 bg-gray-50/90 px-4 sm:px-6 lg:px-8 py-2 flex flex-wrap items-center justify-between gap-2">
+          <span className="text-[10px] font-black uppercase tracking-widest text-gray-500">
+            🔔 Alerta de Pedidos ao Vivo
+          </span>
+          <OrderAudioControls
+            onTestOrderAlert={onTestOrderAlert}
+            audioBlocked={audioBlocked}
+            compact
+          />
+        </div>
+      )}
     </nav>
   );
 };

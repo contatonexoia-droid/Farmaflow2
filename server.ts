@@ -542,12 +542,18 @@ app.get("/api/v1/queue/stats", async (req, res) => {
 app.get("/api/v1/tenants/:id/orders", async (req, res) => {
   try {
     const id = req.params.id;
+    const requestedLimit = Number(req.query.limit);
+    const limitCount =
+      Number.isFinite(requestedLimit) && requestedLimit > 0
+        ? Math.min(Math.floor(requestedLimit), 200)
+        : 200;
+
     const { data, error } = await supabaseAdmin
       .from("orders")
       .select("*")
       .eq("tenant_id", id)
       .order("created_at", { ascending: false })
-      .limit(200); // OTMIZACAO: Limita a 200 ultimos pedidos no dashboard inicial
+      .limit(limitCount); // OTMIZACAO: Limita a 200 ultimos pedidos no dashboard inicial ou ?limit=N no polling
     
     if (error) throw error;
 
