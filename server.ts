@@ -11006,6 +11006,31 @@ function isValidRealDeliveryAddress(street?: string, neighborhood?: string, cep?
   return s.length >= 3;
 }
 
+function maskCustomerName(name: string): string {
+  if (!name) return "";
+  const parts = name.trim().split(/\s+/);
+  if (parts.length === 1) {
+    return parts[0].slice(0, 3) + "***";
+  }
+  return `${parts[0]} ${parts[1].charAt(0)}***`;
+}
+
+function maskStreetName(street: string): string {
+  if (!street) return "";
+  const trimmed = street.trim();
+  if (trimmed.length <= 4) return trimmed.slice(0, 2) + "***";
+  return trimmed.slice(0, 4) + "*****";
+}
+
+function maskCepValue(cep: string): string {
+  if (!cep) return "";
+  const clean = cep.replace(/\D/g, "");
+  if (clean.length === 8) {
+    return `${clean.slice(0, 3)}**-***`;
+  }
+  return "***-***";
+}
+
 app.get("/api/checkout/address-lookup", async (req, res) => {
   try {
     const { whatsapp, tenant_id } = req.query;
@@ -11021,7 +11046,6 @@ app.get("/api/checkout/address-lookup", async (req, res) => {
       .single();
 
     if (error) {
-      // PGRST116 means zero rows found
       if (error.code === "PGRST116" || error.code === "42P01") {
         return res.json({ found: false });
       }
@@ -11034,19 +11058,23 @@ app.get("/api/checkout/address-lookup", async (req, res) => {
       const hasValidName = data.customer_name && !data.customer_name.toLowerCase().includes("retirada");
 
       if (!hasRealAddress) {
-        // Se continha apenas dados corrompidos de retirada no registro legado, não repassa endereço de retirada
         if (hasValidName) {
           return res.json({
             found: true,
             hasAddress: false,
             data: {
               customer_name: data.customer_name,
+              customer_name_masked: maskCustomerName(data.customer_name),
               cep: "",
+              cep_masked: "",
               street: "",
+              street_masked: "",
               neighborhood: "",
               city: "",
               number: "",
-              complement: ""
+              number_masked: "",
+              complement: "",
+              complement_masked: ""
             }
           });
         }
@@ -11057,13 +11085,19 @@ app.get("/api/checkout/address-lookup", async (req, res) => {
         found: true,
         hasAddress: true,
         data: {
-          customer_name: hasValidName ? data.customer_name : "",
+          customer_name: data.customer_name,
+          customer_name_masked: hasValidName ? maskCustomerName(data.customer_name) : "",
           cep: cleanCep.length === 8 ? data.cep : (cleanCep.length > 0 ? data.cep : ""),
+          cep_masked: maskCepValue(data.cep),
           street: data.street,
+          street_masked: maskStreetName(data.street),
           neighborhood: data.neighborhood,
           city: data.city,
           number: data.number || "",
-          complement: data.complement || ""
+          number_masked: "***",
+          complement: data.complement || "",
+          complement_masked: "*****",
+          useSavedAddressToken: true
         }
       });
     } else {

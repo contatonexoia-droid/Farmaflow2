@@ -321,6 +321,8 @@ export const Cart: React.FC<CartProps> = ({
   const [editedFields, setEditedFields] = useState<Record<string, boolean>>({});
   const [isFetchingCrm, setIsFetchingCrm] = useState(false);
   const [dataRecovered, setDataRecovered] = useState(false);
+  const [savedAddressPreview, setSavedAddressPreview] = useState<any | null>(null);
+  const [savedAddressConfirmed, setSavedAddressConfirmed] = useState(true);
 
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isFetchingCep, setIsFetchingCep] = useState(false);
@@ -537,6 +539,14 @@ export const Cart: React.FC<CartProps> = ({
     return text || "";
   };
 
+  const formatCepInput = (val: string) => {
+    const clean = val.replace(/\D/g, "").slice(0, 8);
+    if (clean.length > 5) {
+      return `${clean.slice(0, 5)}-${clean.slice(5)}`;
+    }
+    return clean;
+  };
+
   useEffect(() => {
     const cleanPhone = customer.phone.replace(/\D/g, "");
 
@@ -552,58 +562,37 @@ export const Cart: React.FC<CartProps> = ({
           console.log("[CRM Lookup] Resultado:", data);
 
           if (res.ok && data && data.found && data.data) {
-            const rawName = String(data.data.customer_name || "").replace(/\*+/g, "").trim();
-            const rawStreet = String(data.data.street || "").trim();
-            const rawNeighborhood = String(data.data.neighborhood || "").trim();
-            const hasValidName =
-              Boolean(rawName) &&
-              !String(data.data.customer_name || "").includes("*") &&
-              !isPickupOrInvalidAddress(rawName);
-            const hasValidAddress =
-              data.hasAddress !== false &&
-              Boolean(rawStreet) &&
-              !rawStreet.includes("*") &&
-              !rawNeighborhood.includes("*") &&
-              !isPickupOrInvalidAddress(rawStreet) &&
-              !isPickupOrInvalidAddress(rawNeighborhood);
+            const hasValidAddress = data.hasAddress === true && Boolean(data.data.street);
+            const hasValidName = Boolean(data.data.customer_name);
 
-            if (hasValidName || hasValidAddress) {
-              const rData: Partial<CustomerInfo> = {
-                name: hasValidName ? data.data.customer_name : "",
-                cep: hasValidAddress && data.data.cep && !String(data.data.cep).includes("*") && !isPickupOrInvalidAddress(data.data.cep) ? data.data.cep : "",
-                address: hasValidAddress ? data.data.street : "",
-                neighborhood: hasValidAddress ? (data.data.neighborhood || "") : "",
-                city: hasValidAddress ? (data.data.city || "") : "",
-                addressNumber: hasValidAddress ? (data.data.number || "") : "",
-                complement: hasValidAddress && data.data.complement && !String(data.data.complement).includes("*") ? (data.data.complement || "") : "",
-              };
-
-              setRealCustomerData(rData);
-              setEditedFields({});
+            if (hasValidAddress || hasValidName) {
+              setSavedAddressPreview({
+                name: data.data.customer_name || "",
+                nameMasked: data.data.customer_name_masked || data.data.customer_name,
+                cep: data.data.cep || "",
+                cepMasked: data.data.cep_masked || data.data.cep,
+                street: data.data.street || "",
+                streetMasked: data.data.street_masked || data.data.street,
+                number: data.data.number || "",
+                numberMasked: data.data.number_masked || "***",
+                neighborhood: data.data.neighborhood || "",
+                city: data.data.city || "",
+                complement: data.data.complement || "",
+                complementMasked: data.data.complement_masked || "*****",
+              });
+              setSavedAddressConfirmed(false);
 
               setCustomer((prev) => ({
                 ...prev,
-                name: hasValidName ? (rData.name || "") : prev.name,
-                ...(hasValidAddress ? {
-                  cep: rData.cep || "",
-                  address: rData.address || "",
-                  addressNumber: rData.addressNumber || "",
-                  neighborhood: rData.neighborhood || "",
-                  city: rData.city || "",
-                  complement: rData.complement || "",
-                } : {}),
+                name: hasValidName ? (data.data.customer_name || "") : prev.name,
+                neighborhood: data.data.neighborhood || prev.neighborhood,
+                city: data.data.city || prev.city,
               }));
 
               setDataRecovered(true);
-              if (hasValidAddress) {
-                toast.success("Dados de entrega recuperados automaticamente!", {
-                  id: "crm-success",
-                });
-              } else if (hasValidName) {
-                toast.success("Nome do cliente identificado!", {
-                  id: "crm-success",
-                });
-              }
+              toast.success("Dados identificados com proteção de privacidade (LGPD).", {
+                id: "crm-success",
+              });
             }
           }
         } catch (e) {
@@ -616,11 +605,42 @@ export const Cart: React.FC<CartProps> = ({
       fetchCRMData();
     }
 
-    // Reset if they change phone format drastically
     if (cleanPhone.length < 10 && dataRecovered) {
       setDataRecovered(false);
+      setSavedAddressPreview(null);
+      setSavedAddressConfirmed(true);
     }
   }, [customer.phone, tenant?.id, dataRecovered]);
+
+  const handleConfirmSavedAddress = () => {
+    if (!savedAddressPreview) return;
+    setSavedAddressConfirmed(true);
+    setCustomer(prev => ({
+      ...prev,
+      name: savedAddressPreview.name || prev.name,
+      cep: savedAddressPreview.cep || prev.cep,
+      address: savedAddressPreview.street || prev.address,
+      addressNumber: savedAddressPreview.number || prev.addressNumber,
+      neighborhood: savedAddressPreview.neighborhood || prev.neighborhood,
+      city: savedAddressPreview.city || prev.city,
+      complement: savedAddressPreview.complement || prev.complement,
+    }));
+    toast.success("Endereço confirmado com sucesso!");
+  };
+
+  const handleEditOrNewAddress = () => {
+    setSavedAddressPreview(null);
+    setSavedAddressConfirmed(true);
+    setCustomer(prev => ({
+      ...prev,
+      cep: "",
+      address: "",
+      addressNumber: "",
+      neighborhood: "",
+      city: "",
+      complement: "",
+    }));
+  };
 
   const handleSelectDeliveryMode = (mode: "delivery" | "pickup") => {
     setDeliveryMode(mode);
@@ -2083,6 +2103,47 @@ export const Cart: React.FC<CartProps> = ({
                   <MapPin size={14} /> Mapa
                 </button>
               </div>
+              {savedAddressPreview && !savedAddressConfirmed && (
+                <div className="bg-gradient-to-br from-emerald-50 to-teal-50 border-2 border-emerald-300 rounded-[2rem] p-6 shadow-xl space-y-4 animate-in fade-in zoom-in-95 duration-300 mb-6">
+                  <div className="flex items-center gap-3">
+                    <div className="w-10 h-10 bg-emerald-600 text-white rounded-2xl flex items-center justify-center shrink-0 shadow-md">
+                      <ShieldAlert size={20} />
+                    </div>
+                    <div>
+                      <h4 className="text-base font-black text-emerald-900 leading-tight">
+                        🔒 Dados encontrados com proteção de privacidade
+                      </h4>
+                      <p className="text-xs font-bold text-emerald-700 mt-0.5">
+                        Localizamos um endereço salvo para este WhatsApp.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="bg-white/90 border border-emerald-100 rounded-2xl p-4 text-xs font-bold text-gray-800 space-y-1 shadow-sm">
+                    <p className="text-gray-900 font-black">{savedAddressPreview.nameMasked}</p>
+                    <p>{savedAddressPreview.streetMasked}, Nº {savedAddressPreview.numberMasked} — {savedAddressPreview.neighborhood}, {savedAddressPreview.city} (CEP {savedAddressPreview.cepMasked})</p>
+                    {savedAddressPreview.complementMasked && <p className="text-gray-500">Complemento: {savedAddressPreview.complementMasked}</p>}
+                  </div>
+
+                  <div className="flex flex-col sm:flex-row gap-3">
+                    <button
+                      type="button"
+                      onClick={handleConfirmSavedAddress}
+                      className="flex-1 py-3.5 px-4 bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white font-black text-xs uppercase tracking-widest rounded-2xl shadow-lg shadow-emerald-600/20 transition-all flex items-center justify-center gap-2"
+                    >
+                      <CheckCircle size={16} /> Confirmar e usar este endereço
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleEditOrNewAddress}
+                      className="py-3.5 px-4 bg-white hover:bg-gray-50 active:scale-95 text-gray-700 font-bold text-xs uppercase tracking-widest rounded-2xl border border-gray-200 transition-all flex items-center justify-center gap-2 shadow-sm"
+                    >
+                      Usar outro endereço / Editar
+                    </button>
+                  </div>
+                </div>
+              )}
+
               <div className="space-y-2">
                 <div className="flex items-center justify-between px-1">
                   <label className="text-[11px] font-black text-gray-400 uppercase tracking-widest">
@@ -2134,7 +2195,8 @@ export const Cart: React.FC<CartProps> = ({
                         className="flex-1 bg-white border-2 border-gray-50 rounded-2xl py-4 px-6 focus:border-emerald-500 outline-none text-black font-bold placeholder:text-gray-300"
                         value={getDisplayValue("cep")}
                         onChange={(e) => {
-                          handleFieldChange("cep", e.target.value);
+                          const formatted = formatCepInput(e.target.value);
+                          handleFieldChange("cep", formatted);
                           setCepError("");
                         }}
                         onKeyDown={handleCepKeyDown}
