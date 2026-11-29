@@ -39,6 +39,13 @@ import {
   Clock,
 } from "lucide-react";
 import { toast } from "react-hot-toast";
+import {
+  DEFAULT_PEC_LOYALTY_NAME,
+  DEFAULT_PEC_LOYALTY_NOTICE,
+  formatCpf,
+  isValidCpf,
+  sanitizeCpf,
+} from "../utils/cpf";
 
 const GENERIC_PLACEHOLDER = "https://i.imgur.com/fLz8F3X.png";
 
@@ -319,6 +326,40 @@ export const Cart: React.FC<CartProps> = ({
   const [isFetchingCep, setIsFetchingCep] = useState(false);
   const [statusMessage, setStatusMessage] = useState("");
   const [errors, setErrors] = useState<Record<string, boolean>>({});
+
+  // Clube Fidelidade / PEC (renderizado somente quando tenant.pecLoyaltyEnabled === true)
+  const isPecLoyaltyEnabled = tenant?.pecLoyaltyEnabled === true;
+  const pecLoyaltyName =
+    String(tenant?.pecLoyaltyName || "").trim() || DEFAULT_PEC_LOYALTY_NAME;
+  const pecLoyaltyNotice =
+    String(tenant?.pecLoyaltyNotice || "").trim() || DEFAULT_PEC_LOYALTY_NOTICE;
+  const pecCpfStorageKey = tenant?.id ? `ff_pec_cpf_${tenant.id}` : "";
+
+  const [pecLoyaltyRequested, setPecLoyaltyRequested] = useState(false);
+  const [pecCpf, setPecCpf] = useState("");
+  const [pecCpfError, setPecCpfError] = useState("");
+  const [hasSavedPecCpf, setHasSavedPecCpf] = useState(false);
+
+  useEffect(() => {
+    if (!isPecLoyaltyEnabled || !pecCpfStorageKey) {
+      setPecLoyaltyRequested(false);
+      setPecCpf("");
+      setPecCpfError("");
+      setHasSavedPecCpf(false);
+      return;
+    }
+    try {
+      const savedCpf = sanitizeCpf(localStorage.getItem(pecCpfStorageKey));
+      if (savedCpf.length === 11 && isValidCpf(savedCpf)) {
+        setPecCpf(formatCpf(savedCpf));
+        setHasSavedPecCpf(true);
+      } else {
+        setHasSavedPecCpf(false);
+      }
+    } catch {
+      setHasSavedPecCpf(false);
+    }
+  }, [isPecLoyaltyEnabled, pecCpfStorageKey]);
   
   // Delivery Fee States
   const [deliveryFee, setDeliveryFee] = useState<number>(0);
@@ -1031,10 +1072,28 @@ export const Cart: React.FC<CartProps> = ({
       hasError = true;
     }
 
+    if (isPecLoyaltyEnabled && pecLoyaltyRequested) {
+      const cleanPec = sanitizeCpf(pecCpf);
+      if (cleanPec.length !== 11 || !isValidCpf(cleanPec)) {
+        newErrors["pecCpf"] = true;
+        hasError = true;
+        setPecCpfError(
+          cleanPec.length === 0
+            ? "Informe o CPF do titular para aplicar o desconto."
+            : "CPF inválido. Confira os 11 dígitos informados."
+        );
+      } else {
+        setPecCpfError("");
+      }
+    } else {
+      setPecCpfError("");
+    }
+
     setErrors(newErrors);
 
     if (hasError) {
-      for (const field of requiredFields) {
+      const focusOrder = [...requiredFields, ...(newErrors["pecCpf"] ? ["pecCpf"] : [])];
+      for (const field of focusOrder) {
         if (newErrors[field]) {
           const el = inputRefs.current[field];
           if (el) {
@@ -1108,6 +1167,21 @@ export const Cart: React.FC<CartProps> = ({
       finalLocationUrl = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(query)}`;
     }
 
+    const cleanPecCpf =
+      isPecLoyaltyEnabled && pecLoyaltyRequested && isValidCpf(pecCpf)
+        ? sanitizeCpf(pecCpf)
+        : "";
+    const shouldRequestPec = Boolean(
+      isPecLoyaltyEnabled && pecLoyaltyRequested && cleanPecCpf.length === 11
+    );
+
+    if (shouldRequestPec && pecCpfStorageKey) {
+      try {
+        localStorage.setItem(pecCpfStorageKey, cleanPecCpf);
+        setHasSavedPecCpf(true);
+      } catch {}
+    }
+
     const finalCustomerData: CustomerInfo = {
       ...customer,
       name: cName || "",
@@ -1119,6 +1193,9 @@ export const Cart: React.FC<CartProps> = ({
       neighborhood: deliveryMode === "pickup" ? "Retirada na Loja" : (cNeighborhood || ""),
       complement: deliveryMode === "pickup" ? "" : (cComplement || ""),
       locationUrl: finalLocationUrl,
+      ...(shouldRequestPec
+        ? { cpf: cleanPecCpf, pecLoyaltyRequested: true }
+        : { cpf: undefined, pecLoyaltyRequested: false }),
     };
 
     setIsSubmitting(true);
@@ -1799,6 +1876,163 @@ export const Cart: React.FC<CartProps> = ({
                   />
                 </div>
               </div>
+
+              {isPecLoyaltyEnabled && (
+                <div className="mt-5 rounded-3xl border-2 border-amber-200 bg-gradient-to-br from-amber-50/90 via-white to-emerald-50/50 p-5 space-y-4 shadow-sm animate-in fade-in">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="flex items-center gap-2.5">
+                      <div className="w-9 h-9 rounded-2xl bg-amber-100 text-amber-700 flex items-center justify-center shrink-0">
+                        <Tag size={18} />
+                      </div>
+                      <div>
+                        <h5 className="font-black text-gray-900 text-sm leading-tight">
+                          {pecLoyaltyName}
+                        </h5>
+                        <p className="text-[11px] font-bold text-amber-800/80">
+                          Desconto fidelidade aplicado pelo CPF no sistema da loja
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+
+                  <label className="flex items-start gap-3 cursor-pointer select-none bg-white/90 border border-amber-200/80 rounded-2xl p-3.5 hover:border-amber-400 transition-colors">
+                    <input
+                      type="checkbox"
+                      checked={pecLoyaltyRequested}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setPecLoyaltyRequested(checked);
+                        if (!checked) {
+                          setPecCpfError("");
+                          setErrors((prev) => ({ ...prev, pecCpf: false }));
+                        } else {
+                          setTimeout(() => inputRefs.current["pecCpf"]?.focus(), 60);
+                        }
+                      }}
+                      className="mt-0.5 h-5 w-5 rounded-md border-amber-300 text-emerald-600 focus:ring-emerald-500 cursor-pointer shrink-0"
+                    />
+                    <span className="text-xs sm:text-sm font-extrabold text-gray-900 leading-snug">
+                      Sou cliente {pecLoyaltyName} (aplicar desconto pelo CPF)
+                    </span>
+                  </label>
+
+                  {!pecLoyaltyRequested && hasSavedPecCpf && isValidCpf(pecCpf) && (
+                    <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-amber-100/60 border border-amber-200 text-[11px] text-amber-900 font-bold">
+                      <span>CPF salvo neste aparelho: {pecCpf}</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPecCpf("");
+                          setPecCpfError("");
+                          setHasSavedPecCpf(false);
+                          if (pecCpfStorageKey) {
+                            try {
+                              localStorage.removeItem(pecCpfStorageKey);
+                            } catch {}
+                          }
+                        }}
+                        className="text-amber-800 underline hover:text-red-600 shrink-0 font-black"
+                      >
+                        Apagar
+                      </button>
+                    </div>
+                  )}
+
+                  {pecLoyaltyRequested && (
+                    <div className="space-y-3 pt-1 animate-in fade-in slide-in-from-top-2">
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between px-1">
+                          <label className="text-[11px] font-black text-gray-500 uppercase tracking-widest">
+                            CPF do titular{" "}
+                            <span className="text-red-500">*</span>
+                          </label>
+                          {(pecCpf || hasSavedPecCpf) && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setPecCpf("");
+                                setPecCpfError("");
+                                setHasSavedPecCpf(false);
+                                setErrors((prev) => ({ ...prev, pecCpf: false }));
+                                if (pecCpfStorageKey) {
+                                  try {
+                                    localStorage.removeItem(pecCpfStorageKey);
+                                  } catch {}
+                                }
+                                inputRefs.current["pecCpf"]?.focus();
+                              }}
+                              className="text-[11px] font-bold text-gray-500 hover:text-red-600 underline"
+                            >
+                              Apagar / Alterar CPF
+                            </button>
+                          )}
+                        </div>
+                        <input
+                          ref={(el) => {
+                            inputRefs.current["pecCpf"] = el;
+                          }}
+                          type="tel"
+                          inputMode="numeric"
+                          autoComplete="off"
+                          maxLength={14}
+                          placeholder="000.000.000-00"
+                          className={`w-full bg-white border-2 rounded-2xl py-3.5 px-5 outline-none text-black transition-all font-bold placeholder:font-medium placeholder:text-gray-300 ${
+                            errors.pecCpf || pecCpfError
+                              ? "border-red-500 ring-4 ring-red-100 focus:border-red-600"
+                              : isValidCpf(pecCpf)
+                                ? "border-emerald-400 focus:border-emerald-500 focus:ring-4 focus:ring-emerald-50"
+                                : "border-amber-200 focus:border-emerald-500 focus:ring-4 focus:ring-emerald-50"
+                          }`}
+                          value={pecCpf}
+                          onChange={(e) => {
+                            const digits = sanitizeCpf(e.target.value);
+                            const masked = formatCpf(digits);
+                            setPecCpf(masked);
+                            if (digits.length === 0) {
+                              setPecCpfError("");
+                              setErrors((prev) => ({ ...prev, pecCpf: false }));
+                            } else if (digits.length === 11) {
+                              if (isValidCpf(digits)) {
+                                setPecCpfError("");
+                                setErrors((prev) => ({ ...prev, pecCpf: false }));
+                                if (pecCpfStorageKey) {
+                                  try {
+                                    localStorage.setItem(pecCpfStorageKey, digits);
+                                    setHasSavedPecCpf(true);
+                                  } catch {}
+                                }
+                              } else {
+                                setPecCpfError("CPF inválido. Confira os 11 dígitos informados.");
+                                setErrors((prev) => ({ ...prev, pecCpf: true }));
+                              }
+                            } else {
+                              setPecCpfError("");
+                              setErrors((prev) => ({ ...prev, pecCpf: false }));
+                            }
+                          }}
+                          onBlur={() => {
+                            const digits = sanitizeCpf(pecCpf);
+                            if (pecLoyaltyRequested && digits.length > 0 && !isValidCpf(digits)) {
+                              setPecCpfError("CPF inválido. Confira os 11 dígitos informados.");
+                              setErrors((prev) => ({ ...prev, pecCpf: true }));
+                            }
+                          }}
+                        />
+                        {pecCpfError && (
+                          <p className="text-xs font-bold text-red-600 px-1 flex items-center gap-1.5">
+                            <AlertTriangle size={13} className="shrink-0" />
+                            <span>{pecCpfError}</span>
+                          </p>
+                        )}
+                      </div>
+
+                      <div className="rounded-2xl bg-amber-50 border border-amber-200/80 p-3.5 text-[11px] sm:text-xs font-semibold text-amber-950 leading-relaxed">
+                        {pecLoyaltyNotice}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             {isPickupEnabled && (

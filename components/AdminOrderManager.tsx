@@ -34,10 +34,19 @@ import {
   ClipboardList,
   DollarSign,
   AlertTriangle,
+  Tag,
+  Copy,
+  Check,
 } from "lucide-react";
 import { OrderConferenceModal } from "./OrderConferenceModal";
 import { SmartNumberInput } from "./SmartNumberInput";
 import { getOrderOriginMeta } from "../lib/orderOrigin";
+import {
+  DEFAULT_PEC_LOYALTY_NAME,
+  formatCpf,
+  isValidCpf,
+  sanitizeCpf,
+} from "../utils/cpf";
 
 interface AdminOrderManagerProps {
   orders: Order[];
@@ -91,6 +100,37 @@ export const AdminOrderManager: React.FC<AdminOrderManagerProps> = ({
     }
   });
   const [prescriptionsMap, setPrescriptionsMap] = useState<Record<string, string>>({});
+  const [copiedCpfOrderId, setCopiedCpfOrderId] = useState<string | null>(null);
+
+  const getOrderPecInfo = (order: Order | null | undefined) => {
+    if (!order) return { requested: false, cleanCpf: "", formattedCpf: "" };
+    const cleanCpf = sanitizeCpf(
+      order.customerCpf ?? order.customer_cpf ?? (order.customer as any)?.cpf ?? ""
+    );
+    const hasValid = cleanCpf.length === 11 && isValidCpf(cleanCpf);
+    const requested = Boolean(
+      (order.pecLoyaltyRequested ??
+        order.pec_loyalty_requested ??
+        (order.customer as any)?.pecLoyaltyRequested ??
+        false) &&
+        hasValid
+    );
+    return {
+      requested,
+      cleanCpf: requested ? cleanCpf : "",
+      formattedCpf: requested ? formatCpf(cleanCpf) : "",
+    };
+  };
+
+  const handleCopyAlpha7Cpf = async (orderId: string, cleanCpf: string) => {
+    try {
+      await navigator.clipboard.writeText(cleanCpf);
+      setCopiedCpfOrderId(orderId);
+      setTimeout(() => {
+        setCopiedCpfOrderId((prev) => (prev === orderId ? null : prev));
+      }, 2000);
+    } catch (_) {}
+  };
 
   useEffect(() => {
     if (!tenant?.id) return;
@@ -617,11 +657,14 @@ export const AdminOrderManager: React.FC<AdminOrderManagerProps> = ({
         const customerName = order.customer?.name || "";
         const customerPhone = order.customer?.phone || "";
         const orderId = order.id || "";
+        const pecInfo = getOrderPecInfo(order);
+        const termDigits = debouncedSearchTerm.replace(/\D/g, "");
 
         const matchesSearch =
           customerName.toLowerCase().includes(term) ||
           orderId.toLowerCase().includes(term) ||
-          customerPhone.includes(debouncedSearchTerm);
+          customerPhone.includes(debouncedSearchTerm) ||
+          (pecInfo.requested && termDigits.length >= 3 && pecInfo.cleanCpf.includes(termDigits));
 
         const matchesStatus =
           statusFilter === "all" || order.status === statusFilter;
@@ -884,6 +927,17 @@ export const AdminOrderManager: React.FC<AdminOrderManagerProps> = ({
                 <div>
                     <div class="row"><span>Nome:</span> <strong>${order.customer?.name}</strong></div>
                     <div class="row"><span>Telefone:</span> <strong>${order.customer?.phone}</strong></div>
+                    ${(() => {
+                      const pec = getOrderPecInfo(order);
+                      if (!pec.requested) return "";
+                      const progName = String(tenant?.pecLoyaltyName || DEFAULT_PEC_LOYALTY_NAME)
+                        .replace(/&/g, "&amp;")
+                        .replace(/</g, "&lt;")
+                        .replace(/>/g, "&gt;")
+                        .replace(/"/g, "&quot;");
+                      return `<div class="row"><span>${progName} (CPF):</span> <strong>${pec.formattedCpf}</strong></div>
+                              <div class="row" style="color: #92400e; font-size: 11px;"><span>Alpha7 / PEC:</span> <strong>Aplicar desconto PEC no PDV e confirmar valor final no WhatsApp</strong></div>`;
+                    })()}
                 </div>
                 <div>
                     ${order.deliveryMode === "pickup" ? 
@@ -1203,6 +1257,11 @@ export const AdminOrderManager: React.FC<AdminOrderManagerProps> = ({
                           <FileText size={12} /> Receita Anexada
                         </span>
                       )}
+                      {getOrderPecInfo(order).requested && (
+                        <span className="text-[10px] font-black text-amber-800 bg-amber-100 px-2.5 py-1 rounded-md flex items-center gap-1 border border-amber-300 whitespace-nowrap">
+                          <Tag size={12} /> PEC / FIDELIDADE
+                        </span>
+                      )}
                     </div>
 
                     <div className="min-w-0">
@@ -1214,6 +1273,53 @@ export const AdminOrderManager: React.FC<AdminOrderManagerProps> = ({
                         <span>{order.customer?.phone || "-"}</span>
                       </div>
                     </div>
+
+                    {(() => {
+                      const pec = getOrderPecInfo(order);
+                      if (!pec.requested) return null;
+                      const programTitle =
+                        String(tenant?.pecLoyaltyName || "").trim() || DEFAULT_PEC_LOYALTY_NAME;
+                      return (
+                        <div className="w-full max-w-2xl bg-amber-50 border border-amber-200 rounded-2xl p-3.5 space-y-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span className="p-1.5 bg-amber-100 text-amber-800 rounded-lg shrink-0">
+                                <Tag size={14} />
+                              </span>
+                              <div className="min-w-0">
+                                <p className="text-[10px] font-black uppercase tracking-wider text-amber-800">
+                                  {programTitle} • Alpha7
+                                </p>
+                                <p className="text-sm font-black text-gray-900 tracking-wide">
+                                  CPF: {pec.formattedCpf}
+                                </p>
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => handleCopyAlpha7Cpf(order.id, pec.cleanCpf)}
+                              className="px-3 py-1.5 rounded-xl bg-white border border-amber-300 text-amber-900 hover:bg-amber-100 text-[11px] font-black flex items-center gap-1.5 transition-all active:scale-95 shrink-0"
+                              title="Copiar CPF sem pontuação (11 dígitos para Alpha7)"
+                            >
+                              {copiedCpfOrderId === order.id ? (
+                                <>
+                                  <Check size={13} className="text-emerald-600" />
+                                  <span>CPF Copiado!</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Copy size={13} />
+                                  <span>Copiar CPF (Alpha7)</span>
+                                </>
+                              )}
+                            </button>
+                          </div>
+                          <p className="text-[11px] font-semibold text-amber-900/90 leading-snug">
+                            Aplicar desconto PEC no sistema (Alpha7) e confirmar o valor final atualizado no WhatsApp antes da entrega.
+                          </p>
+                        </div>
+                      );
+                    })()}
 
                     <div className="w-full max-w-2xl bg-gray-50/80 p-4 rounded-2xl border border-gray-100 flex items-start gap-3">
                       <div className="p-2 bg-white rounded-xl text-gray-400 shadow-sm border border-gray-50 shrink-0">
@@ -1689,6 +1795,46 @@ export const AdminOrderManager: React.FC<AdminOrderManagerProps> = ({
                     </p>
                   </div>
                 </div>
+                {(() => {
+                  const pec = getOrderPecInfo(viewingOrder);
+                  if (!pec.requested) return null;
+                  const programTitle =
+                    String(tenant?.pecLoyaltyName || "").trim() || DEFAULT_PEC_LOYALTY_NAME;
+                  return (
+                    <div className="bg-amber-50 border border-amber-200 rounded-2xl p-3.5 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <p className="text-[10px] font-black uppercase tracking-wider text-amber-800">
+                            🏷️ {programTitle} (Alpha7 / PEC)
+                          </p>
+                          <p className="text-sm font-black text-gray-900">
+                            CPF: {pec.formattedCpf}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleCopyAlpha7Cpf(viewingOrder.id, pec.cleanCpf)}
+                          className="px-3 py-1.5 rounded-xl bg-white border border-amber-300 text-amber-900 hover:bg-amber-100 text-[11px] font-black flex items-center gap-1.5 transition-all"
+                        >
+                          {copiedCpfOrderId === viewingOrder.id ? (
+                            <>
+                              <Check size={13} className="text-emerald-600" />
+                              <span>Copiado!</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy size={13} />
+                              <span>Copiar CPF</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+                      <p className="text-[11px] font-semibold text-amber-900">
+                        Aplicar desconto PEC no Alpha7 e confirmar o valor final atualizado com o cliente antes da entrega.
+                      </p>
+                    </div>
+                  );
+                })()}
                 <div className="flex items-start gap-3">
                   <MapPin
                     size={16}

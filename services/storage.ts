@@ -12,6 +12,12 @@ import {
 import { parseOperatingHoursFromText, resolveTenantOperatingHours } from "../utils/operatingHours";
 import { classifyProductTaxonomy } from "../lib/departments";
 import { normalizeOrderOrigin } from "../lib/orderOrigin";
+import {
+  DEFAULT_PEC_LOYALTY_NAME,
+  DEFAULT_PEC_LOYALTY_NOTICE,
+  isValidCpf,
+  sanitizeCpf,
+} from "../utils/cpf";
 
 /**
  * SQL DEFINITIVO PARA CORREÇÃO DO BANCO (Execute no SQL Editor do Supabase):
@@ -258,6 +264,28 @@ export const mapDbTenantToApp = (t: any): PharmacyConfig => {
       ? "manipulacao"
       : "drogaria";
 
+  const fallbackPec = smartBannersObj?._pecLoyalty || {};
+  const resolvedPecLoyaltyEnabled =
+    t.pec_loyalty_enabled !== undefined && t.pec_loyalty_enabled !== null
+      ? Boolean(t.pec_loyalty_enabled)
+      : t.pecLoyaltyEnabled !== undefined && t.pecLoyaltyEnabled !== null
+        ? Boolean(t.pecLoyaltyEnabled)
+        : Boolean(fallbackPec.enabled === true);
+  const resolvedPecLoyaltyName =
+    String(
+      t.pec_loyalty_name ??
+        t.pecLoyaltyName ??
+        fallbackPec.name ??
+        DEFAULT_PEC_LOYALTY_NAME,
+    ).trim() || DEFAULT_PEC_LOYALTY_NAME;
+  const resolvedPecLoyaltyNotice =
+    String(
+      t.pec_loyalty_notice ??
+        t.pecLoyaltyNotice ??
+        fallbackPec.notice ??
+        DEFAULT_PEC_LOYALTY_NOTICE,
+    ).trim() || DEFAULT_PEC_LOYALTY_NOTICE;
+
   return {
     id: t.id,
     slug: t.slug,
@@ -480,6 +508,12 @@ export const mapDbTenantToApp = (t: any): PharmacyConfig => {
     cidade: t.city || "",
     uf: t.state || "",
     nome_loja: t.name || "",
+    pecLoyaltyEnabled: resolvedPecLoyaltyEnabled,
+    pec_loyalty_enabled: resolvedPecLoyaltyEnabled,
+    pecLoyaltyName: resolvedPecLoyaltyName,
+    pec_loyalty_name: resolvedPecLoyaltyName,
+    pecLoyaltyNotice: resolvedPecLoyaltyNotice,
+    pec_loyalty_notice: resolvedPecLoyaltyNotice,
   };
 };
 
@@ -783,12 +817,47 @@ export const saveTenant = async (
       payload.erp_api_password = rawErpPassword;
     }
 
+    const resolvedPecEnabled = Boolean(
+      tenant.pecLoyaltyEnabled ?? tenant.pec_loyalty_enabled ?? false,
+    );
+    const resolvedPecName =
+      String(
+        tenant.pecLoyaltyName ??
+          tenant.pec_loyalty_name ??
+          DEFAULT_PEC_LOYALTY_NAME,
+      ).trim() || DEFAULT_PEC_LOYALTY_NAME;
+    const resolvedPecNotice =
+      String(
+        tenant.pecLoyaltyNotice ??
+          tenant.pec_loyalty_notice ??
+          DEFAULT_PEC_LOYALTY_NOTICE,
+      ).trim() || DEFAULT_PEC_LOYALTY_NOTICE;
+
+    if (
+      tenant.pecLoyaltyEnabled !== undefined ||
+      tenant.pec_loyalty_enabled !== undefined
+    ) {
+      payload.pec_loyalty_enabled = resolvedPecEnabled;
+      payload.pec_loyalty_name = resolvedPecName;
+      payload.pec_loyalty_notice = resolvedPecNotice;
+    }
+
     payload.smart_banners = {
       ...(payload.smart_banners || {}),
       _storeType:
         (tenant.store_type ?? tenant.storeType) === "manipulacao"
           ? "manipulacao"
           : "drogaria",
+      ...(tenant.pecLoyaltyEnabled !== undefined ||
+      tenant.pec_loyalty_enabled !== undefined
+        ? {
+            _pecLoyalty: {
+              enabled: resolvedPecEnabled,
+              name: resolvedPecName,
+              notice: resolvedPecNotice,
+            },
+          }
+        : {}),
       _regulatoryData: regData,
       _erpCredentials: {
         ...(payload.smart_banners?._erpCredentials || {}),
@@ -827,26 +896,73 @@ export const saveTenant = async (
     if (tenant.state !== undefined) payload.state = tenant.state || "";
     if (tenant.cep !== undefined) payload.cep = tenant.cep || "";
 
+    let authToken = "";
+    try {
+      const { data: sessionData } = await supabase.auth.getSession();
+      authToken = sessionData?.session?.access_token || "";
+      if (!authToken && typeof localStorage !== "undefined") {
+        const rawSess = localStorage.getItem("ff_session");
+        if (rawSess) {
+          const parsedSess = JSON.parse(rawSess);
+          authToken = parsedSess?.access_token || "";
+        }
+      }
+    } catch (_) {}
+
     // CORREÇÃO CRÍTICA: Tenta Bypass RLS via API.
     await retryRequest(async () => {
       try {
+        const headers: Record<string, string> = {
+          "Content-Type": "application/json",
+        };
+        if (authToken) {
+          headers["Authorization"] = `Bearer ${authToken}`;
+        }
         const res = await fetch("/api/v1/tenants/admin", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers,
           body: JSON.stringify({ payload, isUpdate }),
         });
         const json = await res.json();
         if (res.ok && !json.error) return; // Sucesso na API
-      } catch (apiErr) {
+        if (res.status === 401 || res.status === 403) {
+          throw new Error(json?.error || "Sem permissão para alterar esta configuração.");
+        }
+      } catch (apiErr: any) {
+        if (
+          apiErr?.message &&
+          /permissão|super admin|negado|403/i.test(String(apiErr.message))
+        ) {
+          throw apiErr;
+        }
         console.warn(
           "API proxy falhou, tentando ação direta (verifique RLS):",
           apiErr,
         );
       }
 
-      // Fallback: Acesso Direto
+      // Fallback: Acesso Direto (somente Super Admin autenticado pode alterar campos PEC)
       const safePayload = { ...payload };
-      for (let attempt = 0; attempt < 5; attempt++) {
+      let canMutatePec = false;
+      try {
+        const { data: userData } = await supabase.auth.getUser();
+        const uEmail = String(userData?.user?.email || "").toLowerCase().trim();
+        const uRole = String(userData?.user?.user_metadata?.role || "").toLowerCase().trim();
+        canMutatePec =
+          ["contato.nexoia@gmail.com", "admin@drogaria.com"].includes(uEmail) ||
+          uRole === "super_admin";
+      } catch (_) {}
+      if (!canMutatePec) {
+        delete safePayload.pec_loyalty_enabled;
+        delete safePayload.pec_loyalty_name;
+        delete safePayload.pec_loyalty_notice;
+        if (safePayload.smart_banners && typeof safePayload.smart_banners === "object") {
+          const sbCopy = { ...safePayload.smart_banners };
+          delete sbCopy._pecLoyalty;
+          safePayload.smart_banners = sbCopy;
+        }
+      }
+      for (let attempt = 0; attempt < 8; attempt++) {
         const { error } = isUpdate
           ? await supabase.from("tenants").upsert(safePayload)
           : await supabase.from("tenants").insert(safePayload);
@@ -858,7 +974,7 @@ export const saveTenant = async (
           delete safePayload[missingColMatch[1]];
           continue;
         }
-        if (attempt === 4) throw error;
+        if (attempt === 7) throw error;
         throw error;
       }
     });
@@ -1053,6 +1169,20 @@ export const mapDbOrderToApp = (o: any): Order => {
       normalizeOrderOrigin(
         o.origin || o.order_origin || cust?.orderOrigin || cust?.origin
       ) || "direto",
+    ...(() => {
+      const cleanCpf = sanitizeCpf(o.customer_cpf ?? o.customerCpf ?? cust?.cpf ?? "");
+      const hasValid = cleanCpf.length === 11 && isValidCpf(cleanCpf);
+      const requested = Boolean(
+        (o.pec_loyalty_requested ?? o.pecLoyaltyRequested ?? cust?.pecLoyaltyRequested ?? false) &&
+          hasValid
+      );
+      return {
+        customerCpf: hasValid ? cleanCpf : undefined,
+        customer_cpf: hasValid ? cleanCpf : undefined,
+        pecLoyaltyRequested: requested,
+        pec_loyalty_requested: requested,
+      };
+    })(),
   };
 };
 
@@ -1659,7 +1789,10 @@ const isMissingOptionalOrderColumnError = (error: any): boolean => {
   return (
     code === "42703" ||
     code === "PGRST204" ||
-    ((msg.includes("origin") || msg.includes("marketing_opt_in")) &&
+    ((msg.includes("origin") ||
+      msg.includes("marketing_opt_in") ||
+      msg.includes("customer_cpf") ||
+      msg.includes("pec_loyalty_requested")) &&
       (msg.includes("column") || msg.includes("schema cache") || msg.includes("does not exist")))
   );
 };
@@ -1671,6 +1804,17 @@ export const saveOrderByTenant = async (tenantId: string, order: Order) => {
     const resolvedMarketingOptIn = Boolean(
       order.marketingOptIn ?? order.marketing_opt_in ?? order.customer?.marketingOptIn ?? false
     );
+    const cleanCpf = sanitizeCpf(
+      order.customerCpf ?? order.customer_cpf ?? order.customer?.cpf ?? ""
+    );
+    const hasValidCpf = cleanCpf.length === 11 && isValidCpf(cleanCpf);
+    const resolvedPecRequested = Boolean(
+      (order.pecLoyaltyRequested ??
+        order.pec_loyalty_requested ??
+        order.customer?.pecLoyaltyRequested ??
+        false) &&
+        hasValidCpf
+    );
     const basePayload = {
       id: order.id,
       tenant_id: tenantId,
@@ -1680,6 +1824,9 @@ export const saveOrderByTenant = async (tenantId: string, order: Order) => {
         marketingOptIn: resolvedMarketingOptIn,
         couponDiscount: order.couponDiscount, // Store here as fallback for missing column
         orderOrigin: safeOrigin, // Fallback seguro caso a coluna origin ainda não exista no banco
+        ...(resolvedPecRequested
+          ? { cpf: cleanCpf, pecLoyaltyRequested: true }
+          : { cpf: undefined, pecLoyaltyRequested: false }),
       },
       total: order.total,
       date: order.date || new Date().toISOString(),
@@ -1690,30 +1837,35 @@ export const saveOrderByTenant = async (tenantId: string, order: Order) => {
       delivery_mode: order.deliveryMode || "delivery",
     };
 
-    const payloadWithExtendedCols = {
+    const payloadWithExtendedCols: Record<string, any> = {
       ...basePayload,
       origin: safeOrigin,
       marketing_opt_in: resolvedMarketingOptIn,
+      customer_cpf: resolvedPecRequested ? cleanCpf : null,
+      pec_loyalty_requested: resolvedPecRequested,
     };
 
     await retryRequest(async () => {
-      const { error } = await supabase.from("orders").insert(payloadWithExtendedCols);
-      if (error) {
-        if (isMissingOptionalOrderColumnError(error)) {
-          // Tenta preservar origin caso apenas marketing_opt_in falte; se falhar de novo, usa basePayload
-          const { error: originOnlyError } = await supabase
-            .from("orders")
-            .insert({ ...basePayload, origin: safeOrigin });
-          if (originOnlyError) {
-            if (isMissingOriginColumnError(originOnlyError) || isMissingOptionalOrderColumnError(originOnlyError)) {
-              const { error: fallbackError } = await supabase.from("orders").insert(basePayload);
-              if (fallbackError) throw fallbackError;
-            } else {
-              throw originOnlyError;
-            }
-          }
-        } else {
+      const insertCandidate: Record<string, any> = { ...payloadWithExtendedCols };
+      for (let attempt = 0; attempt < 6; attempt++) {
+        const { error } = await supabase.from("orders").insert(insertCandidate);
+        if (!error) break;
+        if (!isMissingOptionalOrderColumnError(error)) {
           throw error;
+        }
+        const errText = `${error.message || ""} ${error.details || ""} ${error.hint || ""}`.toLowerCase();
+        let removedAny = false;
+        for (const optCol of ["customer_cpf", "pec_loyalty_requested", "marketing_opt_in", "origin"]) {
+          if (optCol in insertCandidate && errText.includes(optCol)) {
+            delete insertCandidate[optCol];
+            removedAny = true;
+          }
+        }
+        if (!removedAny) {
+          // Schema cache generic mismatch: drop remaining optional columns before basePayload
+          const { error: baseErr } = await supabase.from("orders").insert(basePayload);
+          if (baseErr) throw baseErr;
+          break;
         }
       }
       
@@ -1743,6 +1895,12 @@ export const saveOrdersByTenant = async (tenantId: string, orders: Order[]) => {
     const resolvedMarketingOptIn = Boolean(
       o.marketingOptIn ?? o.marketing_opt_in ?? o.customer?.marketingOptIn ?? false
     );
+    const cleanCpf = sanitizeCpf(o.customerCpf ?? o.customer_cpf ?? o.customer?.cpf ?? "");
+    const hasValidCpf = cleanCpf.length === 11 && isValidCpf(cleanCpf);
+    const resolvedPecRequested = Boolean(
+      (o.pecLoyaltyRequested ?? o.pec_loyalty_requested ?? o.customer?.pecLoyaltyRequested ?? false) &&
+        hasValidCpf
+    );
     return {
       id: o.id,
       tenant_id: tenantId,
@@ -1752,6 +1910,9 @@ export const saveOrdersByTenant = async (tenantId: string, orders: Order[]) => {
         marketingOptIn: resolvedMarketingOptIn,
         couponDiscount: o.couponDiscount,
         orderOrigin: safeOrigin,
+        ...(resolvedPecRequested
+          ? { cpf: cleanCpf, pecLoyaltyRequested: true }
+          : { cpf: undefined, pecLoyaltyRequested: false }),
       },
       total: o.total,
       items: o.items,
@@ -1761,18 +1922,29 @@ export const saveOrdersByTenant = async (tenantId: string, orders: Order[]) => {
       applied_coupon: o.appliedCoupon,
     };
   });
-  const dbOrdersWithExtendedCols = dbOrdersBase.map((row, idx) => ({
-    ...row,
-    origin:
-      normalizeOrderOrigin(orders[idx]?.origin || (orders[idx]?.customer as any)?.orderOrigin) ||
-      "direto",
-    marketing_opt_in: Boolean(
-      orders[idx]?.marketingOptIn ??
-        orders[idx]?.marketing_opt_in ??
-        orders[idx]?.customer?.marketingOptIn ??
-        false
-    ),
-  }));
+  const dbOrdersWithExtendedCols = dbOrdersBase.map((row, idx) => {
+    const o = orders[idx];
+    const cleanCpf = sanitizeCpf(o?.customerCpf ?? o?.customer_cpf ?? o?.customer?.cpf ?? "");
+    const hasValidCpf = cleanCpf.length === 11 && isValidCpf(cleanCpf);
+    const resolvedPecRequested = Boolean(
+      (o?.pecLoyaltyRequested ?? o?.pec_loyalty_requested ?? o?.customer?.pecLoyaltyRequested ?? false) &&
+        hasValidCpf
+    );
+    return {
+      ...row,
+      origin:
+        normalizeOrderOrigin(o?.origin || (o?.customer as any)?.orderOrigin) ||
+        "direto",
+      marketing_opt_in: Boolean(
+        o?.marketingOptIn ??
+          o?.marketing_opt_in ??
+          o?.customer?.marketingOptIn ??
+          false
+      ),
+      customer_cpf: resolvedPecRequested ? cleanCpf : null,
+      pec_loyalty_requested: resolvedPecRequested,
+    };
+  });
 
   try {
     const res = await fetch(`/api/v1/tenants/${encodeURIComponent(tenantId)}/orders`, {

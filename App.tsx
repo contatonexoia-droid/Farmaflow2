@@ -71,6 +71,12 @@ import {
 
 import { supabase } from "./services/supabase";
 import {
+  DEFAULT_PEC_LOYALTY_NAME,
+  formatCpf,
+  isValidCpf,
+  sanitizeCpf,
+} from "./utils/cpf";
+import {
   getStoreUrl,
   getStoreSlug,
   getStoreBasePath,
@@ -3469,7 +3475,16 @@ const App: React.FC = () => {
       return;
     }
     try {
-      const newConfig = { ...currentTenant, ...updates };
+      const safeUpdates: Partial<PharmacyConfig> = { ...updates };
+      if (session.type !== "SUPER_ADMIN") {
+        delete safeUpdates.pecLoyaltyEnabled;
+        delete safeUpdates.pec_loyalty_enabled;
+        delete safeUpdates.pecLoyaltyName;
+        delete safeUpdates.pec_loyalty_name;
+        delete safeUpdates.pecLoyaltyNotice;
+        delete safeUpdates.pec_loyalty_notice;
+      }
+      const newConfig = { ...currentTenant, ...safeUpdates };
       await saveTenant(newConfig);
       const allTenants = await getTenants();
       const freshConfig = allTenants.find((t) => t.id === newConfig.id);
@@ -3745,11 +3760,24 @@ const App: React.FC = () => {
         }
       }
 
+      const cleanPecCpf = sanitizeCpf(customer.cpf);
+      const isPecRequestedForOrder =
+        currentTenant.pecLoyaltyEnabled === true &&
+        Boolean(customer.pecLoyaltyRequested) &&
+        isValidCpf(cleanPecCpf);
+
+      const sanitizedCustomer: CustomerInfo = {
+        ...customer,
+        ...(isPecRequestedForOrder
+          ? { cpf: cleanPecCpf, pecLoyaltyRequested: true }
+          : { cpf: undefined, pecLoyaltyRequested: false }),
+      };
+
       const newOrder: Order = {
         id: newId,
         tenantId: currentTenant.id,
         items: cleanItems as CartItem[],
-        customer,
+        customer: sanitizedCustomer,
         total: Math.max(0, validatedTotal - finalCouponDiscount + deliveryFee),
         date: new Date().toISOString(),
         status: "pending",
@@ -3759,6 +3787,10 @@ const App: React.FC = () => {
         deliveryMode,
         receiptFile: uploadedPrescriptionUrl || undefined,
         origin: getStoredOrderOrigin(),
+        customerCpf: isPecRequestedForOrder ? cleanPecCpf : undefined,
+        customer_cpf: isPecRequestedForOrder ? cleanPecCpf : undefined,
+        pecLoyaltyRequested: isPecRequestedForOrder,
+        pec_loyalty_requested: isPecRequestedForOrder,
       };
 
       await saveOrderByTenant(currentTenant.id, newOrder);
@@ -3787,7 +3819,17 @@ const App: React.FC = () => {
       msg += `────────────────\n`;
       msg += `*👤 DADOS DO CLIENTE*\n`;
       msg += `*Nome:* ${customer.name}\n`;
-      msg += `*Tel:* ${customer.phone}\n\n`;
+      msg += `*Tel:* ${customer.phone}\n`;
+      if (isPecRequestedForOrder) {
+        const pecProgramName =
+          String(currentTenant.pecLoyaltyName || "").trim() ||
+          DEFAULT_PEC_LOYALTY_NAME;
+        msg += `\n🏷️ *FIDELIDADE / PEC SOLICITADO*\n`;
+        msg += `Programa: ${pecProgramName}\n`;
+        msg += `CPF: ${formatCpf(cleanPecCpf)}\n`;
+        msg += `⚠️ _Aplicar desconto PEC no sistema (Alpha7) e confirmar o valor final atualizado antes da entrega._\n`;
+      }
+      msg += `\n`;
 
       if (deliveryMode === 'pickup') {
         msg += `*📍 RETIRADA NA LOJA*\n`;

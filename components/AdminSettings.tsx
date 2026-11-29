@@ -1061,6 +1061,12 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
       erp_password: (formData.erp_password ?? formData.erpApiPassword ?? formData.erp_api_password ?? "").trim(),
       erpApiPassword: (formData.erp_password ?? formData.erpApiPassword ?? formData.erp_api_password ?? "").trim(),
       erp_api_password: (formData.erp_password ?? formData.erpApiPassword ?? formData.erp_api_password ?? "").trim(),
+      pecLoyaltyEnabled: Boolean(config.pecLoyaltyEnabled ?? config.pec_loyalty_enabled ?? false),
+      pec_loyalty_enabled: Boolean(config.pecLoyaltyEnabled ?? config.pec_loyalty_enabled ?? false),
+      pecLoyaltyName: config.pecLoyaltyName ?? config.pec_loyalty_name,
+      pec_loyalty_name: config.pec_loyalty_name ?? config.pecLoyaltyName,
+      pecLoyaltyNotice: config.pecLoyaltyNotice ?? config.pec_loyalty_notice,
+      pec_loyalty_notice: config.pec_loyalty_notice ?? config.pecLoyaltyNotice,
     };
 
     try {

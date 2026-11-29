@@ -99,6 +99,8 @@ export interface CustomerInfo {
   changeFor?: string;
   locationUrl?: string;
   marketingOptIn?: boolean;
+  cpf?: string;
+  pecLoyaltyRequested?: boolean;
 }
 
 export type OrderStatus = "pending" | "confirmed" | "dispatched" | "cancelled" | "pending_erp" | "enviado_ao_pdv" | "impresso_no_pdv" | "concluido_no_pdv" | "erro_integracao_pdv";
@@ -158,6 +160,10 @@ export interface Order {
   origin?: string;
   marketingOptIn?: boolean;
   marketing_opt_in?: boolean;
+  customerCpf?: string;
+  customer_cpf?: string;
+  pecLoyaltyRequested?: boolean;
+  pec_loyalty_requested?: boolean;
 }
 
 export interface AppReview {
@@ -364,6 +370,12 @@ export interface PharmacyConfig {
   cidade?: string;
   uf?: string;
   nome_loja?: string;
+  pecLoyaltyEnabled?: boolean;
+  pec_loyalty_enabled?: boolean;
+  pecLoyaltyName?: string;
+  pec_loyalty_name?: string;
+  pecLoyaltyNotice?: string;
+  pec_loyalty_notice?: string;
   updatedAt?: string;
 }
 

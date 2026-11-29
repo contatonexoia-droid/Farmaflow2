@@ -3,7 +3,8 @@ import React, { useState, useEffect, useMemo } from 'react';
 import { PharmacyConfig, Product, AuthSession, AppReview, BackupLog } from '../types';
 import { getTenants, saveTenant, getAllProducts, getProductsByTenant, getAppReviews, getBackupLogs, runManualBackup, saveBackupConfig, getBackupConfig, getPharmacyStats, exportBackupData, downloadLatestBackupFile, getIntegrationLogs } from '../services/storage';
 import { getDepartmentForCategory } from '../lib/departments';
-import { Plus, Trash2, Edit3, ExternalLink, X, Loader2, Key, Calendar, RefreshCw, Check, Store, AlertCircle, ShieldAlert, Lock, Unlock, MapPin, Palette, Phone, FileDown, Download, Filter, Star, MessageSquare, ShieldCheck, Search, Database, History, HardDriveDownload, FileText, FileCode, Link, Bot, Sparkles, FileSpreadsheet, CheckCircle2 } from 'lucide-react';
+import { Plus, Trash2, Edit3, ExternalLink, X, Loader2, Key, Calendar, RefreshCw, Check, Store, AlertCircle, ShieldAlert, Lock, Unlock, MapPin, Palette, Phone, FileDown, Download, Filter, Star, MessageSquare, ShieldCheck, Search, Database, History, HardDriveDownload, FileText, FileCode, Link, Bot, Sparkles, FileSpreadsheet, CheckCircle2, Tag } from 'lucide-react';
+import { DEFAULT_PEC_LOYALTY_NAME, DEFAULT_PEC_LOYALTY_NOTICE } from '../utils/cpf';
 import * as XLSX from 'xlsx';
 import { supabase } from '../services/supabase';
 import { ActivationTokenManager } from './ActivationTokenManager';
@@ -264,7 +265,10 @@ const [editData, setEditData] = useState<Partial<PharmacyConfig>>({
     erpType: '',
     isAiAgentEnabled: false,
     isAiCopilotEnabled: false,
-    aiAgentConfig: undefined
+    aiAgentConfig: undefined,
+    pecLoyaltyEnabled: false,
+    pecLoyaltyName: DEFAULT_PEC_LOYALTY_NAME,
+    pecLoyaltyNotice: DEFAULT_PEC_LOYALTY_NOTICE
   });
 
   const formatPhone = (value: string) => {
@@ -744,7 +748,10 @@ const [editData, setEditData] = useState<Partial<PharmacyConfig>>({
         store_type: ((tenant.store_type || tenant.storeType || (tenant.smartBanners as any)?._storeType) === 'manipulacao' ? 'manipulacao' : 'drogaria'),
         admin_password: '', // Clear password on edit. If empty on save, keeps the old one.
         secondaryColor: tenant.secondaryColor || '#047857',
-        accentColor: tenant.accentColor || '#10b981'
+        accentColor: tenant.accentColor || '#10b981',
+        pecLoyaltyEnabled: Boolean(tenant.pecLoyaltyEnabled ?? tenant.pec_loyalty_enabled ?? false),
+        pecLoyaltyName: (tenant.pecLoyaltyName ?? tenant.pec_loyalty_name ?? DEFAULT_PEC_LOYALTY_NAME) || DEFAULT_PEC_LOYALTY_NAME,
+        pecLoyaltyNotice: (tenant.pecLoyaltyNotice ?? tenant.pec_loyalty_notice ?? DEFAULT_PEC_LOYALTY_NOTICE) || DEFAULT_PEC_LOYALTY_NOTICE,
     });
     setIsNewTenant(false);
     setIsEditing(true);
@@ -941,6 +948,12 @@ const [editData, setEditData] = useState<Partial<PharmacyConfig>>({
           customCategories: existingTenant?.customCategories || editData.customCategories,
           customManufacturers: existingTenant?.customManufacturers || editData.customManufacturers,
           manufacturerLogos: existingTenant?.manufacturerLogos || editData.manufacturerLogos,
+          pecLoyaltyEnabled: Boolean(editData.pecLoyaltyEnabled),
+          pec_loyalty_enabled: Boolean(editData.pecLoyaltyEnabled),
+          pecLoyaltyName: (editData.pecLoyaltyName || DEFAULT_PEC_LOYALTY_NAME).trim() || DEFAULT_PEC_LOYALTY_NAME,
+          pec_loyalty_name: (editData.pecLoyaltyName || DEFAULT_PEC_LOYALTY_NAME).trim() || DEFAULT_PEC_LOYALTY_NAME,
+          pecLoyaltyNotice: (editData.pecLoyaltyNotice || DEFAULT_PEC_LOYALTY_NOTICE).trim() || DEFAULT_PEC_LOYALTY_NOTICE,
+          pec_loyalty_notice: (editData.pecLoyaltyNotice || DEFAULT_PEC_LOYALTY_NOTICE).trim() || DEFAULT_PEC_LOYALTY_NOTICE,
         };
 
         // Passa explicitamente se é uma atualização ou inserção nova
@@ -1427,7 +1440,7 @@ const [editData, setEditData] = useState<Partial<PharmacyConfig>>({
 
         <button 
             onClick={() => {
-              setEditData({ name: '', whatsapp: '', primaryColor: '#059669', secondaryColor: '#047857', accentColor: '#10b981', id: '', logo: '', admin_email: '', admin_password: '', isBlocked: false, licenseExpiration: '', type: 'PHARMACY', store_type: 'drogaria', storeType: 'drogaria', erpUrl: '', erpType: '', cnpj: '', fullAddress: '', corporateEmail: '', isNetworkMaster: false, networkId: '' });
+              setEditData({ name: '', whatsapp: '', primaryColor: '#059669', secondaryColor: '#047857', accentColor: '#10b981', id: '', logo: '', admin_email: '', admin_password: '', isBlocked: false, licenseExpiration: '', type: 'PHARMACY', store_type: 'drogaria', storeType: 'drogaria', erpUrl: '', erpType: '', cnpj: '', fullAddress: '', corporateEmail: '', isNetworkMaster: false, networkId: '', pecLoyaltyEnabled: false, pecLoyaltyName: DEFAULT_PEC_LOYALTY_NAME, pecLoyaltyNotice: DEFAULT_PEC_LOYALTY_NOTICE });
               setIsNewTenant(true);
               setIsEditing(true);
               setAttemptedSave(false);
@@ -2031,6 +2044,63 @@ const [editData, setEditData] = useState<Partial<PharmacyConfig>>({
                             <p className="text-xs text-gray-600 mt-1">Autoriza esta drogaria a configurar sua chave de API e ativar o Atendente Virtual de IA com direcionamento para a Webloja.</p>
                         </div>
                     </label>
+
+                    {/* Clube Fidelidade / PEC (Alpha7 / Febrafar) - Exclusivo Super Admin */}
+                    <div className="bg-gradient-to-r from-amber-50 via-white to-emerald-50 p-5 rounded-2xl border-2 border-amber-200 space-y-4 shadow-sm">
+                        <label className="flex items-center gap-4 cursor-pointer group">
+                            <div className="relative">
+                                <input
+                                  type="checkbox"
+                                  className="sr-only"
+                                  checked={editData.pecLoyaltyEnabled || false}
+                                  onChange={e => setEditData({
+                                    ...editData,
+                                    pecLoyaltyEnabled: e.target.checked,
+                                    pecLoyaltyName: editData.pecLoyaltyName || DEFAULT_PEC_LOYALTY_NAME,
+                                    pecLoyaltyNotice: editData.pecLoyaltyNotice || DEFAULT_PEC_LOYALTY_NOTICE,
+                                  })}
+                                />
+                                <div className={`block w-14 h-8 rounded-full transition-colors ${editData.pecLoyaltyEnabled ? 'bg-amber-600' : 'bg-gray-300'}`}></div>
+                                <div className={`absolute left-1 top-1 bg-white w-6 h-6 rounded-full transition-transform ${editData.pecLoyaltyEnabled ? 'transform translate-x-6' : ''}`}></div>
+                            </div>
+                            <div className="flex-1">
+                                <div className="flex flex-wrap items-center gap-2">
+                                    <span className="p-1 rounded-lg bg-amber-100 text-amber-700"><Tag size={16} /></span>
+                                    <p className="font-bold text-gray-900 text-sm group-hover:text-amber-800 transition-colors">Clube Fidelidade / PEC (Alpha7 / Febrafar)</p>
+                                    <span className="text-[9px] font-black bg-amber-600 text-white px-2 py-0.5 rounded-full uppercase tracking-wider">Exclusivo Super Admin</span>
+                                </div>
+                                <p className="text-xs text-gray-600 mt-1">Ativar Clube Fidelidade / PEC no Checkout: permite que o cliente informe seu CPF para aplicação de desconto PEC no sistema Alpha7/Febrafar da loja.</p>
+                            </div>
+                        </label>
+
+                        {editData.pecLoyaltyEnabled && (
+                          <div className="pt-3 border-t border-amber-200/70 space-y-4 animate-in fade-in slide-in-from-top-2">
+                            <div className="space-y-1">
+                              <label className="text-[11px] font-black uppercase text-gray-800 ml-1">
+                                Nome do Programa exibido ao cliente
+                              </label>
+                              <input
+                                type="text"
+                                className="w-full bg-white p-3.5 rounded-xl border-2 border-amber-200 focus:border-amber-500 outline-none font-bold text-black text-sm"
+                                placeholder="Ex: Fidelidade Ultra Popular"
+                                value={editData.pecLoyaltyName ?? DEFAULT_PEC_LOYALTY_NAME}
+                                onChange={e => setEditData({ ...editData, pecLoyaltyName: e.target.value })}
+                              />
+                            </div>
+                            <div className="space-y-1">
+                              <label className="text-[11px] font-black uppercase text-gray-800 ml-1">
+                                Aviso explicativo no checkout
+                              </label>
+                              <textarea
+                                rows={3}
+                                className="w-full bg-white p-3.5 rounded-xl border-2 border-amber-200 focus:border-amber-500 outline-none font-medium text-gray-800 text-xs leading-relaxed"
+                                value={editData.pecLoyaltyNotice ?? DEFAULT_PEC_LOYALTY_NOTICE}
+                                onChange={e => setEditData({ ...editData, pecLoyaltyNotice: e.target.value })}
+                              />
+                            </div>
+                          </div>
+                        )}
+                    </div>
                 </div>
 
                 <div className="flex justify-end gap-4 mt-10">

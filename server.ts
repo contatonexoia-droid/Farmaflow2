@@ -652,11 +652,20 @@ app.put("/api/v1/tenants/:id/orders", async (req, res) => {
       } catch (_) {}
     }
 
-    const stripMissingOrderCols = (row: any, removeOrigin: boolean, removeMarketingOptIn: boolean) => {
+    const stripMissingOrderCols = (
+      row: any,
+      removeOrigin: boolean,
+      removeMarketingOptIn: boolean,
+      removePecCols: boolean
+    ) => {
       if (!row || typeof row !== "object") return row;
       const copy = { ...row };
       if (removeOrigin) delete copy.origin;
       if (removeMarketingOptIn) delete copy.marketing_opt_in;
+      if (removePecCols) {
+        delete copy.customer_cpf;
+        delete copy.pec_loyalty_requested;
+      }
       return copy;
     };
 
@@ -670,15 +679,23 @@ app.put("/api/v1/tenants/:id/orders", async (req, res) => {
       const isMissingCol =
         code === "42703" ||
         code === "PGRST204" ||
-        ((msg.includes("origin") || msg.includes("marketing_opt_in")) &&
+        ((msg.includes("origin") ||
+          msg.includes("marketing_opt_in") ||
+          msg.includes("customer_cpf") ||
+          msg.includes("pec_loyalty_requested")) &&
           (msg.includes("column") || msg.includes("schema cache") || msg.includes("does not exist")));
 
       if (isMissingCol) {
         const removeOrigin = msg.includes("origin") || code === "42703" || code === "PGRST204";
         const removeMarketing = msg.includes("marketing_opt_in") || code === "42703" || code === "PGRST204";
+        const removePecCols =
+          msg.includes("customer_cpf") ||
+          msg.includes("pec_loyalty_requested") ||
+          code === "42703" ||
+          code === "PGRST204";
         const sanitizedPayload = Array.isArray(dbOrders)
-          ? dbOrders.map((r: any) => stripMissingOrderCols(r, removeOrigin, removeMarketing))
-          : stripMissingOrderCols(dbOrders, removeOrigin, removeMarketing);
+          ? dbOrders.map((r: any) => stripMissingOrderCols(r, removeOrigin, removeMarketing, removePecCols))
+          : stripMissingOrderCols(dbOrders, removeOrigin, removeMarketing, removePecCols);
         const { error: retryError } = await supabaseAdmin
           .from("orders")
           .upsert(sanitizedPayload);
@@ -6710,6 +6727,84 @@ app.post("/api/v1/tenants/admin", async (req, res) => {
         ? existingTenantRow.smart_banners._erpCredentials
         : {};
 
+    // Trava de segurança: apenas Super Admin autenticado pode ativar/alterar Clube Fidelidade / PEC
+    let isCallerSuperAdmin = false;
+    try {
+      const authHeader = String(req.headers.authorization || "");
+      const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+      if (token && token !== "undefined" && token !== "null") {
+        const { data: authData, error: authErr } = await supabaseAdmin.auth.getUser(token);
+        if (!authErr && authData?.user) {
+          const superAdmins = ["contato.nexoia@gmail.com", "admin@drogaria.com"];
+          const uEmail = String(authData.user.email || "").toLowerCase().trim();
+          const uRole = String(authData.user.user_metadata?.role || "").toLowerCase().trim();
+          isCallerSuperAdmin = superAdmins.includes(uEmail) || uRole === "super_admin";
+        }
+      }
+    } catch (_) {}
+
+    const DEFAULT_PEC_NAME = "Clube Fidelidade / PEC";
+    const DEFAULT_PEC_NOTICE =
+      "Informe seu CPF para aplicarmos seu desconto Fidelidade / PEC no sistema da loja e confirmarmos o valor atualizado no WhatsApp antes da entrega.";
+
+    const existingPecEnabled = Boolean(
+      existingTenantRow?.pec_loyalty_enabled ??
+        existingTenantRow?.smart_banners?._pecLoyalty?.enabled ??
+        false,
+    );
+    const existingPecName =
+      String(
+        existingTenantRow?.pec_loyalty_name ??
+          existingTenantRow?.smart_banners?._pecLoyalty?.name ??
+          DEFAULT_PEC_NAME,
+      ).trim() || DEFAULT_PEC_NAME;
+    const existingPecNotice =
+      String(
+        existingTenantRow?.pec_loyalty_notice ??
+          existingTenantRow?.smart_banners?._pecLoyalty?.notice ??
+          DEFAULT_PEC_NOTICE,
+      ).trim() || DEFAULT_PEC_NOTICE;
+
+    const requestedPecEnabledRaw =
+      enrichedPayload.pec_loyalty_enabled !== undefined
+        ? enrichedPayload.pec_loyalty_enabled
+        : enrichedPayload.pecLoyaltyEnabled !== undefined
+          ? enrichedPayload.pecLoyaltyEnabled
+          : enrichedPayload.smart_banners?._pecLoyalty?.enabled;
+    const requestedPecEnabled =
+      requestedPecEnabledRaw !== undefined ? Boolean(requestedPecEnabledRaw) : existingPecEnabled;
+
+    if (!isCallerSuperAdmin && requestedPecEnabled && !existingPecEnabled) {
+      return res.status(403).json({
+        error: "Apenas o Super Admin pode ativar o Clube Fidelidade / PEC para esta loja.",
+      });
+    }
+
+    const finalPecEnabled = isCallerSuperAdmin ? requestedPecEnabled : existingPecEnabled;
+    const finalPecName = isCallerSuperAdmin
+      ? String(
+          enrichedPayload.pec_loyalty_name ??
+            enrichedPayload.pecLoyaltyName ??
+            enrichedPayload.smart_banners?._pecLoyalty?.name ??
+            existingPecName,
+        ).trim() || DEFAULT_PEC_NAME
+      : existingPecName;
+    const finalPecNotice = isCallerSuperAdmin
+      ? String(
+          enrichedPayload.pec_loyalty_notice ??
+            enrichedPayload.pecLoyaltyNotice ??
+            enrichedPayload.smart_banners?._pecLoyalty?.notice ??
+            existingPecNotice,
+        ).trim() || DEFAULT_PEC_NOTICE
+      : existingPecNotice;
+
+    delete enrichedPayload.pecLoyaltyEnabled;
+    delete enrichedPayload.pecLoyaltyName;
+    delete enrichedPayload.pecLoyaltyNotice;
+    enrichedPayload.pec_loyalty_enabled = finalPecEnabled;
+    enrichedPayload.pec_loyalty_name = finalPecName;
+    enrichedPayload.pec_loyalty_notice = finalPecNotice;
+
     enrichedPayload.smart_banners = {
       ...(existingTenantRow?.smart_banners && typeof existingTenantRow.smart_banners === "object"
         ? existingTenantRow.smart_banners
@@ -6718,6 +6813,11 @@ app.post("/api/v1/tenants/admin", async (req, res) => {
         ? enrichedPayload.smart_banners
         : {}),
       _storeType: resolvedStoreType,
+      _pecLoyalty: {
+        enabled: finalPecEnabled,
+        name: finalPecName,
+        notice: finalPecNotice,
+      },
       _erpCredentials: {
         ...existingCredsFromTenant,
         erp_base_url: incomingErpBaseUrl,
@@ -6742,6 +6842,9 @@ app.post("/api/v1/tenants/admin", async (req, res) => {
     const stripStructuredHoursFields = (obj: any) => {
       const copy = { ...obj };
       delete copy.store_type;
+      delete copy.pec_loyalty_enabled;
+      delete copy.pec_loyalty_name;
+      delete copy.pec_loyalty_notice;
       delete copy.opening_time_weekdays;
       delete copy.closing_time_weekdays;
       delete copy.opening_time_saturdays;
