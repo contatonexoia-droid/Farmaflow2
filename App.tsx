@@ -4159,6 +4159,9 @@ const App: React.FC = () => {
         msg += `${customer.address}, ${customer.addressNumber}\n`;
         if (customer.complement) msg += `*Comp:* ${customer.complement}\n`;
         msg += `${customer.neighborhood} - ${customer.city}\n`;
+        if (customer.useSavedCustomerData) {
+          msg += `🔒 _Endereço do cadastro confirmado — consulte os dados completos no painel do pedido #${newId}_\n`;
+        }
         if (customer.locationUrl)
           msg += `\n🗺️ *Ver no Mapa:*\n${customer.locationUrl}\n`;
         msg += `\n────────────────\n`;

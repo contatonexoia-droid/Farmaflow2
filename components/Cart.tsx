@@ -316,13 +316,33 @@ export const Cart: React.FC<CartProps> = ({
     paymentMethod: "Pix",
   });
 
-  const [realCustomerData, setRealCustomerData] =
-    useState<Partial<CustomerInfo> | null>(null);
-  const [editedFields, setEditedFields] = useState<Record<string, boolean>>({});
+  type MaskedFieldKey = "name" | "cep" | "address" | "addressNumber" | "complement";
+  const [maskedFields, setMaskedFields] = useState<Record<MaskedFieldKey, boolean>>({
+    name: false,
+    cep: false,
+    address: false,
+    addressNumber: false,
+    complement: false,
+  });
+  const [maskedSnapshot, setMaskedSnapshot] = useState<Partial<Record<MaskedFieldKey, string>>>({});
+  const [recognizedPhone, setRecognizedPhone] = useState<string>("");
+  const [recognizedFromAddressLookup, setRecognizedFromAddressLookup] = useState(false);
+  const justClearedMaskedRef = useRef<MaskedFieldKey | null>(null);
   const [isFetchingCrm, setIsFetchingCrm] = useState(false);
   const [dataRecovered, setDataRecovered] = useState(false);
-  const [savedAddressPreview, setSavedAddressPreview] = useState<any | null>(null);
-  const [savedAddressConfirmed, setSavedAddressConfirmed] = useState(true);
+
+  const hasAnyMaskedField =
+    maskedFields.name ||
+    maskedFields.cep ||
+    maskedFields.address ||
+    maskedFields.addressNumber ||
+    maskedFields.complement;
+
+  const hasAnyMaskedAddressField =
+    maskedFields.cep ||
+    maskedFields.address ||
+    maskedFields.addressNumber ||
+    maskedFields.complement;
 
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isFetchingCep, setIsFetchingCep] = useState(false);
@@ -535,10 +555,6 @@ export const Cart: React.FC<CartProps> = ({
     );
   };
 
-  const maskText = (text: string) => {
-    return text || "";
-  };
-
   const formatCepInput = (val: string) => {
     const clean = val.replace(/\D/g, "").slice(0, 8);
     if (clean.length > 5) {
@@ -549,89 +565,145 @@ export const Cart: React.FC<CartProps> = ({
 
   useEffect(() => {
     const cleanPhone = customer.phone.replace(/\D/g, "");
+    if (cleanPhone.length !== 11 || !tenant?.id || cleanPhone === recognizedPhone) {
+      return;
+    }
 
-    if (cleanPhone.length === 11 && tenant?.id && !dataRecovered) {
-      const fetchCRMData = async () => {
-        setIsFetchingCrm(true);
-        console.log("[CRM Lookup] Buscando para:", cleanPhone);
-        try {
-          const res = await fetch(
-            `/api/checkout/address-lookup?tenant_id=${tenant.id}&whatsapp=${cleanPhone}`,
-          );
-          const data = await res.json();
-          console.log("[CRM Lookup] Resultado:", data);
+    const controller = new AbortController();
+    const fetchCRMData = async () => {
+      setIsFetchingCrm(true);
+      try {
+        const res = await fetch(
+          `/api/checkout/address-lookup?tenant_id=${encodeURIComponent(tenant.id)}&whatsapp=${encodeURIComponent(cleanPhone)}`,
+          { signal: controller.signal },
+        );
+        const data = await res.json();
+        if (controller.signal.aborted) return;
 
-          if (res.ok && data && data.found && data.data) {
-            const hasValidAddress = data.hasAddress === true && Boolean(data.data.street);
-            const hasValidName = Boolean(data.data.customer_name);
+        if (res.ok && data && data.found && data.data) {
+          const d = data.data;
+          const hasValidAddress = data.hasAddress === true && Boolean(d.street_masked);
+          const hasValidName = Boolean(d.customer_name_masked);
 
-            if (hasValidAddress || hasValidName) {
-              setSavedAddressPreview({
-                name: data.data.customer_name || "",
-                nameMasked: data.data.customer_name_masked || data.data.customer_name,
-                cep: data.data.cep || "",
-                cepMasked: data.data.cep_masked || data.data.cep,
-                street: data.data.street || "",
-                streetMasked: data.data.street_masked || data.data.street,
-                number: data.data.number || "",
-                numberMasked: data.data.number_masked || "***",
-                neighborhood: data.data.neighborhood || "",
-                city: data.data.city || "",
-                complement: data.data.complement || "",
-                complementMasked: data.data.complement_masked || "*****",
-              });
-              setSavedAddressConfirmed(false);
+          if (hasValidAddress || hasValidName) {
+            const nextMasked: Record<MaskedFieldKey, boolean> = {
+              name: hasValidName,
+              cep: Boolean(hasValidAddress && d.cep_masked),
+              address: Boolean(hasValidAddress && d.street_masked),
+              addressNumber: Boolean(hasValidAddress && d.number_masked),
+              complement: Boolean(hasValidAddress && d.complement_masked),
+            };
 
-              setCustomer((prev) => ({
-                ...prev,
-                name: hasValidName ? (data.data.customer_name || "") : prev.name,
-                neighborhood: data.data.neighborhood || prev.neighborhood,
-                city: data.data.city || prev.city,
-              }));
+            const nextSnapshot: Partial<Record<MaskedFieldKey, string>> = {
+              ...(nextMasked.name ? { name: d.customer_name_masked } : {}),
+              ...(nextMasked.cep ? { cep: d.cep_masked } : {}),
+              ...(nextMasked.address ? { address: d.street_masked } : {}),
+              ...(nextMasked.addressNumber ? { addressNumber: d.number_masked } : {}),
+              ...(nextMasked.complement ? { complement: d.complement_masked } : {}),
+            };
 
-              setDataRecovered(true);
-              toast.success("Dados identificados com proteção de privacidade (LGPD).", {
-                id: "crm-success",
-              });
-            }
+            justClearedMaskedRef.current = null;
+            setMaskedFields(nextMasked);
+            setMaskedSnapshot(nextSnapshot);
+            setRecognizedPhone(cleanPhone);
+            setRecognizedFromAddressLookup(hasValidAddress);
+            setDataRecovered(true);
+
+            setCustomer((prev) => ({
+              ...prev,
+              name: hasValidName ? d.customer_name_masked : prev.name,
+              cep: hasValidAddress ? (d.cep_masked || "") : prev.cep,
+              address: hasValidAddress ? (d.street_masked || "") : prev.address,
+              addressNumber: hasValidAddress ? (d.number_masked || "") : prev.addressNumber,
+              complement: hasValidAddress ? (d.complement_masked || "") : prev.complement,
+              neighborhood: hasValidAddress ? (d.neighborhood || "") : prev.neighborhood,
+              city: hasValidAddress ? (d.city || "") : prev.city,
+            }));
+
+            setErrors((prev) => ({
+              ...prev,
+              ...(hasValidName ? { name: false } : {}),
+              ...(hasValidAddress
+                ? {
+                    address: false,
+                    addressNumber: false,
+                    neighborhood: false,
+                    city: false,
+                  }
+                : {}),
+            }));
           }
-        } catch (e) {
+        }
+      } catch (e: any) {
+        if (e?.name !== "AbortError") {
           console.error("Erro ao buscar histórico", e);
-        } finally {
+        }
+      } finally {
+        if (!controller.signal.aborted) {
           setIsFetchingCrm(false);
         }
-      };
+      }
+    };
 
-      fetchCRMData();
-    }
+    void fetchCRMData();
+    return () => controller.abort();
+  }, [customer.phone, tenant?.id, recognizedPhone]);
 
-    if (cleanPhone.length < 10 && dataRecovered) {
+  const handlePhoneChange = (rawInput: string) => {
+    const raw = rawInput.replace(/\D/g, "").slice(0, 11);
+    const shouldResetRecognized = Boolean(recognizedPhone && raw !== recognizedPhone) || (dataRecovered && raw.length < 11);
+
+    setCustomer((prev) => {
+      if (shouldResetRecognized) {
+        return {
+          ...prev,
+          phone: raw,
+          name: maskedFields.name ? "" : prev.name,
+          cep: maskedFields.cep ? "" : prev.cep,
+          address: maskedFields.address ? "" : prev.address,
+          addressNumber: maskedFields.addressNumber ? "" : prev.addressNumber,
+          complement: maskedFields.complement ? "" : prev.complement,
+          neighborhood: recognizedFromAddressLookup ? "" : prev.neighborhood,
+          city: recognizedFromAddressLookup ? "" : prev.city,
+        };
+      }
+      return { ...prev, phone: raw };
+    });
+
+    if (shouldResetRecognized) {
       setDataRecovered(false);
-      setSavedAddressPreview(null);
-      setSavedAddressConfirmed(true);
+      setRecognizedPhone("");
+      setRecognizedFromAddressLookup(false);
+      setMaskedSnapshot({});
+      setMaskedFields({
+        name: false,
+        cep: false,
+        address: false,
+        addressNumber: false,
+        complement: false,
+      });
+      justClearedMaskedRef.current = null;
     }
-  }, [customer.phone, tenant?.id, dataRecovered]);
 
-  const handleConfirmSavedAddress = () => {
-    if (!savedAddressPreview) return;
-    setSavedAddressConfirmed(true);
-    setCustomer(prev => ({
-      ...prev,
-      name: savedAddressPreview.name || prev.name,
-      cep: savedAddressPreview.cep || prev.cep,
-      address: savedAddressPreview.street || prev.address,
-      addressNumber: savedAddressPreview.number || prev.addressNumber,
-      neighborhood: savedAddressPreview.neighborhood || prev.neighborhood,
-      city: savedAddressPreview.city || prev.city,
-      complement: savedAddressPreview.complement || prev.complement,
-    }));
-    toast.success("Endereço confirmado com sucesso!");
+    if (raw) {
+      setErrors((prev) => ({ ...prev, phone: false }));
+    }
   };
 
-  const handleEditOrNewAddress = () => {
-    setSavedAddressPreview(null);
-    setSavedAddressConfirmed(true);
-    setCustomer(prev => ({
+  const handleClearAddressForEdit = () => {
+    justClearedMaskedRef.current = null;
+    setRecognizedFromAddressLookup(false);
+    setMaskedFields((prev) => ({
+      ...prev,
+      cep: false,
+      address: false,
+      addressNumber: false,
+      complement: false,
+    }));
+    setMaskedSnapshot((prev) => ({
+      ...(prev.name ? { name: prev.name } : {}),
+    }));
+    setCustomer((prev) => ({
       ...prev,
       cep: "",
       address: "",
@@ -640,6 +712,33 @@ export const Cart: React.FC<CartProps> = ({
       city: "",
       complement: "",
     }));
+    setCepError("");
+    setTimeout(() => {
+      if (cepUnknown) {
+        inputRefs.current["address"]?.focus();
+      } else {
+        inputRefs.current["cep"]?.focus();
+      }
+    }, 60);
+  };
+
+  const handleMaskedFieldFocus = (field: MaskedFieldKey) => {
+    if (!maskedFields[field]) return;
+    justClearedMaskedRef.current = field;
+    setMaskedFields((prev) => ({ ...prev, [field]: false }));
+    setCustomer((prev) => ({ ...prev, [field]: "" }));
+  };
+
+  const handleMaskedFieldBlur = (field: MaskedFieldKey) => {
+    if (justClearedMaskedRef.current === field) {
+      justClearedMaskedRef.current = null;
+      const currentVal = String(customer[field] || "").trim();
+      const snapshotVal = maskedSnapshot[field];
+      if (!currentVal && snapshotVal) {
+        setMaskedFields((prev) => ({ ...prev, [field]: true }));
+        setCustomer((prev) => ({ ...prev, [field]: snapshotVal }));
+      }
+    }
   };
 
   const handleSelectDeliveryMode = (mode: "delivery" | "pickup") => {
@@ -649,21 +748,6 @@ export const Cart: React.FC<CartProps> = ({
         const isAddrRetirada = isPickupOrInvalidAddress(prev.address);
         const isNeighRetirada = isPickupOrInvalidAddress(prev.neighborhood);
         const isCepRetirada = isPickupOrInvalidAddress(prev.cep);
-
-        const hasSavedRealAddress =
-          realCustomerData?.address && !isPickupOrInvalidAddress(realCustomerData.address);
-
-        if (hasSavedRealAddress) {
-          return {
-            ...prev,
-            cep: realCustomerData.cep || prev.cep,
-            address: realCustomerData.address || "",
-            addressNumber: realCustomerData.addressNumber || prev.addressNumber,
-            neighborhood: realCustomerData.neighborhood || "",
-            city: realCustomerData.city || prev.city,
-            complement: realCustomerData.complement || prev.complement,
-          };
-        }
 
         return {
           ...prev,
@@ -676,22 +760,29 @@ export const Cart: React.FC<CartProps> = ({
   };
 
   const getDisplayValue = (field: keyof CustomerInfo) => {
-    return customer[field] as string;
+    return (customer[field] as string) || "";
   };
 
   const handleFieldChange = (field: keyof CustomerInfo, value: string) => {
+    justClearedMaskedRef.current = null;
+    if (
+      field === "name" ||
+      field === "cep" ||
+      field === "address" ||
+      field === "addressNumber" ||
+      field === "complement"
+    ) {
+      if (maskedFields[field]) {
+        setMaskedFields((prev) => ({ ...prev, [field]: false }));
+      }
+    }
+    if (field === "neighborhood" || field === "city") {
+      setRecognizedFromAddressLookup(false);
+    }
     setCustomer((prev) => ({ ...prev, [field]: value }));
-    setEditedFields((prev) => ({ ...prev, [field]: true }));
     if (value) {
       setErrors((prev) => ({ ...prev, [field]: false }));
     }
-  };
-
-  const getFinalSubmitValue = (field: keyof CustomerInfo) => {
-    if (realCustomerData && realCustomerData[field] && !editedFields[field]) {
-      return realCustomerData[field] as string;
-    }
-    return customer[field] as string;
   };
 
   const grossSubtotal = items.reduce(
@@ -794,7 +885,7 @@ export const Cart: React.FC<CartProps> = ({
 
     // 1. Modalidade Taxa por Bairro
     if (isNeighborhoodType) {
-      const cleanNeighborhood = (getFinalSubmitValue("neighborhood") || "").trim().toLowerCase();
+      const cleanNeighborhood = (customer.neighborhood || "").trim().toLowerCase();
       if (!cleanNeighborhood) {
         setDeliveryFee(0);
         setDeliveryError("");
@@ -840,13 +931,13 @@ export const Cart: React.FC<CartProps> = ({
       return;
     }
 
-    // 3. Modalidade Taxa Dinâmica / Distância por KM (mantida 100% inalterada)
+    // 3. Modalidade Taxa Dinâmica / Distância por KM
     if (isDistanceType) {
-      const cleanAddress = getFinalSubmitValue("address");
-      const cleanNeighborhood = getFinalSubmitValue("neighborhood");
-      const cleanCity = getFinalSubmitValue("city");
-      const cleanNumber = getFinalSubmitValue("addressNumber");
-      const cleanCep = getFinalSubmitValue("cep");
+      const cleanAddress = customer.address || "";
+      const cleanNeighborhood = customer.neighborhood || "";
+      const cleanCity = customer.city || "";
+      const cleanNumber = customer.addressNumber || "";
+      const cleanCep = customer.cep || "";
 
       const isAddressIncomplete = !cleanAddress || !cleanNeighborhood || !cleanCity;
       if (isAddressIncomplete) {
@@ -869,7 +960,17 @@ export const Cart: React.FC<CartProps> = ({
             body: JSON.stringify({
               tenantId: tenant.id,
               customerAddress: fullAddress,
-              orderTotal: subtotal
+              orderTotal: subtotal,
+              whatsapp: hasAnyMaskedAddressField ? customer.phone : undefined,
+              useSavedAddressForFee: hasAnyMaskedAddressField,
+              maskedFields: hasAnyMaskedAddressField ? maskedFields : undefined,
+              addressParts: {
+                street: cleanAddress,
+                number: cleanNumber,
+                neighborhood: cleanNeighborhood,
+                city: cleanCity,
+                cep: cleanCep,
+              },
             }),
           });
           
@@ -896,18 +997,22 @@ export const Cart: React.FC<CartProps> = ({
     tenant?.deliverySettings,
     tenant?.id,
     subtotal,
+    deliveryMode,
+    customer.phone,
     customer.address,
     customer.addressNumber,
     customer.neighborhood,
     customer.city,
     customer.cep,
-    realCustomerData,
-    editedFields,
+    hasAnyMaskedAddressField,
+    maskedFields.address,
+    maskedFields.addressNumber,
+    maskedFields.cep,
   ]);
 
   const total = Math.max(0, subtotal - discount + (deliveryFee === -1 ? 0 : deliveryFee));
 
-  const isAddressIncomplete = !getFinalSubmitValue("address") || !getFinalSubmitValue("neighborhood") || !getFinalSubmitValue("city");
+  const isAddressIncomplete = !customer.address || !customer.neighborhood || !customer.city;
   const isDeliveryPending = Boolean(
     deliveryMode === "delivery" &&
     tenant?.deliverySettings?.enabled &&
@@ -1004,12 +1109,10 @@ export const Cart: React.FC<CartProps> = ({
           neighborhood: data.bairro || prev.neighborhood,
           city: `${data.localidade} - ${data.uf}`,
         }));
-        setEditedFields((prev) => ({
+        setMaskedFields((prev) => ({
           ...prev,
-          ...(data.logradouro ? { address: true } : {}),
-          ...(data.bairro ? { neighborhood: true } : {}),
-          city: true,
-          cep: true,
+          cep: false,
+          ...(data.logradouro ? { address: false } : {}),
         }));
         setErrors((prev) => ({
           ...prev,
@@ -1033,10 +1136,11 @@ export const Cart: React.FC<CartProps> = ({
 
   // Busca automática do CEP quando o usuário digita/cola 8 dígitos
   useEffect(() => {
+    if (maskedFields.cep) return;
     const cleanCep = customer.cep?.replace(/\D/g, "");
     if (cleanCep && cleanCep.length === 8) {
       // Ignora se o CEP atual estiver mascarado (contém asteriscos vindos do CRM)
-      const hasAsterisks = customer.cep.includes("*");
+      const hasAsterisks = customer.cep?.includes("*");
       if (!hasAsterisks) {
         const debounce = setTimeout(() => {
           handleFetchCep();
@@ -1044,7 +1148,7 @@ export const Cart: React.FC<CartProps> = ({
         return () => clearTimeout(debounce);
       }
     }
-  }, [customer.cep]);
+  }, [customer.cep, maskedFields.cep]);
 
   const handleCepKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === "Enter") {
@@ -1059,7 +1163,9 @@ export const Cart: React.FC<CartProps> = ({
       return alert(
         "Para consultar o mapa, preencha pelo menos a Rua e a Cidade.",
       );
-    const query = `${address}, ${addressNumber || ""}, ${neighborhood || ""}, ${city}`;
+    const safeStreet = maskedFields.address || address.includes("*") ? "" : address;
+    const safeNum = maskedFields.addressNumber || (addressNumber || "").includes("*") ? "" : addressNumber;
+    const query = [safeStreet, safeNum, neighborhood || "", city].filter(Boolean).join(", ");
     const mapUrl = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(query)}`;
     setCustomer((prev) => ({ ...prev, locationUrl: mapUrl }));
     window.open(mapUrl, "_blank");
@@ -1078,14 +1184,14 @@ export const Cart: React.FC<CartProps> = ({
 
     requiredFields.forEach((field) => {
       // @ts-ignore
-      const val = getFinalSubmitValue(field);
+      const val = customer[field];
       if (!val || val.toString().trim() === "") {
         newErrors[field] = true;
         hasError = true;
       }
     });
 
-    const finalPhone = getFinalSubmitValue("phone");
+    const finalPhone = customer.phone || "";
     if (!hasError && finalPhone.replace(/\D/g, "").length < 10) {
       alert("Por favor, insira um número de telefone válido com DDD.");
       newErrors["phone"] = true;
@@ -1150,14 +1256,14 @@ export const Cart: React.FC<CartProps> = ({
       return;
     }
 
-    const cName = getFinalSubmitValue("name");
-    const cPhone = getFinalSubmitValue("phone");
-    const cAddress = getFinalSubmitValue("address");
-    const cNumber = getFinalSubmitValue("addressNumber");
-    const cCity = getFinalSubmitValue("city");
-    const cCep = getFinalSubmitValue("cep");
-    const cNeighborhood = getFinalSubmitValue("neighborhood");
-    const cComplement = getFinalSubmitValue("complement");
+    const cName = customer.name || "";
+    const cPhone = customer.phone || "";
+    const cAddress = customer.address || "";
+    const cNumber = customer.addressNumber || "";
+    const cCity = customer.city || "";
+    const cCep = customer.cep || "";
+    const cNeighborhood = customer.neighborhood || "";
+    const cComplement = customer.complement || "";
 
     if (customer.paymentMethod === "Dinheiro") {
       if (customer.changeFor) {
@@ -1182,7 +1288,15 @@ export const Cart: React.FC<CartProps> = ({
     }
 
     let finalLocationUrl = "";
-    if (deliveryMode === "delivery" && cAddress && cCity) {
+    if (
+      deliveryMode === "delivery" &&
+      !maskedFields.address &&
+      !maskedFields.addressNumber &&
+      !cAddress.includes("*") &&
+      !cNumber.includes("*") &&
+      cAddress &&
+      cCity
+    ) {
       const query = `${cAddress}, ${cNumber}, ${cNeighborhood}, ${cCity}`;
       finalLocationUrl = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(query)}`;
     }
@@ -1204,15 +1318,21 @@ export const Cart: React.FC<CartProps> = ({
 
     const finalCustomerData: CustomerInfo = {
       ...customer,
-      name: cName || "",
-      phone: cPhone || "",
-      address: deliveryMode === "pickup" ? "Retirada na Loja" : (cAddress || ""),
-      addressNumber: deliveryMode === "pickup" ? "" : (cNumber || ""),
-      city: deliveryMode === "pickup" ? (tenant?.name || "Nossa Loja") : (cCity || ""),
+      name: cName,
+      phone: cPhone,
+      address: deliveryMode === "pickup" ? "Retirada na Loja" : cAddress,
+      addressNumber: deliveryMode === "pickup" ? "" : cNumber,
+      city: deliveryMode === "pickup" ? (tenant?.name || "Nossa Loja") : cCity,
       cep: deliveryMode === "pickup" ? "Retirada" : (cCep || "Não informado"),
-      neighborhood: deliveryMode === "pickup" ? "Retirada na Loja" : (cNeighborhood || ""),
-      complement: deliveryMode === "pickup" ? "" : (cComplement || ""),
+      neighborhood: deliveryMode === "pickup" ? "Retirada na Loja" : cNeighborhood,
+      complement: deliveryMode === "pickup" ? "" : cComplement,
       locationUrl: finalLocationUrl,
+      ...(hasAnyMaskedField
+        ? {
+            useSavedCustomerData: true,
+            maskedFields: { ...maskedFields },
+          }
+        : {}),
       ...(shouldRequestPec
         ? { cpf: cleanPecCpf, pecLoyaltyRequested: true }
         : { cpf: undefined, pecLoyaltyRequested: false }),
@@ -1264,11 +1384,13 @@ export const Cart: React.FC<CartProps> = ({
 
     setStatusMessage("Enviando seu pedido...");
     try {
-      // Salva o endereço de entrega no perfil do cliente APENAS se for Entrega em Domicílio e endereço válido
+      // Salva histórico de entrega apenas quando não há campos de endereço mascarados (o endpoint /api/checkout/orders já atualiza após resolver no servidor)
       if (
         deliveryMode === "delivery" &&
         tenant?.id &&
         finalCustomerData.phone &&
+        !hasAnyMaskedAddressField &&
+        !maskedFields.name &&
         cAddress &&
         !isPickupOrInvalidAddress(cAddress) &&
         !isPickupOrInvalidAddress(cNeighborhood)
@@ -1287,6 +1409,7 @@ export const Cart: React.FC<CartProps> = ({
             city: cCity || "",
             complement: cComplement || "",
             delivery_mode: "delivery",
+            masked_fields: maskedFields,
           }),
         }).catch((e) => console.error("Could not save address history", e));
       }
@@ -1855,10 +1978,7 @@ export const Cart: React.FC<CartProps> = ({
                       placeholder="(00) 00000-0000"
                       className={getInputClass("phone")}
                       value={formatPhone(customer.phone)}
-                      onChange={(e) => {
-                        const raw = e.target.value.replace(/\D/g, "").slice(0, 11);
-                        handleFieldChange("phone", raw);
-                      }}
+                      onChange={(e) => handlePhoneChange(e.target.value)}
                       maxLength={15}
                     />
                     {isFetchingCrm && (
@@ -1871,11 +1991,22 @@ export const Cart: React.FC<CartProps> = ({
                     )}
                   </div>
                   {dataRecovered && (
-                    <div className="flex items-center gap-1 mt-1 px-2 text-emerald-600 animate-in fade-in slide-in-from-top-2">
-                      <CheckCircle size={12} />
-                      <span className="text-[10px] font-bold">
-                        Dados de entrega recuperados automaticamente!
+                    <div className="flex flex-wrap items-center justify-between gap-2 mt-1.5 px-2 text-emerald-700 animate-in fade-in slide-in-from-top-1">
+                      <span className="flex items-center gap-1.5 text-[11px] font-bold">
+                        <CheckCircle size={13} className="shrink-0 text-emerald-600" />
+                        <span>
+                          ✓ Cadastro reconhecido — seus dados foram preenchidos com proteção de privacidade.
+                        </span>
                       </span>
+                      {deliveryMode === "delivery" && (
+                        <button
+                          type="button"
+                          onClick={handleClearAddressForEdit}
+                          className="text-[11px] font-black underline text-emerald-700 hover:text-emerald-900 cursor-pointer shrink-0"
+                        >
+                          Alterar endereço
+                        </button>
+                      )}
                     </div>
                   )}
                 </div>
@@ -1889,9 +2020,12 @@ export const Cart: React.FC<CartProps> = ({
                       inputRefs.current["name"] = el;
                     }}
                     type="text"
+                    autoComplete="off"
                     placeholder="Como devemos lhe chamar?"
                     className={getInputClass("name")}
                     value={getDisplayValue("name")}
+                    onFocus={() => handleMaskedFieldFocus("name")}
+                    onBlur={() => handleMaskedFieldBlur("name")}
                     onChange={(e) => handleFieldChange("name", e.target.value)}
                   />
                 </div>
@@ -2103,46 +2237,6 @@ export const Cart: React.FC<CartProps> = ({
                   <MapPin size={14} /> Mapa
                 </button>
               </div>
-              {savedAddressPreview && !savedAddressConfirmed && (
-                <div className="bg-gradient-to-br from-emerald-50 to-teal-50 border-2 border-emerald-300 rounded-[2rem] p-6 shadow-xl space-y-4 animate-in fade-in zoom-in-95 duration-300 mb-6">
-                  <div className="flex items-center gap-3">
-                    <div className="w-10 h-10 bg-emerald-600 text-white rounded-2xl flex items-center justify-center shrink-0 shadow-md">
-                      <ShieldAlert size={20} />
-                    </div>
-                    <div>
-                      <h4 className="text-base font-black text-emerald-900 leading-tight">
-                        🔒 Dados encontrados com proteção de privacidade
-                      </h4>
-                      <p className="text-xs font-bold text-emerald-700 mt-0.5">
-                        Localizamos um endereço salvo para este WhatsApp.
-                      </p>
-                    </div>
-                  </div>
-
-                  <div className="bg-white/90 border border-emerald-100 rounded-2xl p-4 text-xs font-bold text-gray-800 space-y-1 shadow-sm">
-                    <p className="text-gray-900 font-black">{savedAddressPreview.nameMasked}</p>
-                    <p>{savedAddressPreview.streetMasked}, Nº {savedAddressPreview.numberMasked} — {savedAddressPreview.neighborhood}, {savedAddressPreview.city} (CEP {savedAddressPreview.cepMasked})</p>
-                    {savedAddressPreview.complementMasked && <p className="text-gray-500">Complemento: {savedAddressPreview.complementMasked}</p>}
-                  </div>
-
-                  <div className="flex flex-col sm:flex-row gap-3">
-                    <button
-                      type="button"
-                      onClick={handleConfirmSavedAddress}
-                      className="flex-1 py-3.5 px-4 bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white font-black text-xs uppercase tracking-widest rounded-2xl shadow-lg shadow-emerald-600/20 transition-all flex items-center justify-center gap-2"
-                    >
-                      <CheckCircle size={16} /> Confirmar e usar este endereço
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleEditOrNewAddress}
-                      className="py-3.5 px-4 bg-white hover:bg-gray-50 active:scale-95 text-gray-700 font-bold text-xs uppercase tracking-widest rounded-2xl border border-gray-200 transition-all flex items-center justify-center gap-2 shadow-sm"
-                    >
-                      Usar outro endereço / Editar
-                    </button>
-                  </div>
-                </div>
-              )}
 
               <div className="space-y-2">
                 <div className="flex items-center justify-between px-1">
@@ -2190,10 +2284,16 @@ export const Cart: React.FC<CartProps> = ({
                   <div className="animate-in fade-in slide-in-from-top-2">
                     <div className="flex gap-2">
                       <input
+                        ref={(el) => {
+                          inputRefs.current["cep"] = el;
+                        }}
                         type="text"
+                        autoComplete="off"
                         placeholder="00000-000"
                         className="flex-1 bg-white border-2 border-gray-50 rounded-2xl py-4 px-6 focus:border-emerald-500 outline-none text-black font-bold placeholder:text-gray-300"
                         value={getDisplayValue("cep")}
+                        onFocus={() => handleMaskedFieldFocus("cep")}
+                        onBlur={() => handleMaskedFieldBlur("cep")}
                         onChange={(e) => {
                           const formatted = formatCepInput(e.target.value);
                           handleFieldChange("cep", formatted);
@@ -2234,9 +2334,12 @@ export const Cart: React.FC<CartProps> = ({
                       inputRefs.current["address"] = el;
                     }}
                     type="text"
+                    autoComplete="off"
                     placeholder="Nome da rua"
                     className={getInputClass("address")}
                     value={getDisplayValue("address")}
+                    onFocus={() => handleMaskedFieldFocus("address")}
+                    onBlur={() => handleMaskedFieldBlur("address")}
                     onChange={(e) =>
                       handleFieldChange("address", e.target.value)
                     }
@@ -2254,6 +2357,7 @@ export const Cart: React.FC<CartProps> = ({
                       inputRefs.current["addressNumber"] = el;
                     }}
                     type="tel"
+                    autoComplete="off"
                     placeholder="123"
                     className={getInputClass(
                       "addressNumber",
@@ -2267,6 +2371,8 @@ export const Cart: React.FC<CartProps> = ({
                       caretColor: "#000000",
                     }}
                     value={getDisplayValue("addressNumber")}
+                    onFocus={() => handleMaskedFieldFocus("addressNumber")}
+                    onBlur={() => handleMaskedFieldBlur("addressNumber")}
                     onChange={(e) =>
                       handleFieldChange("addressNumber", e.target.value)
                     }
@@ -2279,9 +2385,12 @@ export const Cart: React.FC<CartProps> = ({
                 </label>
                 <input
                   type="text"
+                  autoComplete="off"
                   placeholder="Apto, Bloco, Casa..."
                   className="w-full bg-white border-2 border-gray-50 rounded-2xl py-4 px-6 focus:border-emerald-500 outline-none text-black font-bold placeholder:text-gray-300"
                   value={getDisplayValue("complement") || ""}
+                  onFocus={() => handleMaskedFieldFocus("complement")}
+                  onBlur={() => handleMaskedFieldBlur("complement")}
                   onChange={(e) =>
                     handleFieldChange("complement", e.target.value)
                   }

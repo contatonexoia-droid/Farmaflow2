@@ -1805,89 +1805,17 @@ const isMissingOptionalOrderColumnError = (error: any): boolean => {
 };
 
 export const saveOrderByTenant = async (tenantId: string, order: Order) => {
-  if (!isSupabaseConfigured()) throw new Error("CONFIG_MISSING");
   try {
-    const safeOrigin = normalizeOrderOrigin(order.origin) || "direto";
-    const resolvedMarketingOptIn = Boolean(
-      order.marketingOptIn ?? order.marketing_opt_in ?? order.customer?.marketingOptIn ?? false
-    );
-    const cleanCpf = sanitizeCpf(
-      order.customerCpf ?? order.customer_cpf ?? order.customer?.cpf ?? ""
-    );
-    const hasValidCpf = cleanCpf.length === 11 && isValidCpf(cleanCpf);
-    const resolvedPecRequested = Boolean(
-      (order.pecLoyaltyRequested ??
-        order.pec_loyalty_requested ??
-        order.customer?.pecLoyaltyRequested ??
-        false) &&
-        hasValidCpf
-    );
-    const basePayload = {
-      id: order.id,
-      tenant_id: tenantId,
-      items: order.items,
-      customer: {
-        ...order.customer,
-        marketingOptIn: resolvedMarketingOptIn,
-        couponDiscount: order.couponDiscount, // Store here as fallback for missing column
-        orderOrigin: safeOrigin, // Fallback seguro caso a coluna origin ainda não exista no banco
-        ...(resolvedPecRequested
-          ? { cpf: cleanCpf, pecLoyaltyRequested: true }
-          : { cpf: undefined, pecLoyaltyRequested: false }),
-      },
-      total: order.total,
-      date: order.date || new Date().toISOString(),
-      status: order.status,
-      observation: order.observation,
-      receipt_file: order.receiptFile,
-      applied_coupon: order.appliedCoupon,
-      delivery_mode: order.deliveryMode || "delivery",
-    };
-
-    const payloadWithExtendedCols: Record<string, any> = {
-      ...basePayload,
-      origin: safeOrigin,
-      marketing_opt_in: resolvedMarketingOptIn,
-      customer_cpf: resolvedPecRequested ? cleanCpf : null,
-      pec_loyalty_requested: resolvedPecRequested,
-    };
-
-    await retryRequest(async () => {
-      const insertCandidate: Record<string, any> = { ...payloadWithExtendedCols };
-      for (let attempt = 0; attempt < 6; attempt++) {
-        const { error } = await supabase.from("orders").insert(insertCandidate);
-        if (!error) break;
-        if (!isMissingOptionalOrderColumnError(error)) {
-          throw error;
-        }
-        const errText = `${error.message || ""} ${error.details || ""} ${error.hint || ""}`.toLowerCase();
-        let removedAny = false;
-        for (const optCol of ["customer_cpf", "pec_loyalty_requested", "marketing_opt_in", "origin"]) {
-          if (optCol in insertCandidate && errText.includes(optCol)) {
-            delete insertCandidate[optCol];
-            removedAny = true;
-          }
-        }
-        if (!removedAny) {
-          // Schema cache generic mismatch: drop remaining optional columns before basePayload
-          const { error: baseErr } = await supabase.from("orders").insert(basePayload);
-          if (baseErr) throw baseErr;
-          break;
-        }
-      }
-      
-      // Call new deduct-stock endpoint
-      try {
-        await fetch("/api/checkout/deduct-stock", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ tenantId, items: order.items })
-        });
-      } catch (e) {
-        console.error("Erro ao notificar baixa de estoque", e);
-      }
+    const response = await fetch("/api/checkout/orders", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ tenantId, order }),
     });
 
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || !data?.success) {
+      throw new Error(data?.message || data?.error || "Erro ao finalizar pedido.");
+    }
   } catch (e) {
     handleNetworkError(e, "Finalizar Pedido");
     throw e;

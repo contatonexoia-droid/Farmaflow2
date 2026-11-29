@@ -16,6 +16,8 @@ import * as XLSX from "xlsx";
 
 import { checkTenantAccess } from "./checkTenantAccess.js";
 import { calculateDeliveryDistance } from "./lib/maps.js";
+import { sanitizeCpf, isValidCpf } from "./utils/cpf.js";
+import { normalizeOrderOrigin } from "./lib/orderOrigin.js";
 
 import { dispatcher } from "./services/asyncDispatcher.js";
 import { whatsappHealthManager } from "./services/whatsappHealthManager.js";
@@ -10729,6 +10731,36 @@ app.post("/api/checkout/delivery-fee", deliveryFeeLimiter, async (req, res) => {
         });
       }
 
+      let effectiveCustomerAddress = customerAddress;
+      if (req.body.useSavedAddressForFee && req.body.whatsapp) {
+        const cleanWa = String(req.body.whatsapp).replace(/\D/g, "");
+        if (cleanWa.length >= 10) {
+          const savedRow = await lookupSavedCustomerRecord(tenantId, cleanWa);
+          if (savedRow) {
+            const parts = req.body.addressParts || {};
+            const mf = req.body.maskedFields || {};
+            const resolvedStreet =
+              mf.address || looksMaskedValue(parts.street)
+                ? savedRow.street || ""
+                : parts.street || savedRow.street || "";
+            const resolvedNumber =
+              mf.addressNumber || looksMaskedValue(parts.number)
+                ? savedRow.number || "S/N"
+                : parts.number || "S/N";
+            const resolvedNeighborhood =
+              parts.neighborhood || savedRow.neighborhood || "";
+            const resolvedCity = parts.city || savedRow.city || "";
+            const resolvedCep =
+              mf.cep || looksMaskedValue(parts.cep)
+                ? savedRow.cep || ""
+                : parts.cep || "";
+            if (resolvedStreet && resolvedNeighborhood && resolvedCity) {
+              effectiveCustomerAddress = `${resolvedStreet}, ${resolvedNumber || "S/N"} - ${resolvedNeighborhood}, ${resolvedCity} ${resolvedCep ? `- CEP: ${resolvedCep}` : ""}`;
+            }
+          }
+        }
+      }
+
       let distanceKm = 0;
       let fromCache = false;
 
@@ -10741,7 +10773,7 @@ app.post("/api/checkout/delivery-fee", deliveryFeeLimiter, async (req, res) => {
           .from('delivery_distance_cache')
           .select('distance_km')
           .eq('origin_address', storeAddress)
-          .eq('destination_address', customerAddress)
+          .eq('destination_address', effectiveCustomerAddress)
           .gte('created_at', thirtyDaysAgo.toISOString())
           .limit(1)
           .single();
@@ -10761,7 +10793,7 @@ app.post("/api/checkout/delivery-fee", deliveryFeeLimiter, async (req, res) => {
         console.log('Calculando rota de:', addressFromDatabase);
 
         // 2. Calculate Distance using Google Maps API
-        const distanceResult = await calculateDeliveryDistance(addressFromDatabase, customerAddress);
+        const distanceResult = await calculateDeliveryDistance(addressFromDatabase, effectiveCustomerAddress);
         
         // Security Fallback 2: Se a API falhar (ex: OVER_QUERY_LIMIT)
         if (!distanceResult.success) {
@@ -10780,7 +10812,7 @@ app.post("/api/checkout/delivery-fee", deliveryFeeLimiter, async (req, res) => {
 
           // Heuristic: Check if customer city matches store city
           const storeCityMatch = addressFromDatabase.match(/,\s*([^,]+)(?:\s*-\s*[A-Z]{2})?$/);
-          const customerCityMatch = customerAddress.match(/,\s*([^,]+)(?:\s*-\s*[A-Z]{2})?(?:\s*-\s*CEP.*)?$/i);
+          const customerCityMatch = effectiveCustomerAddress.match(/,\s*([^,]+)(?:\s*-\s*[A-Z]{2})?(?:\s*-\s*CEP.*)?$/i);
           
           const storeCity = storeCityMatch ? storeCityMatch[1].trim().toLowerCase() : "";
           const customerCity = customerCityMatch ? customerCityMatch[1].trim().toLowerCase() : "";
@@ -10815,7 +10847,7 @@ app.post("/api/checkout/delivery-fee", deliveryFeeLimiter, async (req, res) => {
             .from('delivery_distance_cache')
             .insert({
                origin_address: storeAddress,
-               destination_address: customerAddress,
+               destination_address: effectiveCustomerAddress,
                distance_km: distanceKm,
                created_at: new Date().toISOString()
             });
@@ -11012,20 +11044,26 @@ function isValidRealDeliveryAddress(street?: string, neighborhood?: string, cep?
   return s.length >= 3;
 }
 
+function looksMaskedValue(val?: string | null): boolean {
+  if (!val) return false;
+  return /\*{2,}/.test(String(val).trim());
+}
+
 function maskCustomerName(name: string): string {
   if (!name) return "";
-  const parts = name.trim().split(/\s+/);
-  if (parts.length === 1) {
-    return parts[0].slice(0, 3) + "***";
-  }
-  return `${parts[0]} ${parts[1].charAt(0)}***`;
+  const trimmed = name.trim();
+  if (!trimmed) return "";
+  const firstWord = trimmed.split(/\s+/)[0];
+  if (firstWord.length <= 2) return firstWord.charAt(0) + "***";
+  return firstWord.slice(0, 3) + "***";
 }
 
 function maskStreetName(street: string): string {
   if (!street) return "";
   const trimmed = street.trim();
   if (trimmed.length <= 4) return trimmed.slice(0, 2) + "***";
-  return trimmed.slice(0, 4) + "*****";
+  if (trimmed.length <= 7) return trimmed.slice(0, 4) + "*****";
+  return trimmed.slice(0, 7) + "*****";
 }
 
 function maskCepValue(cep: string): string {
@@ -11037,83 +11075,191 @@ function maskCepValue(cep: string): string {
   return "***-***";
 }
 
+interface SavedCustomerAddressRecord {
+  customer_name: string;
+  cep: string;
+  street: string;
+  number: string;
+  complement: string;
+  neighborhood: string;
+  city: string;
+}
+
+async function lookupSavedCustomerRecord(
+  tenantId: string,
+  cleanWhatsapp: string,
+): Promise<SavedCustomerAddressRecord | null> {
+  if (!tenantId || !cleanWhatsapp) return null;
+
+  let addrData: any = null;
+  try {
+    const { data, error } = await supabaseAdmin
+      .from("delivery_addresses")
+      .select("customer_name, cep, street, number, complement, neighborhood, city")
+      .eq("tenant_id", tenantId)
+      .eq("whatsapp", cleanWhatsapp)
+      .maybeSingle();
+
+    if (!error && data) {
+      addrData = data;
+    }
+  } catch {}
+
+  const record: SavedCustomerAddressRecord = {
+    customer_name:
+      addrData?.customer_name && !looksMaskedValue(addrData.customer_name)
+        ? String(addrData.customer_name).trim()
+        : "",
+    cep:
+      addrData?.cep && !looksMaskedValue(addrData.cep)
+        ? String(addrData.cep).trim()
+        : "",
+    street:
+      addrData?.street && !looksMaskedValue(addrData.street)
+        ? String(addrData.street).trim()
+        : "",
+    number:
+      addrData?.number && !looksMaskedValue(addrData.number)
+        ? String(addrData.number).trim()
+        : "",
+    complement:
+      addrData?.complement && !looksMaskedValue(addrData.complement)
+        ? String(addrData.complement).trim()
+        : "",
+    neighborhood:
+      addrData?.neighborhood && !looksMaskedValue(addrData.neighborhood)
+        ? String(addrData.neighborhood).trim()
+        : "",
+    city:
+      addrData?.city && !looksMaskedValue(addrData.city)
+        ? String(addrData.city).trim()
+        : "",
+  };
+
+  const hasAddressInTable = isValidRealDeliveryAddress(
+    record.street,
+    record.neighborhood,
+    record.cep,
+  );
+
+  // Fallback / complemento via último pedido do cliente caso algum campo falte em delivery_addresses
+  if (!record.customer_name || !hasAddressInTable) {
+    try {
+      const { data: recentOrders } = await supabaseAdmin
+        .from("orders")
+        .select("customer, delivery_mode, date")
+        .eq("tenant_id", tenantId)
+        .order("date", { ascending: false })
+        .limit(80);
+
+      if (Array.isArray(recentOrders)) {
+        for (const ord of recentOrders) {
+          const c = ord?.customer || {};
+          const ordPhone = String(c.phone || "").replace(/\D/g, "");
+          if (!ordPhone || ordPhone !== cleanWhatsapp) continue;
+
+          const ordName = String(c.name || "").trim();
+          if (
+            !record.customer_name &&
+            ordName &&
+            !looksMaskedValue(ordName) &&
+            !ordName.toLowerCase().includes("retirada")
+          ) {
+            record.customer_name = ordName;
+          }
+
+          if (
+            !isValidRealDeliveryAddress(record.street, record.neighborhood, record.cep) &&
+            ord?.delivery_mode !== "pickup" &&
+            isValidRealDeliveryAddress(c.address, c.neighborhood, c.cep) &&
+            !looksMaskedValue(c.address)
+          ) {
+            record.street = String(c.address || "").trim();
+            record.number = !looksMaskedValue(c.addressNumber)
+              ? String(c.addressNumber || "").trim()
+              : "";
+            record.complement = !looksMaskedValue(c.complement)
+              ? String(c.complement || "").trim()
+              : "";
+            record.neighborhood = String(c.neighborhood || "").trim();
+            record.city = String(c.city || "").trim();
+            record.cep = !looksMaskedValue(c.cep) ? String(c.cep || "").trim() : "";
+          }
+
+          if (
+            record.customer_name &&
+            isValidRealDeliveryAddress(record.street, record.neighborhood, record.cep)
+          ) {
+            break;
+          }
+        }
+      }
+    } catch {}
+  }
+
+  if (
+    !record.customer_name &&
+    !isValidRealDeliveryAddress(record.street, record.neighborhood, record.cep)
+  ) {
+    return null;
+  }
+
+  return record;
+}
+
 app.get("/api/checkout/address-lookup", async (req, res) => {
   try {
-    const { whatsapp, tenant_id } = req.query;
-    if (!whatsapp || !tenant_id) {
+    const whatsappRaw = String(req.query.whatsapp || "");
+    const tenantId = String(req.query.tenant_id || "").trim();
+    const cleanWhatsapp = whatsappRaw.replace(/\D/g, "");
+    if (!cleanWhatsapp || !tenantId) {
       return res.status(400).json({ error: "whatsapp and tenant_id are required" });
     }
 
-    const { data, error } = await supabase
-      .from("delivery_addresses")
-      .select("customer_name, cep, street, number, complement, neighborhood, city")
-      .eq("tenant_id", tenant_id as string)
-      .eq("whatsapp", (whatsapp as string).replace(/\D/g, ""))
-      .single();
-
-    if (error) {
-      if (error.code === "PGRST116" || error.code === "42P01") {
-        return res.json({ found: false });
-      }
-      return res.status(500).json({ error: error.message });
+    const record = await lookupSavedCustomerRecord(tenantId, cleanWhatsapp);
+    if (!record) {
+      return res.json({ found: false });
     }
 
-    if (data) {
-      const hasRealAddress = isValidRealDeliveryAddress(data.street, data.neighborhood, data.cep);
-      const cleanCep = (data.cep || "").replace(/\D/g, "");
-      const hasValidName = data.customer_name && !data.customer_name.toLowerCase().includes("retirada");
+    const hasRealAddress = isValidRealDeliveryAddress(
+      record.street,
+      record.neighborhood,
+      record.cep,
+    );
+    const hasValidName = Boolean(
+      record.customer_name &&
+        !record.customer_name.toLowerCase().includes("retirada") &&
+        !looksMaskedValue(record.customer_name),
+    );
 
-      if (!hasRealAddress) {
-        if (hasValidName) {
-          return res.json({
-            found: true,
-            hasAddress: false,
-            data: {
-              customer_name: data.customer_name,
-              customer_name_masked: maskCustomerName(data.customer_name),
-              cep: "",
-              cep_masked: "",
-              street: "",
-              street_masked: "",
-              neighborhood: "",
-              city: "",
-              number: "",
-              number_masked: "",
-              complement: "",
-              complement_masked: ""
-            }
-          });
-        }
-        return res.json({ found: false });
-      }
-
-      res.json({
-        found: true,
-        hasAddress: true,
-        data: {
-          customer_name: data.customer_name,
-          customer_name_masked: hasValidName ? maskCustomerName(data.customer_name) : "",
-          cep: cleanCep.length === 8 ? data.cep : (cleanCep.length > 0 ? data.cep : ""),
-          cep_masked: maskCepValue(data.cep),
-          street: data.street,
-          street_masked: maskStreetName(data.street),
-          neighborhood: data.neighborhood,
-          city: data.city,
-          number: data.number || "",
-          number_masked: "***",
-          complement: data.complement || "",
-          complement_masked: "*****",
-          useSavedAddressToken: true
-        }
-      });
-    } else {
-      res.json({ found: false });
+    if (!hasRealAddress && !hasValidName) {
+      return res.json({ found: false });
     }
+
+    const hasComplement = Boolean(record.complement && record.complement.trim());
+    const hasNumber = Boolean(record.number && record.number.trim());
+
+    // LGPD: NUNCA retornar nome, CEP, rua, número ou complemento em texto puro nesta rota pública
+    return res.json({
+      found: true,
+      hasName: hasValidName,
+      hasAddress: hasRealAddress,
+      hasComplement: hasRealAddress && hasComplement,
+      data: {
+        customer_name_masked: hasValidName ? maskCustomerName(record.customer_name) : "",
+        cep_masked: hasRealAddress ? maskCepValue(record.cep) : "",
+        street_masked: hasRealAddress ? maskStreetName(record.street) : "",
+        number_masked: hasRealAddress && hasNumber ? "***" : "",
+        complement_masked: hasRealAddress && hasComplement ? "*****" : "",
+        neighborhood: hasRealAddress ? record.neighborhood || "" : "",
+        city: hasRealAddress ? record.city || "" : "",
+        useSavedCustomerDataToken: true,
+      },
+    });
   } catch (e: any) {
     res.status(500).json({ error: e.message });
   }
 });
-
 
 // Endpoint para baixa de estoque via checkout
 app.post("/api/checkout/deduct-stock", async (req, res) => {
@@ -11155,13 +11301,28 @@ app.post("/api/checkout/deduct-stock", async (req, res) => {
 
 app.post("/api/checkout/address-save", async (req, res) => {
   try {
-    const { tenant_id, whatsapp, customer_name, cep, street, number, neighborhood, city, complement, delivery_mode, marketing_opt_in } = req.body;
+    const {
+      tenant_id,
+      whatsapp,
+      customer_name,
+      cep,
+      street,
+      number,
+      neighborhood,
+      city,
+      complement,
+      delivery_mode,
+      marketing_opt_in,
+      masked_fields,
+      maskedFields,
+    } = req.body;
     if (!tenant_id || !whatsapp) {
       return res.status(400).json({ error: "whatsapp and tenant_id are required" });
     }
 
     const cleanWhatsapp = String(whatsapp).replace(/\D/g, "");
     const hasMarketingOptIn = typeof marketing_opt_in === "boolean";
+    const mf = masked_fields || maskedFields || {};
 
     if (hasMarketingOptIn && cleanWhatsapp.length >= 8) {
       void (async () => {
@@ -11192,23 +11353,68 @@ app.post("/api/checkout/address-save", async (req, res) => {
       return res.json({ success: true, message: "Pickup address ignored" });
     }
 
+    const anyMasked =
+      Boolean(mf.name || mf.cep || mf.address || mf.addressNumber || mf.complement) ||
+      looksMaskedValue(customer_name) ||
+      looksMaskedValue(cep) ||
+      looksMaskedValue(street) ||
+      looksMaskedValue(number) ||
+      looksMaskedValue(complement);
+
+    const existing = anyMasked
+      ? await lookupSavedCustomerRecord(String(tenant_id), cleanWhatsapp)
+      : null;
+
+    const resolvedName =
+      mf.name || looksMaskedValue(customer_name)
+        ? existing?.customer_name || ""
+        : String(customer_name || "").trim();
+    const resolvedCepRaw =
+      mf.cep || looksMaskedValue(cep)
+        ? existing?.cep || ""
+        : String(cep || "").trim();
+    const resolvedStreet =
+      mf.address || looksMaskedValue(street)
+        ? existing?.street || ""
+        : String(street || "").trim();
+    const resolvedNumber =
+      mf.addressNumber || looksMaskedValue(number)
+        ? existing?.number || ""
+        : String(number || "").trim();
+    const resolvedComplement =
+      mf.complement || looksMaskedValue(complement)
+        ? existing?.complement || ""
+        : String(complement || "").trim();
+    const resolvedNeighborhood = String(neighborhood || existing?.neighborhood || "").trim();
+    const resolvedCity = String(city || existing?.city || "").trim();
+
+    if (
+      looksMaskedValue(resolvedName) ||
+      looksMaskedValue(resolvedStreet) ||
+      looksMaskedValue(resolvedNumber) ||
+      looksMaskedValue(resolvedCepRaw) ||
+      looksMaskedValue(resolvedComplement)
+    ) {
+      return res.json({ success: true, message: "Masked values skipped" });
+    }
+
     // Validar se o endereço enviado é um endereço de entrega real e válido
-    if (!isValidRealDeliveryAddress(street, neighborhood, cep)) {
+    if (!isValidRealDeliveryAddress(resolvedStreet, resolvedNeighborhood, resolvedCepRaw)) {
       return res.json({ success: true, message: "Non-delivery address ignored" });
     }
 
-    const cleanCep = (cep || "").replace(/\D/g, "");
+    const cleanCep = resolvedCepRaw.replace(/\D/g, "");
 
     const baseAddressPayload: Record<string, any> = {
       tenant_id,
       whatsapp: cleanWhatsapp,
-      customer_name,
-      cep: cleanCep.length === 8 ? cep : (cleanCep.length > 0 ? cep : ""),
-      street: street.trim(),
-      number: (number || "").toString().trim(),
-      neighborhood: (neighborhood || "").trim(),
-      city: (city || "").trim(),
-      complement: (complement || "").trim(),
+      customer_name: resolvedName,
+      cep: cleanCep.length === 8 ? resolvedCepRaw : (cleanCep.length > 0 ? resolvedCepRaw : ""),
+      street: resolvedStreet,
+      number: resolvedNumber,
+      neighborhood: resolvedNeighborhood,
+      city: resolvedCity,
+      complement: resolvedComplement,
       updated_at: new Date().toISOString(),
     };
     if (hasMarketingOptIn) {
@@ -11244,6 +11450,301 @@ app.post("/api/checkout/address-save", async (req, res) => {
     res.status(500).json({ error: e.message });
   }
 });
+
+const isMissingOptionalOrderColumnErrorServer = (error: any): boolean => {
+  if (!error) return false;
+  const code = String(error?.code || "");
+  const msg = `${error?.message || ""} ${error?.details || ""} ${error?.hint || ""}`.toLowerCase();
+  return (
+    code === "42703" ||
+    code === "PGRST204" ||
+    ((msg.includes("origin") ||
+      msg.includes("marketing_opt_in") ||
+      msg.includes("customer_cpf") ||
+      msg.includes("pec_loyalty_requested")) &&
+      (msg.includes("column") || msg.includes("schema cache") || msg.includes("does not exist")))
+  );
+};
+
+// Criação de pedido via checkout com resolução server-side segura de dados mascarados (LGPD)
+app.post("/api/checkout/orders", async (req, res) => {
+  try {
+    const { tenantId, order } = req.body || {};
+    if (!tenantId || !order || !order.id || !order.customer) {
+      return res.status(400).json({ error: "Dados do pedido inválidos." });
+    }
+
+    const incomingCustomer = order.customer || {};
+    const cleanPhone = String(incomingCustomer.phone || "").replace(/\D/g, "");
+    const mf = incomingCustomer.maskedFields || {};
+    const deliveryMode = order.deliveryMode === "pickup" ? "pickup" : "delivery";
+
+    const needsResolution =
+      Boolean(incomingCustomer.useSavedCustomerData) ||
+      Boolean(mf.name || mf.cep || mf.address || mf.addressNumber || mf.complement) ||
+      looksMaskedValue(incomingCustomer.name) ||
+      looksMaskedValue(incomingCustomer.cep) ||
+      looksMaskedValue(incomingCustomer.address) ||
+      looksMaskedValue(incomingCustomer.addressNumber) ||
+      looksMaskedValue(incomingCustomer.complement);
+
+    let savedRecord: SavedCustomerAddressRecord | null = null;
+    if (needsResolution && cleanPhone.length >= 10) {
+      savedRecord = await lookupSavedCustomerRecord(String(tenantId), cleanPhone);
+    }
+
+    const resolveField = (
+      rawVal: any,
+      isMarkedMasked: boolean,
+      savedVal: string,
+    ): string => {
+      const str = String(rawVal || "").trim();
+      if (isMarkedMasked || looksMaskedValue(str)) {
+        return savedVal || "";
+      }
+      return str;
+    };
+
+    const resolvedName = resolveField(
+      incomingCustomer.name,
+      Boolean(mf.name),
+      savedRecord?.customer_name || "",
+    );
+
+    const resolvedAddress =
+      deliveryMode === "pickup"
+        ? String(incomingCustomer.address || "Retirada na Loja")
+        : resolveField(
+            incomingCustomer.address,
+            Boolean(mf.address),
+            savedRecord?.street || "",
+          );
+
+    const resolvedNumber =
+      deliveryMode === "pickup"
+        ? String(incomingCustomer.addressNumber || "")
+        : resolveField(
+            incomingCustomer.addressNumber,
+            Boolean(mf.addressNumber),
+            savedRecord?.number || "",
+          );
+
+    const resolvedComplement =
+      deliveryMode === "pickup"
+        ? String(incomingCustomer.complement || "")
+        : resolveField(
+            incomingCustomer.complement,
+            Boolean(mf.complement),
+            savedRecord?.complement || "",
+          );
+
+    const resolvedCep =
+      deliveryMode === "pickup"
+        ? String(incomingCustomer.cep || "Retirada")
+        : resolveField(
+            incomingCustomer.cep,
+            Boolean(mf.cep),
+            savedRecord?.cep || "",
+          ) || "Não informado";
+
+    const resolvedNeighborhood =
+      deliveryMode === "pickup"
+        ? String(incomingCustomer.neighborhood || "Retirada na Loja")
+        : String(incomingCustomer.neighborhood || savedRecord?.neighborhood || "").trim();
+
+    const resolvedCity =
+      deliveryMode === "pickup"
+        ? String(incomingCustomer.city || "Nossa Loja")
+        : String(incomingCustomer.city || savedRecord?.city || "").trim();
+
+    // Garantir que NENHUM asterisco de máscara seja gravado no banco
+    if (
+      !resolvedName ||
+      looksMaskedValue(resolvedName) ||
+      (deliveryMode === "delivery" &&
+        (!resolvedAddress ||
+          looksMaskedValue(resolvedAddress) ||
+          looksMaskedValue(resolvedNumber) ||
+          looksMaskedValue(resolvedCep) ||
+          looksMaskedValue(resolvedComplement)))
+    ) {
+      return res.status(400).json({
+        error: "CUSTOMER_DATA_REQUIRED",
+        message:
+          "Não foi possível confirmar os dados mascarados para este WhatsApp. Por favor, preencha os campos novamente.",
+      });
+    }
+
+    let resolvedLocationUrl = String(incomingCustomer.locationUrl || "");
+    if (
+      deliveryMode === "delivery" &&
+      (!resolvedLocationUrl || looksMaskedValue(decodeURIComponent(resolvedLocationUrl))) &&
+      resolvedAddress &&
+      resolvedCity
+    ) {
+      const mapQuery = `${resolvedAddress}, ${resolvedNumber}, ${resolvedNeighborhood}, ${resolvedCity}`;
+      resolvedLocationUrl = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(mapQuery)}`;
+    }
+
+    const safeOrigin = normalizeOrderOrigin(order.origin) || "direto";
+    const resolvedMarketingOptIn = Boolean(
+      order.marketingOptIn ?? order.marketing_opt_in ?? incomingCustomer.marketingOptIn ?? false,
+    );
+    const cleanCpf = sanitizeCpf(
+      order.customerCpf ?? order.customer_cpf ?? incomingCustomer.cpf ?? "",
+    );
+    const hasValidCpf = cleanCpf.length === 11 && isValidCpf(cleanCpf);
+    const resolvedPecRequested = Boolean(
+      (order.pecLoyaltyRequested ??
+        order.pec_loyalty_requested ??
+        incomingCustomer.pecLoyaltyRequested ??
+        false) &&
+        hasValidCpf,
+    );
+
+    const {
+      useSavedCustomerData: _dropFlag,
+      maskedFields: _dropMaskMap,
+      ...cleanIncomingCustomer
+    } = incomingCustomer;
+
+    const finalCustomerPayload = {
+      ...cleanIncomingCustomer,
+      name: resolvedName,
+      phone: incomingCustomer.phone,
+      address: resolvedAddress,
+      addressNumber: resolvedNumber,
+      complement: resolvedComplement,
+      cep: resolvedCep,
+      neighborhood: resolvedNeighborhood,
+      city: resolvedCity,
+      locationUrl: resolvedLocationUrl,
+      marketingOptIn: resolvedMarketingOptIn,
+      couponDiscount: order.couponDiscount,
+      orderOrigin: safeOrigin,
+      ...(resolvedPecRequested
+        ? { cpf: cleanCpf, pecLoyaltyRequested: true }
+        : { cpf: undefined, pecLoyaltyRequested: false }),
+    };
+
+    const basePayload = {
+      id: order.id,
+      tenant_id: tenantId,
+      items: order.items,
+      customer: finalCustomerPayload,
+      total: order.total,
+      date: order.date || new Date().toISOString(),
+      status: order.status || "pending",
+      observation: order.observation,
+      receipt_file: order.receiptFile,
+      applied_coupon: order.appliedCoupon,
+      delivery_mode: deliveryMode,
+    };
+
+    const payloadWithExtendedCols: Record<string, any> = {
+      ...basePayload,
+      origin: safeOrigin,
+      marketing_opt_in: resolvedMarketingOptIn,
+      customer_cpf: resolvedPecRequested ? cleanCpf : null,
+      pec_loyalty_requested: resolvedPecRequested,
+    };
+
+    const insertCandidate: Record<string, any> = { ...payloadWithExtendedCols };
+    let insertError: any = null;
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const { error } = await supabaseAdmin.from("orders").insert(insertCandidate);
+      insertError = error;
+      if (!error) break;
+      if (!isMissingOptionalOrderColumnErrorServer(error)) {
+        break;
+      }
+      const errText = `${error.message || ""} ${error.details || ""} ${error.hint || ""}`.toLowerCase();
+      let removedAny = false;
+      for (const optCol of [
+        "customer_cpf",
+        "pec_loyalty_requested",
+        "marketing_opt_in",
+        "origin",
+      ]) {
+        if (optCol in insertCandidate && errText.includes(optCol)) {
+          delete insertCandidate[optCol];
+          removedAny = true;
+        }
+      }
+      if (!removedAny) {
+        const { error: baseErr } = await supabaseAdmin.from("orders").insert(basePayload);
+        insertError = baseErr;
+        break;
+      }
+    }
+
+    if (insertError) {
+      console.error("[Checkout Orders] Erro ao gravar pedido:", insertError);
+      return res.status(500).json({ error: insertError.message || "Erro ao gravar pedido." });
+    }
+
+    // Atualizar histórico de entrega com os dados reais já resolvidos (quando aplicável)
+    if (
+      deliveryMode === "delivery" &&
+      cleanPhone &&
+      isValidRealDeliveryAddress(resolvedStreetForSave(resolvedAddress), resolvedNeighborhood, resolvedCep)
+    ) {
+      try {
+        await supabaseAdmin
+          .from("delivery_addresses")
+          .upsert(
+            {
+              tenant_id: tenantId,
+              whatsapp: cleanPhone,
+              customer_name: resolvedName,
+              cep: resolvedCep === "Não informado" ? "" : resolvedCep,
+              street: resolvedAddress,
+              number: resolvedNumber,
+              neighborhood: resolvedNeighborhood,
+              city: resolvedCity,
+              complement: resolvedComplement,
+              updated_at: new Date().toISOString(),
+            },
+            { onConflict: "tenant_id,whatsapp" },
+          );
+      } catch {}
+    }
+
+    // Baixa de estoque
+    if (Array.isArray(order.items)) {
+      for (const item of order.items) {
+        if (!item?.id) continue;
+        try {
+          const { data: prod } = await supabaseAdmin
+            .from("products")
+            .select("stock, is_featured")
+            .eq("id", item.id)
+            .single();
+
+          if (prod && typeof prod.stock === "number") {
+            const newStock = Math.max(0, prod.stock - (Number(item.quantity) || 1));
+            await supabaseAdmin
+              .from("products")
+              .update({
+                stock: newStock,
+                is_featured: newStock === 0 ? false : prod.is_featured,
+              })
+              .eq("id", item.id);
+          }
+        } catch {}
+      }
+    }
+
+    return res.json({ success: true, orderId: order.id });
+  } catch (err: any) {
+    console.error("[Checkout Orders] Falha:", err);
+    return res.status(500).json({ error: err?.message || "Erro ao finalizar pedido." });
+  }
+});
+
+function resolvedStreetForSave(street: string): string {
+  return String(street || "").trim();
+}
 
 app.post("/api/coupons/validate", async (req, res) => {
   try {

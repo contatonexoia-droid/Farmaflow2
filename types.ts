@@ -86,6 +86,14 @@ export const isControlledProduct = (product: Product): boolean => {
   );
 };
 
+export interface CustomerMaskedFields {
+  name?: boolean;
+  cep?: boolean;
+  address?: boolean;
+  addressNumber?: boolean;
+  complement?: boolean;
+}
+
 export interface CustomerInfo {
   name: string;
   phone: string;
@@ -101,6 +109,8 @@ export interface CustomerInfo {
   marketingOptIn?: boolean;
   cpf?: string;
   pecLoyaltyRequested?: boolean;
+  useSavedCustomerData?: boolean;
+  maskedFields?: CustomerMaskedFields;
 }
 
 export type OrderStatus = "pending" | "confirmed" | "dispatched" | "cancelled" | "pending_erp" | "enviado_ao_pdv" | "impresso_no_pdv" | "concluido_no_pdv" | "erro_integracao_pdv";
