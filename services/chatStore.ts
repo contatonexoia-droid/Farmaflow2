@@ -109,7 +109,7 @@ function clearInFlightOutboundSend(conversationId: string, tempUuid: string): vo
   }
 }
 
-const OPTIONAL_CHAT_MESSAGE_COLUMNS = ["remote_id", "sender_id", "message_ack", "reaction", "reactions"] as const;
+const OPTIONAL_CHAT_MESSAGE_COLUMNS = ["remote_id", "sender_id", "message_ack", "reaction", "reactions", "is_deleted", "deleted_at", "deleted_by"] as const;
 const detectedMissingChatMessageCols = new Set<string>();
 const recentRemoteKeyToMsgId = new Map<string, { msgId: string; ts: number }>();
 
@@ -241,6 +241,9 @@ export interface ChatMessage {
   reactions?: ChatMessageReaction[];
   remote_id?: string | null;
   message_ack?: string;
+  is_deleted?: boolean;
+  deleted_at?: string | null;
+  deleted_by?: string | null;
   created_at: string;
 }
 
@@ -278,6 +281,9 @@ export const VALID_CHAT_MESSAGE_COLUMNS = new Set([
   "reaction",
   "reactions",
   "remote_id",
+  "is_deleted",
+  "deleted_at",
+  "deleted_by",
   "created_at"
 ]);
 
@@ -882,16 +888,21 @@ class ChatStore {
   }
 
   private formatDbMessageRow(row: any): ChatMessage {
-    const mediaUrl = row.media_url || row.mediaUrl;
-    const mediaType =
-      row.media_type ||
-      row.mediaType ||
-      row.type ||
-      (mediaUrl
-        ? mediaUrl.startsWith("data:audio") || /\.(ogg|oga|opus|mp3|wav|m4a)/i.test(mediaUrl)
-          ? "audio"
-          : "image"
-        : "text");
+    const isDeleted =
+      row.is_deleted === true ||
+      (row.is_deleted === undefined &&
+        (row.content === "🚫 Mensagem apagada" || row.content === "🚫 Nota interna apagada"));
+    const mediaUrl = isDeleted ? undefined : (row.media_url || row.mediaUrl);
+    const mediaType = isDeleted
+      ? "text"
+      : (row.media_type ||
+        row.mediaType ||
+        row.type ||
+        (mediaUrl
+          ? mediaUrl.startsWith("data:audio") || /\.(ogg|oga|opus|mp3|wav|m4a)/i.test(mediaUrl)
+            ? "audio"
+            : "image"
+          : "text"));
     let parsedReactions = row.reactions;
     if (typeof parsedReactions === "string") {
       try {
@@ -905,8 +916,10 @@ class ChatStore {
     }
     return {
       ...row,
-      reaction: row.reaction || (parsedReactions.length > 0 ? parsedReactions[parsedReactions.length - 1].emoji : null),
-      reactions: parsedReactions,
+      is_deleted: isDeleted,
+      content: isDeleted ? (row.is_private ? "🚫 Nota interna apagada" : "🚫 Mensagem apagada") : row.content,
+      reaction: isDeleted ? null : (row.reaction || (parsedReactions.length > 0 ? parsedReactions[parsedReactions.length - 1].emoji : null)),
+      reactions: isDeleted ? [] : parsedReactions,
       remote_id: row.remote_id || null,
       media_url: mediaUrl,
       mediaUrl: mediaUrl,
@@ -3424,6 +3437,240 @@ class ChatStore {
       success: true,
       conversation: updatedConv,
       message: sysMsg
+    };
+  }
+
+  /**
+   * Soft-delete seguro de mensagem ou nota interna, sincronizando preview da conversa e broadcast Realtime
+   */
+  public async softDeleteMessage(params: {
+    storeId?: string | null;
+    messageRow: any;
+    deletedBy?: string | null;
+    isInternal?: boolean;
+  }): Promise<{ message: ChatMessage; conversationUpdated: boolean; lastMessageContent: string | null }> {
+    const msgRow = params.messageRow;
+    const messageId = String(msgRow.id);
+    const convId = String(msgRow.conversation_id || "");
+    const isInternal = Boolean(params.isInternal ?? msgRow.is_private);
+    const deletedLabel = isInternal ? "🚫 Nota interna apagada" : "🚫 Mensagem apagada";
+    const now = new Date().toISOString();
+    const deletedBy = params.deletedBy ? String(params.deletedBy).slice(0, 120) : null;
+
+    await this.safeUpdateChatMessage(messageId, {
+      is_deleted: true,
+      deleted_at: now,
+      deleted_by: deletedBy,
+      content: deletedLabel,
+      media_url: null,
+      media_type: "text",
+      reaction: null,
+      reactions: [],
+    });
+
+    const updatedMsg: ChatMessage = this.formatDbMessageRow({
+      ...msgRow,
+      is_deleted: true,
+      deleted_at: now,
+      deleted_by: deletedBy,
+      content: deletedLabel,
+      media_url: null,
+      media_type: "text",
+      reaction: null,
+      reactions: [],
+    });
+
+    const memIdx = this.messages.findIndex(
+      (m) => m.id === messageId || (msgRow.remote_id && m.remote_id === msgRow.remote_id)
+    );
+    if (memIdx >= 0) {
+      this.messages[memIdx] = { ...this.messages[memIdx], ...updatedMsg };
+    } else {
+      this.messages.push(updatedMsg);
+    }
+
+    let conversationUpdated = false;
+    let updatedLastMessageContent: string | null = null;
+    let resolvedStoreId = params.storeId ? String(params.storeId).trim().replace(/^store_/, "") : "";
+
+    if (convId) {
+      try {
+        const [{ data: convData }, { data: latestRows }] = await Promise.all([
+          supabaseAdmin
+            .from("chat_conversations")
+            .select("id, store_id, last_message_content")
+            .eq("id", convId)
+            .maybeSingle(),
+          supabaseAdmin
+            .from("chat_messages")
+            .select("id, content, created_at")
+            .eq("conversation_id", convId)
+            .order("created_at", { ascending: false })
+            .limit(3),
+        ]);
+
+        if (!resolvedStoreId && convData?.store_id) {
+          resolvedStoreId = String(convData.store_id).trim().replace(/^store_/, "");
+        }
+
+        const isLatestRow = Array.isArray(latestRows) && latestRows.length > 0 && latestRows[0]?.id === messageId;
+        const matchesLastPreview = Boolean(
+          convData?.last_message_content &&
+          msgRow.content &&
+          convData.last_message_content === msgRow.content
+        );
+
+        if (isLatestRow || matchesLastPreview) {
+          const { error: convUpdErr } = await supabaseAdmin
+            .from("chat_conversations")
+            .update({
+              last_message_content: deletedLabel,
+              updated_at: now,
+            })
+            .eq("id", convId);
+
+          if (!convUpdErr) {
+            conversationUpdated = true;
+            updatedLastMessageContent = deletedLabel;
+          }
+        }
+      } catch (convErr: any) {
+        console.warn("[ChatStore] Aviso ao atualizar preview de conversa após exclusão:", convErr?.message || convErr);
+      }
+
+      const memConvIdx = this.conversations.findIndex((c) => c.id === convId);
+      if (memConvIdx >= 0) {
+        if (!resolvedStoreId && this.conversations[memConvIdx].store_id) {
+          resolvedStoreId = String(this.conversations[memConvIdx].store_id).trim().replace(/^store_/, "");
+        }
+        if (conversationUpdated || this.conversations[memConvIdx].last_message_content === msgRow.content) {
+          this.conversations[memConvIdx].last_message_content = deletedLabel;
+          this.conversations[memConvIdx].updated_at = now;
+          conversationUpdated = true;
+          updatedLastMessageContent = deletedLabel;
+        }
+      }
+    }
+
+    this.saveToFile();
+
+    if (resolvedStoreId) {
+      realtimeHub.broadcastToStore(resolvedStoreId, "chat_message_updated", {
+        conversationId: convId,
+        message: updatedMsg,
+        last_message_content: updatedLastMessageContent,
+      });
+    }
+
+    return {
+      message: updatedMsg,
+      conversationUpdated,
+      lastMessageContent: updatedLastMessageContent,
+    };
+  }
+
+  /**
+   * Processa revogação/exclusão vinda do WhatsApp via Webhook (messages.delete / protocolMessage REVOKE)
+   */
+  public async processMessageRevoke(
+    storeId: string | null,
+    targetKeyId: string,
+    opts?: { remoteJid?: string | null; fromMe?: boolean; instanceName?: string | null }
+  ): Promise<{ updated: boolean; message?: ChatMessage; conversationId?: string }> {
+    const cleanKey = String(targetKeyId || "").trim();
+    if (!cleanKey) return { updated: false };
+
+    const cleanStoreId = storeId ? String(storeId).trim().replace(/^store_/, "") : "";
+    let phone = String(opts?.remoteJid || "")
+      .replace("@s.whatsapp.net", "")
+      .replace("@g.us", "")
+      .replace("@lid", "");
+    if (phone.includes(":")) phone = phone.split(":")[0];
+    phone = phone.replace(/\D/g, "");
+
+    const convId = phone && cleanStoreId ? stringToUuid(`conv_${phone}_${cleanStoreId}`) : null;
+    const deterministicUuid = convId ? stringToUuid(`msg_${cleanKey}_${convId}`) : null;
+
+    let matchedRow: any = null;
+    try {
+      const orParts = [`id.eq.${cleanKey}`];
+      if (deterministicUuid) orParts.push(`id.eq.${deterministicUuid}`);
+      if (!detectedMissingChatMessageCols.has("remote_id")) {
+        orParts.push(`remote_id.eq.${cleanKey}`);
+      }
+
+      if (convId) {
+        const { data: scopedMatch, error: scopedErr } = await supabaseAdmin
+          .from("chat_messages")
+          .select("*")
+          .eq("conversation_id", convId)
+          .or(orParts.join(","))
+          .limit(1)
+          .maybeSingle();
+
+        if (scopedErr && extractMissingColumnFromPgError(scopedErr) === "remote_id") {
+          detectedMissingChatMessageCols.add("remote_id");
+        } else if (scopedMatch) {
+          matchedRow = scopedMatch;
+        }
+      }
+
+      if (!matchedRow) {
+        const globalOrParts = [`id.eq.${cleanKey}`];
+        if (deterministicUuid) globalOrParts.push(`id.eq.${deterministicUuid}`);
+        if (!detectedMissingChatMessageCols.has("remote_id")) {
+          globalOrParts.push(`remote_id.eq.${cleanKey}`);
+        }
+        const { data: globalMatch } = await supabaseAdmin
+          .from("chat_messages")
+          .select("*")
+          .or(globalOrParts.join(","))
+          .limit(1)
+          .maybeSingle();
+
+        if (globalMatch) {
+          matchedRow = globalMatch;
+        }
+      }
+    } catch (err: any) {
+      console.warn("[ChatStore] Aviso ao localizar mensagem revogada no Supabase:", err?.message || err);
+    }
+
+    if (!matchedRow) {
+      matchedRow =
+        this.messages.find(
+          (m) =>
+            m.id === cleanKey ||
+            (deterministicUuid && m.id === deterministicUuid) ||
+            m.remote_id === cleanKey
+        ) || null;
+    }
+
+    if (!matchedRow) {
+      return { updated: false };
+    }
+
+    if (matchedRow.is_deleted === true || matchedRow.content === "🚫 Mensagem apagada") {
+      return {
+        updated: false,
+        message: this.formatDbMessageRow(matchedRow),
+        conversationId: matchedRow.conversation_id,
+      };
+    }
+
+    const fromMe = Boolean(opts?.fromMe ?? (matchedRow.sender_type === "USER" || matchedRow.sender_type === "BOT"));
+    const delRes = await this.softDeleteMessage({
+      storeId: cleanStoreId || null,
+      messageRow: matchedRow,
+      deletedBy: fromMe ? "WhatsApp (Loja)" : "WhatsApp (Cliente)",
+      isInternal: Boolean(matchedRow.is_private),
+    });
+
+    console.log(`[ChatStore] 🚫 Mensagem revogada sincronizada (id=${delRes.message.id}, remote_id=${cleanKey}, conv=${matchedRow.conversation_id})`);
+    return {
+      updated: true,
+      message: delRes.message,
+      conversationId: matchedRow.conversation_id,
     };
   }
 }

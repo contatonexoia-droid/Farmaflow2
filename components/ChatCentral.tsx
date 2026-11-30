@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
-import { Search, Send, FileText, Image as ImageIcon, Paperclip, User, Users, Clock, ShoppingBag, ShoppingCart, CreditCard, MessageSquare, Lock, AlertCircle, RefreshCw, RotateCcw, Smartphone, ChevronLeft, ChevronDown, ChevronUp, Info, BarChart2, CheckCircle2, UserPlus, Inbox, MoreVertical, Kanban, LayoutList, Columns, QrCode, Pill, Sparkles, Calendar, X, Download, Smile } from 'lucide-react';
+import { Search, Send, FileText, Image as ImageIcon, Paperclip, User, Users, Clock, ShoppingBag, ShoppingCart, CreditCard, MessageSquare, Lock, AlertCircle, RefreshCw, RotateCcw, Smartphone, ChevronLeft, ChevronDown, ChevronUp, Info, BarChart2, CheckCircle2, UserPlus, Inbox, MoreVertical, Kanban, LayoutList, Columns, QrCode, Pill, Sparkles, Calendar, X, Download, Smile, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { ChatTransferModal } from './ChatTransferModal';
 import { AiChatCopilot } from './AiChatCopilot';
@@ -69,6 +69,13 @@ const renderWhatsAppFormattedText = (text: any): React.ReactNode => {
   return parts.length > 0 ? parts : str;
 };
 
+const isMsgDeleted = (msg: any): boolean =>
+  Boolean(
+    msg?.is_deleted === true ||
+    msg?.content === '🚫 Mensagem apagada' ||
+    msg?.content === '🚫 Nota interna apagada'
+  );
+
 const deduplicateChatMessages = (list: any[]): any[] => {
   if (!Array.isArray(list) || list.length === 0) return [];
 
@@ -90,14 +97,28 @@ const deduplicateChatMessages = (list: any[]): any[] => {
 
     if (matchIdx >= 0) {
       const existing = result[matchIdx];
+      const mergedDeleted = Boolean(
+        item.is_deleted ||
+        existing.is_deleted ||
+        isMsgDeleted(item) ||
+        isMsgDeleted(existing)
+      );
       const merged = {
         ...existing,
         ...item,
         id: existing.id && !String(existing.id).startsWith('temp_') ? existing.id : item.id,
         remote_id: getExternalMsgId(item) || getExternalMsgId(existing) || undefined,
-        mediaUrl: item.mediaUrl || item.media_url || existing.mediaUrl || existing.media_url,
-        media_url: item.media_url || item.mediaUrl || existing.media_url || existing.mediaUrl,
-        localStatus: item.localStatus || existing.localStatus,
+        is_deleted: mergedDeleted,
+        content: mergedDeleted
+          ? (item.is_private || existing.is_private ? '🚫 Nota interna apagada' : '🚫 Mensagem apagada')
+          : item.content,
+        mediaUrl: mergedDeleted ? undefined : (item.mediaUrl || item.media_url || existing.mediaUrl || existing.media_url),
+        media_url: mergedDeleted ? undefined : (item.media_url || item.mediaUrl || existing.media_url || existing.mediaUrl),
+        media_type: mergedDeleted ? 'text' : (item.media_type || item.mediaType || existing.media_type || existing.mediaType),
+        mediaType: mergedDeleted ? 'text' : (item.mediaType || item.media_type || existing.mediaType || existing.media_type),
+        reaction: mergedDeleted ? null : (item.reaction !== undefined ? item.reaction : existing.reaction),
+        reactions: mergedDeleted ? [] : (item.reactions !== undefined ? item.reactions : existing.reactions),
+        localStatus: mergedDeleted ? undefined : (item.localStatus || existing.localStatus),
       };
       result[matchIdx] = merged;
       if (merged.id) idxById.set(String(merged.id), matchIdx);
@@ -199,6 +220,9 @@ export const ChatCentral = ({
 
     setOtherUserViewing(null);
     setActiveReactionPickerMsgId(null);
+    setDeleteTargetMsg(null);
+    setDeleteLocalOnlyPrompt(null);
+    setIsDeletingMsg(false);
     setIsLabelPopoverOpen(false);
     setIsMenuOpen(false);
     setIsCannedDropdownOpen(false);
@@ -261,6 +285,9 @@ export const ChatCentral = ({
     setActiveView('LIST');
     setIsMenuOpen(false);
     setIsLabelPopoverOpen(false);
+    setDeleteTargetMsg(null);
+    setDeleteLocalOnlyPrompt(null);
+    setIsDeletingMsg(false);
   };
 
   const handleOpenFromKanban = (conv: any) => {
@@ -496,6 +523,143 @@ export const ChatCentral = ({
   // Reaction picker active message
   const [activeReactionPickerMsgId, setActiveReactionPickerMsgId] = useState<string | null>(null);
 
+  // Delete message confirmation modal state
+  const [deleteTargetMsg, setDeleteTargetMsg] = useState<any | null>(null);
+  const [isDeletingMsg, setIsDeletingMsg] = useState(false);
+  const [deleteLocalOnlyPrompt, setDeleteLocalOnlyPrompt] = useState<string | null>(null);
+
+  const isManagerOrAdmin = ['super_admin', 'owner', 'admin', 'pharmacy_admin', 'gerente', 'manager', 'matriz', 'admin_matriz', 'network_admin'].includes(cleanRole);
+
+  const canDeleteMessage = (msg: any): boolean => {
+    if (!msg || isMsgDeleted(msg) || msg.localStatus === 'sending') return false;
+    if (msg.is_private) return true;
+    if (msg.sender_type !== 'CUSTOMER') return true;
+    return isManagerOrAdmin;
+  };
+
+  const handleOpenDeleteConfirm = (msg: any) => {
+    setActiveReactionPickerMsgId(null);
+    setDeleteLocalOnlyPrompt(null);
+    setDeleteTargetMsg(msg);
+  };
+
+  const handleConfirmDeleteMessage = async (forceLocalOnly = false) => {
+    if (!deleteTargetMsg || !selectedConversation?.id || isDeletingMsg) return;
+    const convId = String(selectedConversation.id);
+    const target = deleteTargetMsg;
+    const targetId = String(target.id || '');
+
+    // Mensagem otimista local que falhou e não existe no banco
+    if (targetId.startsWith('temp_')) {
+      removePendingLocalMessage(convId, targetId);
+      setMessages((prev) => prev.filter((m) => m.id !== targetId));
+      const cached = messagesCacheRef.current.get(convId);
+      if (cached) {
+        messagesCacheRef.current.set(convId, cached.filter((m) => m.id !== targetId));
+      }
+      setDeleteTargetMsg(null);
+      setDeleteLocalOnlyPrompt(null);
+      toast.success('Mensagem removida.');
+      return;
+    }
+
+    setIsDeletingMsg(true);
+    try {
+      const headers = await getChatAuthHeaders();
+      const res = await fetch(`/api/v1/chat/messages/${encodeURIComponent(targetId)}`, {
+        method: 'DELETE',
+        headers: {
+          ...headers,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          tenantId,
+          conversationId: convId,
+          localOnly: forceLocalOnly,
+        }),
+      });
+
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.success) {
+        if (json?.canDeleteLocalOnly && !forceLocalOnly) {
+          setDeleteLocalOnlyPrompt(
+            json.error ||
+              'Não foi possível apagar no WhatsApp do cliente (prazo expirado ou WhatsApp desconectado).'
+          );
+          return;
+        }
+        toast.error(json?.error || 'Não foi possível excluir a mensagem.');
+        return;
+      }
+
+      const isInternal = Boolean(target.is_private);
+      const deletedLabel = isInternal ? '🚫 Nota interna apagada' : '🚫 Mensagem apagada';
+      const patchedMsg = {
+        ...target,
+        ...(json.message || {}),
+        is_deleted: true,
+        content: deletedLabel,
+        media_url: undefined,
+        mediaUrl: undefined,
+        media_type: 'text',
+        mediaType: 'text',
+        type: 'text',
+        reaction: null,
+        reactions: [],
+        localStatus: undefined,
+      };
+
+      const targetExtId = getExternalMsgId(target);
+      const applyDeletedPatch = (list: any[]) =>
+        deduplicateChatMessages(
+          list.map((m) => {
+            const mExt = getExternalMsgId(m);
+            if (m.id === targetId || (targetExtId !== null && mExt === targetExtId)) {
+              return patchedMsg;
+            }
+            return m;
+          })
+        );
+
+      const wasLastMessage = messages.length > 0 && messages[messages.length - 1]?.id === targetId;
+
+      setMessages((prev) => {
+        const next = applyDeletedPatch(prev);
+        messagesCacheRef.current.set(convId, next);
+        return next;
+      });
+
+      const cachedList = messagesCacheRef.current.get(convId);
+      if (cachedList) {
+        messagesCacheRef.current.set(convId, applyDeletedPatch(cachedList));
+      }
+
+      const nextPreview = json.last_message_content || (wasLastMessage ? deletedLabel : null);
+      if (nextPreview) {
+        setConversations((prev) =>
+          prev.map((c) => (c.id === convId ? { ...c, last_message_content: nextPreview } : c))
+        );
+        setSelectedConversation((prev: any) =>
+          prev && prev.id === convId ? { ...prev, last_message_content: nextPreview } : prev
+        );
+      }
+
+      setDeleteTargetMsg(null);
+      setDeleteLocalOnlyPrompt(null);
+      toast.success(
+        json.deletedForEveryone
+          ? 'Mensagem apagada para todos no WhatsApp.'
+          : isInternal
+            ? 'Nota interna excluída.'
+            : 'Mensagem removida no FarmaFlow.'
+      );
+    } catch (err: any) {
+      toast.error(err?.message || 'Erro de conexão ao excluir a mensagem.');
+    } finally {
+      setIsDeletingMsg(false);
+    }
+  };
+
   const handleReactToMessage = async (msg: any, emoji: string) => {
     if (!selectedConversation) return;
     setActiveReactionPickerMsgId(null);
@@ -567,18 +731,25 @@ export const ChatCentral = ({
             if (!Array.isArray(parsedReactions)) {
               parsedReactions = row.reaction ? [{ emoji: row.reaction, created_at: row.created_at }] : [];
             }
-            const mediaUrl = row.media_url || row.mediaUrl;
-            const mediaType = row.media_type || row.mediaType || row.type || (mediaUrl ? 'image' : 'text');
+            const rowDeleted = Boolean(
+              row.is_deleted === true ||
+              row.content === '🚫 Mensagem apagada' ||
+              row.content === '🚫 Nota interna apagada'
+            );
+            const mediaUrl = rowDeleted ? undefined : (row.media_url || row.mediaUrl);
+            const mediaType = rowDeleted ? 'text' : (row.media_type || row.mediaType || row.type || (mediaUrl ? 'image' : 'text'));
             const formattedMsg = {
               ...row,
+              is_deleted: rowDeleted,
+              content: rowDeleted ? (row.is_private ? '🚫 Nota interna apagada' : '🚫 Mensagem apagada') : row.content,
               media_url: mediaUrl,
               mediaUrl: mediaUrl,
               media_type: mediaType,
               mediaType: mediaType,
               type: mediaType,
               remote_id: getExternalMsgId(row),
-              reaction: row.reaction || (parsedReactions.length > 0 ? parsedReactions[parsedReactions.length - 1].emoji : null),
-              reactions: parsedReactions
+              reaction: rowDeleted ? null : (row.reaction || (parsedReactions.length > 0 ? parsedReactions[parsedReactions.length - 1].emoji : null)),
+              reactions: rowDeleted ? [] : parsedReactions
             };
 
             const rowExtId = getExternalMsgId(formattedMsg);
@@ -1260,10 +1431,21 @@ export const ChatCentral = ({
           if (!Array.isArray(parsedReactions)) {
             parsedReactions = row.reaction ? [{ emoji: row.reaction, created_at: row.created_at }] : [];
           }
+          const rowDeleted = Boolean(
+            row.is_deleted === true ||
+            row.content === '🚫 Mensagem apagada' ||
+            row.content === '🚫 Nota interna apagada'
+          );
           return {
             ...row,
-            reaction: row.reaction || (parsedReactions.length > 0 ? parsedReactions[parsedReactions.length - 1].emoji : null),
-            reactions: parsedReactions
+            is_deleted: rowDeleted,
+            content: rowDeleted ? (row.is_private ? '🚫 Nota interna apagada' : '🚫 Mensagem apagada') : row.content,
+            media_url: rowDeleted ? undefined : (row.media_url || row.mediaUrl),
+            mediaUrl: rowDeleted ? undefined : (row.mediaUrl || row.media_url),
+            media_type: rowDeleted ? 'text' : (row.media_type || row.mediaType),
+            mediaType: rowDeleted ? 'text' : (row.mediaType || row.media_type),
+            reaction: rowDeleted ? null : (row.reaction || (parsedReactions.length > 0 ? parsedReactions[parsedReactions.length - 1].emoji : null)),
+            reactions: rowDeleted ? [] : parsedReactions
           };
         }));
         if (isStale()) return;
@@ -2705,22 +2887,24 @@ export const ChatCentral = ({
                 </div>
               ) : null}
               {messages.map((msg, index) => {
-                const rawUrl = msg.mediaUrl || msg.media_url || msg.url || msg.file_url;
+                const deleted = isMsgDeleted(msg);
+                const allowDelete = canDeleteMessage(msg);
+                const rawUrl = deleted ? undefined : (msg.mediaUrl || msg.media_url || msg.url || msg.file_url);
                 const isInternalWhatsApp = typeof rawUrl === 'string' && (rawUrl.includes('whatsapp.net') || rawUrl.includes('whatsapp.com'));
                 // Mídia utilizável diretamente: Data URI ou URL pública que não seja do mmg.whatsapp.net
                 const mediaUrl = isInternalWhatsApp ? undefined : rawUrl;
                 const msgType = (msg.type || msg.mediaType || msg.media_type || '').toLowerCase();
                 
-                const isImage = msgType === 'image' || 
+                const isImage = !deleted && (msgType === 'image' || 
                   (rawUrl && (rawUrl.startsWith('data:image') || /\.(jpg|jpeg|png|webp|gif|bmp|svg)($|\?)/i.test(rawUrl))) ||
-                  (!msgType && msg.content === '[Imagem]');
+                  (!msgType && msg.content === '[Imagem]'));
                   
-                const isAudio = msgType === 'audio' || 
+                const isAudio = !deleted && (msgType === 'audio' || 
                   (rawUrl && (rawUrl.startsWith('data:audio') || /\.(ogg|oga|opus|mp3|wav|m4a|aac)($|\?)/i.test(rawUrl))) ||
-                  (!msgType && msg.content === '[Áudio]');
+                  (!msgType && msg.content === '[Áudio]'));
 
-                const isVideo = msgType === 'video' || (rawUrl && (rawUrl.startsWith('data:video') || /\.(mp4|webm|mov)($|\?)/i.test(rawUrl)));
-                const isDocument = msgType === 'document' || (rawUrl && /\.(pdf|doc|docx|xls|xlsx|txt)($|\?)/i.test(rawUrl));
+                const isVideo = !deleted && (msgType === 'video' || (rawUrl && (rawUrl.startsWith('data:video') || /\.(mp4|webm|mov)($|\?)/i.test(rawUrl))));
+                const isDocument = !deleted && (msgType === 'document' || (rawUrl && /\.(pdf|doc|docx|xls|xlsx|txt)($|\?)/i.test(rawUrl)));
 
                 return (
                   <div key={`${msg.id || 'msg'}_${index}`} className={`flex ${msg.sender_type === 'CUSTOMER' ? 'justify-start' : 'justify-end'} group relative`}>
@@ -2733,14 +2917,19 @@ export const ChatCentral = ({
                             ? 'bg-white text-gray-800 rounded-tl-none' 
                             : 'bg-[#dcf8c6] text-gray-800 rounded-tr-none'
                     }`}>
-                      {msg.is_private && (
+                      {msg.is_private && !deleted && (
                         <div className="flex items-center gap-1 text-[10px] font-black text-[#f57f17] uppercase mb-1">
                           <Lock className="w-3 h-3" /> Nota Interna
                         </div>
                       )}
 
-                      {/* Renderização Condicional de Mídia / Texto */}
-                      {isImage ? (
+                      {/* Renderização Condicional de Mídia / Texto / Mensagem Apagada */}
+                      {deleted ? (
+                        <p className="text-xs italic text-gray-500 flex items-center gap-1.5 select-none">
+                          <span>🚫</span>
+                          <span>{msg.is_private ? 'Nota interna apagada' : 'Mensagem apagada'}</span>
+                        </p>
+                      ) : isImage ? (
                         mediaUrl ? (
                           <div className="my-1">
                             <img 
@@ -2824,7 +3013,7 @@ export const ChatCentral = ({
                         </span>
                       </div>
 
-                      {msg.localStatus === 'failed' && (
+                      {!deleted && msg.localStatus === 'failed' && (
                         <div className="mt-2 pt-2 border-t border-red-200/80 flex flex-col gap-1.5">
                           <div className="flex items-center justify-between gap-2">
                             <span className="inline-flex items-center gap-1 text-[11px] font-bold text-red-600">
@@ -2849,7 +3038,7 @@ export const ChatCentral = ({
                       )}
 
                       {/* WhatsApp-Native Reaction Floating Badge */}
-                      {((Array.isArray(msg.reactions) && msg.reactions.length > 0) || msg.reaction) && (
+                      {!deleted && ((Array.isArray(msg.reactions) && msg.reactions.length > 0) || msg.reaction) && (
                         <div 
                           className={`absolute -bottom-2.5 ${
                             msg.sender_type === 'CUSTOMER' ? 'left-3' : 'right-3'
@@ -2878,29 +3067,44 @@ export const ChatCentral = ({
                           )}
                         </div>
                       )}
+
+                      {/* Quick Bubble Actions (Reagir / Excluir) ancoradas fora do texto */}
+                      {!deleted && (!msg.is_private || allowDelete) && (
+                        <div className={`absolute top-1/2 -translate-y-1/2 ${
+                          msg.sender_type === 'CUSTOMER' ? 'left-full pl-1.5' : 'right-full pr-1.5'
+                        } opacity-75 md:opacity-0 md:group-hover:opacity-100 transition-opacity flex items-center gap-1 z-20`}>
+                          {!msg.is_private && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setActiveReactionPickerMsgId(activeReactionPickerMsgId === msg.id ? null : msg.id);
+                              }}
+                              className="p-1 rounded-full bg-white text-gray-400 hover:text-amber-500 shadow-sm border border-gray-200 transition-all hover:scale-110 cursor-pointer"
+                              title="Reagir com emoji"
+                            >
+                              <Smile className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                          {allowDelete && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleOpenDeleteConfirm(msg);
+                              }}
+                              className="p-1 rounded-full bg-white text-gray-400 hover:text-red-600 shadow-sm border border-gray-200 transition-all hover:scale-110 cursor-pointer"
+                              title={msg.is_private ? 'Excluir nota interna' : 'Apagar mensagem'}
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      )}
                     </div>
 
-                    {/* Quick Reaction Action Button (Hover) */}
-                    {!msg.is_private && (
-                      <div className={`absolute top-1/2 -translate-y-1/2 ${
-                        msg.sender_type === 'CUSTOMER' ? '-right-8' : '-left-8'
-                      } opacity-0 group-hover:opacity-100 transition-opacity flex items-center z-20`}>
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setActiveReactionPickerMsgId(activeReactionPickerMsgId === msg.id ? null : msg.id);
-                          }}
-                          className="p-1 rounded-full bg-white dark:bg-gray-800 text-gray-400 hover:text-amber-500 shadow-sm border border-gray-200 dark:border-gray-700 transition-all hover:scale-110"
-                          title="Reagir com emoji"
-                        >
-                          <Smile className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    )}
-
                     {/* Popup Emoji Reaction Bar */}
-                    {activeReactionPickerMsgId === msg.id && (
+                    {!deleted && activeReactionPickerMsgId === msg.id && (
                       <div 
                         className={`absolute z-30 -top-8 ${
                           msg.sender_type === 'CUSTOMER' ? 'left-0' : 'right-0'
@@ -3419,6 +3623,86 @@ export const ChatCentral = ({
           }}
           tenantId={tenantId}
         />
+      )}
+
+      {/* Modal de Confirmação de Exclusão de Mensagem */}
+      {deleteTargetMsg && (
+        <div
+          className="fixed inset-0 z-50 bg-black/50 backdrop-blur-[1px] flex items-center justify-center p-4 animate-in fade-in duration-150"
+          onClick={() => {
+            if (!isDeletingMsg) {
+              setDeleteTargetMsg(null);
+              setDeleteLocalOnlyPrompt(null);
+            }
+          }}
+        >
+          <div
+            className="bg-white rounded-2xl shadow-2xl border border-gray-100 max-w-sm w-full p-5 space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-full bg-red-50 text-red-600 flex items-center justify-center shrink-0">
+                <Trash2 className="w-5 h-5" />
+              </div>
+              <div className="flex-1 min-w-0">
+                <h3 className="text-sm font-black text-gray-900">
+                  {deleteTargetMsg.is_private
+                    ? 'Excluir esta nota interna?'
+                    : deleteTargetMsg.sender_type === 'CUSTOMER'
+                      ? 'Remover mensagem apenas no FarmaFlow?'
+                      : deleteLocalOnlyPrompt
+                        ? 'Não foi possível apagar no WhatsApp'
+                        : 'Apagar esta mensagem para todos no WhatsApp?'}
+                </h3>
+                <p className="text-xs text-gray-500 mt-1 leading-relaxed">
+                  {deleteTargetMsg.is_private
+                    ? 'Esta nota interna será removida apenas da Central de Chat (nunca é enviada ao cliente).'
+                    : deleteTargetMsg.sender_type === 'CUSTOMER'
+                      ? 'Por limitação do WhatsApp, mensagens enviadas pelo cliente não podem ser apagadas no aparelho dele.'
+                      : deleteLocalOnlyPrompt
+                        ? deleteLocalOnlyPrompt
+                        : 'A mensagem será removida da conversa no WhatsApp do cliente e marcada como apagada aqui.'}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={isDeletingMsg}
+                onClick={() => {
+                  setDeleteTargetMsg(null);
+                  setDeleteLocalOnlyPrompt(null);
+                }}
+                className="px-3.5 py-2 rounded-xl text-xs font-bold text-gray-600 hover:bg-gray-100 transition-colors cursor-pointer disabled:opacity-50"
+              >
+                Cancelar
+              </button>
+
+              {deleteLocalOnlyPrompt || deleteTargetMsg.sender_type === 'CUSTOMER' ? (
+                <button
+                  type="button"
+                  disabled={isDeletingMsg}
+                  onClick={() => handleConfirmDeleteMessage(true)}
+                  className="px-4 py-2 rounded-xl text-xs font-black bg-red-600 hover:bg-red-700 text-white transition-colors cursor-pointer disabled:opacity-60 flex items-center gap-1.5"
+                >
+                  {isDeletingMsg ? 'Apagando...' : 'Apagar apenas no FarmaFlow'}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={isDeletingMsg}
+                  onClick={() => handleConfirmDeleteMessage(false)}
+                  className="px-4 py-2 rounded-xl text-xs font-black bg-red-600 hover:bg-red-700 text-white transition-colors cursor-pointer disabled:opacity-60 flex items-center gap-1.5"
+                >
+                  {isDeletingMsg
+                    ? (deleteTargetMsg.is_private ? 'Excluindo...' : 'Apagando...')
+                    : (deleteTargetMsg.is_private ? 'Excluir' : 'Apagar para todos')}
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Modal de Pré-visualização de Imagem / Lightbox */}

@@ -1343,6 +1343,114 @@ export class EvolutionApiService {
 
     return { success: false, error: "Falha ao enviar reação nos endpoints da Evolution API" };
   }
+
+  /**
+   * Apaga uma mensagem para todos no WhatsApp via Evolution API
+   * Endpoint oficial: DELETE /chat/deleteMessageForEveryone/{instance}
+   */
+  public async deleteMessageForEveryone(
+    instanceName: string,
+    key: { id: string; remoteJid: string; fromMe?: boolean; participant?: string },
+    timeoutMs: number = 8000
+  ): Promise<{ success: boolean; data?: any; error?: string; status?: number }> {
+    const cleanInstance = String(instanceName || "").trim();
+    const cleanMsgId = String(key?.id || "").trim();
+    if (!cleanInstance || /^[0-9a-f-]{36}$/i.test(cleanInstance)) {
+      return { success: false, status: 400, error: "Instância do WhatsApp inválida ou não conectada." };
+    }
+    if (!cleanMsgId) {
+      return { success: false, status: 400, error: "Identificador externo da mensagem no WhatsApp ausente." };
+    }
+
+    const rawJid = String(key?.remoteJid || "").trim();
+    const cleanDigits = rawJid.replace(/@.*$/, "").replace(/\D/g, "");
+    const cleanJid = rawJid.includes("@")
+      ? rawJid
+      : cleanDigits
+        ? `${cleanDigits}@s.whatsapp.net`
+        : "";
+
+    if (!cleanJid) {
+      return { success: false, status: 400, error: "Destinatário (remoteJid) inválido para exclusão no WhatsApp." };
+    }
+
+    const { url, key: apiKeyToUse } = await this.getInstanceConfig(cleanInstance);
+    const payload: Record<string, any> = {
+      id: cleanMsgId,
+      remoteJid: cleanJid,
+      fromMe: key?.fromMe !== false,
+    };
+    if (key?.participant) {
+      payload.participant = key.participant;
+    }
+
+    const attempts: Array<{ method: "DELETE" | "POST"; endpoint: string }> = [
+      { method: "DELETE", endpoint: `${url}/chat/deleteMessageForEveryone/${cleanInstance}` },
+      { method: "DELETE", endpoint: `${url}/message/deleteMessageForEveryone/${cleanInstance}` },
+    ];
+
+    let lastStatus = 502;
+    let lastError = "Não foi possível apagar no WhatsApp do cliente (prazo expirado ou WhatsApp desconectado).";
+
+    for (const attempt of attempts) {
+      const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+      try {
+        const response = await fetch(attempt.endpoint, {
+          method: attempt.method,
+          headers: {
+            "Content-Type": "application/json",
+            "apikey": apiKeyToUse,
+          },
+          body: JSON.stringify(payload),
+          ...(controller ? { signal: controller.signal } : {}),
+        });
+        if (timer) clearTimeout(timer);
+
+        const responseText = await response.text().catch(() => "");
+        let responseJson: any = null;
+        try {
+          responseJson = responseText ? JSON.parse(responseText) : null;
+        } catch (_) {
+          responseJson = { raw: responseText };
+        }
+
+        if (response.ok) {
+          console.log(`[EvolutionAPI] 🗑️ Mensagem ${cleanMsgId} apagada para todos via ${cleanInstance}`);
+          return { success: true, status: response.status, data: responseJson };
+        }
+
+        lastStatus = response.status;
+        const apiErrDetail =
+          responseJson?.response?.message ||
+          responseJson?.message ||
+          responseJson?.error ||
+          "";
+        console.warn(`[EvolutionAPI] Falha ao apagar msg ${cleanMsgId} (${attempt.endpoint} HTTP ${response.status}):`, responseText);
+
+        // Só tenta rota alternativa se for 404/405 (rota inexistente nesta versão da Evolution)
+        if (response.status !== 404 && response.status !== 405) {
+          lastError = apiErrDetail
+            ? `Não foi possível apagar no WhatsApp do cliente: ${Array.isArray(apiErrDetail) ? apiErrDetail.join(", ") : apiErrDetail}`
+            : "Não foi possível apagar no WhatsApp do cliente (prazo expirado ou WhatsApp desconectado).";
+          return { success: false, status: lastStatus, error: lastError };
+        }
+      } catch (err: any) {
+        if (timer) clearTimeout(timer);
+        if (err?.name === "AbortError") {
+          return {
+            success: false,
+            status: 504,
+            error: "Tempo limite excedido ao tentar apagar a mensagem no WhatsApp (WhatsApp pode estar offline).",
+          };
+        }
+        lastError = "Erro de comunicação com a Evolution API ao tentar apagar no WhatsApp.";
+        console.warn(`[EvolutionAPI] Exceção ao apagar msg ${cleanMsgId} (${attempt.endpoint}):`, err?.message || err);
+      }
+    }
+
+    return { success: false, status: lastStatus, error: lastError };
+  }
 }
 
 export const evolutionApiService = new EvolutionApiService();

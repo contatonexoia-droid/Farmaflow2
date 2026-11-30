@@ -17950,12 +17950,15 @@ app.post("/api/v1/chat/webhook", requireChatEnabled, async (req, res) => {
     const eventName = String(event || "").toLowerCase();
     const eventNameUpper = String(event || "").toUpperCase();
 
+    const isMessagesDeleteEvent =
+      eventNameUpper === "MESSAGES_DELETE" ||
+      eventName === "messages.delete" ||
+      eventName === "messages-delete";
+
     const isMessagesUpdateEvent =
       eventNameUpper === "MESSAGES_UPDATE" ||
       eventName === "messages.update" ||
-      eventName === "messages-update" ||
-      eventNameUpper === "MESSAGES_DELETE" ||
-      eventName === "messages.delete";
+      eventName === "messages-update";
 
     const isSendMessageEvent =
       eventNameUpper === "SEND_MESSAGE" ||
@@ -17970,10 +17973,86 @@ app.post("/api/v1/chat/webhook", requireChatEnabled, async (req, res) => {
       Boolean(data?.reactionMessage)
     );
 
+    const resolveWebhookStoreIdQuick = async (): Promise<string | null> => {
+      if (instanceName) {
+        try {
+          const { data: instRow } = await supabaseAdmin
+            .from("whatsapp_instances")
+            .select("store_id")
+            .ilike("instance_name", String(instanceName).trim())
+            .limit(1)
+            .maybeSingle();
+          if (instRow?.store_id) {
+            return String(instRow.store_id).trim().replace(/^store_/, "");
+          }
+        } catch (_) {}
+      }
+      if (sanitizedTenantId) {
+        return String(sanitizedTenantId).trim();
+      }
+      return null;
+    };
+
+    if (isMessagesDeleteEvent) {
+      const delStoreId = await resolveWebhookStoreIdQuick();
+      const deleteItems = Array.isArray(data)
+        ? data
+        : Array.isArray(data?.keys)
+          ? data.keys
+          : [data];
+      let revokedCount = 0;
+      for (const delItem of deleteItems) {
+        if (!delItem) continue;
+        const delKeyId = String(
+          delItem.key?.id ||
+          delItem.keyId ||
+          delItem.message?.protocolMessage?.key?.id ||
+          delItem.id ||
+          ""
+        ).trim();
+        if (!delKeyId) continue;
+        const delRes = await chatStore.processMessageRevoke(delStoreId, delKeyId, {
+          remoteJid: delItem.key?.remoteJid || delItem.remoteJid || data?.remoteJid || null,
+          fromMe: delItem.key?.fromMe ?? delItem.fromMe,
+          instanceName: instanceName || null,
+        });
+        if (delRes.updated) revokedCount++;
+      }
+      return res.status(200).json({ success: true, handled: "messages_delete", revokedCount });
+    }
+
     if (isMessagesUpdateEvent) {
       const updates = Array.isArray(data) ? data : [data];
+      let delStoreIdCache: string | null | undefined = undefined;
       for (const upd of updates) {
         if (!upd) continue;
+        const protoRevoke =
+          upd.update?.protocolMessage ||
+          upd.message?.protocolMessage ||
+          upd.protocolMessage;
+        const isUpdateRevoke =
+          (protoRevoke &&
+            (protoRevoke.type === 0 || String(protoRevoke.type || "").toUpperCase() === "REVOKE")) ||
+          upd.update?.messageStubType === 68 ||
+          String(upd.type || "").toUpperCase() === "REVOKE";
+
+        if (isUpdateRevoke) {
+          if (delStoreIdCache === undefined) {
+            delStoreIdCache = await resolveWebhookStoreIdQuick();
+          }
+          const revokeTargetKey = String(
+            protoRevoke?.key?.id || upd.key?.id || upd.keyId || upd.id || ""
+          ).trim();
+          if (revokeTargetKey) {
+            await chatStore.processMessageRevoke(delStoreIdCache, revokeTargetKey, {
+              remoteJid: protoRevoke?.key?.remoteJid || upd.key?.remoteJid || upd.remoteJid || null,
+              fromMe: protoRevoke?.key?.fromMe ?? upd.key?.fromMe ?? upd.fromMe,
+              instanceName: instanceName || null,
+            });
+          }
+          continue;
+        }
+
         const ackKeyId = String(upd.keyId || upd.key?.id || upd.id || "").trim();
         const rawAck = upd.status || upd.update?.status || upd.ack;
         if (ackKeyId && rawAck !== undefined && rawAck !== null) {
@@ -18194,6 +18273,21 @@ app.post("/api/v1/chat/webhook", requireChatEnabled, async (req, res) => {
         const fromMe = Boolean(msg.key?.fromMe ?? msg.fromMe ?? isSendMessageEvent);
         const remoteJid = msg.key?.remoteJid || msg.remoteJid || msg.sender || msg.participant || "";
         if (!remoteJid || remoteJid.includes("@g.us") || remoteJid === "status@broadcast") continue; // Ignora mensagens de grupo e status
+
+        const protoMsg = msg.message?.protocolMessage || msg.protocolMessage;
+        const isRevokeProtocolMsg = Boolean(
+          protoMsg &&
+            (protoMsg.type === 0 || String(protoMsg.type || "").toUpperCase() === "REVOKE") &&
+            protoMsg.key?.id
+        );
+        if (isRevokeProtocolMsg) {
+          await chatStore.processMessageRevoke(storeId, String(protoMsg.key.id), {
+            remoteJid: protoMsg.key.remoteJid || remoteJid,
+            fromMe: Boolean(protoMsg.key.fromMe ?? fromMe),
+            instanceName: instanceName || null,
+          });
+          continue;
+        }
 
         const text = msg.message?.conversation || 
                      msg.message?.extendedTextMessage?.text || 
@@ -20622,6 +20716,304 @@ app.post("/api/v1/chat/react", requireChatEnabled, async (req, res) => {
   } catch (error: any) {
     console.error("[Chat API] Erro ao reagir mensagem:", error);
     return res.status(500).json({ error: error.message || "Erro interno." });
+  }
+});
+
+// Endpoint autenticado para exclusão segura de mensagens (FarmaFlow + WhatsApp Evolution API)
+app.delete("/api/v1/chat/messages/:messageId", requireChatEnabled, async (req, res) => {
+  try {
+    const messageId = String(req.params.messageId || "").trim();
+    if (!messageId) {
+      return res.status(400).json({ success: false, error: "messageId é obrigatório." });
+    }
+
+    const rawStoreId = String(
+      (req.headers["x-tenant-id"] as string) ||
+        (req.query.tenantId as string) ||
+        (req.query.storeId as string) ||
+        (req.body?.tenantId as string) ||
+        ""
+    ).trim();
+
+    const auth = await authenticateChatStoreMember(req, rawStoreId);
+    if ("error" in auth) {
+      return res.status(auth.status).json({ success: false, error: auth.error });
+    }
+
+    const localOnly = Boolean(
+      req.body?.localOnly === true ||
+        req.body?.localOnly === "true" ||
+        req.query?.localOnly === "true"
+    );
+
+    // 1. Localiza a mensagem no Supabase (ou fallback em memória)
+    let msgRow: any = null;
+    try {
+      const { data } = await supabaseAdmin
+        .from("chat_messages")
+        .select("*")
+        .eq("id", messageId)
+        .maybeSingle();
+      if (data) msgRow = data;
+    } catch (_) {}
+
+    if (!msgRow) {
+      const convIdHint = String(req.body?.conversationId || req.query?.conversationId || "").trim();
+      if (convIdHint) {
+        const list = await chatStore.getMessages(convIdHint);
+        msgRow = list.find((m: any) => m.id === messageId) || null;
+      }
+    }
+
+    if (!msgRow) {
+      return res.status(404).json({ success: false, error: "Mensagem não encontrada." });
+    }
+
+    const convId = String(msgRow.conversation_id || "").trim();
+    if (!convId) {
+      return res.status(400).json({ success: false, error: "Conversa da mensagem não identificada." });
+    }
+
+    // 2. Valida pertencimento da conversa à loja e acesso à inbox do operador/atendente
+    let convData: any = null;
+    try {
+      const { data } = await supabaseAdmin
+        .from("chat_conversations")
+        .select("*")
+        .eq("id", convId)
+        .maybeSingle();
+      convData = data || null;
+    } catch (_) {}
+
+    if (!convData) {
+      convData = await chatStore.getConversationById(convId);
+    }
+
+    if (convData) {
+      const convStoreRaw = String(convData.store_id || convData.tenant_id || "").trim();
+      if (convStoreRaw && convStoreRaw !== "default") {
+        const storeCandidates = new Set(
+          (await resolveStoreCandidateIds(auth.tenantRow.id)).map((s) => s.toLowerCase())
+        );
+        storeCandidates.add(String(auth.tenantRow.id).toLowerCase());
+        if (auth.tenantRow.slug) storeCandidates.add(String(auth.tenantRow.slug).toLowerCase());
+        const convCandidates = (await resolveStoreCandidateIds(convStoreRaw)).map((s) => s.toLowerCase());
+        const belongsToTenant =
+          storeCandidates.has(convStoreRaw.toLowerCase()) ||
+          convCandidates.some((c) => storeCandidates.has(c));
+        if (!belongsToTenant) {
+          return res.status(403).json({
+            success: false,
+            error: "Acesso negado: mensagem pertence a outra loja.",
+          });
+        }
+      }
+    }
+
+    const accessCheck = await verifyOperatorConversationAccess({
+      storeId: auth.tenantRow.id,
+      conversationId: convId,
+      userId: auth.user.id,
+      userRole: auth.role,
+      authHeader: req.headers["authorization"] as string | undefined,
+      headerUserId: req.headers["x-user-id"] as string | undefined,
+      headerUserRole: req.headers["x-user-role"] as string | undefined,
+      deniedErrorMessage: "Permissão negada para excluir mensagens nesta caixa de entrada.",
+    });
+
+    if (!accessCheck.allowed) {
+      return res.status(accessCheck.status || 403).json({
+        success: false,
+        error: accessCheck.error || "Permissão negada para excluir mensagens nesta conversa.",
+      });
+    }
+
+    const MANAGER_OR_ADMIN_ROLES = new Set([
+      "super_admin",
+      "owner",
+      "admin",
+      "pharmacy_admin",
+      "gerente",
+      "manager",
+      "matriz",
+      "admin_matriz",
+      "network_admin",
+    ]);
+    const isManagerOrAdmin = MANAGER_OR_ADMIN_ROLES.has(String(auth.role || "").toLowerCase().trim());
+    const deletedByLabel = String(
+      auth.user?.user_metadata?.name || auth.user?.email || auth.user?.id || "Atendente"
+    ).trim();
+
+    if (msgRow.is_deleted === true || msgRow.content === "🚫 Mensagem apagada" || msgRow.content === "🚫 Nota interna apagada") {
+      return res.status(200).json({
+        success: true,
+        alreadyDeleted: true,
+        message: msgRow,
+      });
+    }
+
+    const isInternalNote = Boolean(
+      msgRow.is_private === true ||
+        (msgRow as any).is_internal === true ||
+        String(msgRow.type || "").toLowerCase() === "internal"
+    );
+
+    // Caso A — Nota Interna: soft-delete local, NUNCA chama Evolution API
+    if (isInternalNote) {
+      const delRes = await chatStore.softDeleteMessage({
+        storeId: auth.tenantRow.id,
+        messageRow: msgRow,
+        deletedBy: deletedByLabel,
+        isInternal: true,
+      });
+      return res.status(200).json({
+        success: true,
+        deletedForEveryone: false,
+        localOnly: true,
+        isInternal: true,
+        message: delRes.message,
+        last_message_content: delRes.lastMessageContent,
+      });
+    }
+
+    // Caso C — Mensagem Recebida do Cliente (from_me = false)
+    const isFromCustomer = String(msgRow.sender_type || "").toUpperCase() === "CUSTOMER";
+    if (isFromCustomer) {
+      if (!isManagerOrAdmin) {
+        return res.status(403).json({
+          success: false,
+          error:
+            "Apenas gerentes ou administradores podem remover mensagens recebidas de clientes (preservação de atendimento e SNGPC).",
+        });
+      }
+      if (!localOnly) {
+        return res.status(422).json({
+          success: false,
+          canDeleteLocalOnly: true,
+          error:
+            "Por limitação do WhatsApp, não é possível apagar mensagens enviadas pelo cliente para todos. Deseja remover apenas da tela do FarmaFlow?",
+        });
+      }
+      const delRes = await chatStore.softDeleteMessage({
+        storeId: auth.tenantRow.id,
+        messageRow: msgRow,
+        deletedBy: deletedByLabel,
+        isInternal: false,
+      });
+      return res.status(200).json({
+        success: true,
+        deletedForEveryone: false,
+        localOnly: true,
+        message: delRes.message,
+        last_message_content: delRes.lastMessageContent,
+      });
+    }
+
+    // Caso B — Mensagem Enviada pela Loja ao WhatsApp (from_me = true)
+    if (!localOnly) {
+      const externalKeyId = String(
+        msgRow.remote_id ||
+          msgRow.whatsapp_message_id ||
+          msgRow.external_id ||
+          msgRow.metadata?.key?.id ||
+          ""
+      ).trim();
+
+      if (!externalKeyId) {
+        return res.status(422).json({
+          success: false,
+          canDeleteLocalOnly: true,
+          error:
+            "Não foi possível apagar no WhatsApp do cliente porque esta mensagem não possui identificador externo sincronizado.",
+        });
+      }
+
+      let phoneToDelete: string | null = null;
+      try {
+        if (convData?.contact_id) {
+          const { data: contactRow } = await supabaseAdmin
+            .from("chat_contacts")
+            .select("phone_number")
+            .eq("id", convData.contact_id)
+            .maybeSingle();
+          if (contactRow?.phone_number) phoneToDelete = contactRow.phone_number;
+        }
+      } catch (_) {}
+
+      if (!phoneToDelete && convData?.phone_number) {
+        phoneToDelete = convData.phone_number;
+      }
+      if (!phoneToDelete) {
+        const convMatch = convId.match(/_(\d{10,15})_/);
+        if (convMatch) phoneToDelete = convMatch[1];
+      }
+
+      const cleanDigits = String(phoneToDelete || "").replace(/\D/g, "");
+      if (!cleanDigits) {
+        return res.status(422).json({
+          success: false,
+          canDeleteLocalOnly: true,
+          error:
+            "Não foi possível apagar no WhatsApp do cliente (número de contato não encontrado).",
+        });
+      }
+
+      const connectedInst = await evolutionApiService.resolveConnectedInstanceForSending({
+        storeId: auth.tenantRow.id,
+        conversationId: convId,
+        inboxId: convData?.inbox_id || null,
+      });
+
+      if (!connectedInst?.instance_name) {
+        return res.status(422).json({
+          success: false,
+          canDeleteLocalOnly: true,
+          error:
+            "Não foi possível apagar no WhatsApp do cliente (WhatsApp da loja/caixa desconectado).",
+        });
+      }
+
+      const evoDelRes = await evolutionApiService.deleteMessageForEveryone(
+        connectedInst.instance_name,
+        {
+          id: externalKeyId,
+          remoteJid: `${cleanDigits}@s.whatsapp.net`,
+          fromMe: true,
+        },
+        8000
+      );
+
+      if (!evoDelRes.success) {
+        return res.status(422).json({
+          success: false,
+          canDeleteLocalOnly: true,
+          error:
+            evoDelRes.error ||
+            "Não foi possível apagar no WhatsApp do cliente (prazo expirado ou WhatsApp desconectado).",
+        });
+      }
+    }
+
+    const delRes = await chatStore.softDeleteMessage({
+      storeId: auth.tenantRow.id,
+      messageRow: msgRow,
+      deletedBy: deletedByLabel,
+      isInternal: false,
+    });
+
+    return res.status(200).json({
+      success: true,
+      deletedForEveryone: !localOnly,
+      localOnly: Boolean(localOnly),
+      message: delRes.message,
+      last_message_content: delRes.lastMessageContent,
+    });
+  } catch (error: any) {
+    console.error("[Chat API] Erro ao excluir mensagem:", error);
+    return res.status(500).json({
+      success: false,
+      error: error?.message || "Erro interno ao excluir mensagem.",
+    });
   }
 });
 
