@@ -22366,6 +22366,9 @@ app.post("/api/v1/chat/orders", requireChatEnabled, async (req, res) => {
           msgText += `📍 *Endereço:* ${address}${addressNumber ? `, ${addressNumber}` : ""}`;
           if (complement) msgText += ` (${complement})`;
           msgText += ` — ${neighborhood}, ${city}\n`;
+          if (locationUrl) {
+            msgText += `🗺️ *Ver no Mapa:*\n${locationUrl}\n`;
+          }
         } else if (storeFullAddress) {
           msgText += `📍 *Retirar em:* ${storeFullAddress}\n`;
         }
