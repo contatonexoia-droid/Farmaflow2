@@ -1,10 +1,12 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
-import { Search, Send, FileText, Image as ImageIcon, Paperclip, User, Users, Clock, ShoppingBag, CreditCard, MessageSquare, Lock, AlertCircle, RefreshCw, RotateCcw, Smartphone, ChevronLeft, ChevronDown, ChevronUp, Info, BarChart2, CheckCircle2, UserPlus, Inbox, MoreVertical, Kanban, LayoutList, Columns, QrCode, Pill, Sparkles, Calendar, X, Download, Smile } from 'lucide-react';
+import { Search, Send, FileText, Image as ImageIcon, Paperclip, User, Users, Clock, ShoppingBag, ShoppingCart, CreditCard, MessageSquare, Lock, AlertCircle, RefreshCw, RotateCcw, Smartphone, ChevronLeft, ChevronDown, ChevronUp, Info, BarChart2, CheckCircle2, UserPlus, Inbox, MoreVertical, Kanban, LayoutList, Columns, QrCode, Pill, Sparkles, Calendar, X, Download, Smile } from 'lucide-react';
 import { toast } from 'sonner';
 import { ChatTransferModal } from './ChatTransferModal';
 import { AiChatCopilot } from './AiChatCopilot';
 import { ChatKanban, isConversationAssignedToIdentifiers, matchesChatVisibilityFilters } from './ChatKanban';
 import { WhatsAppConnectModal } from './WhatsAppConnectModal';
+import { ChatCatalogTab, ChatCatalogProduct } from './ChatCatalogTab';
+import { ChatOrderTab, ChatOrderDraft, createEmptyChatOrderDraft } from './ChatOrderTab';
 import { supabase } from '../services/supabase';
 import { calculateItemDepletionForecast, isProductContinuousUse } from '../utils/pharmaContext';
 
@@ -112,7 +114,13 @@ const deduplicateChatMessages = (list: any[]): any[] => {
   return result;
 };
 
-export const ChatCentral = ({ currentUser, userRole, tenantId = DEMO_TENANT_ID }: any) => {
+export const ChatCentral = ({
+  currentUser,
+  userRole,
+  tenantId = DEMO_TENANT_ID,
+  tenant = null,
+  onOrderCreatedLocally,
+}: any) => {
   const [conversations, setConversations] = useState<any[]>([]);
   const [selectedConversation, setSelectedConversation] = useState<any>(null);
   const [messages, setMessages] = useState<any[]>([]);
@@ -133,6 +141,8 @@ export const ChatCentral = ({ currentUser, userRole, tenantId = DEMO_TENANT_ID }
   const [isTransferModalOpen, setIsTransferModalOpen] = useState(false);
   const [isMenuOpen, setIsMenuOpen] = useState(false);
   const [activeView, setActiveView] = useState<'LIST' | 'CHAT' | 'SIDEBAR'>('LIST');
+  const [sidebarTab, setSidebarTab] = useState<'cliente' | 'catalogo' | 'pedido'>('cliente');
+  const [orderDraftsByConv, setOrderDraftsByConv] = useState<Record<string, ChatOrderDraft>>({});
   const [chatDisplayMode, setChatDisplayMode] = useState<'SPLIT' | 'KANBAN'>('KANBAN');
   const [isLoadingMessages, setIsLoadingMessages] = useState(false);
 
@@ -1273,7 +1283,10 @@ export const ChatCentral = ({ currentUser, userRole, tenantId = DEMO_TENANT_ID }
   fetchConversationsRef.current = fetchConversations;
   fetchMessagesRef.current = fetchMessages;
 
-  const dispatchChatSendRequest = async (targetMsg: any) => {
+  const dispatchChatSendRequest = async (
+    targetMsg: any,
+    opts?: { suppressErrorToast?: boolean }
+  ): Promise<boolean> => {
     const convId = targetMsg.conversation_id;
     const isMedia = Boolean(targetMsg.media_url || targetMsg.mediaUrl);
     const currentTenantId = tenantId || localUser?.tenant_id || currentUser?.tenant_id || localStorage.getItem('ff_tenant_id') || localStorage.getItem('farmaflow_current_tenant_id') || 'default';
@@ -1389,7 +1402,7 @@ export const ChatCentral = ({ currentUser, userRole, tenantId = DEMO_TENANT_ID }
             : prev
         );
         fetchConversations();
-        return;
+        return true;
       }
 
       const serverError =
@@ -1404,7 +1417,10 @@ export const ChatCentral = ({ currentUser, userRole, tenantId = DEMO_TENANT_ID }
       };
       upsertPendingLocalMessage(convId, failedMsg);
       setMessages(prev => prev.map(m => (m.id === targetMsg.id ? failedMsg : m)));
-      toast.error(serverError);
+      if (!opts?.suppressErrorToast) {
+        toast.error(serverError);
+      }
+      return false;
     } catch (err: any) {
       const networkError =
         err?.message || 'Erro de conexão com o servidor ao enviar a mensagem.';
@@ -1415,7 +1431,239 @@ export const ChatCentral = ({ currentUser, userRole, tenantId = DEMO_TENANT_ID }
       };
       upsertPendingLocalMessage(convId, failedMsg);
       setMessages(prev => prev.map(m => (m.id === targetMsg.id ? failedMsg : m)));
-      toast.error(networkError);
+      if (!opts?.suppressErrorToast) {
+        toast.error(networkError);
+      }
+      return false;
+    }
+  };
+
+  const getChatAuthHeaders = async (): Promise<Record<string, string>> => {
+    const currentTenantId =
+      tenantId ||
+      localUser?.tenant_id ||
+      currentUser?.tenant_id ||
+      localStorage.getItem('ff_tenant_id') ||
+      localStorage.getItem('farmaflow_current_tenant_id') ||
+      'default';
+    const headers: Record<string, string> = {
+      'x-tenant-id': currentTenantId,
+    };
+    if (effectiveUserId || userId) headers['x-user-id'] = effectiveUserId || userId;
+    if (cleanRole) headers['x-user-role'] = cleanRole;
+    try {
+      const { data: sessionData } = await supabase.auth.getSession();
+      if (sessionData?.session?.access_token) {
+        headers['authorization'] = `Bearer ${sessionData.session.access_token}`;
+      }
+    } catch (_) {}
+    return headers;
+  };
+
+  const activeDraft: ChatOrderDraft = useMemo(() => {
+    const convId = selectedConversation?.id ? String(selectedConversation.id) : '';
+    if (convId && orderDraftsByConv[convId]) {
+      return orderDraftsByConv[convId];
+    }
+    return createEmptyChatOrderDraft(
+      selectedConversation?.contact?.name || '',
+      selectedConversation?.contact?.phone_number || ''
+    );
+  }, [
+    orderDraftsByConv,
+    selectedConversation?.id,
+    selectedConversation?.contact?.name,
+    selectedConversation?.contact?.phone_number,
+  ]);
+
+  const activeCartCount = useMemo(
+    () => activeDraft.items.reduce((sum, item) => sum + item.quantity, 0),
+    [activeDraft.items]
+  );
+
+  const updateActiveDraft = (updater: (prev: ChatOrderDraft) => ChatOrderDraft) => {
+    const convId = selectedConversation?.id ? String(selectedConversation.id) : '';
+    if (!convId) return;
+    setOrderDraftsByConv((prevMap) => {
+      const base =
+        prevMap[convId] ||
+        createEmptyChatOrderDraft(
+          selectedConversation?.contact?.name || '',
+          selectedConversation?.contact?.phone_number || ''
+        );
+      return {
+        ...prevMap,
+        [convId]: updater(base),
+      };
+    });
+  };
+
+  const clearActiveDraft = () => {
+    const convId = selectedConversation?.id ? String(selectedConversation.id) : '';
+    if (!convId) return;
+    setOrderDraftsByConv((prevMap) => {
+      const next = { ...prevMap };
+      delete next[convId];
+      return next;
+    });
+  };
+
+  const handleAddProductToChatCart = (product: ChatCatalogProduct) => {
+    if (!selectedConversation?.id) {
+      toast.error('Selecione uma conversa antes de montar um pedido.');
+      return;
+    }
+    if (product.stock <= 0) {
+      toast.error('Produto sem estoque disponível.');
+      return;
+    }
+    updateActiveDraft((prev) => {
+      const existing = prev.items.find((it) => it.product.id === product.id);
+      if (existing) {
+        if (existing.quantity >= product.stock) {
+          toast.warning(`Estoque máximo disponível: ${product.stock} un.`);
+          return prev;
+        }
+        return {
+          ...prev,
+          items: prev.items.map((it) =>
+            it.product.id === product.id
+              ? { ...it, product, quantity: it.quantity + 1 }
+              : it
+          ),
+        };
+      }
+      return {
+        ...prev,
+        items: [...prev.items, { product, quantity: 1 }],
+      };
+    });
+    toast.success(`${product.name} adicionado ao pedido!`);
+  };
+
+  const handleUpdateChatCartQty = (productId: string, delta: number) => {
+    updateActiveDraft((prev) => ({
+      ...prev,
+      items: prev.items
+        .map((it) => {
+          if (it.product.id !== productId) return it;
+          const nextQty = it.quantity + delta;
+          if (nextQty <= 0) return null;
+          if (nextQty > it.product.stock) {
+            toast.warning(`Estoque máximo disponível: ${it.product.stock} un.`);
+            return it;
+          }
+          return { ...it, quantity: nextQty };
+        })
+        .filter(Boolean) as any,
+    }));
+  };
+
+  const formatCatalogProductMessage = (product: ChatCatalogProduct): string => {
+    const fmtBRL = (v: number) => (Number(v) || 0).toFixed(2).replace('.', ',');
+    const lines: string[] = [];
+    lines.push(`*💊 ${product.name}*`);
+    const meta = [product.presentation, product.active_principle, product.manufacturer]
+      .filter(Boolean)
+      .join(' • ');
+    if (meta) {
+      lines.push(`_${meta}_`);
+    }
+    if (product.compare_at_price && product.compare_at_price > product.effective_price) {
+      lines.push(`~De R$ ${fmtBRL(product.compare_at_price)}~`);
+      lines.push(`*🔥 Por R$ ${fmtBRL(product.effective_price)}*`);
+    } else {
+      lines.push(`*💰 R$ ${fmtBRL(product.effective_price)}*`);
+    }
+    if (product.promo_badge) {
+      lines.push(`🏷️ *Oferta:* ${product.promo_badge}`);
+    }
+    if (product.requires_prescription) {
+      lines.push(`⚠️ _Item sujeito à apresentação de receita médica._`);
+    }
+    if (product.product_url) {
+      lines.push(`🛒 Ver na loja: ${product.product_url}`);
+    }
+    return lines.join('\n');
+  };
+
+  const handleSendCatalogPhotoAndPrice = async (product: ChatCatalogProduct) => {
+    if (!selectedConversation?.id) {
+      toast.error('Selecione uma conversa para enviar o produto.');
+      return;
+    }
+    const convId = selectedConversation.id;
+    const caption = formatCatalogProductMessage(product);
+    const hasImg = Boolean(product.image && product.image.trim().length > 0);
+
+    if (hasImg) {
+      const tempImgMsg = {
+        id: `temp_cat_img_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        conversation_id: convId,
+        sender_type: 'USER',
+        content: caption,
+        type: 'image',
+        media_type: 'image',
+        mediaUrl: product.image,
+        media_url: product.image,
+        is_private: false,
+        localStatus: 'sending',
+        created_at: new Date().toISOString(),
+      };
+      upsertPendingLocalMessage(convId, tempImgMsg);
+      setMessages((prev) => [...prev, tempImgMsg]);
+
+      const sentWithImg = await dispatchChatSendRequest(tempImgMsg, { suppressErrorToast: true });
+      if (sentWithImg) {
+        toast.success('Foto e preço enviados no chat!');
+        return;
+      }
+
+      // Fallback automático para texto se a imagem externa falhar na Evolution API
+      removePendingLocalMessage(convId, tempImgMsg.id);
+      setMessages((prev) => prev.filter((m) => m.id !== tempImgMsg.id));
+    }
+
+    const tempTextMsg = {
+      id: `temp_cat_txt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      conversation_id: convId,
+      sender_type: 'USER',
+      content: caption,
+      is_private: false,
+      localStatus: 'sending',
+      created_at: new Date().toISOString(),
+    };
+    upsertPendingLocalMessage(convId, tempTextMsg);
+    setMessages((prev) => [...prev, tempTextMsg]);
+
+    const sentText = await dispatchChatSendRequest(tempTextMsg);
+    if (sentText) {
+      toast.success(hasImg ? 'Imagem indisponível no envio; ficha e preço enviados em texto!' : 'Ficha e preço enviados no chat!');
+    }
+  };
+
+  const handleSendCatalogPriceText = async (product: ChatCatalogProduct) => {
+    if (!selectedConversation?.id) {
+      toast.error('Selecione uma conversa para enviar o preço.');
+      return;
+    }
+    const convId = selectedConversation.id;
+    const textBody = formatCatalogProductMessage(product);
+    const tempTextMsg = {
+      id: `temp_cat_txt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      conversation_id: convId,
+      sender_type: 'USER',
+      content: textBody,
+      is_private: false,
+      localStatus: 'sending',
+      created_at: new Date().toISOString(),
+    };
+    upsertPendingLocalMessage(convId, tempTextMsg);
+    setMessages((prev) => [...prev, tempTextMsg]);
+
+    const ok = await dispatchChatSendRequest(tempTextMsg);
+    if (ok) {
+      toast.success('Preço enviado no chat!');
     }
   };
 
@@ -1987,7 +2235,7 @@ export const ChatCentral = ({ currentUser, userRole, tenantId = DEMO_TENANT_ID }
       ) : (
         <div className="flex flex-1 min-h-0 overflow-hidden relative">
           {/* COLUMN 1: Lista de Conversas */}
-          <div className={`${activeView === 'LIST' ? 'flex' : 'hidden'} md:flex w-full md:w-1/3 lg:w-1/4 h-full min-h-0 border-r border-gray-200 bg-gray-50 flex-col absolute inset-0 md:relative z-20`}>
+          <div className={`${activeView === 'LIST' ? 'flex' : 'hidden'} md:flex w-full md:w-64 lg:w-72 xl:w-[300px] shrink-0 h-full min-h-0 border-r border-gray-200 bg-gray-50 flex-col absolute inset-0 md:relative z-20`}>
             <div className="p-4 border-b border-gray-200 bg-white flex-shrink-0">
               <div className="flex items-center justify-between mb-4">
                 <h2 className="text-xl font-bold text-gray-800 flex items-center gap-2">
@@ -2212,7 +2460,7 @@ export const ChatCentral = ({ currentUser, userRole, tenantId = DEMO_TENANT_ID }
       </div>
 
       {/* COLUMN 2: Janela de Chat Principal */}
-      <div className={`${activeView === 'CHAT' ? 'flex' : 'hidden'} md:flex w-full md:w-1/2 lg:w-2/4 h-full min-h-0 flex-col bg-[#f0f2f5] absolute inset-0 md:relative z-10`}>
+      <div className={`${activeView === 'CHAT' ? 'flex' : 'hidden'} md:flex w-full md:flex-1 md:min-w-0 h-full min-h-0 flex-col bg-[#f0f2f5] absolute inset-0 md:relative z-10`}>
         {selectedConversation ? (
           <>
             {/* Header */}
@@ -2361,10 +2609,15 @@ export const ChatCentral = ({ currentUser, userRole, tenantId = DEMO_TENANT_ID }
               <div className="flex md:hidden items-center gap-1.5 shrink-0 relative">
                 <button 
                   onClick={() => setActiveView('SIDEBAR')}
-                  className="p-2 text-indigo-600 bg-indigo-50 hover:bg-indigo-100 rounded-xl transition-colors"
-                  title="Contexto Farmacêutico"
+                  className="relative p-2 text-indigo-600 bg-indigo-50 hover:bg-indigo-100 rounded-xl transition-colors"
+                  title="Cliente, Catálogo e Pedido"
                 >
                   <Info className="w-5 h-5" />
+                  {activeCartCount > 0 && (
+                    <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-emerald-600 text-white text-[10px] font-black flex items-center justify-center shadow">
+                      {activeCartCount}
+                    </span>
+                  )}
                 </button>
 
                 {!selectedConversation.assigned_user_id ? (
@@ -2799,22 +3052,127 @@ export const ChatCentral = ({ currentUser, userRole, tenantId = DEMO_TENANT_ID }
         )}
       </div>
 
-      {/* COLUMN 3: Sidebar Contexto Farmacêutico */}
-      <div className={`${activeView === 'SIDEBAR' ? 'flex' : 'hidden'} md:flex w-full md:w-1/6 lg:w-1/4 h-full min-h-0 bg-white border-l border-gray-200 flex-col absolute inset-0 md:relative z-30`}>
+      {/* COLUMN 3: Sidebar Contexto / Catálogo / Fechar Pedido */}
+      <div className={`${activeView === 'SIDEBAR' ? 'flex' : 'hidden'} md:flex w-full md:w-72 lg:w-80 xl:w-[370px] shrink-0 h-full min-h-0 bg-white border-l border-gray-200 flex-col absolute inset-0 md:relative z-30`}>
         
         {/* Mobile Header for Sidebar */}
-        <div className="md:hidden h-16 px-4 border-b border-gray-200 flex items-center bg-gray-50 flex-shrink-0">
-          <button 
-            onClick={() => setActiveView('CHAT')}
-            className="p-2 -ml-2 text-gray-500 hover:bg-gray-200 rounded-full mr-2"
+        <div className="md:hidden h-14 px-4 border-b border-gray-200 flex items-center justify-between bg-gray-50 flex-shrink-0">
+          <div className="flex items-center">
+            <button 
+              onClick={() => setActiveView('CHAT')}
+              className="p-2 -ml-2 text-gray-500 hover:bg-gray-200 rounded-full mr-2"
+            >
+              <ChevronLeft className="w-6 h-6" />
+            </button>
+            <h2 className="font-bold text-gray-800 text-sm">
+              {sidebarTab === 'cliente' ? 'Cliente' : sidebarTab === 'catalogo' ? 'Catálogo da Loja' : 'Fechar Pedido'}
+            </h2>
+          </div>
+          {activeCartCount > 0 && sidebarTab !== 'pedido' && (
+            <button
+              type="button"
+              onClick={() => setSidebarTab('pedido')}
+              className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white text-[11px] font-black flex items-center gap-1"
+            >
+              <ShoppingCart className="w-3 h-3" /> {activeCartCount}
+            </button>
+          )}
+        </div>
+
+        {/* 3 Abas Compactas da Lateral Direita */}
+        <div className="grid grid-cols-3 gap-1 p-2 border-b border-gray-200 bg-gray-50/70 flex-shrink-0">
+          <button
+            type="button"
+            onClick={() => setSidebarTab('cliente')}
+            className={`py-1.5 px-2 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 transition-all cursor-pointer ${
+              sidebarTab === 'cliente'
+                ? 'bg-white text-emerald-700 shadow-xs border border-emerald-200'
+                : 'text-gray-600 hover:bg-white/70'
+            }`}
           >
-            <ChevronLeft className="w-6 h-6" />
+            <User className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">Cliente</span>
           </button>
-          <h2 className="font-bold text-gray-800">Contexto do Paciente</h2>
+          <button
+            type="button"
+            onClick={() => setSidebarTab('catalogo')}
+            className={`py-1.5 px-2 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 transition-all cursor-pointer ${
+              sidebarTab === 'catalogo'
+                ? 'bg-white text-emerald-700 shadow-xs border border-emerald-200'
+                : 'text-gray-600 hover:bg-white/70'
+            }`}
+          >
+            <Pill className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">Catálogo</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setSidebarTab('pedido')}
+            className={`py-1.5 px-2 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 transition-all cursor-pointer ${
+              sidebarTab === 'pedido'
+                ? 'bg-white text-emerald-700 shadow-xs border border-emerald-200'
+                : 'text-gray-600 hover:bg-white/70'
+            }`}
+          >
+            <ShoppingCart className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">Pedido</span>
+            {activeCartCount > 0 && (
+              <span className="px-1.5 py-0.2 rounded-full bg-emerald-600 text-white text-[9px] font-black leading-tight">
+                {activeCartCount}
+              </span>
+            )}
+          </button>
         </div>
 
         <div className="flex-1 min-h-0 overflow-y-auto p-4">
-          {selectedConversation ? (
+          {sidebarTab === 'catalogo' ? (
+            <ChatCatalogTab
+              tenantId={tenantId}
+              conversationId={selectedConversation?.id}
+              cartItems={activeDraft.items}
+              getAuthHeaders={getChatAuthHeaders}
+              onSendPhotoAndPrice={handleSendCatalogPhotoAndPrice}
+              onSendPriceText={handleSendCatalogPriceText}
+              onAddToCart={handleAddProductToChatCart}
+              onUpdateCartQty={handleUpdateChatCartQty}
+              onImagePreview={(url) => setSelectedImagePreview(url)}
+              onGoToOrderTab={() => setSidebarTab('pedido')}
+            />
+          ) : sidebarTab === 'pedido' && selectedConversation ? (
+            <ChatOrderTab
+              tenantId={tenantId}
+              tenant={tenant}
+              conversation={selectedConversation}
+              draft={activeDraft}
+              onUpdateDraft={updateActiveDraft}
+              onClearDraft={clearActiveDraft}
+              onGoToCatalogTab={() => setSidebarTab('catalogo')}
+              getAuthHeaders={getChatAuthHeaders}
+              onOrderSuccess={(createdOrder, meta) => {
+                if (typeof onOrderCreatedLocally === 'function' && createdOrder?.id) {
+                  onOrderCreatedLocally(createdOrder);
+                }
+                if (meta.whatsappSummarySent) {
+                  toast.success(`Pedido #${createdOrder?.id} registrado e resumo enviado no WhatsApp!`);
+                } else if (meta.whatsappError) {
+                  toast.warning(`Pedido #${createdOrder?.id} salvo! (${meta.whatsappError})`);
+                } else {
+                  toast.success(`Pedido #${createdOrder?.id} registrado com sucesso!`);
+                }
+                setSidebarTab('cliente');
+                if (selectedConversation?.id) {
+                  const ctxKey = getContactCacheKey(selectedConversation);
+                  if (ctxKey) customerContextCacheRef.current.delete(ctxKey);
+                  fetchCustomerContext(selectedConversation, { background: false });
+                  fetchMessages(selectedConversation.id, { background: true });
+                }
+              }}
+            />
+          ) : sidebarTab === 'pedido' ? (
+            <div className="flex h-full items-center justify-center text-center p-4">
+              <p className="text-gray-400 text-sm">Selecione uma conversa para montar e fechar um pedido.</p>
+            </div>
+          ) : selectedConversation ? (
             <div className="space-y-6">
               <div className="text-center">
                 <div className="w-20 h-20 bg-emerald-100 rounded-full mx-auto flex items-center justify-center mb-3">

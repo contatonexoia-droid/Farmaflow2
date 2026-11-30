@@ -5718,7 +5718,21 @@ const App: React.FC = () => {
                 )}
                 {(adminTab === "chat" || isChatOnlyUser) && (
                   currentTenant?.isChatEnabled ? (
-                    <ChatCentral currentUser={session?.user} userRole={session?.role} tenantId={currentTenant?.id} />
+                    <ChatCentral
+                      currentUser={session?.user}
+                      userRole={session?.role}
+                      tenantId={currentTenant?.id}
+                      tenant={currentTenant}
+                      onOrderCreatedLocally={(createdOrder: Order) => {
+                        if (!createdOrder?.id) return;
+                        knownOrderIdsRef.current.add(createdOrder.id);
+                        notifiedOrderIdsRef.current.add(createdOrder.id);
+                        setOrders((prev) => [
+                          createdOrder,
+                          ...prev.filter((o) => o.id !== createdOrder.id),
+                        ]);
+                      }}
+                    />
                   ) : isChatOnlyUser ? (
                     <div className="bg-white rounded-[2rem] border border-gray-100 p-10 text-center max-w-lg mx-auto mt-10 shadow-sm">
                       <div className="w-14 h-14 bg-gray-100 text-gray-500 rounded-2xl flex items-center justify-center mx-auto mb-4">

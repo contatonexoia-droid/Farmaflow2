@@ -20751,6 +20751,1307 @@ app.get("/api/v1/chat/patient-context", async (req, res) => {
   }
 });
 
+// ============================================================================
+// CHAT CATALOG SEARCH, CHECKOUT CONTEXT & IN-CHAT ORDER CREATION
+// ============================================================================
+
+const CHAT_SUPER_ADMIN_EMAILS = new Set(["contato.nexoia@gmail.com", "admin@drogaria.com"]);
+const CHAT_STAFF_ROLES = new Set([
+  "owner",
+  "admin",
+  "pharmacy_admin",
+  "gerente",
+  "operador",
+  "operator",
+  "atendente",
+  "balconista",
+  "chat_agent",
+  "chat_only",
+  "atendente_chat",
+  "atendente de chat",
+  "matriz",
+  "admin_matriz",
+  "network_admin",
+  "super_admin",
+]);
+
+async function authenticateChatStoreMember(
+  req: express.Request,
+  rawTenantId?: string
+): Promise<
+  | { ok: true; user: any; tenantRow: any; role: string }
+  | { ok: false; status: number; error: string }
+> {
+  const authHeader = String(req.headers["authorization"] || "").trim();
+  const token = authHeader.toLowerCase().startsWith("bearer ")
+    ? authHeader.slice(7).trim()
+    : "";
+
+  if (!token || token === "undefined" || token === "null") {
+    return {
+      ok: false,
+      status: 401,
+      error: "Sessão expirada ou não autenticada. Faça login novamente.",
+    };
+  }
+
+  const { data: authData, error: authError } = await supabaseAdmin.auth.getUser(token);
+  const user = authData?.user;
+  if (authError || !user) {
+    return {
+      ok: false,
+      status: 401,
+      error: "Token de sessão inválido ou expirado.",
+    };
+  }
+
+  const requestedRaw = String(
+    rawTenantId ||
+      req.query?.tenantId ||
+      req.query?.storeId ||
+      req.body?.tenantId ||
+      req.body?.storeId ||
+      req.headers["x-tenant-id"] ||
+      ""
+  ).trim();
+
+  if (!requestedRaw || requestedRaw === "default") {
+    return { ok: false, status: 400, error: "Identificador da loja (tenantId) é obrigatório." };
+  }
+
+  const cleanRequested = requestedRaw.replace(/^store_/, "");
+  let tenantRow: any = null;
+  try {
+    const { data: byId } = await supabaseAdmin
+      .from("tenants")
+      .select("*")
+      .eq("id", cleanRequested)
+      .maybeSingle();
+    tenantRow = byId || null;
+
+    if (!tenantRow) {
+      const { data: bySlug } = await supabaseAdmin
+        .from("tenants")
+        .select("*")
+        .eq("slug", cleanRequested)
+        .maybeSingle();
+      tenantRow = bySlug || null;
+    }
+  } catch (_) {}
+
+  if (!tenantRow) {
+    return { ok: false, status: 404, error: "Loja não encontrada." };
+  }
+
+  const userEmail = String(user.email || "").toLowerCase().trim();
+  let resolvedRole = String(user.user_metadata?.role || "").toLowerCase().trim();
+
+  if (
+    (userEmail && CHAT_SUPER_ADMIN_EMAILS.has(userEmail)) ||
+    resolvedRole === "super_admin"
+  ) {
+    return { ok: true, user, tenantRow, role: resolvedRole || "super_admin" };
+  }
+
+  const metaTenantId = String(
+    user.user_metadata?.tenant_id || user.user_metadata?.store_id || ""
+  )
+    .trim()
+    .replace(/^store_/, "");
+
+  let isAuthorized =
+    user.id === tenantRow.id ||
+    (metaTenantId && (metaTenantId === tenantRow.id || metaTenantId === tenantRow.slug)) ||
+    Boolean(tenantRow.admin_email && tenantRow.admin_email.toLowerCase().trim() === userEmail);
+
+  let userTenantRows: any[] = [];
+  try {
+    const orFilters: string[] = [`id.eq.${user.id}`, `supabase_user_id.eq.${user.id}`];
+    if (userEmail) {
+      orFilters.push(`email.ilike.${userEmail}`);
+    }
+    const { data: tuRows } = await supabaseAdmin
+      .from("tenant_users")
+      .select("id, tenant_id, role, is_active")
+      .or(orFilters.join(","));
+
+    if (Array.isArray(tuRows)) {
+      userTenantRows = tuRows.filter((r: any) => r.is_active !== false);
+    }
+  } catch (_) {}
+
+  const matchedMemberRow = userTenantRows.find(
+    (r: any) =>
+      String(r.tenant_id || "").trim() === tenantRow.id ||
+      String(r.tenant_id || "").trim() === tenantRow.slug
+  );
+
+  if (matchedMemberRow) {
+    const memberRole = String(matchedMemberRow.role || "").toLowerCase().trim();
+    if (!resolvedRole && memberRole) resolvedRole = memberRole;
+    if (!memberRole || CHAT_STAFF_ROLES.has(memberRole)) {
+      isAuthorized = true;
+    }
+  }
+
+  if (!isAuthorized) {
+    // Suporte a administradores de Matriz acessando filiais da rede
+    try {
+      const lookupStoreId = metaTenantId || String(userTenantRows[0]?.tenant_id || "").trim();
+      let userStore: any = null;
+      if (lookupStoreId) {
+        const { data } = await supabaseAdmin
+          .from("tenants")
+          .select("id, is_network_master, network_id")
+          .eq("id", lookupStoreId)
+          .maybeSingle();
+        userStore = data;
+      } else if (userEmail) {
+        const { data } = await supabaseAdmin
+          .from("tenants")
+          .select("id, is_network_master, network_id")
+          .ilike("admin_email", userEmail)
+          .maybeSingle();
+        userStore = data;
+      }
+
+      const matrixRole = String(
+        resolvedRole || userTenantRows[0]?.role || ""
+      ).toLowerCase().trim();
+      const isMatrixRole = ["matriz", "admin_matriz", "network_admin", "owner", "super_admin"].includes(
+        matrixRole
+      );
+      if (
+        userStore &&
+        (userStore.is_network_master || isMatrixRole) &&
+        (tenantRow.id === userStore.id ||
+          tenantRow.network_id === userStore.id ||
+          (userStore.network_id && tenantRow.network_id === userStore.network_id))
+      ) {
+        isAuthorized = true;
+        if (!resolvedRole) resolvedRole = matrixRole || "matriz";
+      }
+    } catch (_) {}
+  }
+
+  if (!isAuthorized) {
+    return {
+      ok: false,
+      status: 403,
+      error: "Acesso negado: usuário sem permissão para operar esta loja.",
+    };
+  }
+
+  return {
+    ok: true,
+    user,
+    tenantRow,
+    role: resolvedRole || "operador",
+  };
+}
+
+function normalizeChatSearchText(val: unknown): string {
+  return String(val || "")
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .trim();
+}
+
+function isChatServerPromotionActive(promo: any, now: Date = new Date()): boolean {
+  if (!promo || promo.is_active === false) return false;
+
+  const start = promo.start_date ? new Date(promo.start_date) : null;
+  let end: Date | null = null;
+  if (promo.end_date) {
+    const endStr = String(promo.end_date);
+    if (promo.type === "LIGHTNING_OFFER" || endStr.includes("T")) {
+      end = new Date(endStr);
+    } else {
+      const [y, m, d] = endStr.split("T")[0].split("-");
+      end = new Date(Number(y), Number(m) - 1, Number(d), 23, 59, 59, 999);
+    }
+  }
+  if (start && !Number.isNaN(start.getTime()) && now < start) return false;
+  if (end && !Number.isNaN(end.getTime()) && now > end) return false;
+
+  const sch = promo.filters_metadata?.scheduleConfig || promo.scheduleConfig;
+  if (sch && typeof sch === "object") {
+    const spFormatter = new Intl.DateTimeFormat("en-US", {
+      timeZone: "America/Sao_Paulo",
+      hour12: false,
+      weekday: "short",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+    const parts = spFormatter.formatToParts(now);
+    const getP = (t: string) => parts.find((pt) => pt.type === t)?.value || "";
+    const dayMap: Record<string, number> = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+    const dow = dayMap[getP("weekday")] ?? now.getDay();
+    const dom = parseInt(getP("day"), 10) || now.getDate();
+    const rawH = parseInt(getP("hour"), 10) || 0;
+    const h = rawH === 24 ? 0 : rawH;
+    const m = parseInt(getP("minute"), 10) || 0;
+    const s = parseInt(getP("second"), 10) || 0;
+
+    if (sch.frequency === "WEEKLY" && Array.isArray(sch.daysOfWeek) && sch.daysOfWeek.length > 0) {
+      if (!sch.daysOfWeek.includes(dow)) return false;
+    }
+    if (sch.frequency === "MONTHLY" && Array.isArray(sch.daysOfMonth) && sch.daysOfMonth.length > 0) {
+      if (!sch.daysOfMonth.includes(dom)) return false;
+    }
+    if (
+      typeof sch.startTime === "string" &&
+      typeof sch.endTime === "string" &&
+      sch.startTime.includes(":") &&
+      sch.endTime.includes(":")
+    ) {
+      const [sh, sm] = sch.startTime.split(":").map(Number);
+      const [eh, em] = sch.endTime.split(":").map(Number);
+      const curSec = h * 3600 + m * 60 + s;
+      const startSec = (sh || 0) * 3600 + (sm || 0) * 60;
+      const endSec = (eh || 0) * 3600 + (em || 0) * 60;
+      if (startSec > endSec) {
+        if (curSec < startSec && curSec >= endSec) return false;
+      } else {
+        if (curSec < startSec || curSec >= endSec) return false;
+      }
+    }
+  }
+  return true;
+}
+
+function doesPromoMatchProductServer(promo: any, prod: any): boolean {
+  if (!promo || !prod) return false;
+  const targetType = String(promo.target_type || "").toUpperCase();
+  const targetValue = String(promo.target_value || "").trim().toLowerCase();
+
+  if (targetType === "PRODUCT") {
+    return prod.id === promo.target_value;
+  }
+  if (targetType === "SPECIFIC_SELECTION") {
+    const ids: string[] = Array.isArray(promo.specific_product_ids)
+      ? promo.specific_product_ids
+      : Array.isArray(promo.filters_metadata?.specificProductIds)
+        ? promo.filters_metadata.specificProductIds
+        : [];
+    return ids.includes(prod.id);
+  }
+  if (targetType === "CATEGORY" && targetValue) {
+    return String(prod.category || "").trim().toLowerCase() === targetValue;
+  }
+  if (targetType === "MANUFACTURER" && targetValue) {
+    return String(prod.manufacturer || "").trim().toLowerCase() === targetValue;
+  }
+  return false;
+}
+
+function evaluateChatProductForCatalog(
+  prod: any,
+  activePromos: any[],
+  now: Date,
+  tenantRow: any,
+  req: express.Request
+) {
+  const basePrice = Number(prod.price) || 0;
+  const rawOriginal = Number(prod.original_price) || 0;
+  const rawPromoPrice = Number(prod.promotional_price) || 0;
+
+  let effectivePrice = basePrice;
+  let compareAtPrice: number | null = null;
+  let promoBadge: string | null = null;
+  let promoEndDate: string | null = null;
+  let hasActivePromo = false;
+
+  const matchedRule = activePromos.find((p) => doesPromoMatchProductServer(p, prod));
+  if (matchedRule) {
+    promoEndDate = matchedRule.end_date || null;
+    if (matchedRule.type === "LIGHTNING_OFFER") {
+      const pct = Number(matchedRule.lightning_discount_percentage) || 0;
+      if (pct > 0 && basePrice > 0) {
+        effectivePrice = Number((basePrice * (1 - pct / 100)).toFixed(2));
+        compareAtPrice = basePrice;
+        promoBadge = `⚡ -${Math.round(pct)}% Relâmpago`;
+        hasActivePromo = true;
+      } else if (matchedRule.buy_x && matchedRule.pay_y && Number(matchedRule.buy_x) > 1) {
+        promoBadge = `⚡ Leve ${matchedRule.buy_x} por R$ ${Number(matchedRule.pay_y).toFixed(2).replace(".", ",")}`;
+        hasActivePromo = true;
+      }
+    } else if (matchedRule.type === "BUY_X_PAY_Y" && matchedRule.buy_x && matchedRule.pay_y) {
+      promoBadge = `Leve ${matchedRule.buy_x} Pague ${matchedRule.pay_y}`;
+      hasActivePromo = true;
+    } else if (matchedRule.type === "FIXED_COMBO" && matchedRule.buy_x && matchedRule.pay_y) {
+      promoBadge = `Leve ${matchedRule.buy_x} por R$ ${Number(matchedRule.pay_y).toFixed(2).replace(".", ",")}`;
+      hasActivePromo = true;
+    } else if (
+      matchedRule.type === "PROGRESSIVE_DISCOUNT" &&
+      Array.isArray(matchedRule.discount_thresholds) &&
+      matchedRule.discount_thresholds.length > 0
+    ) {
+      const first = [...matchedRule.discount_thresholds].sort((a: any, b: any) => a.qty - b.qty)[0];
+      if (first?.qty) {
+        promoBadge = `${first.qty}+ un com ${first.discountPercentage}% OFF`;
+        hasActivePromo = true;
+      }
+    }
+  }
+
+  if (!hasActivePromo) {
+    if (rawPromoPrice > 0 && rawPromoPrice < basePrice) {
+      effectivePrice = rawPromoPrice;
+      compareAtPrice = basePrice;
+      const pctOff = Math.round(((basePrice - rawPromoPrice) / basePrice) * 100);
+      promoBadge = pctOff > 0 ? `-${pctOff}% OFF` : "Em Promoção";
+      hasActivePromo = true;
+    } else if (rawOriginal > basePrice && basePrice > 0) {
+      effectivePrice = basePrice;
+      compareAtPrice = rawOriginal;
+      const pctOff = Math.round(((rawOriginal - basePrice) / rawOriginal) * 100);
+      promoBadge = pctOff > 0 ? `-${pctOff}% OFF` : "Em Promoção";
+      hasActivePromo = true;
+    } else if (
+      prod.promotion_type === "BUY_X_PAY_Y" &&
+      Number(prod.buy_x) > 0 &&
+      Number(prod.pay_y) > 0
+    ) {
+      promoBadge = `Leve ${prod.buy_x} Pague ${prod.pay_y}`;
+      hasActivePromo = true;
+    } else if (
+      prod.promotion_type === "DISCOUNT_ON_QTY" &&
+      Number(prod.discount_qty_threshold) > 1 &&
+      Number(prod.discount_qty_percentage) > 0
+    ) {
+      promoBadge = `${prod.discount_qty_threshold}+ un -${prod.discount_qty_percentage}%`;
+      hasActivePromo = true;
+    }
+  }
+
+  const { canonicalOrigin, cleanCustomDomain } = resolveCanonicalOrigin(req, tenantRow);
+  const tenantSlug = getSeoTenantSlug(tenantRow);
+  const prodSlug = buildSeoProductSlug(prod);
+  const productUrl = cleanCustomDomain
+    ? `https://${cleanCustomDomain}/produto/${encodeURIComponent(prodSlug)}`
+    : tenantSlug
+      ? `${canonicalOrigin}/loja/${encodeURIComponent(tenantSlug)}/produto/${encodeURIComponent(prodSlug)}`
+      : "";
+
+  const rawImg = String(prod.image || "").trim();
+  const cleanImage =
+    rawImg &&
+    !["ignore", "pendente_curadoria"].includes(rawImg.toLowerCase()) &&
+    !rawImg.toLowerCase().includes("imgur.com")
+      ? rawImg
+      : "";
+
+  return {
+    id: prod.id,
+    name: prod.name,
+    price: basePrice,
+    effective_price: effectivePrice,
+    original_price: rawOriginal > 0 ? rawOriginal : null,
+    compare_at_price: compareAtPrice,
+    promotional_price: rawPromoPrice > 0 ? rawPromoPrice : null,
+    promotion_type: prod.promotion_type || "NONE",
+    buy_x: Number(prod.buy_x) || null,
+    pay_y: Number(prod.pay_y) || null,
+    discount_qty_threshold: Number(prod.discount_qty_threshold) || null,
+    discount_qty_percentage: Number(prod.discount_qty_percentage) || null,
+    promo_badge: promoBadge,
+    promo_end_date: promoEndDate,
+    has_active_promo: hasActivePromo,
+    stock: Number(prod.stock) || 0,
+    image: cleanImage,
+    active_principle: prod.active_principle || "",
+    manufacturer: prod.manufacturer || "",
+    presentation: prod.presentation || "",
+    barcode: prod.barcode || "",
+    internal_code: prod.internal_code || "",
+    category: prod.category || "",
+    requires_prescription: Boolean(prod.requires_prescription),
+    product_url: productUrl,
+  };
+}
+
+function computeAuthoritativeLineTotalServer(
+  prod: any,
+  qty: number,
+  activePromos: any[]
+): { lineTotal: number; appliedPromoLabel?: string } {
+  const unitPrice = Number(prod.price) || 0;
+  const baseTotal = unitPrice * qty;
+
+  const matchedRule = activePromos.find((p) => doesPromoMatchProductServer(p, prod));
+  if (matchedRule) {
+    if (matchedRule.type === "BUY_X_PAY_Y" && matchedRule.buy_x > 0 && matchedRule.pay_y > 0) {
+      const sets = Math.floor(qty / Number(matchedRule.buy_x));
+      const rem = qty % Number(matchedRule.buy_x);
+      return {
+        lineTotal: Number((sets * Number(matchedRule.pay_y) * unitPrice + rem * unitPrice).toFixed(2)),
+        appliedPromoLabel: matchedRule.name || `Leve ${matchedRule.buy_x} Pague ${matchedRule.pay_y}`,
+      };
+    }
+    if (matchedRule.type === "FIXED_COMBO" && matchedRule.buy_x > 0 && matchedRule.pay_y > 0) {
+      const sets = Math.floor(qty / Number(matchedRule.buy_x));
+      const rem = qty % Number(matchedRule.buy_x);
+      return {
+        lineTotal: Number((sets * Number(matchedRule.pay_y) + rem * unitPrice).toFixed(2)),
+        appliedPromoLabel: matchedRule.name,
+      };
+    }
+    if (matchedRule.type === "PROGRESSIVE_DISCOUNT" && Array.isArray(matchedRule.discount_thresholds)) {
+      const applicable = [...matchedRule.discount_thresholds]
+        .sort((a: any, b: any) => b.qty - a.qty)
+        .find((t: any) => qty >= t.qty);
+      if (applicable) {
+        return {
+          lineTotal: Number((baseTotal * (1 - Number(applicable.discountPercentage) / 100)).toFixed(2)),
+          appliedPromoLabel: matchedRule.name,
+        };
+      }
+    }
+    if (matchedRule.type === "LIGHTNING_OFFER") {
+      const pct = Number(matchedRule.lightning_discount_percentage) || 0;
+      if (pct > 0) {
+        return {
+          lineTotal: Number((baseTotal * (1 - pct / 100)).toFixed(2)),
+          appliedPromoLabel: matchedRule.name || "Oferta Relâmpago",
+        };
+      }
+      if (matchedRule.buy_x > 0 && matchedRule.pay_y > 0) {
+        const sets = Math.floor(qty / Number(matchedRule.buy_x));
+        const rem = qty % Number(matchedRule.buy_x);
+        return {
+          lineTotal: Number((sets * Number(matchedRule.pay_y) + rem * unitPrice).toFixed(2)),
+          appliedPromoLabel: matchedRule.name,
+        };
+      }
+    }
+  }
+
+  const rawPromo = Number(prod.promotional_price) || 0;
+  if (prod.promotion_type === "BUY_X_PAY_Y" && Number(prod.buy_x) > 0 && Number(prod.pay_y) > 0) {
+    const sets = Math.floor(qty / Number(prod.buy_x));
+    const rem = qty % Number(prod.buy_x);
+    return {
+      lineTotal: Number((sets * Number(prod.pay_y) * unitPrice + rem * unitPrice).toFixed(2)),
+      appliedPromoLabel: `Leve ${prod.buy_x} Pague ${prod.pay_y}`,
+    };
+  }
+  if (
+    prod.promotion_type === "DISCOUNT_ON_QTY" &&
+    Number(prod.discount_qty_threshold) > 0 &&
+    qty >= Number(prod.discount_qty_threshold)
+  ) {
+    if (rawPromo > 0 && rawPromo < unitPrice) {
+      return { lineTotal: Number((rawPromo * qty).toFixed(2)) };
+    }
+    if (Number(prod.discount_qty_percentage) > 0) {
+      return {
+        lineTotal: Number((baseTotal * (1 - Number(prod.discount_qty_percentage) / 100)).toFixed(2)),
+      };
+    }
+  }
+  if (rawPromo > 0 && rawPromo < unitPrice) {
+    return { lineTotal: Number((rawPromo * qty).toFixed(2)) };
+  }
+
+  return { lineTotal: Number(baseTotal.toFixed(2)) };
+}
+
+// 1. Busca rápida de catálogo para atendentes na Central de Chat
+app.get("/api/v1/chat/catalog/search", requireChatEnabled, async (req, res) => {
+  try {
+    const rawTenantId = String(
+      req.query.tenantId || req.query.storeId || req.headers["x-tenant-id"] || ""
+    ).trim();
+    const auth = await authenticateChatStoreMember(req, rawTenantId);
+    if ("error" in auth) {
+      return res.status(auth.status).json({ success: false, error: auth.error });
+    }
+
+    const { tenantRow } = auth;
+    const rawQuery = String(req.query.q || "").trim();
+    const onlyInStock = String(req.query.onlyInStock ?? "true").toLowerCase() !== "false";
+    const onlyPromotions = String(req.query.onlyPromotions ?? "false").toLowerCase() === "true";
+    const limitNum = Math.min(50, Math.max(1, parseInt(String(req.query.limit || "30"), 10) || 30));
+
+    const now = new Date();
+    let activePromos: any[] = [];
+    try {
+      let pq = supabaseAdmin.from("promotions").select("*").eq("is_active", true);
+      if (tenantRow.network_id) {
+        pq = pq.or(`tenant_id.eq.${tenantRow.id},tenant_id.eq.${tenantRow.network_id}`);
+      } else {
+        pq = pq.eq("tenant_id", tenantRow.id);
+      }
+      const { data: promosData } = await pq;
+      activePromos = (promosData || []).filter((p: any) => isChatServerPromotionActive(p, now));
+    } catch (_) {}
+
+    const selectCols =
+      "id, tenant_id, internal_code, barcode, name, active_principle, drug_type, manufacturer, presentation, price, original_price, promotional_price, stock, category, image, requires_prescription, promotion_type, buy_x, pay_y, discount_qty_threshold, discount_qty_percentage";
+
+    let query = supabaseAdmin
+      .from("products")
+      .select(selectCols)
+      .eq("tenant_id", tenantRow.id)
+      .gt("price", 0);
+
+    if (onlyInStock) {
+      query = query.gt("stock", 0);
+    }
+
+    const sanitizedSearch = rawQuery.replace(/[%_,()*\\'"`]/g, " ").replace(/\s+/g, " ").trim();
+    const normalizedTokens = normalizeChatSearchText(sanitizedSearch)
+      .split(/\s+/)
+      .filter((t) => t.length >= 1);
+
+    if (sanitizedSearch.length > 0) {
+      const primaryToken =
+        normalizedTokens.length > 1
+          ? [...normalizedTokens].sort((a, b) => b.length - a.length)[0]
+          : sanitizedSearch;
+      const safePattern = `%${primaryToken}%`;
+      query = query.or(
+        `name.ilike.${safePattern},active_principle.ilike.${safePattern},barcode.ilike.${safePattern},internal_code.ilike.${safePattern},manufacturer.ilike.${safePattern}`
+      );
+      query = query.order("stock", { ascending: false }).order("name", { ascending: true }).limit(Math.min(200, limitNum * 6));
+    } else if (onlyPromotions) {
+      query = query
+        .or("promotional_price.gt.0,promotion_type.neq.NONE")
+        .order("stock", { ascending: false })
+        .order("name", { ascending: true })
+        .limit(Math.min(180, limitNum * 5));
+    } else {
+      query = query
+        .order("is_featured", { ascending: false })
+        .order("stock", { ascending: false })
+        .order("name", { ascending: true })
+        .limit(limitNum);
+    }
+
+    const { data: rows, error: prodErr } = await query;
+    if (prodErr) {
+      console.error("[Chat Catalog Search] Erro Supabase:", prodErr);
+      return res.status(500).json({ success: false, error: "Erro ao consultar produtos da loja." });
+    }
+
+    let candidates = Array.isArray(rows) ? [...rows] : [];
+
+    // Se filtrou apenas promoções sem termo de busca, garante inclusão de itens alvo de regras da tabela promotions
+    if (onlyPromotions && sanitizedSearch.length === 0 && activePromos.length > 0) {
+      const explicitTargetIds = new Set<string>();
+      for (const p of activePromos) {
+        if (p.target_type === "PRODUCT" && p.target_value) explicitTargetIds.add(p.target_value);
+        if (p.target_type === "SPECIFIC_SELECTION" && Array.isArray(p.specific_product_ids)) {
+          p.specific_product_ids.forEach((id: string) => explicitTargetIds.add(id));
+        }
+      }
+      const missingIds = Array.from(explicitTargetIds).filter(
+        (id) => !candidates.some((c) => c.id === id)
+      );
+      if (missingIds.length > 0) {
+        let extraQ = supabaseAdmin
+          .from("products")
+          .select(selectCols)
+          .eq("tenant_id", tenantRow.id)
+          .gt("price", 0)
+          .in("id", missingIds.slice(0, 60));
+        if (onlyInStock) extraQ = extraQ.gt("stock", 0);
+        const { data: extraRows } = await extraQ;
+        if (Array.isArray(extraRows)) {
+          candidates = [...extraRows, ...candidates];
+        }
+      }
+    }
+
+    // Filtro multi-palavra tolerante a acentos
+    if (normalizedTokens.length > 0) {
+      candidates = candidates.filter((prod) => {
+        const haystack = normalizeChatSearchText(
+          `${prod.name || ""} ${prod.active_principle || ""} ${prod.manufacturer || ""} ${prod.presentation || ""} ${prod.barcode || ""} ${prod.internal_code || ""}`
+        );
+        return normalizedTokens.every((tk) => haystack.includes(tk));
+      });
+    }
+
+    let evaluated = candidates.map((prod) =>
+      evaluateChatProductForCatalog(prod, activePromos, now, tenantRow, req)
+    );
+
+    if (onlyPromotions) {
+      evaluated = evaluated.filter((item) => item.has_active_promo);
+    }
+
+    // Ordenação: correspondência exata código/EAN/início do nome primeiro
+    if (normalizedTokens.length > 0) {
+      const fullNorm = normalizeChatSearchText(sanitizedSearch);
+      evaluated.sort((a, b) => {
+        const aExact =
+          String(a.barcode || "").toLowerCase() === fullNorm ||
+          String(a.internal_code || "").toLowerCase() === fullNorm
+            ? 1
+            : 0;
+        const bExact =
+          String(b.barcode || "").toLowerCase() === fullNorm ||
+          String(b.internal_code || "").toLowerCase() === fullNorm
+            ? 1
+            : 0;
+        if (aExact !== bExact) return bExact - aExact;
+        const aStarts = normalizeChatSearchText(a.name).startsWith(fullNorm) ? 1 : 0;
+        const bStarts = normalizeChatSearchText(b.name).startsWith(fullNorm) ? 1 : 0;
+        if (aStarts !== bStarts) return bStarts - aStarts;
+        return (b.stock > 0 ? 1 : 0) - (a.stock > 0 ? 1 : 0);
+      });
+    }
+
+    return res.json({
+      success: true,
+      items: evaluated.slice(0, limitNum),
+      total: Math.min(evaluated.length, limitNum),
+    });
+  } catch (err: any) {
+    console.error("[Chat Catalog Search] Error:", err);
+    return res.status(500).json({ success: false, error: err?.message || "Erro interno na busca do catálogo." });
+  }
+});
+
+// 2. Contexto de checkout para atendentes no Chat (último endereço real + config PEC/Entrega/Pix)
+app.get("/api/v1/chat/customer-checkout-context", requireChatEnabled, async (req, res) => {
+  try {
+    const rawTenantId = String(
+      req.query.tenantId || req.query.storeId || req.headers["x-tenant-id"] || ""
+    ).trim();
+    const auth = await authenticateChatStoreMember(req, rawTenantId);
+    if ("error" in auth) {
+      return res.status(auth.status).json({ success: false, error: auth.error });
+    }
+
+    const { tenantRow } = auth;
+    const rawPhone = String(req.query.phone || "").replace(/\D/g, "");
+
+    let lastAddress: any = null;
+    if (rawPhone.length >= 10) {
+      const phoneVariants = new Set<string>([rawPhone]);
+      if (rawPhone.startsWith("55") && rawPhone.length >= 12) {
+        phoneVariants.add(rawPhone.slice(2));
+      } else if (!rawPhone.startsWith("55") && (rawPhone.length === 10 || rawPhone.length === 11)) {
+        phoneVariants.add(`55${rawPhone}`);
+      }
+      // Variação do 9º dígito BR
+      for (const variant of Array.from(phoneVariants)) {
+        const core = variant.startsWith("55") ? variant.slice(2) : variant;
+        if (core.length === 10) {
+          const with9 = `${core.slice(0, 2)}9${core.slice(2)}`;
+          phoneVariants.add(with9);
+          phoneVariants.add(`55${with9}`);
+        } else if (core.length === 11 && core[2] === "9") {
+          const without9 = `${core.slice(0, 2)}${core.slice(3)}`;
+          phoneVariants.add(without9);
+          phoneVariants.add(`55${without9}`);
+        }
+      }
+
+      for (const pVar of phoneVariants) {
+        const rec = await lookupSavedCustomerRecord(tenantRow.id, pVar);
+        if (
+          rec &&
+          isValidRealDeliveryAddress(rec.street, rec.neighborhood, rec.cep)
+        ) {
+          lastAddress = {
+            customer_name: rec.customer_name || "",
+            cep: rec.cep || "",
+            street: rec.street || "",
+            number: rec.number || "",
+            complement: rec.complement || "",
+            neighborhood: rec.neighborhood || "",
+            city: rec.city || "",
+          };
+          break;
+        }
+      }
+    }
+
+    const pecEnabled = Boolean(
+      tenantRow.pec_loyalty_enabled ?? tenantRow.smart_banners?._pecLoyalty?.enabled ?? false
+    );
+    const pecName =
+      String(
+        tenantRow.pec_loyalty_name ?? tenantRow.smart_banners?._pecLoyalty?.name ?? ""
+      ).trim() || DEFAULT_PEC_LOYALTY_NAME;
+    const pecNotice = String(
+      tenantRow.pec_loyalty_notice ?? tenantRow.smart_banners?._pecLoyalty?.notice ?? ""
+    ).trim();
+
+    let pixKey = String(
+      tenantRow.pix_key ||
+        tenantRow.smart_banners?._pix?.key ||
+        tenantRow.smart_banners?._paymentPix?.key ||
+        ""
+    ).trim();
+    let pixKeyType = String(
+      tenantRow.smart_banners?._pix?.type || tenantRow.smart_banners?._paymentPix?.type || ""
+    ).trim();
+
+    if (!pixKey) {
+      try {
+        const { data: gwRows } = await supabaseAdmin
+          .from("tenant_payment_gateways")
+          .select("gateway_name, is_active, credentials")
+          .eq("tenant_id", tenantRow.id)
+          .eq("is_active", true);
+        const pixGw = (gwRows || []).find((g: any) => g.credentials?.pixKey || g.credentials?.pix_key);
+        if (pixGw) {
+          pixKey = String(pixGw.credentials?.pixKey || pixGw.credentials?.pix_key || "").trim();
+          pixKeyType = String(pixGw.credentials?.pixKeyType || "").trim();
+        }
+      } catch (_) {}
+    }
+
+    const { canonicalOrigin, cleanCustomDomain } = resolveCanonicalOrigin(req, tenantRow);
+    const tenantSlug = getSeoTenantSlug(tenantRow);
+    const storeUrl = cleanCustomDomain
+      ? `https://${cleanCustomDomain}`
+      : tenantSlug
+        ? `${canonicalOrigin}/loja/${encodeURIComponent(tenantSlug)}`
+        : canonicalOrigin;
+
+    return res.json({
+      success: true,
+      found: Boolean(lastAddress),
+      lastAddress,
+      storeConfig: {
+        storeName: tenantRow.name || "Farmácia",
+        fullAddress: tenantRow.full_address || "",
+        deliverySettings: tenantRow.delivery_settings || tenantRow.smart_banners?._deliverySettings || null,
+        pecLoyaltyEnabled: pecEnabled,
+        pecLoyaltyName: pecName,
+        pecLoyaltyNotice: pecNotice,
+        pixKey,
+        pixKeyType,
+        storeUrl,
+      },
+    });
+  } catch (err: any) {
+    console.error("[Chat Customer Checkout Context] Error:", err);
+    return res.status(500).json({ success: false, error: err?.message || "Erro ao carregar dados do cliente." });
+  }
+});
+
+// 3. Fechamento completo de pedido diretamente na Central de Chat
+app.post("/api/v1/chat/orders", requireChatEnabled, async (req, res) => {
+  try {
+    const body = req.body || {};
+    const rawTenantId = String(
+      body.tenantId || body.storeId || req.headers["x-tenant-id"] || ""
+    ).trim();
+
+    const auth = await authenticateChatStoreMember(req, rawTenantId);
+    if ("error" in auth) {
+      return res.status(auth.status).json({ success: false, error: auth.error });
+    }
+
+    const { tenantRow, user, role } = auth;
+    const tenantId = tenantRow.id;
+    const conversationId = String(body.conversationId || body.conversation_id || "").trim();
+
+    if (conversationId) {
+      const accessCheck = await verifyOperatorConversationAccess({
+        storeId: tenantId,
+        conversationId,
+        userId: user.id,
+        userRole: role,
+        authHeader: req.headers["authorization"] as string | undefined,
+        headerUserId: req.headers["x-user-id"] as string | undefined,
+        headerUserRole: req.headers["x-user-role"] as string | undefined,
+        deniedErrorMessage: "Permissão negada para fechar pedido nesta conversa.",
+      });
+      if (!accessCheck.allowed) {
+        return res.status(accessCheck.status || 403).json({
+          success: false,
+          error: accessCheck.error || "Permissão negada nesta conversa.",
+        });
+      }
+    }
+
+    const rawItems = Array.isArray(body.items) ? body.items : [];
+    if (rawItems.length === 0) {
+      return res.status(400).json({ success: false, error: "Adicione ao menos 1 produto ao pedido." });
+    }
+
+    const requestedQtyByProduct = new Map<string, number>();
+    for (const entry of rawItems) {
+      const pid = String(entry?.productId || entry?.id || "").trim();
+      const qty = Math.floor(Number(entry?.quantity) || 0);
+      if (!pid || qty <= 0) {
+        return res.status(400).json({ success: false, error: "Item ou quantidade inválida no pedido." });
+      }
+      requestedQtyByProduct.set(pid, (requestedQtyByProduct.get(pid) || 0) + qty);
+    }
+
+    const productIds = Array.from(requestedQtyByProduct.keys());
+    const { data: dbProducts, error: dbProdErr } = await supabaseAdmin
+      .from("products")
+      .select("*")
+      .eq("tenant_id", tenantId)
+      .in("id", productIds);
+
+    if (dbProdErr || !Array.isArray(dbProducts)) {
+      return res.status(500).json({ success: false, error: "Erro ao validar estoque dos produtos." });
+    }
+
+    const productMap = new Map<string, any>();
+    dbProducts.forEach((p: any) => productMap.set(String(p.id), p));
+
+    for (const [pid, qty] of requestedQtyByProduct.entries()) {
+      const prod = productMap.get(pid);
+      if (!prod) {
+        return res.status(400).json({ success: false, error: "Um dos produtos selecionados não pertence mais a esta loja." });
+      }
+      const stockAvail = Number(prod.stock) || 0;
+      if (stockAvail < qty) {
+        return res.status(400).json({
+          success: false,
+          error: `Estoque insuficiente para "${prod.name}". Disponível: ${stockAvail} un.`,
+        });
+      }
+    }
+
+    const now = new Date();
+    let activePromos: any[] = [];
+    try {
+      let pq = supabaseAdmin.from("promotions").select("*").eq("is_active", true);
+      if (tenantRow.network_id) {
+        pq = pq.or(`tenant_id.eq.${tenantId},tenant_id.eq.${tenantRow.network_id}`);
+      } else {
+        pq = pq.eq("tenant_id", tenantId);
+      }
+      const { data: promosData } = await pq;
+      activePromos = (promosData || []).filter((p: any) => isChatServerPromotionActive(p, now));
+    } catch (_) {}
+
+    const orderItems: any[] = [];
+    const itemLineTotals: number[] = [];
+    let itemsSubtotal = 0;
+
+    for (const [pid, qty] of requestedQtyByProduct.entries()) {
+      const prod = productMap.get(pid);
+      const { lineTotal } = computeAuthoritativeLineTotalServer(prod, qty, activePromos);
+      const baseLine = (Number(prod.price) || 0) * qty;
+      const itemDiscount = Math.max(0, Number((baseLine - lineTotal).toFixed(2)));
+      itemsSubtotal += lineTotal;
+      itemLineTotals.push(lineTotal);
+      orderItems.push({
+        id: prod.id,
+        tenantId,
+        internalCode: prod.internal_code || "",
+        barcode: prod.barcode || "",
+        name: prod.name,
+        activePrinciple: prod.active_principle || "",
+        manufacturer: prod.manufacturer || "",
+        presentation: prod.presentation || "",
+        price: Number(prod.price) || 0,
+        promotional_price: prod.promotional_price ?? null,
+        stock: Number(prod.stock) || 0,
+        category: prod.category || "",
+        image: prod.image || "",
+        requires_prescription: Boolean(prod.requires_prescription),
+        erpProductId: prod.erp_product_id || prod.internal_code || undefined,
+        quantity: qty,
+        promotionDiscount: itemDiscount,
+      });
+    }
+    itemsSubtotal = Number(itemsSubtotal.toFixed(2));
+
+    const deliveryMode = body.deliveryMode === "pickup" ? "pickup" : "delivery";
+    const incomingCustomer = body.customer || {};
+    const custName = String(incomingCustomer.name || "").trim();
+    const custPhoneRaw = String(incomingCustomer.phone || "").trim();
+    const cleanPhone = custPhoneRaw.replace(/\D/g, "");
+
+    if (!custName || cleanPhone.length < 10) {
+      return res.status(400).json({
+        success: false,
+        error: "Nome e WhatsApp válido do cliente são obrigatórios.",
+      });
+    }
+
+    const address =
+      deliveryMode === "pickup" ? "Retirada na Loja" : String(incomingCustomer.address || "").trim();
+    const addressNumber =
+      deliveryMode === "pickup" ? "" : String(incomingCustomer.addressNumber || "").trim();
+    const complement =
+      deliveryMode === "pickup" ? "" : String(incomingCustomer.complement || "").trim();
+    const neighborhood =
+      deliveryMode === "pickup" ? "Retirada na Loja" : String(incomingCustomer.neighborhood || "").trim();
+    const city =
+      deliveryMode === "pickup" ? "Nossa Loja" : String(incomingCustomer.city || "").trim();
+    const cep =
+      deliveryMode === "pickup" ? "Retirada" : String(incomingCustomer.cep || "").trim() || "Não informado";
+
+    if (deliveryMode === "delivery" && (!address || !neighborhood || !city)) {
+      return res.status(400).json({
+        success: false,
+        error: "Para entrega, preencha Rua, Bairro e Cidade do cliente.",
+      });
+    }
+
+    const paymentMethod = String(incomingCustomer.paymentMethod || "Pix").trim() || "Pix";
+    const changeFor =
+      paymentMethod.toLowerCase().includes("dinheiro")
+        ? String(incomingCustomer.changeFor || "").trim()
+        : "";
+
+    const rawFee = Number(body.deliveryFee);
+    const effectiveDeliveryFee =
+      deliveryMode === "pickup"
+        ? 0
+        : Number.isFinite(rawFee) && rawFee >= 0
+          ? Number(rawFee.toFixed(2))
+          : 0;
+
+    // Cupom ou Desconto manual
+    let appliedCouponCode: string | undefined = undefined;
+    let totalDiscount = 0;
+
+    const rawCouponCode = String(body.couponCode || "").trim().toUpperCase();
+    if (rawCouponCode) {
+      let tenantOrClause = `tenant_id.eq.${tenantId},tenant_id.is.null`;
+      if (tenantRow.network_id) tenantOrClause += `,tenant_id.eq.${tenantRow.network_id}`;
+      const { data: foundCoupons } = await supabaseAdmin
+        .from("coupons")
+        .select("*")
+        .ilike("code", rawCouponCode)
+        .or(tenantOrClause);
+
+      const coupon = (foundCoupons || []).find(
+        (c: any) => String(c.code || "").toUpperCase() === rawCouponCode && c.is_active !== false
+      );
+      if (!coupon) {
+        return res.status(400).json({ success: false, error: `Cupom "${rawCouponCode}" inválido ou inativo.` });
+      }
+      const dType = String(coupon.discount_type || coupon.discounttype || "FIXED").toUpperCase();
+      const dVal = Number(coupon.discount_value || coupon.discountvalue || 0);
+      const minPurchase = Number(coupon.min_purchase_value || coupon.minpurchasevalue || 0);
+      if (minPurchase > 0 && itemsSubtotal < minPurchase) {
+        return res.status(400).json({
+          success: false,
+          error: `Cupom "${rawCouponCode}" exige pedido mínimo de R$ ${minPurchase.toFixed(2).replace(".", ",")}.`,
+        });
+      }
+      totalDiscount =
+        dType === "PERCENTAGE"
+          ? Number(((itemsSubtotal * Math.min(100, Math.max(0, dVal))) / 100).toFixed(2))
+          : Number(Math.min(itemsSubtotal, Math.max(0, dVal)).toFixed(2));
+      appliedCouponCode = coupon.code;
+    } else if (body.manualDiscount && Number(body.manualDiscount.value) > 0) {
+      const mType = body.manualDiscount.type === "PERCENTAGE" ? "PERCENTAGE" : "FIXED";
+      const mVal = Number(body.manualDiscount.value) || 0;
+      totalDiscount =
+        mType === "PERCENTAGE"
+          ? Number(((itemsSubtotal * Math.min(100, Math.max(0, mVal))) / 100).toFixed(2))
+          : Number(Math.min(itemsSubtotal, Math.max(0, mVal)).toFixed(2));
+    }
+
+    const finalTotal = Math.max(
+      0,
+      Number((itemsSubtotal - totalDiscount + effectiveDeliveryFee).toFixed(2))
+    );
+
+    // Clube Fidelidade / PEC (estritamente habilitado pelo Super Admin)
+    const storePecEnabled = Boolean(
+      tenantRow.pec_loyalty_enabled ?? tenantRow.smart_banners?._pecLoyalty?.enabled ?? false
+    );
+    const cleanCpf = sanitizeCpf(incomingCustomer.cpf || "");
+    const hasValidCpf = cleanCpf.length === 11 && isValidCpf(cleanCpf);
+    const requestedPec = Boolean(storePecEnabled && incomingCustomer.pecLoyaltyRequested);
+    if (requestedPec && !hasValidCpf) {
+      return res.status(400).json({
+        success: false,
+        error: "Informe um CPF válido com 11 dígitos para solicitar o desconto PEC / Fidelidade.",
+      });
+    }
+    const resolvedPecRequested = Boolean(requestedPec && hasValidCpf);
+
+    let locationUrl = "";
+    if (deliveryMode === "delivery" && address && city) {
+      const mapQuery = [address, addressNumber, neighborhood, city]
+        .filter((part) => String(part || "").trim().length > 0)
+        .join(", ");
+      locationUrl = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(mapQuery)}`;
+    }
+
+    const orderId = Math.random().toString(36).substring(2, 11).toUpperCase();
+    const orderDate = new Date().toISOString();
+    const noteText = String(body.observation || "").trim();
+    const fullObservation = [
+      noteText,
+      effectiveDeliveryFee > 0 ? `Taxa de Entrega: R$ ${effectiveDeliveryFee.toFixed(2)}` : "",
+      totalDiscount > 0 && !appliedCouponCode ? `Desconto aplicado no chat: R$ ${totalDiscount.toFixed(2)}` : "",
+    ]
+      .filter(Boolean)
+      .join(" | ");
+
+    const customerPayload: Record<string, any> = {
+      name: custName,
+      phone: custPhoneRaw,
+      address,
+      addressNumber,
+      complement,
+      cep,
+      neighborhood,
+      city,
+      paymentMethod,
+      changeFor: changeFor || undefined,
+      locationUrl: locationUrl || undefined,
+      couponDiscount: totalDiscount > 0 ? totalDiscount : undefined,
+      deliveryFee: effectiveDeliveryFee,
+      orderOrigin: "chat",
+      ...(resolvedPecRequested
+        ? { cpf: cleanCpf, pecLoyaltyRequested: true }
+        : { pecLoyaltyRequested: false }),
+    };
+
+    const basePayload: Record<string, any> = {
+      id: orderId,
+      tenant_id: tenantId,
+      items: orderItems,
+      customer: customerPayload,
+      total: finalTotal,
+      date: orderDate,
+      status: "pending",
+      observation: fullObservation || undefined,
+      applied_coupon: appliedCouponCode || undefined,
+      delivery_mode: deliveryMode,
+    };
+
+    const extendedPayload: Record<string, any> = {
+      ...basePayload,
+      origin: "chat",
+      customer_cpf: resolvedPecRequested ? cleanCpf : null,
+      pec_loyalty_requested: resolvedPecRequested,
+    };
+
+    const insertCandidate: Record<string, any> = { ...extendedPayload };
+    let insertError: any = null;
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const { error } = await supabaseAdmin.from("orders").insert(insertCandidate);
+      insertError = error;
+      if (!error) break;
+      if (!isMissingOptionalOrderColumnErrorServer(error)) break;
+      const errText = `${error.message || ""} ${error.details || ""} ${error.hint || ""}`.toLowerCase();
+      let removedAny = false;
+      for (const optCol of ["customer_cpf", "pec_loyalty_requested", "origin"]) {
+        if (optCol in insertCandidate && errText.includes(optCol)) {
+          delete insertCandidate[optCol];
+          removedAny = true;
+        }
+      }
+      if (!removedAny) {
+        const { error: baseErr } = await supabaseAdmin.from("orders").insert(basePayload);
+        insertError = baseErr;
+        break;
+      }
+    }
+
+    if (insertError) {
+      console.error("[Chat Orders] Erro ao inserir pedido:", insertError);
+      return res.status(500).json({ success: false, error: insertError.message || "Erro ao registrar pedido." });
+    }
+
+    // Baixa de estoque
+    for (const [pid, qty] of requestedQtyByProduct.entries()) {
+      const prod = productMap.get(pid);
+      if (!prod) continue;
+      const newStock = Math.max(0, (Number(prod.stock) || 0) - qty);
+      try {
+        await supabaseAdmin
+          .from("products")
+          .update({
+            stock: newStock,
+            is_featured: newStock === 0 ? false : prod.is_featured,
+          })
+          .eq("id", pid);
+      } catch (_) {}
+    }
+
+    // Salva/atualiza endereço de entrega para facilitar próximos pedidos
+    if (
+      deliveryMode === "delivery" &&
+      cleanPhone.length >= 10 &&
+      isValidRealDeliveryAddress(address, neighborhood, cep)
+    ) {
+      try {
+        await supabaseAdmin
+          .from("delivery_addresses")
+          .upsert(
+            {
+              tenant_id: tenantId,
+              whatsapp: cleanPhone,
+              customer_name: custName,
+              cep: cep === "Não informado" ? "" : cep,
+              street: address,
+              number: addressNumber,
+              neighborhood,
+              city,
+              complement,
+              updated_at: new Date().toISOString(),
+            },
+            { onConflict: "tenant_id,whatsapp" }
+          );
+      } catch (_) {}
+    }
+
+    // Disparo do resumo do pedido na própria conversa do WhatsApp (usando a instância conectada da caixa de entrada)
+    let whatsappSummarySent = false;
+    let whatsappError: string | undefined = undefined;
+    const shouldSendSummary = body.sendWhatsappSummary !== false && Boolean(conversationId);
+
+    if (shouldSendSummary) {
+      try {
+        const storeName = String(tenantRow.name || "Farmácia").trim();
+        const storeFullAddress = String(tenantRow.full_address || "").trim();
+        const pecProgramName =
+          String(
+            tenantRow.pec_loyalty_name ?? tenantRow.smart_banners?._pecLoyalty?.name ?? ""
+          ).trim() || DEFAULT_PEC_LOYALTY_NAME;
+
+        let pixKey = String(
+          tenantRow.pix_key ||
+            tenantRow.smart_banners?._pix?.key ||
+            tenantRow.smart_banners?._paymentPix?.key ||
+            ""
+        ).trim();
+        if (!pixKey) {
+          try {
+            const { data: gwRows } = await supabaseAdmin
+              .from("tenant_payment_gateways")
+              .select("credentials")
+              .eq("tenant_id", tenantId)
+              .eq("is_active", true);
+            const pixGw = (gwRows || []).find((g: any) => g.credentials?.pixKey || g.credentials?.pix_key);
+            if (pixGw) {
+              pixKey = String(pixGw.credentials?.pixKey || pixGw.credentials?.pix_key || "").trim();
+            }
+          } catch (_) {}
+        }
+
+        let msgText = `*✅ PEDIDO CONFIRMADO #${orderId}*\n`;
+        msgText += `🏪 *${storeName}*\n\n`;
+        msgText += `*🛒 ITENS DO PEDIDO*\n`;
+        orderItems.forEach((it, idx) => {
+          const lineTot = itemLineTotals[idx] ?? Number(it.price) * Number(it.quantity);
+          msgText += `• *${it.quantity}x ${it.name}* — R$ ${lineTot.toFixed(2).replace(".", ",")}\n`;
+        });
+        msgText += `\n`;
+        if (totalDiscount > 0) {
+          msgText += `🏷️ *Desconto${appliedCouponCode ? ` (${appliedCouponCode})` : ""}:* -R$ ${totalDiscount.toFixed(2).replace(".", ",")}\n`;
+        }
+        if (deliveryMode === "delivery") {
+          msgText += `🚚 *Entrega:* ${
+            effectiveDeliveryFee === 0
+              ? "Grátis"
+              : `R$ ${effectiveDeliveryFee.toFixed(2).replace(".", ",")}`
+          }\n`;
+        } else {
+          msgText += `🏪 *Modalidade:* Retirada na Loja\n`;
+        }
+        msgText += `💰 *TOTAL: R$ ${finalTotal.toFixed(2).replace(".", ",")}*\n`;
+        msgText += `💳 *Pagamento:* ${paymentMethod}\n`;
+        if (changeFor) {
+          msgText += `💵 *Troco para:* ${changeFor}\n`;
+        }
+        if (paymentMethod.toLowerCase().includes("pix") && pixKey) {
+          msgText += `🔑 *Chave Pix da loja:* ${pixKey}\n`;
+        }
+        if (resolvedPecRequested) {
+          msgText += `🏷️ *${pecProgramName}:* CPF ${formatCpf(cleanCpf)} registrado para conferência.\n`;
+        }
+        msgText += `\n`;
+        if (deliveryMode === "delivery") {
+          msgText += `📍 *Endereço:* ${address}${addressNumber ? `, ${addressNumber}` : ""}`;
+          if (complement) msgText += ` (${complement})`;
+          msgText += ` — ${neighborhood}, ${city}\n`;
+        } else if (storeFullAddress) {
+          msgText += `📍 *Retirar em:* ${storeFullAddress}\n`;
+        }
+        if (noteText) {
+          msgText += `📝 *Obs:* ${noteText}\n`;
+        }
+        msgText += `\nJá estamos separando o seu pedido! Qualquer dúvida é só responder por aqui. 😊`;
+
+        const connectedInst = await evolutionApiService.resolveConnectedInstanceForSending({
+          storeId: tenantId,
+          conversationId,
+        });
+
+        if (!connectedInst) {
+          whatsappError = "Pedido salvo! Porém nenhuma instância do WhatsApp está conectada para enviar o resumo.";
+        } else {
+          const { message, conversation, deduplicated } = await chatStore.addMessage(
+            tenantId,
+            conversationId,
+            "USER",
+            msgText,
+            false,
+            undefined,
+            undefined,
+            connectedInst.instance_name,
+            false,
+            user.id,
+            { strictDelivery: true, senderId: user.id }
+          );
+
+          if (!deduplicated) {
+            realtimeHub.broadcastToStore(tenantId, "chat_message", {
+              conversationId,
+              message,
+              conversation,
+            });
+          } else {
+            realtimeHub.broadcastToStore(tenantId, "chat_message_updated", {
+              conversationId,
+              message,
+              conversation,
+            });
+          }
+          whatsappSummarySent = true;
+        }
+      } catch (waErr: any) {
+        console.warn("[Chat Orders] Pedido criado, mas falha ao enviar resumo WhatsApp:", waErr?.message || waErr);
+        whatsappError = waErr?.message || "Falha ao enviar resumo pelo WhatsApp.";
+      }
+    }
+
+    return res.status(201).json({
+      success: true,
+      order: {
+        id: orderId,
+        tenantId,
+        items: orderItems,
+        customer: customerPayload,
+        total: finalTotal,
+        date: orderDate,
+        status: "pending",
+        observation: fullObservation || undefined,
+        appliedCoupon: appliedCouponCode,
+        couponDiscount: totalDiscount > 0 ? totalDiscount : undefined,
+        deliveryMode,
+        origin: "chat",
+        pecLoyaltyRequested: resolvedPecRequested,
+        customerCpf: resolvedPecRequested ? cleanCpf : undefined,
+      },
+      whatsappSummarySent,
+      whatsappError,
+    });
+  } catch (err: any) {
+    console.error("[Chat Orders] Error:", err);
+    return res.status(500).json({ success: false, error: err?.message || "Erro interno ao fechar pedido." });
+  }
+});
+
 // --- LABELS ENDPOINTS ---
 app.get("/api/v1/chat/labels", async (req, res) => {
   try {

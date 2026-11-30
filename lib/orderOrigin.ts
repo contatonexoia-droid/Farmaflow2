@@ -7,6 +7,7 @@ export type OrderOrigin =
   | 'instagram'
   | 'facebook'
   | 'whatsapp'
+  | 'chat'
   | 'recompra'
   | 'direto';
 
@@ -74,6 +75,15 @@ export const normalizeOrderOrigin = (raw?: string | null): OrderOrigin | null =>
   }
   if (cleaned === 'whatsapp' || cleaned === 'wa' || cleaned === 'wpp' || cleaned === 'zap') {
     return 'whatsapp';
+  }
+  if (
+    cleaned === 'chat' ||
+    cleaned === 'via_chat' ||
+    cleaned === 'central_chat' ||
+    cleaned === 'central_de_chat' ||
+    cleaned === 'atendimento_chat'
+  ) {
+    return 'chat';
   }
   if (
     cleaned === 'recompra' ||
@@ -232,6 +242,12 @@ export const getOrderOriginMeta = (rawOrigin?: string | null): OrderOriginBadgeM
         origin: 'whatsapp',
         label: 'WhatsApp',
         badgeClass: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+      };
+    case 'chat':
+      return {
+        origin: 'chat',
+        label: 'Via Chat',
+        badgeClass: 'bg-emerald-50 text-emerald-800 border-emerald-200',
       };
     case 'facebook':
       return {
