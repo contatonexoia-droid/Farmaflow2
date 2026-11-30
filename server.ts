@@ -15151,6 +15151,7 @@ const EVOLUTION_WEBHOOK_EVENTS = [
   'CONNECTION_UPDATE',
   'MESSAGES_UPSERT',
   'MESSAGES_UPDATE',
+  'MESSAGES_DELETE',
   'SEND_MESSAGE',
 ];
 
@@ -17973,17 +17974,103 @@ app.post("/api/v1/chat/webhook", requireChatEnabled, async (req, res) => {
       Boolean(data?.reactionMessage)
     );
 
+    const unwrapWebhookProtocolMessage = (raw: any): any | null => {
+      if (!raw || typeof raw !== "object") return null;
+      const starts = [raw.message, raw.data?.message, raw.update, raw];
+      for (const start of starts) {
+        let cur = start;
+        for (let depth = 0; depth < 5 && cur && typeof cur === "object"; depth++) {
+          if (cur.protocolMessage && typeof cur.protocolMessage === "object") {
+            return cur.protocolMessage;
+          }
+          cur =
+            cur.ephemeralMessage?.message ||
+            cur.editedMessage?.message ||
+            cur.viewOnceMessage?.message ||
+            cur.viewOnceMessageV2?.message ||
+            cur.documentWithCaptionMessage?.message ||
+            null;
+        }
+      }
+      return null;
+    };
+
+    const isWebhookProtocolRevoke = (proto: any): boolean => {
+      if (!proto || typeof proto !== "object") return false;
+      const tUpper = String(proto.type ?? "").trim().toUpperCase();
+      return proto.type === 0 || proto.type === "0" || tUpper === "REVOKE" || tUpper === "MESSAGE_REVOKE";
+    };
+
+    const isWebhookUpdateRevoke = (upd: any): boolean => {
+      if (!upd || typeof upd !== "object") return false;
+      if (isWebhookProtocolRevoke(unwrapWebhookProtocolMessage(upd))) return true;
+      if (
+        upd.messageStubType === 1 ||
+        upd.messageStubType === 68 ||
+        upd.update?.messageStubType === 1 ||
+        upd.update?.messageStubType === 68
+      ) {
+        return true;
+      }
+      const statusUpper = String(upd.status || upd.update?.status || "").trim().toUpperCase();
+      if (statusUpper === "DELETED" || statusUpper === "REVOKED") return true;
+      const typeUpper = String(upd.type || upd.update?.type || "").trim().toUpperCase();
+      if (typeUpper === "REVOKE" || typeUpper === "MESSAGE_REVOKE") return true;
+      if (
+        (upd.update && Object.prototype.hasOwnProperty.call(upd.update, "message") && upd.update.message === null) ||
+        (Object.prototype.hasOwnProperty.call(upd, "message") && upd.message === null)
+      ) {
+        return true;
+      }
+      return false;
+    };
+
     const resolveWebhookStoreIdQuick = async (): Promise<string | null> => {
       if (instanceName) {
+        const rawInst = String(instanceName).trim();
+        const cleanInst = rawInst.replace(/^store_/, "").replace(/^inbox_/, "").replace(/^tenant_/, "").trim();
+        const cleanInstDash = cleanInst.replace(/_/g, "-");
+        const cleanInstUnderscore = cleanInst.replace(/-/g, "_");
         try {
-          const { data: instRow } = await supabaseAdmin
+          let { data: instRow } = await supabaseAdmin
             .from("whatsapp_instances")
             .select("store_id")
-            .ilike("instance_name", String(instanceName).trim())
+            .ilike("instance_name", rawInst)
             .limit(1)
             .maybeSingle();
+
+          if (!instRow) {
+            const orFilter = [
+              `instance_name.ilike.${rawInst}`,
+              `instance_name.ilike.${cleanInst}`,
+              `instance_name.ilike.${cleanInstDash}`,
+              `instance_name.ilike.${cleanInstUnderscore}`,
+              `instance_name.ilike.store_${cleanInst}`,
+              `instance_name.ilike.inbox_${cleanInst}`,
+            ].join(",");
+            const orRes = await supabaseAdmin
+              .from("whatsapp_instances")
+              .select("store_id")
+              .or(orFilter)
+              .limit(1)
+              .maybeSingle();
+            instRow = orRes.data;
+          }
+
           if (instRow?.store_id) {
             return String(instRow.store_id).trim().replace(/^store_/, "");
+          }
+        } catch (_) {}
+
+        try {
+          const { data: fallbackTenant } = await supabaseAdmin
+            .from("tenants")
+            .select("id")
+            .or(`id.eq.${cleanInst},id.eq.${cleanInstDash},id.eq.${cleanInstUnderscore},slug.eq.${cleanInst},slug.eq.${cleanInstDash}`)
+            .limit(1)
+            .maybeSingle();
+          if (fallbackTenant?.id) {
+            return String(fallbackTenant.id).trim();
           }
         } catch (_) {}
       }
@@ -17993,66 +18080,129 @@ app.post("/api/v1/chat/webhook", requireChatEnabled, async (req, res) => {
       return null;
     };
 
+    const handleRemoteMessageRevoke = async (params: {
+      storeId: string | null;
+      eventLabel: string;
+      items: Array<{ targetId: string; remoteJid?: string | null; fromMe?: boolean }>;
+    }): Promise<{ revokedCount: number; targetIds: string[] }> => {
+      const seen = new Set<string>();
+      const targetIds: string[] = [];
+      let revokedCount = 0;
+
+      for (const item of params.items) {
+        const cleanTargetId = String(item?.targetId || "").trim();
+        if (!cleanTargetId || seen.has(cleanTargetId)) continue;
+        seen.add(cleanTargetId);
+
+        const jid = item?.remoteJid ? String(item.remoteJid).trim() : null;
+        if (jid && (jid.includes("@g.us") || jid === "status@broadcast")) continue;
+
+        targetIds.push(cleanTargetId);
+        const revokeRes = await chatStore.processMessageRevoke(params.storeId, cleanTargetId, {
+          remoteJid: jid,
+          fromMe: item?.fromMe,
+          instanceName: instanceName || null,
+        });
+        if (revokeRes.updated) revokedCount++;
+      }
+
+      console.log(
+        `[ChatWebhook][Revoke] instance=${instanceName || "N/A"} event=${params.eventLabel} targetIds=${JSON.stringify(targetIds)} updatedRows=${revokedCount}`
+      );
+      return { revokedCount, targetIds };
+    };
+
     if (isMessagesDeleteEvent) {
       const delStoreId = await resolveWebhookStoreIdQuick();
-      const deleteItems = Array.isArray(data)
+      const rawDeleteItems = Array.isArray(data)
         ? data
         : Array.isArray(data?.keys)
           ? data.keys
-          : [data];
-      let revokedCount = 0;
-      for (const delItem of deleteItems) {
+          : Array.isArray(data?.ids)
+            ? data.ids
+            : [data];
+
+      const revokeItems: Array<{ targetId: string; remoteJid?: string | null; fromMe?: boolean }> = [];
+      for (const delItem of rawDeleteItems) {
         if (!delItem) continue;
+        if (typeof delItem === "string") {
+          revokeItems.push({
+            targetId: delItem.trim(),
+            remoteJid: data?.remoteJid || data?.key?.remoteJid || null,
+            fromMe: data?.fromMe ?? data?.key?.fromMe,
+          });
+          continue;
+        }
+        const proto = unwrapWebhookProtocolMessage(delItem);
         const delKeyId = String(
+          proto?.key?.id ||
+          proto?.targetKey?.id ||
           delItem.key?.id ||
           delItem.keyId ||
-          delItem.message?.protocolMessage?.key?.id ||
+          delItem.messageId ||
           delItem.id ||
           ""
         ).trim();
         if (!delKeyId) continue;
-        const delRes = await chatStore.processMessageRevoke(delStoreId, delKeyId, {
-          remoteJid: delItem.key?.remoteJid || delItem.remoteJid || data?.remoteJid || null,
-          fromMe: delItem.key?.fromMe ?? delItem.fromMe,
-          instanceName: instanceName || null,
+        revokeItems.push({
+          targetId: delKeyId,
+          remoteJid: proto?.key?.remoteJid || delItem.key?.remoteJid || delItem.remoteJid || data?.remoteJid || null,
+          fromMe: proto?.key?.fromMe ?? delItem.key?.fromMe ?? delItem.fromMe ?? data?.fromMe,
         });
-        if (delRes.updated) revokedCount++;
       }
-      return res.status(200).json({ success: true, handled: "messages_delete", revokedCount });
+
+      const revokeSummary = await handleRemoteMessageRevoke({
+        storeId: delStoreId,
+        eventLabel: String(event || "messages.delete"),
+        items: revokeItems,
+      });
+      return res.status(200).json({
+        success: true,
+        handled: "messages_delete",
+        revokedCount: revokeSummary.revokedCount,
+        targetIds: revokeSummary.targetIds,
+      });
     }
 
     if (isMessagesUpdateEvent) {
       const updates = Array.isArray(data) ? data : [data];
       let delStoreIdCache: string | null | undefined = undefined;
+      const revokeItems: Array<{ targetId: string; remoteJid?: string | null; fromMe?: boolean }> = [];
+      const ackUpdates: any[] = [];
+
       for (const upd of updates) {
         if (!upd) continue;
-        const protoRevoke =
-          upd.update?.protocolMessage ||
-          upd.message?.protocolMessage ||
-          upd.protocolMessage;
-        const isUpdateRevoke =
-          (protoRevoke &&
-            (protoRevoke.type === 0 || String(protoRevoke.type || "").toUpperCase() === "REVOKE")) ||
-          upd.update?.messageStubType === 68 ||
-          String(upd.type || "").toUpperCase() === "REVOKE";
-
-        if (isUpdateRevoke) {
-          if (delStoreIdCache === undefined) {
-            delStoreIdCache = await resolveWebhookStoreIdQuick();
-          }
+        if (isWebhookUpdateRevoke(upd)) {
+          const protoRevoke = unwrapWebhookProtocolMessage(upd);
           const revokeTargetKey = String(
-            protoRevoke?.key?.id || upd.key?.id || upd.keyId || upd.id || ""
+            protoRevoke?.key?.id || protoRevoke?.targetKey?.id || upd.key?.id || upd.keyId || upd.messageId || upd.id || ""
           ).trim();
           if (revokeTargetKey) {
-            await chatStore.processMessageRevoke(delStoreIdCache, revokeTargetKey, {
-              remoteJid: protoRevoke?.key?.remoteJid || upd.key?.remoteJid || upd.remoteJid || null,
+            revokeItems.push({
+              targetId: revokeTargetKey,
+              remoteJid: protoRevoke?.key?.remoteJid || upd.key?.remoteJid || upd.remoteJid || data?.remoteJid || null,
               fromMe: protoRevoke?.key?.fromMe ?? upd.key?.fromMe ?? upd.fromMe,
-              instanceName: instanceName || null,
             });
           }
           continue;
         }
+        ackUpdates.push(upd);
+      }
 
+      let revokedCount = 0;
+      if (revokeItems.length > 0) {
+        if (delStoreIdCache === undefined) {
+          delStoreIdCache = await resolveWebhookStoreIdQuick();
+        }
+        const revokeSummary = await handleRemoteMessageRevoke({
+          storeId: delStoreIdCache,
+          eventLabel: String(event || "messages.update"),
+          items: revokeItems,
+        });
+        revokedCount = revokeSummary.revokedCount;
+      }
+
+      for (const upd of ackUpdates) {
         const ackKeyId = String(upd.keyId || upd.key?.id || upd.id || "").trim();
         const rawAck = upd.status || upd.update?.status || upd.ack;
         if (ackKeyId && rawAck !== undefined && rawAck !== null) {
@@ -18067,7 +18217,11 @@ app.post("/api/v1/chat/webhook", requireChatEnabled, async (req, res) => {
           } catch (_) {}
         }
       }
-      return res.status(200).json({ success: true, handled: "messages_update_ack" });
+      return res.status(200).json({
+        success: true,
+        handled: revokeItems.length > 0 ? "messages_update_revoke" : "messages_update_ack",
+        revokedCount,
+      });
     }
 
     let isMessageEvent = false;
@@ -18082,6 +18236,28 @@ app.post("/api/v1/chat/webhook", requireChatEnabled, async (req, res) => {
     } else if (data?.messages || (data?.message && data.message.key) || data?.key) {
       isMessageEvent = true;
       console.log(`[Webhook Event] Evento não é explicitamente MESSAGES_UPSERT, mas contém payload de mensagem. Forçando processamento.`);
+    }
+
+    if (!isMessageEvent && data && (isWebhookProtocolRevoke(unwrapWebhookProtocolMessage(data)) || isWebhookUpdateRevoke(data))) {
+      const delStoreId = await resolveWebhookStoreIdQuick();
+      const proto = unwrapWebhookProtocolMessage(data);
+      const targetId = String(proto?.key?.id || proto?.targetKey?.id || data?.key?.id || data?.keyId || data?.id || "").trim();
+      const revokeSummary = await handleRemoteMessageRevoke({
+        storeId: delStoreId,
+        eventLabel: String(event || "unknown_revoke"),
+        items: targetId
+          ? [{
+              targetId,
+              remoteJid: proto?.key?.remoteJid || data?.key?.remoteJid || data?.remoteJid || null,
+              fromMe: proto?.key?.fromMe ?? data?.key?.fromMe ?? data?.fromMe,
+            }]
+          : [],
+      });
+      return res.status(200).json({
+        success: true,
+        handled: "generic_revoke",
+        revokedCount: revokeSummary.revokedCount,
+      });
     }
 
     if (!isMessageEvent) {
@@ -18264,6 +18440,10 @@ app.post("/api/v1/chat/webhook", requireChatEnabled, async (req, res) => {
         `IA: ${tenantAutomation.aiEnabled ? 'LIGADA' : `DESLIGADA (${tenantAutomation.reason})`} | Boas-vindas: ${tenantAutomation.welcomeEnabled ? 'LIGADA' : 'DESLIGADA'} | Mensagens: ${messages.length}`
       );
 
+      let batchRevokedCount = 0;
+      let batchHadRevoke = false;
+      let batchHadNonRevoke = false;
+
       for (const msg of messages) {
         if (!msg) continue;
 
@@ -18271,23 +18451,42 @@ app.post("/api/v1/chat/webhook", requireChatEnabled, async (req, res) => {
           msg.key = { ...(msg.key || {}), fromMe: true };
         }
         const fromMe = Boolean(msg.key?.fromMe ?? msg.fromMe ?? isSendMessageEvent);
-        const remoteJid = msg.key?.remoteJid || msg.remoteJid || msg.sender || msg.participant || "";
-        if (!remoteJid || remoteJid.includes("@g.us") || remoteJid === "status@broadcast") continue; // Ignora mensagens de grupo e status
 
-        const protoMsg = msg.message?.protocolMessage || msg.protocolMessage;
-        const isRevokeProtocolMsg = Boolean(
-          protoMsg &&
-            (protoMsg.type === 0 || String(protoMsg.type || "").toUpperCase() === "REVOKE") &&
-            protoMsg.key?.id
-        );
-        if (isRevokeProtocolMsg) {
-          await chatStore.processMessageRevoke(storeId, String(protoMsg.key.id), {
-            remoteJid: protoMsg.key.remoteJid || remoteJid,
-            fromMe: Boolean(protoMsg.key.fromMe ?? fromMe),
-            instanceName: instanceName || null,
-          });
+        // Detecção prioritária de revogação (protocolMessage REVOKE inclusive dentro de ephemeralMessage/editedMessage, ou stubType 1/68)
+        // Executada ANTES de qualquer filtro de texto vazio, fromMe ou botSentMessageIds e NUNCA aciona IA nem cria linha em branco.
+        const protoMsg = unwrapWebhookProtocolMessage(msg);
+        const isRevokeMsg =
+          isWebhookProtocolRevoke(protoMsg) ||
+          msg.messageStubType === 1 ||
+          msg.messageStubType === 68 ||
+          msg.update?.messageStubType === 1 ||
+          msg.update?.messageStubType === 68;
+
+        if (isRevokeMsg) {
+          batchHadRevoke = true;
+          const revokeTargetId = String(
+            protoMsg?.key?.id || protoMsg?.targetKey?.id || msg.key?.id || msg.id || ""
+          ).trim();
+          const revokeRemoteJid =
+            protoMsg?.key?.remoteJid || msg.key?.remoteJid || msg.remoteJid || msg.sender || msg.participant || null;
+          if (revokeTargetId) {
+            const revokeSummary = await handleRemoteMessageRevoke({
+              storeId,
+              eventLabel: String(event || (isSendMessageEvent ? "send.message" : "messages.upsert")),
+              items: [{
+                targetId: revokeTargetId,
+                remoteJid: revokeRemoteJid,
+                fromMe: Boolean(protoMsg?.key?.fromMe ?? fromMe),
+              }],
+            });
+            batchRevokedCount += revokeSummary.revokedCount;
+          }
           continue;
         }
+
+        batchHadNonRevoke = true;
+        const remoteJid = msg.key?.remoteJid || msg.remoteJid || msg.sender || msg.participant || "";
+        if (!remoteJid || remoteJid.includes("@g.us") || remoteJid === "status@broadcast") continue; // Ignora mensagens de grupo e status
 
         const text = msg.message?.conversation || 
                      msg.message?.extendedTextMessage?.text || 
@@ -18881,6 +19080,13 @@ app.post("/api/v1/chat/webhook", requireChatEnabled, async (req, res) => {
         } catch (procErr: any) {
           console.error('[ERRO CRITICO NO BACKGROUND]: Exceção no processamento e salvamento do chatStore:', procErr.message, procErr.stack);
         }
+      }
+      if (batchHadRevoke && !batchHadNonRevoke && !res.headersSent) {
+        return res.status(200).json({
+          success: true,
+          handled: "messages_upsert_revoke",
+          revokedCount: batchRevokedCount,
+        });
       }
     } else if (eventName === "connection.update" || event === "CONNECTION_UPDATE") {
       console.log(`[Webhook Background] Connection update for ${instanceName}: ${data?.state}`);

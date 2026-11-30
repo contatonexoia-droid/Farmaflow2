@@ -110,8 +110,40 @@ function clearInFlightOutboundSend(conversationId: string, tempUuid: string): vo
 }
 
 const OPTIONAL_CHAT_MESSAGE_COLUMNS = ["remote_id", "sender_id", "message_ack", "reaction", "reactions", "is_deleted", "deleted_at", "deleted_by"] as const;
+const REVOKE_EXTERNAL_ID_COLUMNS = ["remote_id", "external_id", "whatsapp_message_id", "provider_message_id"] as const;
 const detectedMissingChatMessageCols = new Set<string>();
 const recentRemoteKeyToMsgId = new Map<string, { msgId: string; ts: number }>();
+
+function sanitizePostgrestFilterVal(raw: string): string {
+  return String(raw || "").replace(/[,()]/g, "").trim();
+}
+
+function unwrapProtocolMessageInStore(raw: any): any | null {
+  if (!raw || typeof raw !== "object") return null;
+  const candidates = [raw.message, raw.data?.message, raw.update, raw];
+  for (const start of candidates) {
+    let cur = start;
+    for (let depth = 0; depth < 5 && cur && typeof cur === "object"; depth++) {
+      if (cur.protocolMessage && typeof cur.protocolMessage === "object") {
+        return cur.protocolMessage;
+      }
+      cur =
+        cur.ephemeralMessage?.message ||
+        cur.editedMessage?.message ||
+        cur.viewOnceMessage?.message ||
+        cur.viewOnceMessageV2?.message ||
+        cur.documentWithCaptionMessage?.message ||
+        null;
+    }
+  }
+  return null;
+}
+
+function isProtocolRevokeInStore(proto: any): boolean {
+  if (!proto || typeof proto !== "object") return false;
+  const tUpper = String(proto.type ?? "").trim().toUpperCase();
+  return proto.type === 0 || proto.type === "0" || tUpper === "REVOKE" || tUpper === "MESSAGE_REVOKE";
+}
 
 function rememberRemoteKeyMapping(conversationId: string, remoteId?: string | null, msgId?: string | null): void {
   const cleanRemote = typeof remoteId === "string" ? remoteId.trim() : "";
@@ -1566,7 +1598,29 @@ class ChatStore {
     // Extração estruturada de Mídia e Texto (Evolution API v2)
     const rawMsg = msg.message || msg.data?.message || msg.data || {};
 
-    // 0. Detecção imediata de Mensagem de Reação (WhatsApp Reaction Message)
+    // 0. Detecção imediata de Mensagem de Revogação / Exclusão (protocolMessage REVOKE ou stub REVOKE)
+    const inlineProto = unwrapProtocolMessageInStore(msg);
+    const inlineIsRevoke =
+      isProtocolRevokeInStore(inlineProto) ||
+      msg.messageStubType === 1 ||
+      msg.messageStubType === 68 ||
+      msg.update?.messageStubType === 1 ||
+      msg.update?.messageStubType === 68;
+    if (inlineIsRevoke) {
+      const revokeKeyId = String(
+        inlineProto?.key?.id || inlineProto?.targetKey?.id || msg.key?.id || msg.id || ""
+      ).trim();
+      if (revokeKeyId) {
+        await this.processMessageRevoke(cleanStoreId, revokeKeyId, {
+          remoteJid: inlineProto?.key?.remoteJid || remoteJid,
+          fromMe: Boolean(inlineProto?.key?.fromMe ?? fromMe),
+          instanceName: instanceName || null,
+        });
+      }
+      return null;
+    }
+
+    // 0.1 Detecção imediata de Mensagem de Reação (WhatsApp Reaction Message)
     const isReactionMessage = Boolean(
       rawMsg.reactionMessage || 
       msg.messageType === "reactionMessage" || 
@@ -3484,7 +3538,12 @@ class ChatStore {
       (m) => m.id === messageId || (msgRow.remote_id && m.remote_id === msgRow.remote_id)
     );
     if (memIdx >= 0) {
-      this.messages[memIdx] = { ...this.messages[memIdx], ...updatedMsg };
+      const mergedMem: any = { ...this.messages[memIdx], ...updatedMsg };
+      delete mergedMem.media_url;
+      delete mergedMem.mediaUrl;
+      delete mergedMem.url;
+      delete mergedMem.file_url;
+      this.messages[memIdx] = mergedMem;
     } else {
       this.messages.push(updatedMsg);
     }
@@ -3503,17 +3562,22 @@ class ChatStore {
             .maybeSingle(),
           supabaseAdmin
             .from("chat_messages")
-            .select("id, content, created_at")
+            .select("id, content, is_private, created_at")
             .eq("conversation_id", convId)
             .order("created_at", { ascending: false })
-            .limit(3),
+            .limit(5),
         ]);
 
         if (!resolvedStoreId && convData?.store_id) {
           resolvedStoreId = String(convData.store_id).trim().replace(/^store_/, "");
         }
 
-        const isLatestRow = Array.isArray(latestRows) && latestRows.length > 0 && latestRows[0]?.id === messageId;
+        const latestAny = Array.isArray(latestRows) && latestRows.length > 0 ? latestRows[0] : null;
+        const latestPublic = Array.isArray(latestRows) ? latestRows.find((r: any) => !r?.is_private) : null;
+        const isLatestRow = Boolean(
+          (latestAny && latestAny.id === messageId) ||
+          (!isInternal && latestPublic && latestPublic.id === messageId)
+        );
         const matchesLastPreview = Boolean(
           convData?.last_message_content &&
           msgRow.content &&
@@ -3570,66 +3634,154 @@ class ChatStore {
   }
 
   /**
-   * Processa revogação/exclusão vinda do WhatsApp via Webhook (messages.delete / protocolMessage REVOKE)
+   * Processa revogação/exclusão vinda do WhatsApp via Webhook (messages.delete / messages.update / protocolMessage REVOKE)
    */
   public async processMessageRevoke(
     storeId: string | null,
     targetKeyId: string,
     opts?: { remoteJid?: string | null; fromMe?: boolean; instanceName?: string | null }
   ): Promise<{ updated: boolean; message?: ChatMessage; conversationId?: string }> {
-    const cleanKey = String(targetKeyId || "").trim();
+    const cleanKey = sanitizePostgrestFilterVal(String(targetKeyId || ""));
     if (!cleanKey) return { updated: false };
 
     const cleanStoreId = storeId ? String(storeId).trim().replace(/^store_/, "") : "";
-    let phone = String(opts?.remoteJid || "")
+    const candidateStoreIds = cleanStoreId ? await resolveStoreCandidateIds(cleanStoreId) : [];
+
+    const rawJid = String(opts?.remoteJid || "").trim();
+    const isLidOrGroup = rawJid.includes("@lid") || rawJid.includes("@g.us");
+    let phone = rawJid
       .replace("@s.whatsapp.net", "")
       .replace("@g.us", "")
       .replace("@lid", "");
     if (phone.includes(":")) phone = phone.split(":")[0];
     phone = phone.replace(/\D/g, "");
 
-    const convId = phone && cleanStoreId ? stringToUuid(`conv_${phone}_${cleanStoreId}`) : null;
+    const convId = !isLidOrGroup && phone && cleanStoreId ? stringToUuid(`conv_${phone}_${cleanStoreId}`) : null;
     const deterministicUuid = convId ? stringToUuid(`msg_${cleanKey}_${convId}`) : null;
+
+    const buildMatchOrParts = (includeDetUuid: string | null): string[] => {
+      const parts: string[] = [];
+      if (isValidUuid(cleanKey)) parts.push(`id.eq.${cleanKey}`);
+      if (includeDetUuid && isValidUuid(includeDetUuid)) parts.push(`id.eq.${includeDetUuid}`);
+      for (const col of REVOKE_EXTERNAL_ID_COLUMNS) {
+        if (!detectedMissingChatMessageCols.has(col)) {
+          parts.push(`${col}.eq.${cleanKey}`);
+        }
+      }
+      return Array.from(new Set(parts));
+    };
+
+    const runQueryWithMissingColGuard = async (
+      execQuery: (orFilter: string) => Promise<{ data: any; error: any }>,
+      includeDetUuid: string | null
+    ): Promise<any | null> => {
+      for (let attempt = 0; attempt <= REVOKE_EXTERNAL_ID_COLUMNS.length + 1; attempt++) {
+        const orParts = buildMatchOrParts(includeDetUuid);
+        if (orParts.length === 0) return null;
+        const { data, error } = await execQuery(orParts.join(","));
+        if (!error) return data || null;
+
+        const missingCol = extractMissingColumnFromPgError(error);
+        if (missingCol && missingCol !== "__UNKNOWN_OPTIONAL__") {
+          detectedMissingChatMessageCols.add(missingCol);
+          continue;
+        }
+        if (missingCol === "__UNKNOWN_OPTIONAL__") {
+          for (const col of REVOKE_EXTERNAL_ID_COLUMNS) {
+            if (col !== "remote_id" && !detectedMissingChatMessageCols.has(col)) {
+              detectedMissingChatMessageCols.add(col);
+            }
+          }
+          continue;
+        }
+        console.warn("[ChatStore] Aviso na consulta de revogação em chat_messages:", error.code, error.message);
+        return null;
+      }
+      return null;
+    };
 
     let matchedRow: any = null;
     try {
-      const orParts = [`id.eq.${cleanKey}`];
-      if (deterministicUuid) orParts.push(`id.eq.${deterministicUuid}`);
-      if (!detectedMissingChatMessageCols.has("remote_id")) {
-        orParts.push(`remote_id.eq.${cleanKey}`);
-      }
-
+      // 0. Lookup em cache de correlação recente em memória (útil para envios recentes ainda sem remote_id sincronizado)
       if (convId) {
-        const { data: scopedMatch, error: scopedErr } = await supabaseAdmin
-          .from("chat_messages")
-          .select("*")
-          .eq("conversation_id", convId)
-          .or(orParts.join(","))
-          .limit(1)
-          .maybeSingle();
-
-        if (scopedErr && extractMissingColumnFromPgError(scopedErr) === "remote_id") {
-          detectedMissingChatMessageCols.add("remote_id");
-        } else if (scopedMatch) {
-          matchedRow = scopedMatch;
+        const mappedMsgId = lookupRemoteKeyMapping(convId, cleanKey);
+        if (mappedMsgId && isValidUuid(mappedMsgId)) {
+          const { data: mappedRow } = await supabaseAdmin
+            .from("chat_messages")
+            .select("*")
+            .eq("id", mappedMsgId)
+            .maybeSingle();
+          if (mappedRow) matchedRow = mappedRow;
+        }
+      } else if (candidateStoreIds.length > 0) {
+        for (const [k, v] of recentRemoteKeyToMsgId.entries()) {
+          if (k.endsWith(`::${cleanKey}`) && isValidUuid(v.msgId)) {
+            const { data: mappedRow } = await supabaseAdmin
+              .from("chat_messages")
+              .select("*, chat_conversations!inner(store_id)")
+              .eq("id", v.msgId)
+              .in("chat_conversations.store_id", candidateStoreIds)
+              .maybeSingle();
+            if (mappedRow) {
+              const { chat_conversations: _drop, ...cleanRow } = mappedRow as any;
+              matchedRow = cleanRow;
+              break;
+            }
+          }
         }
       }
 
-      if (!matchedRow) {
-        const globalOrParts = [`id.eq.${cleanKey}`];
-        if (deterministicUuid) globalOrParts.push(`id.eq.${deterministicUuid}`);
-        if (!detectedMissingChatMessageCols.has("remote_id")) {
-          globalOrParts.push(`remote_id.eq.${cleanKey}`);
+      // 1. Busca prioritária dentro da conversa determinística (quando remoteJid normal está disponível)
+      if (!matchedRow && convId) {
+        matchedRow = await runQueryWithMissingColGuard(
+          async (orFilter) =>
+            supabaseAdmin
+              .from("chat_messages")
+              .select("*")
+              .eq("conversation_id", convId)
+              .or(orFilter)
+              .order("created_at", { ascending: false })
+              .limit(1)
+              .maybeSingle(),
+          deterministicUuid
+        );
+      }
+
+      // 2. Busca tolerante em TODAS as conversas da loja (ex.: @lid, messages.delete sem remoteJid, ou slug alternativo de store_id)
+      if (!matchedRow && candidateStoreIds.length > 0) {
+        const joinedMatch = await runQueryWithMissingColGuard(
+          async (orFilter) =>
+            supabaseAdmin
+              .from("chat_messages")
+              .select("*, chat_conversations!inner(store_id)")
+              .in("chat_conversations.store_id", candidateStoreIds)
+              .or(orFilter)
+              .order("created_at", { ascending: false })
+              .limit(1)
+              .maybeSingle(),
+          null
+        );
+        if (joinedMatch) {
+          const { chat_conversations: _drop, ...cleanRow } = joinedMatch as any;
+          matchedRow = cleanRow;
         }
-        const { data: globalMatch } = await supabaseAdmin
+      }
+
+      // 3. Fallback adicional via UUID determinístico por conversas recentes da loja ou coluna metadata (quando existir)
+      if (!matchedRow && candidateStoreIds.length > 0 && !detectedMissingChatMessageCols.has("metadata")) {
+        const { data: metaMatch, error: metaErr } = await supabaseAdmin
           .from("chat_messages")
-          .select("*")
-          .or(globalOrParts.join(","))
+          .select("*, chat_conversations!inner(store_id)")
+          .in("chat_conversations.store_id", candidateStoreIds)
+          .or(`metadata->>id.eq.${cleanKey},metadata->key->>id.eq.${cleanKey},metadata->>key_id.eq.${cleanKey}`)
+          .order("created_at", { ascending: false })
           .limit(1)
           .maybeSingle();
-
-        if (globalMatch) {
-          matchedRow = globalMatch;
+        if (metaErr && extractMissingColumnFromPgError(metaErr)) {
+          detectedMissingChatMessageCols.add("metadata");
+        } else if (metaMatch) {
+          const { chat_conversations: _drop, ...cleanRow } = metaMatch as any;
+          matchedRow = cleanRow;
         }
       }
     } catch (err: any) {
@@ -3637,13 +3789,26 @@ class ChatStore {
     }
 
     if (!matchedRow) {
+      const storeConvSet = new Set(
+        this.conversations
+          .filter((c) => candidateStoreIds.length === 0 || candidateStoreIds.includes(String(c.store_id || "").trim()))
+          .map((c) => c.id)
+      );
       matchedRow =
-        this.messages.find(
-          (m) =>
-            m.id === cleanKey ||
+        this.messages.find((m) => {
+          if (candidateStoreIds.length > 0 && m.conversation_id && convId !== m.conversation_id && !storeConvSet.has(m.conversation_id)) {
+            return false;
+          }
+          const anyM = m as any;
+          return (
+            (isValidUuid(cleanKey) && m.id === cleanKey) ||
             (deterministicUuid && m.id === deterministicUuid) ||
-            m.remote_id === cleanKey
-        ) || null;
+            m.remote_id === cleanKey ||
+            anyM.external_id === cleanKey ||
+            anyM.whatsapp_message_id === cleanKey ||
+            anyM.provider_message_id === cleanKey
+          );
+        }) || null;
     }
 
     if (!matchedRow) {
@@ -3662,7 +3827,7 @@ class ChatStore {
     const delRes = await this.softDeleteMessage({
       storeId: cleanStoreId || null,
       messageRow: matchedRow,
-      deletedBy: fromMe ? "WhatsApp (Loja)" : "WhatsApp (Cliente)",
+      deletedBy: fromMe ? "WhatsApp (aparelho)" : "Cliente (WhatsApp)",
       isInternal: Boolean(matchedRow.is_private),
     });
 

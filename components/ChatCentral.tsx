@@ -114,6 +114,8 @@ const deduplicateChatMessages = (list: any[]): any[] => {
           : item.content,
         mediaUrl: mergedDeleted ? undefined : (item.mediaUrl || item.media_url || existing.mediaUrl || existing.media_url),
         media_url: mergedDeleted ? undefined : (item.media_url || item.mediaUrl || existing.media_url || existing.mediaUrl),
+        url: mergedDeleted ? undefined : (item.url || existing.url),
+        file_url: mergedDeleted ? undefined : (item.file_url || existing.file_url),
         media_type: mergedDeleted ? 'text' : (item.media_type || item.mediaType || existing.media_type || existing.mediaType),
         mediaType: mergedDeleted ? 'text' : (item.mediaType || item.media_type || existing.mediaType || existing.media_type),
         reaction: mergedDeleted ? null : (item.reaction !== undefined ? item.reaction : existing.reaction),
@@ -744,6 +746,8 @@ export const ChatCentral = ({
               content: rowDeleted ? (row.is_private ? '🚫 Nota interna apagada' : '🚫 Mensagem apagada') : row.content,
               media_url: mediaUrl,
               mediaUrl: mediaUrl,
+              url: rowDeleted ? undefined : row.url,
+              file_url: rowDeleted ? undefined : row.file_url,
               media_type: mediaType,
               mediaType: mediaType,
               type: mediaType,
@@ -824,7 +828,21 @@ export const ChatCentral = ({
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'chat_conversations' },
-        () => {
+        (payload) => {
+          const updatedConv: any = payload?.new;
+          if (payload?.eventType === 'UPDATE' && updatedConv?.id && updatedConv.last_message_content !== undefined) {
+            setConversations((prev) =>
+              prev.map((c) =>
+                c.id === updatedConv.id
+                  ? {
+                      ...c,
+                      last_message_content: updatedConv.last_message_content,
+                      updated_at: updatedConv.updated_at || c.updated_at,
+                    }
+                  : c
+              )
+            );
+          }
           fetchConversationsRef.current();
         }
       )
