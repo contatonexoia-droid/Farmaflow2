@@ -6813,16 +6813,26 @@ app.post("/api/v1/tenants/admin", async (req, res) => {
     enrichedPayload.pec_loyalty_name = finalPecName;
     enrichedPayload.pec_loyalty_notice = finalPecNotice;
 
-    const existingOrderWhatsappAuto = Boolean(
-      existingTenantRow?.whatsapp_auto_send_order ??
-        existingTenantRow?.smart_banners?._orderWhatsapp?.autoSendOrder ??
-        false,
-    );
+    const existingOrderWhatsappMeta = existingTenantRow?.smart_banners?._orderWhatsapp || {};
+    const existingOrderWhatsappExplicit = Boolean(existingOrderWhatsappMeta?.explicit);
+    const existingOrderWhatsappAuto = existingOrderWhatsappExplicit
+      ? Boolean(
+          existingTenantRow?.whatsapp_auto_send_order ??
+            existingOrderWhatsappMeta?.autoSendOrder ??
+            true,
+        )
+      : true;
     const existingOrderNotificationWhatsapp = String(
       existingTenantRow?.order_notification_whatsapp ??
-        existingTenantRow?.smart_banners?._orderWhatsapp?.notificationWhatsapp ??
+        existingOrderWhatsappMeta?.notificationWhatsapp ??
         "",
     ).trim();
+
+    const incomingOrderWhatsappExplicit = Boolean(
+      enrichedPayload.smart_banners?._orderWhatsapp?.explicit ||
+        enrichedPayload.whatsapp_auto_send_order !== undefined ||
+        enrichedPayload.whatsappAutoSendOrder !== undefined,
+    );
 
     const requestedWhatsappAutoSendOrder =
       enrichedPayload.whatsapp_auto_send_order !== undefined
@@ -6858,6 +6868,7 @@ app.post("/api/v1/tenants/admin", async (req, res) => {
       _storeType: resolvedStoreType,
       _orderWhatsapp: {
         autoSendOrder: requestedWhatsappAutoSendOrder,
+        explicit: existingOrderWhatsappExplicit || incomingOrderWhatsappExplicit,
         notificationWhatsapp: requestedOrderNotificationWhatsapp,
       },
       _pecLoyalty: {
@@ -11791,7 +11802,7 @@ app.post(["/api/checkout/orders", "/api/orders"], async (req, res) => {
       }
     }
 
-    // Camada 2 (Opt-in por loja): envio automático via instância Evolution compartilhada já conectada
+    // Camada 2 (Opt-in com ativação inteligente): envio automático via instância Evolution principal/compartilhada conectada
     let whatsappAutoSent = false;
     try {
       const normalizeBrWaNumber = (raw: string): string => {
@@ -11802,199 +11813,312 @@ app.post(["/api/checkout/orders", "/api/orders"], async (req, res) => {
         return digits;
       };
 
+      const isSameBrPhone = (aRaw: string, bRaw: string): boolean => {
+        const a = normalizeBrWaNumber(aRaw);
+        const b = normalizeBrWaNumber(bRaw);
+        if (!a || !b) return false;
+        if (a === b) return true;
+        // Compara DDD + 8 últimos dígitos para tolerar presença/ausência do 9º dígito
+        const aCore = a.startsWith("55") ? a.slice(2) : a;
+        const bCore = b.startsWith("55") ? b.slice(2) : b;
+        if (aCore.length >= 10 && bCore.length >= 10) {
+          return aCore.slice(0, 2) === bCore.slice(0, 2) && aCore.slice(-8) === bCore.slice(-8);
+        }
+        return false;
+      };
+
       const { data: tenantRow } = await supabaseAdmin
         .from("tenants")
         .select("*")
         .eq("id", String(tenantId))
         .maybeSingle();
 
-      const autoSendEnabled = Boolean(
-        tenantRow?.whatsapp_auto_send_order ??
-          tenantRow?.smart_banners?._orderWhatsapp?.autoSendOrder ??
-          false,
-      );
+      const orderWhatsappMeta = tenantRow?.smart_banners?._orderWhatsapp || {};
+      const isExplicitlyConfigured = Boolean(orderWhatsappMeta?.explicit);
+      const autoSendEnabled = isExplicitlyConfigured
+        ? typeof tenantRow?.whatsapp_auto_send_order === "boolean"
+          ? Boolean(tenantRow.whatsapp_auto_send_order)
+          : Boolean(orderWhatsappMeta?.autoSendOrder)
+        : true;
+
       const customerWaNumber = normalizeBrWaNumber(String(incomingCustomer.phone || ""));
 
-      if (autoSendEnabled && customerWaNumber.length >= 12) {
-        const candidateStoreIds = await resolveStoreCandidateIds(String(tenantId));
-        const { data: instRows } =
-          candidateStoreIds.length > 0
-            ? await supabaseAdmin
-                .from("whatsapp_instances")
-                .select("id, instance_name, status, updated_at")
-                .in("store_id", candidateStoreIds)
-                .in("status", ["CONNECTED", "open", "OPEN"])
-                .order("updated_at", { ascending: false })
-            : { data: [] as any[] };
+      const candidateStoreIds = await resolveStoreCandidateIds(String(tenantId));
+      const storeIdSet = new Set<string>(candidateStoreIds);
+      if (tenantRow?.id) storeIdSet.add(String(tenantRow.id).trim());
+      if (tenantRow?.slug) {
+        const cleanSlug = String(tenantRow.slug).trim();
+        storeIdSet.add(cleanSlug);
+        storeIdSet.add(`store_${cleanSlug}`);
+      }
+      const allStoreIds = Array.from(storeIdSet).filter(Boolean);
+      const expectedStoreInstanceName = tenantRow?.slug ? `store_${String(tenantRow.slug).trim()}` : "";
 
-        const sharedInstanceRow = (instRows || []).find((row: any) => {
+      const isConnectedStatus = (st: unknown) =>
+        ["connected", "open"].includes(String(st || "").trim().toLowerCase());
+
+      let sharedInstanceRow: any = null;
+      if (autoSendEnabled && customerWaNumber.length >= 12 && allStoreIds.length > 0) {
+        const { data: instByStore } = await supabaseAdmin
+          .from("whatsapp_instances")
+          .select("id, store_id, instance_name, status, phone_number, updated_at")
+          .in("store_id", allStoreIds)
+          .order("updated_at", { ascending: false });
+
+        const allInstances: any[] = [...(instByStore || [])];
+        if (expectedStoreInstanceName) {
+          const { data: instBySlugName } = await supabaseAdmin
+            .from("whatsapp_instances")
+            .select("id, store_id, instance_name, status, phone_number, updated_at")
+            .eq("instance_name", expectedStoreInstanceName)
+            .limit(5);
+          for (const r of instBySlugName || []) {
+            if (!allInstances.some((existing) => existing.id === r.id)) {
+              allInstances.push(r);
+            }
+          }
+        }
+
+        // Exclui APENAS instâncias exclusivas (inbox_ex_...) e UUIDs — mantém inbox_<hash> compartilhadas e store_<slug>
+        const connectedSharedInstances = allInstances.filter((row: any) => {
           const name = String(row?.instance_name || "").trim();
-          return name.length > 0 && !isValidUuid(name) && !isExclusiveInstanceName(name);
+          return (
+            isConnectedStatus(row?.status) &&
+            name.length > 0 &&
+            !isValidUuid(name) &&
+            !isExclusiveInstanceName(name)
+          );
         });
-        const sharedInstanceName = String(sharedInstanceRow?.instance_name || "").trim();
 
-        if (sharedInstanceName) {
-          const storeName = String(tenantRow?.name || "Farmácia").trim();
-          const storeFullAddress = String(tenantRow?.full_address || "").trim();
-          const pecProgramName =
-            String(
-              tenantRow?.pec_loyalty_name ??
-                tenantRow?.smart_banners?._pecLoyalty?.name ??
-                "",
-            ).trim() || DEFAULT_PEC_LOYALTY_NAME;
+        // 1. Prioriza instância vinculada a caixa principal/compartilhada (is_exclusive != true) em public.inboxes
+        let linkedSharedInstance: any = null;
+        try {
+          const { data: storeInboxes } = await supabaseAdmin
+            .from("inboxes")
+            .select("*")
+            .in("store_id", allStoreIds)
+            .order("created_at", { ascending: true });
 
-          let autoMsg = `*🆕 PEDIDO #${order.id}*\n`;
-          autoMsg += `🏪 *${storeName}*\n`;
-          autoMsg += `📅 ${new Date().toLocaleString("pt-BR")}\n\n`;
-          if (order.receiptFile) {
-            autoMsg += `⚠️ *ATENÇÃO: CONTÉM RECEITA MÉDICA*\n`;
-            autoMsg += `Verifique a receita no painel administrativo.\n\n`;
-          }
-          autoMsg += `────────────────\n`;
-          autoMsg += `*👤 DADOS DO CLIENTE*\n`;
-          autoMsg += `*Nome:* ${resolvedName}\n`;
-          autoMsg += `*Tel:* ${incomingCustomer.phone || ""}\n`;
-          if (resolvedPecRequested && cleanCpf.length === 11) {
-            autoMsg += `\n🏷️ *FIDELIDADE / PEC SOLICITADO*\n`;
-            autoMsg += `Programa: ${pecProgramName}\n`;
-            autoMsg += `CPF: ${formatCpf(cleanCpf)}\n`;
-            autoMsg += `⚠️ _Aplicar desconto PEC no sistema (Alpha7) e confirmar o valor final atualizado antes da entrega._\n`;
-          }
-          autoMsg += `\n`;
-
-          if (deliveryMode === "pickup") {
-            autoMsg += `*📍 RETIRADA NA LOJA*\n`;
-            autoMsg += `O cliente irá retirar o pedido no balcão.\n`;
-            if (storeFullAddress) {
-              autoMsg += `*Endereço de Retirada:* ${storeFullAddress}\n`;
+          const nonExclusiveInboxes = (storeInboxes || []).filter(
+            (ib: any) => ib?.is_exclusive !== true,
+          );
+          for (const ib of nonExclusiveInboxes) {
+            const ref = String(ib?.whatsapp_instance_id || "").trim();
+            if (!ref) continue;
+            const matched = connectedSharedInstances.find(
+              (inst) => String(inst.id || "") === ref || String(inst.instance_name || "") === ref,
+            );
+            if (matched) {
+              linkedSharedInstance = matched;
+              break;
             }
-            autoMsg += `\n────────────────\n`;
-          } else if (resolvedAddress) {
-            autoMsg += `*📍 ENTREGA*\n`;
-            autoMsg += `${resolvedAddress}${resolvedNumber ? `, ${resolvedNumber}` : ""}\n`;
-            if (resolvedComplement) autoMsg += `*Comp:* ${resolvedComplement}\n`;
-            autoMsg += `${resolvedNeighborhood} - ${resolvedCity}\n`;
-            if (resolvedLocationUrl) {
-              autoMsg += `\n🗺️ *Ver no Mapa:*\n${resolvedLocationUrl}\n`;
-            }
-            autoMsg += `\n────────────────\n`;
           }
+        } catch (_) {}
 
-          autoMsg += `*🛒 PRODUTOS*\n\n`;
-          if (Array.isArray(order.items)) {
-            order.items.forEach((item: any, idx: number) => {
-              const qty = Number(item?.quantity) || 1;
-              const fallbackLine = Math.max(
-                0,
-                Number(item?.price || 0) * qty - Number(item?.promotionDiscount || 0),
-              );
-              const rawLine =
-                Array.isArray(itemLineTotals) && Number.isFinite(Number(itemLineTotals[idx]))
-                  ? Number(itemLineTotals[idx])
-                  : fallbackLine;
-              autoMsg += `*${qty}x ${item?.name || "Produto"}*\n`;
-              if (item?.internalCode) autoMsg += `   🏷️ Ref: ${item.internalCode}\n`;
-              autoMsg += `   💲 R$ ${rawLine.toFixed(2)}\n\n`;
-            });
+        // 2. Fallback: instância store_<slug> conectada, ou instância compartilhada mais recente (ex.: inbox_<hash>)
+        const slugMatchedInstance = expectedStoreInstanceName
+          ? connectedSharedInstances.find(
+              (inst) => String(inst.instance_name || "").trim() === expectedStoreInstanceName,
+            )
+          : null;
+
+        sharedInstanceRow =
+          linkedSharedInstance ||
+          slugMatchedInstance ||
+          connectedSharedInstances[0] ||
+          null;
+      }
+
+      const sharedInstanceName = String(sharedInstanceRow?.instance_name || "").trim();
+      console.log(
+        `[OrderWhatsAppAuto] tenant=${tenantId} instance=${sharedInstanceName || "NONE"} status=${sharedInstanceRow?.status || "N/A"} autoSendEnabled=${autoSendEnabled} explicit=${isExplicitlyConfigured} phone=${customerWaNumber || "INVALID"}`,
+      );
+
+      if (autoSendEnabled && customerWaNumber.length >= 12 && sharedInstanceName) {
+        const storeName = String(tenantRow?.name || "Farmácia").trim();
+        const storeFullAddress = String(tenantRow?.full_address || "").trim();
+        const pecProgramName =
+          String(
+            tenantRow?.pec_loyalty_name ??
+              tenantRow?.smart_banners?._pecLoyalty?.name ??
+              "",
+          ).trim() || DEFAULT_PEC_LOYALTY_NAME;
+
+        let autoMsg = `*🆕 PEDIDO #${order.id}*\n`;
+        autoMsg += `🏪 *${storeName}*\n`;
+        autoMsg += `📅 ${new Date().toLocaleString("pt-BR")}\n\n`;
+        if (order.receiptFile) {
+          autoMsg += `⚠️ *ATENÇÃO: CONTÉM RECEITA MÉDICA*\n`;
+          autoMsg += `Verifique a receita no painel administrativo.\n\n`;
+        }
+        autoMsg += `────────────────\n`;
+        autoMsg += `*👤 DADOS DO CLIENTE*\n`;
+        autoMsg += `*Nome:* ${resolvedName}\n`;
+        autoMsg += `*Tel:* ${incomingCustomer.phone || ""}\n`;
+        if (resolvedPecRequested && cleanCpf.length === 11) {
+          autoMsg += `\n🏷️ *FIDELIDADE / PEC SOLICITADO*\n`;
+          autoMsg += `Programa: ${pecProgramName}\n`;
+          autoMsg += `CPF: ${formatCpf(cleanCpf)}\n`;
+          autoMsg += `⚠️ _Aplicar desconto PEC no sistema (Alpha7) e confirmar o valor final atualizado antes da entrega._\n`;
+        }
+        autoMsg += `\n`;
+
+        if (deliveryMode === "pickup") {
+          autoMsg += `*📍 RETIRADA NA LOJA*\n`;
+          autoMsg += `O cliente irá retirar o pedido no balcão.\n`;
+          if (storeFullAddress) {
+            autoMsg += `*Endereço de Retirada:* ${storeFullAddress}\n`;
           }
-
-          autoMsg += `────────────────\n`;
-          if (order.appliedCoupon) {
-            autoMsg += `*🏷️ CUPOM APLICADO: ${order.appliedCoupon}*\n`;
+          autoMsg += `\n────────────────\n`;
+        } else if (resolvedAddress) {
+          autoMsg += `*📍 ENTREGA*\n`;
+          autoMsg += `${resolvedAddress}${resolvedNumber ? `, ${resolvedNumber}` : ""}\n`;
+          if (resolvedComplement) autoMsg += `*Comp:* ${resolvedComplement}\n`;
+          autoMsg += `${resolvedNeighborhood} - ${resolvedCity}\n`;
+          if (resolvedLocationUrl) {
+            autoMsg += `\n🗺️ *Ver no Mapa:*\n${resolvedLocationUrl}\n`;
           }
-          const deliverySettingsObj =
-            tenantRow?.delivery_settings || tenantRow?.smart_banners?._deliverySettings;
-          if (deliverySettingsObj?.enabled && deliveryMode === "delivery" && resolvedAddress) {
-            const parsedFee = Number(incomingDeliveryFee);
-            let feeDisplay = "Grátis";
-            if (Number.isFinite(parsedFee)) {
-              if (parsedFee === -1) feeDisplay = "A combinar";
-              else if (parsedFee > 0) feeDisplay = `R$ ${parsedFee.toFixed(2)}`;
-            }
-            autoMsg += `*🚚 Taxa de Entrega:* ${feeDisplay}\n`;
+          autoMsg += `\n────────────────\n`;
+        }
+
+        autoMsg += `*🛒 PRODUTOS*\n\n`;
+        if (Array.isArray(order.items)) {
+          order.items.forEach((item: any, idx: number) => {
+            const qty = Number(item?.quantity) || 1;
+            const fallbackLine = Math.max(
+              0,
+              Number(item?.price || 0) * qty - Number(item?.promotionDiscount || 0),
+            );
+            const rawLine =
+              Array.isArray(itemLineTotals) && Number.isFinite(Number(itemLineTotals[idx]))
+                ? Number(itemLineTotals[idx])
+                : fallbackLine;
+            autoMsg += `*${qty}x ${item?.name || "Produto"}*\n`;
+            if (item?.internalCode) autoMsg += `   🏷️ Ref: ${item.internalCode}\n`;
+            autoMsg += `   💲 R$ ${rawLine.toFixed(2)}\n\n`;
+          });
+        }
+
+        autoMsg += `────────────────\n`;
+        if (order.appliedCoupon) {
+          autoMsg += `*🏷️ CUPOM APLICADO: ${order.appliedCoupon}*\n`;
+        }
+        const deliverySettingsObj =
+          tenantRow?.delivery_settings || tenantRow?.smart_banners?._deliverySettings;
+        if (deliverySettingsObj?.enabled && deliveryMode === "delivery" && resolvedAddress) {
+          const parsedFee = Number(incomingDeliveryFee);
+          let feeDisplay = "Grátis";
+          if (Number.isFinite(parsedFee)) {
+            if (parsedFee === -1) feeDisplay = "A combinar";
+            else if (parsedFee > 0) feeDisplay = `R$ ${parsedFee.toFixed(2)}`;
           }
-          autoMsg += `*💰 TOTAL: R$ ${Number(order.total || 0).toFixed(2)}*\n`;
-          autoMsg += `💳 *Pagamento:* ${finalCustomerPayload.paymentMethod || ""}\n`;
-          if (finalCustomerPayload.changeFor) {
-            autoMsg += `💵 *Troco para:* ${finalCustomerPayload.changeFor}\n`;
+          autoMsg += `*🚚 Taxa de Entrega:* ${feeDisplay}\n`;
+        }
+        autoMsg += `*💰 TOTAL: R$ ${Number(order.total || 0).toFixed(2)}*\n`;
+        autoMsg += `💳 *Pagamento:* ${finalCustomerPayload.paymentMethod || ""}\n`;
+        if (finalCustomerPayload.changeFor) {
+          autoMsg += `💵 *Troco para:* ${finalCustomerPayload.changeFor}\n`;
+        }
+
+        const withSendTimeout = async <T,>(promise: Promise<T>, ms: number): Promise<T> => {
+          let timer: ReturnType<typeof setTimeout> | null = null;
+          try {
+            return await Promise.race([
+              promise,
+              new Promise<T>((_, reject) => {
+                timer = setTimeout(() => reject(new Error(`Timeout após ${ms}ms`)), ms);
+              }),
+            ]);
+          } finally {
+            if (timer) clearTimeout(timer);
           }
+        };
 
-          const withSendTimeout = async <T,>(promise: Promise<T>, ms: number): Promise<T> => {
-            let timer: ReturnType<typeof setTimeout> | null = null;
-            try {
-              return await Promise.race([
-                promise,
-                new Promise<T>((_, reject) => {
-                  timer = setTimeout(() => reject(new Error(`Timeout após ${ms}ms`)), ms);
-                }),
-              ]);
-            } finally {
-              if (timer) clearTimeout(timer);
-            }
-          };
+        const collectAndRegisterSentIds = (sendRes: any, targetPhone: string) => {
+          const ids = [
+            sendRes?.data?.key?.id,
+            sendRes?.data?.message?.key?.id,
+            sendRes?.data?.messages?.[0]?.key?.id,
+            sendRes?.data?.id,
+            sendRes?.data?.messageId,
+            sendRes?.key?.id,
+            sendRes?.id,
+          ].filter(Boolean);
+          for (const idVal of ids) {
+            const idStr = String(idVal).trim();
+            if (!idStr) continue;
+            botSentMessageIds.add(idStr);
+            registerBotSentMessage(idStr, undefined, targetPhone);
+          }
+        };
 
-          const collectAndRegisterSentIds = (sendRes: any, targetPhone: string) => {
-            const ids = [
-              sendRes?.data?.key?.id,
-              sendRes?.data?.message?.key?.id,
-              sendRes?.data?.messages?.[0]?.key?.id,
-              sendRes?.data?.id,
-              sendRes?.data?.messageId,
-              sendRes?.key?.id,
-              sendRes?.id,
-            ].filter(Boolean);
-            for (const idVal of ids) {
-              const idStr = String(idVal).trim();
-              if (!idStr) continue;
-              botSentMessageIds.add(idStr);
-              registerBotSentMessage(idStr, undefined, targetPhone);
-            }
-          };
+        // 1. Dispara para o WhatsApp do cliente (aparece no topo do WhatsApp da loja e Central de Chat)
+        const primaryRes = await withSendTimeout(
+          evolutionApiService.sendTextMessage(
+            sharedInstanceName,
+            customerWaNumber,
+            autoMsg,
+            { linkPreview: false, delay: 500 },
+          ),
+          6000,
+        );
 
-          const primaryRes = await withSendTimeout(
-            evolutionApiService.sendTextMessage(
-              sharedInstanceName,
-              customerWaNumber,
-              autoMsg,
-              { linkPreview: false, delay: 500 },
-            ),
-            6000,
+        console.log(
+          `[OrderWhatsAppAuto] tenant=${tenantId} instance=${sharedInstanceName} status=${primaryRes?.success ? "SENT" : "FAILED"} target=customer error=${primaryRes?.error || "none"}`,
+        );
+
+        if (primaryRes?.success) {
+          whatsappAutoSent = true;
+          collectAndRegisterSentIds(primaryRes, customerWaNumber);
+
+          // 2. Dispara cópia para order_notification_whatsapp (ou tenant.whatsapp se diferente do número conectado na instância)
+          const configuredExtraWhatsapp = String(
+            tenantRow?.order_notification_whatsapp ??
+              orderWhatsappMeta?.notificationWhatsapp ??
+              "",
+          ).trim();
+          const storeReceiveTargetRaw =
+            configuredExtraWhatsapp || String(tenantRow?.whatsapp || "").trim();
+          const storeReceiveWaNumber = normalizeBrWaNumber(storeReceiveTargetRaw);
+          const connectedInstancePhone = normalizeBrWaNumber(
+            String(sharedInstanceRow?.phone_number || ""),
           );
 
-          if (primaryRes?.success) {
-            whatsappAutoSent = true;
-            collectAndRegisterSentIds(primaryRes, customerWaNumber);
+          const shouldSendStoreCopy =
+            storeReceiveWaNumber.length >= 12 &&
+            !isSameBrPhone(storeReceiveWaNumber, customerWaNumber) &&
+            (!connectedInstancePhone || !isSameBrPhone(storeReceiveWaNumber, connectedInstancePhone));
 
-            const extraCopyWaNumber = normalizeBrWaNumber(
-              String(
-                tenantRow?.order_notification_whatsapp ??
-                  tenantRow?.smart_banners?._orderWhatsapp?.notificationWhatsapp ??
-                  "",
-              ),
-            );
-            if (extraCopyWaNumber.length >= 12 && extraCopyWaNumber !== customerWaNumber) {
-              try {
-                const copyRes = await withSendTimeout(
-                  evolutionApiService.sendTextMessage(
-                    sharedInstanceName,
-                    extraCopyWaNumber,
-                    autoMsg,
-                    { linkPreview: false, delay: 500 },
-                  ),
-                  3000,
-                );
-                if (copyRes?.success) {
-                  collectAndRegisterSentIds(copyRes, extraCopyWaNumber);
-                }
-              } catch (copyErr: any) {
-                console.warn("[Checkout Orders] Cópia extra WhatsApp não enviada (não bloqueante):", copyErr?.message || copyErr);
+          if (shouldSendStoreCopy) {
+            try {
+              const copyRes = await withSendTimeout(
+                evolutionApiService.sendTextMessage(
+                  sharedInstanceName,
+                  storeReceiveWaNumber,
+                  autoMsg,
+                  { linkPreview: false, delay: 500 },
+                ),
+                3000,
+              );
+              console.log(
+                `[OrderWhatsAppAuto] tenant=${tenantId} instance=${sharedInstanceName} status=${copyRes?.success ? "SENT" : "FAILED"} target=store_copy error=${copyRes?.error || "none"}`,
+              );
+              if (copyRes?.success) {
+                collectAndRegisterSentIds(copyRes, storeReceiveWaNumber);
               }
+            } catch (copyErr: any) {
+              console.warn(
+                `[OrderWhatsAppAuto] Cópia da loja não enviada (não bloqueante):`,
+                copyErr?.message || copyErr,
+              );
             }
           }
         }
       }
     } catch (autoSendErr: any) {
-      console.warn("[Checkout Orders] Envio automático WhatsApp falhou/expirou, retornando fallback manual:", autoSendErr?.message || autoSendErr);
+      console.warn(
+        `[OrderWhatsAppAuto] tenant=${tenantId} status=ERROR fallback=manual error=${autoSendErr?.message || autoSendErr}`,
+      );
       whatsappAutoSent = false;
     }
 

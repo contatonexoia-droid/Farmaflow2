@@ -194,16 +194,27 @@ export const Navbar: React.FC<NavbarProps> = ({
                  </button>
              )}
 
-             {/* Botão de Sair apenas em telas de administração */}
-             {showAdminControls && (
-                 <button 
-                    onClick={() => handleNavigate(ViewMode.LOGIN)}
-                    className="p-2.5 text-gray-400 hover:text-red-500 hover:bg-red-50 rounded-xl transition-all"
-                    title="Sair do Painel"
-                 >
-                    <LogOut size={20} />
-                 </button>
-             )}
+              {/* Controle compacto de áudio no topo do painel */}
+              {currentView === ViewMode.ADMIN_PHARMACY && isStoreContext && (
+                <OrderAudioControls
+                  audioBlocked={audioBlocked}
+                  soundType={config?.notificationSound}
+                  soundVolume={config?.notificationVolume}
+                  showTestButton={false}
+                  headerIconOnly
+                />
+              )}
+
+              {/* Botão de Sair apenas em telas de administração */}
+              {showAdminControls && (
+                  <button 
+                     onClick={() => handleNavigate(ViewMode.LOGIN)}
+                     className="p-2.5 text-gray-400 hover:text-red-500 hover:bg-red-50 rounded-xl transition-all"
+                     title="Sair do Painel"
+                  >
+                     <LogOut size={20} />
+                  </button>
+              )}
 
              {isCatalogView && isGuest && (
                 <div className="hidden md:flex items-center gap-1 text-[10px] font-bold text-gray-400 uppercase bg-gray-50 px-3 py-1.5 rounded-full border border-gray-100">
@@ -227,21 +238,6 @@ export const Navbar: React.FC<NavbarProps> = ({
           </div>
         </div>
       </div>
-
-      {currentView === ViewMode.ADMIN_PHARMACY && isStoreContext && (
-        <div className="border-t border-gray-100 bg-gray-50/90 px-4 sm:px-6 lg:px-8 py-2 flex flex-wrap items-center justify-between gap-2">
-          <span className="text-[10px] font-black uppercase tracking-widest text-gray-500">
-            🔔 Alerta de Pedidos ao Vivo
-          </span>
-          <OrderAudioControls
-            onTestOrderAlert={onTestOrderAlert}
-            audioBlocked={audioBlocked}
-            soundType={config?.notificationSound}
-            soundVolume={config?.notificationVolume}
-            compact
-          />
-        </div>
-      )}
     </nav>
   );
 };

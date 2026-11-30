@@ -41,7 +41,6 @@ import {
   Clock,
   Copy,
   ExternalLink,
-  MessageCircle,
   Check,
 } from "lucide-react";
 import { toast } from "react-hot-toast";
@@ -1535,10 +1534,10 @@ export const Cart: React.FC<CartProps> = ({
                   Pedido #{completedOrderReceipt.orderId} Confirmado
                 </span>
                 <h2 className="text-xl sm:text-2xl font-black text-gray-900 leading-tight">
-                  ✅ Pedido #{completedOrderReceipt.orderId} enviado automaticamente no WhatsApp!
+                  ✅ Pedido #{completedOrderReceipt.orderId} enviado para a farmácia! Você já recebeu os detalhes no seu WhatsApp.
                 </h2>
                 <p className="text-sm text-gray-600 font-medium leading-relaxed">
-                  A farmácia já recebeu para separação e uma cópia com o resumo foi enviada para o seu WhatsApp ({completedOrderReceipt.customerPhone}).
+                  A farmácia já recebeu para separação ({completedOrderReceipt.customerPhone}).
                 </p>
               </div>
             </div>
@@ -1548,19 +1547,6 @@ export const Cart: React.FC<CartProps> = ({
               <span className="text-lg font-black text-emerald-700">
                 R$ {completedOrderReceipt.total.toFixed(2).replace(".", ",")}
               </span>
-            </div>
-
-            <div className="space-y-3">
-              <a
-                href={completedOrderReceipt.whatsappChatUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="w-full py-4 px-5 rounded-2xl border-2 border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-black text-sm flex items-center justify-center gap-2.5 transition-all active:scale-[0.99]"
-              >
-                <MessageCircle size={18} />
-                Abrir conversa com a farmácia (opcional)
-                <ExternalLink size={14} />
-              </a>
             </div>
           </div>
         ) : (

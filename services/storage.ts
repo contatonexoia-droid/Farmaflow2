@@ -288,12 +288,18 @@ export const mapDbTenantToApp = (t: any): PharmacyConfig => {
     ).trim() || DEFAULT_PEC_LOYALTY_NOTICE;
 
   const fallbackOrderWhatsapp = smartBannersObj?._orderWhatsapp || {};
-  const resolvedWhatsappAutoSendOrder =
-    t.whatsapp_auto_send_order !== undefined && t.whatsapp_auto_send_order !== null
+  const hasExplicitOrderWhatsapp = Boolean(fallbackOrderWhatsapp?.explicit);
+  const resolvedWhatsappAutoSendOrder = hasExplicitOrderWhatsapp
+    ? typeof t.whatsapp_auto_send_order === "boolean"
       ? Boolean(t.whatsapp_auto_send_order)
-      : t.whatsappAutoSendOrder !== undefined && t.whatsappAutoSendOrder !== null
+      : typeof t.whatsappAutoSendOrder === "boolean"
         ? Boolean(t.whatsappAutoSendOrder)
-        : Boolean(fallbackOrderWhatsapp.autoSendOrder === true);
+        : Boolean(fallbackOrderWhatsapp.autoSendOrder)
+    : t.whatsapp_auto_send_order === true ||
+        t.whatsappAutoSendOrder === true ||
+        fallbackOrderWhatsapp?.autoSendOrder === true
+      ? true
+      : true;
   const resolvedOrderNotificationWhatsapp = String(
     t.order_notification_whatsapp ??
       t.orderNotificationWhatsapp ??
@@ -866,9 +872,12 @@ export const saveTenant = async (
       payload.pec_loyalty_notice = resolvedPecNotice;
     }
 
-    const resolvedWhatsappAutoSendOrder = Boolean(
-      tenant.whatsappAutoSendOrder ?? tenant.whatsapp_auto_send_order ?? false,
-    );
+    const resolvedWhatsappAutoSendOrder =
+      tenant.whatsappAutoSendOrder !== undefined
+        ? Boolean(tenant.whatsappAutoSendOrder)
+        : tenant.whatsapp_auto_send_order !== undefined
+          ? Boolean(tenant.whatsapp_auto_send_order)
+          : true;
     const resolvedOrderNotificationWhatsapp = String(
       tenant.orderNotificationWhatsapp ?? tenant.order_notification_whatsapp ?? "",
     ).trim();
@@ -883,6 +892,7 @@ export const saveTenant = async (
           : "drogaria",
       _orderWhatsapp: {
         autoSendOrder: resolvedWhatsappAutoSendOrder,
+        explicit: true,
         notificationWhatsapp: resolvedOrderNotificationWhatsapp,
       },
       ...(tenant.pecLoyaltyEnabled !== undefined ||

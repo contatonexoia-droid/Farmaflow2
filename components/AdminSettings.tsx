@@ -807,8 +807,8 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
       closing_time_sundays: resolvedHours.sunday.close,
       closed_on_sundays: resolvedHours.sunday.closed,
       is_24_hours: resolvedHours.is24Hours,
-      whatsappAutoSendOrder: Boolean(config.whatsappAutoSendOrder ?? config.whatsapp_auto_send_order ?? false),
-      whatsapp_auto_send_order: Boolean(config.whatsappAutoSendOrder ?? config.whatsapp_auto_send_order ?? false),
+      whatsappAutoSendOrder: Boolean(config.whatsappAutoSendOrder ?? config.whatsapp_auto_send_order ?? true),
+      whatsapp_auto_send_order: Boolean(config.whatsappAutoSendOrder ?? config.whatsapp_auto_send_order ?? true),
       orderNotificationWhatsapp: config.orderNotificationWhatsapp ?? config.order_notification_whatsapp ?? "",
       order_notification_whatsapp: config.orderNotificationWhatsapp ?? config.order_notification_whatsapp ?? "",
     });
@@ -1076,8 +1076,8 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
       pec_loyalty_name: config.pec_loyalty_name ?? config.pecLoyaltyName,
       pecLoyaltyNotice: config.pecLoyaltyNotice ?? config.pec_loyalty_notice,
       pec_loyalty_notice: config.pec_loyalty_notice ?? config.pecLoyaltyNotice,
-      whatsappAutoSendOrder: Boolean(formData.whatsappAutoSendOrder ?? formData.whatsapp_auto_send_order ?? false),
-      whatsapp_auto_send_order: Boolean(formData.whatsappAutoSendOrder ?? formData.whatsapp_auto_send_order ?? false),
+      whatsappAutoSendOrder: Boolean(formData.whatsappAutoSendOrder ?? formData.whatsapp_auto_send_order ?? true),
+      whatsapp_auto_send_order: Boolean(formData.whatsappAutoSendOrder ?? formData.whatsapp_auto_send_order ?? true),
       orderNotificationWhatsapp: String(formData.orderNotificationWhatsapp ?? formData.order_notification_whatsapp ?? "").trim(),
       order_notification_whatsapp: String(formData.orderNotificationWhatsapp ?? formData.order_notification_whatsapp ?? "").trim(),
     };
@@ -2669,7 +2669,7 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
                           <input
                               type="checkbox"
                               className="sr-only peer"
-                              checked={Boolean(formData.whatsappAutoSendOrder ?? formData.whatsapp_auto_send_order ?? false)}
+                              checked={Boolean(formData.whatsappAutoSendOrder ?? formData.whatsapp_auto_send_order ?? true)}
                               onChange={(e) => {
                                   const checked = e.target.checked;
                                   setFormData((prev) => ({
