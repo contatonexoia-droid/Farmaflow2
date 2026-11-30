@@ -1581,10 +1581,7 @@ export const ChatCentral = ({
     if (product.requires_prescription) {
       lines.push(`⚠️ _Item sujeito à apresentação de receita médica._`);
     }
-    if (product.product_url) {
-      lines.push(`🛒 Ver na loja: ${product.product_url}`);
-    }
-    return lines.join('\n');
+    return lines.join('\n').trim();
   };
 
   const handleSendCatalogPhotoAndPrice = async (product: ChatCatalogProduct) => {
