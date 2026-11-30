@@ -16,7 +16,7 @@ import * as XLSX from "xlsx";
 
 import { checkTenantAccess } from "./checkTenantAccess.js";
 import { calculateDeliveryDistance } from "./lib/maps.js";
-import { sanitizeCpf, isValidCpf } from "./utils/cpf.js";
+import { sanitizeCpf, isValidCpf, formatCpf, DEFAULT_PEC_LOYALTY_NAME } from "./utils/cpf.js";
 import { normalizeOrderOrigin } from "./lib/orderOrigin.js";
 
 import { dispatcher } from "./services/asyncDispatcher.js";
@@ -6813,6 +6813,41 @@ app.post("/api/v1/tenants/admin", async (req, res) => {
     enrichedPayload.pec_loyalty_name = finalPecName;
     enrichedPayload.pec_loyalty_notice = finalPecNotice;
 
+    const existingOrderWhatsappAuto = Boolean(
+      existingTenantRow?.whatsapp_auto_send_order ??
+        existingTenantRow?.smart_banners?._orderWhatsapp?.autoSendOrder ??
+        false,
+    );
+    const existingOrderNotificationWhatsapp = String(
+      existingTenantRow?.order_notification_whatsapp ??
+        existingTenantRow?.smart_banners?._orderWhatsapp?.notificationWhatsapp ??
+        "",
+    ).trim();
+
+    const requestedWhatsappAutoSendOrder =
+      enrichedPayload.whatsapp_auto_send_order !== undefined
+        ? Boolean(enrichedPayload.whatsapp_auto_send_order)
+        : enrichedPayload.whatsappAutoSendOrder !== undefined
+          ? Boolean(enrichedPayload.whatsappAutoSendOrder)
+          : enrichedPayload.smart_banners?._orderWhatsapp?.autoSendOrder !== undefined
+            ? Boolean(enrichedPayload.smart_banners._orderWhatsapp.autoSendOrder)
+            : existingOrderWhatsappAuto;
+
+    const requestedOrderNotificationWhatsapp =
+      enrichedPayload.order_notification_whatsapp !== undefined ||
+      enrichedPayload.orderNotificationWhatsapp !== undefined
+        ? String(
+            enrichedPayload.order_notification_whatsapp ??
+              enrichedPayload.orderNotificationWhatsapp ??
+              "",
+          ).trim()
+        : existingOrderNotificationWhatsapp;
+
+    delete enrichedPayload.whatsappAutoSendOrder;
+    delete enrichedPayload.orderNotificationWhatsapp;
+    enrichedPayload.whatsapp_auto_send_order = requestedWhatsappAutoSendOrder;
+    enrichedPayload.order_notification_whatsapp = requestedOrderNotificationWhatsapp;
+
     enrichedPayload.smart_banners = {
       ...(existingTenantRow?.smart_banners && typeof existingTenantRow.smart_banners === "object"
         ? existingTenantRow.smart_banners
@@ -6821,6 +6856,10 @@ app.post("/api/v1/tenants/admin", async (req, res) => {
         ? enrichedPayload.smart_banners
         : {}),
       _storeType: resolvedStoreType,
+      _orderWhatsapp: {
+        autoSendOrder: requestedWhatsappAutoSendOrder,
+        notificationWhatsapp: requestedOrderNotificationWhatsapp,
+      },
       _pecLoyalty: {
         enabled: finalPecEnabled,
         name: finalPecName,
@@ -6853,6 +6892,8 @@ app.post("/api/v1/tenants/admin", async (req, res) => {
       delete copy.pec_loyalty_enabled;
       delete copy.pec_loyalty_name;
       delete copy.pec_loyalty_notice;
+      delete copy.whatsapp_auto_send_order;
+      delete copy.order_notification_whatsapp;
       delete copy.opening_time_weekdays;
       delete copy.closing_time_weekdays;
       delete copy.opening_time_saturdays;
@@ -11467,9 +11508,9 @@ const isMissingOptionalOrderColumnErrorServer = (error: any): boolean => {
 };
 
 // Criação de pedido via checkout com resolução server-side segura de dados mascarados (LGPD)
-app.post("/api/checkout/orders", async (req, res) => {
+app.post(["/api/checkout/orders", "/api/orders"], async (req, res) => {
   try {
-    const { tenantId, order } = req.body || {};
+    const { tenantId, order, deliveryFee: incomingDeliveryFee, itemLineTotals } = req.body || {};
     if (!tenantId || !order || !order.id || !order.customer) {
       return res.status(400).json({ error: "Dados do pedido inválidos." });
     }
@@ -11750,11 +11791,219 @@ app.post("/api/checkout/orders", async (req, res) => {
       }
     }
 
+    // Camada 2 (Opt-in por loja): envio automático via instância Evolution compartilhada já conectada
+    let whatsappAutoSent = false;
+    try {
+      const normalizeBrWaNumber = (raw: string): string => {
+        const digits = String(raw || "").replace(/\D/g, "");
+        if (digits.length < 10) return "";
+        if (digits.length >= 12 && digits.startsWith("55")) return digits;
+        if (digits.length === 10 || digits.length === 11) return `55${digits}`;
+        return digits;
+      };
+
+      const { data: tenantRow } = await supabaseAdmin
+        .from("tenants")
+        .select("*")
+        .eq("id", String(tenantId))
+        .maybeSingle();
+
+      const autoSendEnabled = Boolean(
+        tenantRow?.whatsapp_auto_send_order ??
+          tenantRow?.smart_banners?._orderWhatsapp?.autoSendOrder ??
+          false,
+      );
+      const customerWaNumber = normalizeBrWaNumber(String(incomingCustomer.phone || ""));
+
+      if (autoSendEnabled && customerWaNumber.length >= 12) {
+        const candidateStoreIds = await resolveStoreCandidateIds(String(tenantId));
+        const { data: instRows } =
+          candidateStoreIds.length > 0
+            ? await supabaseAdmin
+                .from("whatsapp_instances")
+                .select("id, instance_name, status, updated_at")
+                .in("store_id", candidateStoreIds)
+                .in("status", ["CONNECTED", "open", "OPEN"])
+                .order("updated_at", { ascending: false })
+            : { data: [] as any[] };
+
+        const sharedInstanceRow = (instRows || []).find((row: any) => {
+          const name = String(row?.instance_name || "").trim();
+          return name.length > 0 && !isValidUuid(name) && !isExclusiveInstanceName(name);
+        });
+        const sharedInstanceName = String(sharedInstanceRow?.instance_name || "").trim();
+
+        if (sharedInstanceName) {
+          const storeName = String(tenantRow?.name || "Farmácia").trim();
+          const storeFullAddress = String(tenantRow?.full_address || "").trim();
+          const pecProgramName =
+            String(
+              tenantRow?.pec_loyalty_name ??
+                tenantRow?.smart_banners?._pecLoyalty?.name ??
+                "",
+            ).trim() || DEFAULT_PEC_LOYALTY_NAME;
+
+          let autoMsg = `*🆕 PEDIDO #${order.id}*\n`;
+          autoMsg += `🏪 *${storeName}*\n`;
+          autoMsg += `📅 ${new Date().toLocaleString("pt-BR")}\n\n`;
+          if (order.receiptFile) {
+            autoMsg += `⚠️ *ATENÇÃO: CONTÉM RECEITA MÉDICA*\n`;
+            autoMsg += `Verifique a receita no painel administrativo.\n\n`;
+          }
+          autoMsg += `────────────────\n`;
+          autoMsg += `*👤 DADOS DO CLIENTE*\n`;
+          autoMsg += `*Nome:* ${resolvedName}\n`;
+          autoMsg += `*Tel:* ${incomingCustomer.phone || ""}\n`;
+          if (resolvedPecRequested && cleanCpf.length === 11) {
+            autoMsg += `\n🏷️ *FIDELIDADE / PEC SOLICITADO*\n`;
+            autoMsg += `Programa: ${pecProgramName}\n`;
+            autoMsg += `CPF: ${formatCpf(cleanCpf)}\n`;
+            autoMsg += `⚠️ _Aplicar desconto PEC no sistema (Alpha7) e confirmar o valor final atualizado antes da entrega._\n`;
+          }
+          autoMsg += `\n`;
+
+          if (deliveryMode === "pickup") {
+            autoMsg += `*📍 RETIRADA NA LOJA*\n`;
+            autoMsg += `O cliente irá retirar o pedido no balcão.\n`;
+            if (storeFullAddress) {
+              autoMsg += `*Endereço de Retirada:* ${storeFullAddress}\n`;
+            }
+            autoMsg += `\n────────────────\n`;
+          } else if (resolvedAddress) {
+            autoMsg += `*📍 ENTREGA*\n`;
+            autoMsg += `${resolvedAddress}${resolvedNumber ? `, ${resolvedNumber}` : ""}\n`;
+            if (resolvedComplement) autoMsg += `*Comp:* ${resolvedComplement}\n`;
+            autoMsg += `${resolvedNeighborhood} - ${resolvedCity}\n`;
+            if (resolvedLocationUrl) {
+              autoMsg += `\n🗺️ *Ver no Mapa:*\n${resolvedLocationUrl}\n`;
+            }
+            autoMsg += `\n────────────────\n`;
+          }
+
+          autoMsg += `*🛒 PRODUTOS*\n\n`;
+          if (Array.isArray(order.items)) {
+            order.items.forEach((item: any, idx: number) => {
+              const qty = Number(item?.quantity) || 1;
+              const fallbackLine = Math.max(
+                0,
+                Number(item?.price || 0) * qty - Number(item?.promotionDiscount || 0),
+              );
+              const rawLine =
+                Array.isArray(itemLineTotals) && Number.isFinite(Number(itemLineTotals[idx]))
+                  ? Number(itemLineTotals[idx])
+                  : fallbackLine;
+              autoMsg += `*${qty}x ${item?.name || "Produto"}*\n`;
+              if (item?.internalCode) autoMsg += `   🏷️ Ref: ${item.internalCode}\n`;
+              autoMsg += `   💲 R$ ${rawLine.toFixed(2)}\n\n`;
+            });
+          }
+
+          autoMsg += `────────────────\n`;
+          if (order.appliedCoupon) {
+            autoMsg += `*🏷️ CUPOM APLICADO: ${order.appliedCoupon}*\n`;
+          }
+          const deliverySettingsObj =
+            tenantRow?.delivery_settings || tenantRow?.smart_banners?._deliverySettings;
+          if (deliverySettingsObj?.enabled && deliveryMode === "delivery" && resolvedAddress) {
+            const parsedFee = Number(incomingDeliveryFee);
+            let feeDisplay = "Grátis";
+            if (Number.isFinite(parsedFee)) {
+              if (parsedFee === -1) feeDisplay = "A combinar";
+              else if (parsedFee > 0) feeDisplay = `R$ ${parsedFee.toFixed(2)}`;
+            }
+            autoMsg += `*🚚 Taxa de Entrega:* ${feeDisplay}\n`;
+          }
+          autoMsg += `*💰 TOTAL: R$ ${Number(order.total || 0).toFixed(2)}*\n`;
+          autoMsg += `💳 *Pagamento:* ${finalCustomerPayload.paymentMethod || ""}\n`;
+          if (finalCustomerPayload.changeFor) {
+            autoMsg += `💵 *Troco para:* ${finalCustomerPayload.changeFor}\n`;
+          }
+
+          const withSendTimeout = async <T,>(promise: Promise<T>, ms: number): Promise<T> => {
+            let timer: ReturnType<typeof setTimeout> | null = null;
+            try {
+              return await Promise.race([
+                promise,
+                new Promise<T>((_, reject) => {
+                  timer = setTimeout(() => reject(new Error(`Timeout após ${ms}ms`)), ms);
+                }),
+              ]);
+            } finally {
+              if (timer) clearTimeout(timer);
+            }
+          };
+
+          const collectAndRegisterSentIds = (sendRes: any, targetPhone: string) => {
+            const ids = [
+              sendRes?.data?.key?.id,
+              sendRes?.data?.message?.key?.id,
+              sendRes?.data?.messages?.[0]?.key?.id,
+              sendRes?.data?.id,
+              sendRes?.data?.messageId,
+              sendRes?.key?.id,
+              sendRes?.id,
+            ].filter(Boolean);
+            for (const idVal of ids) {
+              const idStr = String(idVal).trim();
+              if (!idStr) continue;
+              botSentMessageIds.add(idStr);
+              registerBotSentMessage(idStr, undefined, targetPhone);
+            }
+          };
+
+          const primaryRes = await withSendTimeout(
+            evolutionApiService.sendTextMessage(
+              sharedInstanceName,
+              customerWaNumber,
+              autoMsg,
+              { linkPreview: false, delay: 500 },
+            ),
+            6000,
+          );
+
+          if (primaryRes?.success) {
+            whatsappAutoSent = true;
+            collectAndRegisterSentIds(primaryRes, customerWaNumber);
+
+            const extraCopyWaNumber = normalizeBrWaNumber(
+              String(
+                tenantRow?.order_notification_whatsapp ??
+                  tenantRow?.smart_banners?._orderWhatsapp?.notificationWhatsapp ??
+                  "",
+              ),
+            );
+            if (extraCopyWaNumber.length >= 12 && extraCopyWaNumber !== customerWaNumber) {
+              try {
+                const copyRes = await withSendTimeout(
+                  evolutionApiService.sendTextMessage(
+                    sharedInstanceName,
+                    extraCopyWaNumber,
+                    autoMsg,
+                    { linkPreview: false, delay: 500 },
+                  ),
+                  3000,
+                );
+                if (copyRes?.success) {
+                  collectAndRegisterSentIds(copyRes, extraCopyWaNumber);
+                }
+              } catch (copyErr: any) {
+                console.warn("[Checkout Orders] Cópia extra WhatsApp não enviada (não bloqueante):", copyErr?.message || copyErr);
+              }
+            }
+          }
+        }
+      }
+    } catch (autoSendErr: any) {
+      console.warn("[Checkout Orders] Envio automático WhatsApp falhou/expirou, retornando fallback manual:", autoSendErr?.message || autoSendErr);
+      whatsappAutoSent = false;
+    }
+
     const { cpf: _omitCpf, ...resolvedCustomerSafe } = finalCustomerPayload;
     return res.json({
       success: true,
       orderId: order.id,
       customer: resolvedCustomerSafe,
+      whatsappAutoSent,
     });
   } catch (err: any) {
     console.error("[Checkout Orders] Falha:", err);

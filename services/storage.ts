@@ -287,6 +287,20 @@ export const mapDbTenantToApp = (t: any): PharmacyConfig => {
         DEFAULT_PEC_LOYALTY_NOTICE,
     ).trim() || DEFAULT_PEC_LOYALTY_NOTICE;
 
+  const fallbackOrderWhatsapp = smartBannersObj?._orderWhatsapp || {};
+  const resolvedWhatsappAutoSendOrder =
+    t.whatsapp_auto_send_order !== undefined && t.whatsapp_auto_send_order !== null
+      ? Boolean(t.whatsapp_auto_send_order)
+      : t.whatsappAutoSendOrder !== undefined && t.whatsappAutoSendOrder !== null
+        ? Boolean(t.whatsappAutoSendOrder)
+        : Boolean(fallbackOrderWhatsapp.autoSendOrder === true);
+  const resolvedOrderNotificationWhatsapp = String(
+    t.order_notification_whatsapp ??
+      t.orderNotificationWhatsapp ??
+      fallbackOrderWhatsapp.notificationWhatsapp ??
+      "",
+  ).trim();
+
   return {
     id: t.id,
     slug: t.slug,
@@ -520,6 +534,10 @@ export const mapDbTenantToApp = (t: any): PharmacyConfig => {
     pec_loyalty_name: resolvedPecLoyaltyName,
     pecLoyaltyNotice: resolvedPecLoyaltyNotice,
     pec_loyalty_notice: resolvedPecLoyaltyNotice,
+    whatsappAutoSendOrder: resolvedWhatsappAutoSendOrder,
+    whatsapp_auto_send_order: resolvedWhatsappAutoSendOrder,
+    orderNotificationWhatsapp: resolvedOrderNotificationWhatsapp,
+    order_notification_whatsapp: resolvedOrderNotificationWhatsapp,
   };
 };
 
@@ -848,12 +866,25 @@ export const saveTenant = async (
       payload.pec_loyalty_notice = resolvedPecNotice;
     }
 
+    const resolvedWhatsappAutoSendOrder = Boolean(
+      tenant.whatsappAutoSendOrder ?? tenant.whatsapp_auto_send_order ?? false,
+    );
+    const resolvedOrderNotificationWhatsapp = String(
+      tenant.orderNotificationWhatsapp ?? tenant.order_notification_whatsapp ?? "",
+    ).trim();
+    payload.whatsapp_auto_send_order = resolvedWhatsappAutoSendOrder;
+    payload.order_notification_whatsapp = resolvedOrderNotificationWhatsapp;
+
     payload.smart_banners = {
       ...(payload.smart_banners || {}),
       _storeType:
         (tenant.store_type ?? tenant.storeType) === "manipulacao"
           ? "manipulacao"
           : "drogaria",
+      _orderWhatsapp: {
+        autoSendOrder: resolvedWhatsappAutoSendOrder,
+        notificationWhatsapp: resolvedOrderNotificationWhatsapp,
+      },
       ...(tenant.pecLoyaltyEnabled !== undefined ||
       tenant.pec_loyalty_enabled !== undefined
         ? {
@@ -1813,12 +1844,23 @@ const isMissingOptionalOrderColumnError = (error: any): boolean => {
 export const saveOrderByTenant = async (
   tenantId: string,
   order: Order,
-): Promise<{ success: boolean; orderId?: string; customer?: Partial<CustomerInfo> }> => {
+  extras?: { deliveryFee?: number; itemLineTotals?: number[] },
+): Promise<{
+  success: boolean;
+  orderId?: string;
+  customer?: Partial<CustomerInfo>;
+  whatsappAutoSent?: boolean;
+}> => {
   try {
     const response = await fetch("/api/checkout/orders", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ tenantId, order }),
+      body: JSON.stringify({
+        tenantId,
+        order,
+        ...(extras?.deliveryFee !== undefined ? { deliveryFee: extras.deliveryFee } : {}),
+        ...(extras?.itemLineTotals !== undefined ? { itemLineTotals: extras.itemLineTotals } : {}),
+      }),
     });
 
     const data = await response.json().catch(() => ({}));

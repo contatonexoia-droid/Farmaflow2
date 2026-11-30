@@ -386,7 +386,23 @@ export interface PharmacyConfig {
   pec_loyalty_name?: string;
   pecLoyaltyNotice?: string;
   pec_loyalty_notice?: string;
+  whatsappAutoSendOrder?: boolean;
+  whatsapp_auto_send_order?: boolean;
+  orderNotificationWhatsapp?: string;
+  order_notification_whatsapp?: string;
   updatedAt?: string;
+}
+
+export interface OrderCompletionReceipt {
+  orderId: string;
+  whatsappAutoSent: boolean;
+  whatsappMessage: string;
+  pharmacyNumber: string;
+  whatsappSendUrl: string;
+  whatsappChatUrl: string;
+  customerName: string;
+  customerPhone: string;
+  total: number;
 }
 
 export interface BackupLog {

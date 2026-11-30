@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { PharmacyConfig, AuthSession } from '../types';
 import { UpsellCard } from './UpsellCard';
-import { Tags, Zap, Upload, Palette, Phone, Building, Save, CheckCircle, Loader2, Type, MessageSquare, AlertTriangle, FileText, MapPin, Mail, DollarSign, BellRing, PlayCircle, Volume2, Store, CreditCard, Truck, Bot, Sparkles, Building2, ShieldCheck, UserCheck, Scale, Clock, RefreshCw, Key, Copy, Check, History, ExternalLink, QrCode } from 'lucide-react';
+import { Tags, Zap, Upload, Palette, Phone, Building, Save, CheckCircle, Loader2, Type, MessageSquare, MessageCircle, AlertTriangle, FileText, MapPin, Mail, DollarSign, BellRing, PlayCircle, Volume2, Store, CreditCard, Truck, Bot, Sparkles, Building2, ShieldCheck, UserCheck, Scale, Clock, RefreshCw, Key, Copy, Check, History, ExternalLink, QrCode } from 'lucide-react';
 import { ImageMigrationTool } from './ImageMigrationTool';
 import { ControlledProductsMigrationTool } from './ControlledProductsMigrationTool';
 import { SmartNumberInput } from './SmartNumberInput';
@@ -807,6 +807,10 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
       closing_time_sundays: resolvedHours.sunday.close,
       closed_on_sundays: resolvedHours.sunday.closed,
       is_24_hours: resolvedHours.is24Hours,
+      whatsappAutoSendOrder: Boolean(config.whatsappAutoSendOrder ?? config.whatsapp_auto_send_order ?? false),
+      whatsapp_auto_send_order: Boolean(config.whatsappAutoSendOrder ?? config.whatsapp_auto_send_order ?? false),
+      orderNotificationWhatsapp: config.orderNotificationWhatsapp ?? config.order_notification_whatsapp ?? "",
+      order_notification_whatsapp: config.orderNotificationWhatsapp ?? config.order_notification_whatsapp ?? "",
     });
 
     if (config.street || config.neighborhood || config.city || config.cep) {
@@ -846,6 +850,10 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
     config.closed_on_sundays,
     config.is_24_hours,
     config.horario_funcionamento,
+    config.whatsappAutoSendOrder,
+    config.whatsapp_auto_send_order,
+    config.orderNotificationWhatsapp,
+    config.order_notification_whatsapp,
   ]);
 
   const formatPhone = (value: string) => {
@@ -1068,6 +1076,10 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
       pec_loyalty_name: config.pec_loyalty_name ?? config.pecLoyaltyName,
       pecLoyaltyNotice: config.pecLoyaltyNotice ?? config.pec_loyalty_notice,
       pec_loyalty_notice: config.pec_loyalty_notice ?? config.pecLoyaltyNotice,
+      whatsappAutoSendOrder: Boolean(formData.whatsappAutoSendOrder ?? formData.whatsapp_auto_send_order ?? false),
+      whatsapp_auto_send_order: Boolean(formData.whatsappAutoSendOrder ?? formData.whatsapp_auto_send_order ?? false),
+      orderNotificationWhatsapp: String(formData.orderNotificationWhatsapp ?? formData.order_notification_whatsapp ?? "").trim(),
+      order_notification_whatsapp: String(formData.orderNotificationWhatsapp ?? formData.order_notification_whatsapp ?? "").trim(),
     };
 
     try {
@@ -2635,6 +2647,63 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
                               ))}
                           </div>
                       )}
+                  </div>
+              </div>
+          </div>
+
+          <div className="border-t border-gray-50 pt-8 mb-8 mt-8">
+              <div className="mb-6">
+                  <h3 className="text-lg font-black text-gray-900 flex items-center gap-2"><MessageCircle size={20} className="text-brand" /> Envio Automático do Pedido via WhatsApp (Evolution API)</h3>
+                  <p className="text-sm text-gray-500">Quando ativado e com o WhatsApp da loja conectado, o resumo do pedido é enviado automaticamente ao cliente após finalizar na Webloja (sem depender do toque na seta verde).</p>
+              </div>
+
+              <div className="bg-gray-50/50 p-6 rounded-3xl border border-gray-100 space-y-5">
+                  <div className="flex items-center justify-between gap-4">
+                      <div>
+                          <p className="text-sm font-black text-gray-900">Enviar resumo do pedido automaticamente pelo WhatsApp conectado (Evolution API)</p>
+                          <p className="text-xs text-gray-500 mt-1">
+                              Se a instância da loja estiver desconectada ou ocorrer qualquer falha, a Webloja volta automaticamente para o envio manual com botão direto ao WhatsApp — nenhum pedido é perdido.
+                          </p>
+                      </div>
+                      <label className="relative inline-flex items-center cursor-pointer shrink-0">
+                          <input
+                              type="checkbox"
+                              className="sr-only peer"
+                              checked={Boolean(formData.whatsappAutoSendOrder ?? formData.whatsapp_auto_send_order ?? false)}
+                              onChange={(e) => {
+                                  const checked = e.target.checked;
+                                  setFormData((prev) => ({
+                                      ...prev,
+                                      whatsappAutoSendOrder: checked,
+                                      whatsapp_auto_send_order: checked,
+                                  }));
+                              }}
+                          />
+                          <div className="w-14 h-7 bg-gray-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-6 after:w-6 after:transition-all peer-checked:bg-brand"></div>
+                      </label>
+                  </div>
+
+                  <div className="pt-4 border-t border-gray-200/70">
+                      <label className="block text-[11px] font-black text-gray-500 uppercase tracking-widest mb-2">
+                          WhatsApp extra para receber cópia dos pedidos (opcional)
+                      </label>
+                      <input
+                          type="tel"
+                          value={formData.orderNotificationWhatsapp ?? formData.order_notification_whatsapp ?? ""}
+                          onChange={(e) => {
+                              const formatted = formatPhone(e.target.value);
+                              setFormData((prev) => ({
+                                  ...prev,
+                                  orderNotificationWhatsapp: formatted,
+                                  order_notification_whatsapp: formatted,
+                              }));
+                          }}
+                          placeholder="Ex: (22) 99999-9999"
+                          className="w-full max-w-md bg-white border border-gray-200 rounded-2xl px-4 py-3 text-sm font-bold text-gray-800 outline-none focus:border-brand"
+                      />
+                      <p className="text-[11px] text-gray-400 mt-1.5 font-medium">
+                          Útil caso o balcão ou gerente queira receber uma cópia automática em outro aparelho quando o envio automático estiver ativo.
+                      </p>
                   </div>
               </div>
           </div>

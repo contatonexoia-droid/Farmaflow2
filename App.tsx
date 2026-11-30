@@ -15,6 +15,7 @@ import {
   ViewMode,
   Product,
   Order,
+  OrderCompletionReceipt,
   CartItem,
   CustomerInfo,
   PharmacyConfig,
@@ -4061,14 +4062,16 @@ const App: React.FC = () => {
     calculatedDeliveryFee: number = 0,
     deliveryMode: "delivery" | "pickup" = "delivery",
     uploadedPrescriptionUrl?: string | null,
-  ) => {
+  ): Promise<OrderCompletionReceipt | undefined> => {
     if (!currentTenant) return;
     try {
       const newId = Math.random().toString(36).substr(2, 9).toUpperCase();
       let validatedTotal = 0;
+      const itemLineTotals: number[] = [];
       const cleanItems = cart.map((item) => {
         const { image, ...rest } = item;
         const itemTotal = calculateItemTotal(item, promotions, matrizProducts, currentTenant?.id, cart);
+        itemLineTotals.push(itemTotal);
         validatedTotal += itemTotal;
         const promoDetails = calculateItemPromotionDetails(item, promotions, matrizProducts, currentTenant?.id, cart);
         return {
@@ -4132,7 +4135,10 @@ const App: React.FC = () => {
         pec_loyalty_requested: isPecRequestedForOrder,
       };
 
-      const saveResult = await saveOrderByTenant(currentTenant.id, newOrder);
+      const saveResult = await saveOrderByTenant(currentTenant.id, newOrder, {
+        deliveryFee,
+        itemLineTotals,
+      });
       const resolvedCustomer: CustomerInfo = saveResult?.customer
         ? {
             ...sanitizedCustomer,
@@ -4163,8 +4169,6 @@ const App: React.FC = () => {
           })
         }).catch(err => console.error("Could not link prescription to order:", err));
       }
-
-      const pharmacyNumber = `55${currentTenant.whatsapp.replace(/\D/g, "")}`;
 
       let msg = `*🆕 PEDIDO #${newId}*\n`;
       msg += `🏪 *${currentTenant.name}*\n`;
@@ -4249,13 +4253,15 @@ const App: React.FC = () => {
       msg += `💳 *Pagamento:* ${resolvedCustomer.paymentMethod}\n`;
       if (resolvedCustomer.changeFor) msg += `💵 *Troco para:* ${resolvedCustomer.changeFor}\n`;
 
-      window.open(
-        `https://wa.me/${pharmacyNumber}?text=${encodeURIComponent(msg)}`,
-        "_blank",
-      );
+      const pharmacyDigits = currentTenant.whatsapp.replace(/\D/g, "");
+      const pharmacyNumber = pharmacyDigits.startsWith("55") && pharmacyDigits.length >= 12
+        ? pharmacyDigits
+        : `55${pharmacyDigits}`;
+      const whatsappSendUrl = `https://api.whatsapp.com/send?phone=${pharmacyNumber}&text=${encodeURIComponent(msg)}`;
+      const whatsappChatUrl = `https://api.whatsapp.com/send?phone=${pharmacyNumber}`;
+      const whatsappAutoSent = Boolean(saveResult?.whatsappAutoSent);
+
       setCart([]);
-      setView(ViewMode.CATALOG);
-      window.history.pushState({ view: ViewMode.CATALOG, adminTab }, "");
 
       // Convite discreto pós-pedido (quando default) ou auto-renovação silenciosa (quando granted)
       if (
@@ -4280,9 +4286,22 @@ const App: React.FC = () => {
           }
         }
       }
+
+      return {
+        orderId: newId,
+        whatsappAutoSent,
+        whatsappMessage: msg,
+        pharmacyNumber,
+        whatsappSendUrl,
+        whatsappChatUrl,
+        customerName: resolvedCustomer.name,
+        customerPhone: resolvedCustomer.phone,
+        total: persistedOrder.total,
+      };
     } catch (error: any) {
       console.error("Erro ao finalizar pedido:", error);
       alert(`Erro ao finalizar pedido.`);
+      return undefined;
     }
   };
 
@@ -5743,13 +5762,26 @@ const App: React.FC = () => {
               onBackToStore={() => handleViewChange(ViewMode.CATALOG)}
               repeatOrderBanner={repeatOrderBanner}
               onDismissRepeatBanner={() => setRepeatOrderBanner(null)}
+              showOrderCompletePushPrompt={pushOptInContext === "order_complete"}
+              onCloseOrderCompletePushPrompt={(dismissedByUser) => {
+                if (dismissedByUser && currentTenant?.id) {
+                  try {
+                    sessionStorage.setItem(
+                      `ff_push_optin_dismissed_order_${currentTenant.id}`,
+                      "true",
+                    );
+                  } catch {}
+                }
+                setPushOptInContext(null);
+              }}
             />
           )}
         </Suspense>
         {view === ViewMode.CATALOG && <PWAInstallPrompt />}
         {(view === ViewMode.CATALOG || view === ViewMode.CART) &&
           currentTenant &&
-          pushOptInContext && (
+          pushOptInContext &&
+          !(view === ViewMode.CART && pushOptInContext === "order_complete") && (
             <PushOptInPrompt
               tenantId={currentTenant.id}
               tenantName={currentTenant.name}

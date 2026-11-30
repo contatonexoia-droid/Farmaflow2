@@ -3,6 +3,7 @@ import { PrescriptionUpload } from "./PrescriptionUpload";
 import {
   CartItem,
   CustomerInfo,
+  OrderCompletionReceipt,
   calculateItemTotal,
   calculateItemPromotionDetails,
   PharmacyConfig,
@@ -14,6 +15,7 @@ import {
   getProductVolumePromotionInfo,
   VolumePromotionInfo,
 } from "../types";
+import { PushOptInPrompt } from "./PushOptInPrompt";
 import {
   Trash2,
   Plus,
@@ -37,6 +39,10 @@ import {
   FileText,
   ChevronDown,
   Clock,
+  Copy,
+  ExternalLink,
+  MessageCircle,
+  Check,
 } from "lucide-react";
 import { toast } from "react-hot-toast";
 import {
@@ -248,13 +254,15 @@ interface CartProps {
     calculatedDeliveryFee?: number,
     deliveryMode?: "delivery" | "pickup",
     uploadedPrescriptionUrl?: string | null,
-  ) => Promise<void> | void;
+  ) => Promise<OrderCompletionReceipt | void> | OrderCompletionReceipt | void;
   onBackToStore: () => void;
   repeatOrderBanner?: {
     addedCount: number;
     unavailableItems: string[];
   } | null;
   onDismissRepeatBanner?: () => void;
+  showOrderCompletePushPrompt?: boolean;
+  onCloseOrderCompletePushPrompt?: (dismissedByUser?: boolean) => void;
 }
 
 export const Cart: React.FC<CartProps> = ({
@@ -269,8 +277,21 @@ export const Cart: React.FC<CartProps> = ({
   onBackToStore,
   repeatOrderBanner = null,
   onDismissRepeatBanner,
+  showOrderCompletePushPrompt = false,
+  onCloseOrderCompletePushPrompt,
 }) => {
   const [gateways, setGateways] = useState<any[]>([]);
+  const [completedOrderReceipt, setCompletedOrderReceipt] = useState<OrderCompletionReceipt | null>(null);
+  const [hasClickedWhatsapp, setHasClickedWhatsapp] = useState(false);
+  const [copiedOrderMessage, setCopiedOrderMessage] = useState(false);
+
+  useEffect(() => {
+    if (items.length > 0 && completedOrderReceipt) {
+      setCompletedOrderReceipt(null);
+      setHasClickedWhatsapp(false);
+      setCopiedOrderMessage(false);
+    }
+  }, [items.length, completedOrderReceipt]);
 
   useEffect(() => {
     window.scrollTo(0, 0);
@@ -1429,7 +1450,7 @@ export const Cart: React.FC<CartProps> = ({
         }).catch((e) => console.error("Could not save address history", e));
       }
 
-      await onComplete(
+      const completionResult = await onComplete(
         finalCustomerData,
         total,
         activeProductCoupon || activeGlobalCoupon || undefined,
@@ -1445,11 +1466,41 @@ export const Cart: React.FC<CartProps> = ({
       setPecCpf("");
       setPecCpfError("");
       setErrors((prev) => ({ ...prev, pecCpf: false }));
+      if (completionResult && typeof completionResult === "object" && "orderId" in completionResult) {
+        setCompletedOrderReceipt(completionResult);
+        setHasClickedWhatsapp(false);
+        setCopiedOrderMessage(false);
+        window.scrollTo({ top: 0, behavior: "smooth" });
+      }
     } catch (error) {
       console.error("Erro no processo de finalização:", error);
     } finally {
       setIsSubmitting(false);
       setStatusMessage("");
+    }
+  };
+
+  const handleCopyOrderMessage = async () => {
+    if (!completedOrderReceipt?.whatsappMessage) return;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(completedOrderReceipt.whatsappMessage);
+      } else {
+        const el = document.createElement("textarea");
+        el.value = completedOrderReceipt.whatsappMessage;
+        el.setAttribute("readonly", "");
+        el.style.position = "absolute";
+        el.style.left = "-9999px";
+        document.body.appendChild(el);
+        el.select();
+        document.execCommand("copy");
+        document.body.removeChild(el);
+      }
+      setCopiedOrderMessage(true);
+      toast.success("Mensagem do pedido copiada!");
+      setTimeout(() => setCopiedOrderMessage(false), 3000);
+    } catch {
+      toast.error("Não foi possível copiar automaticamente.");
     }
   };
 
@@ -1468,6 +1519,142 @@ export const Cart: React.FC<CartProps> = ({
   const availablePaymentMethods = ["Pix", "Cartão", "Dinheiro"];
   if (isMercadoPagoActive) {
     availablePaymentMethods.push("Mercado Pago");
+  }
+
+  if (completedOrderReceipt) {
+    return (
+      <div className="max-w-2xl mx-auto py-8 sm:py-12 px-2 sm:px-4 space-y-6 animate-in fade-in">
+        {completedOrderReceipt.whatsappAutoSent ? (
+          <div className="bg-white rounded-[2.5rem] border-2 border-emerald-200 shadow-xl p-6 sm:p-8 space-y-6">
+            <div className="flex items-start gap-4">
+              <div className="w-12 h-12 rounded-2xl bg-emerald-100 text-emerald-600 flex items-center justify-center shrink-0">
+                <CheckCircle size={28} />
+              </div>
+              <div className="space-y-1.5">
+                <span className="inline-block bg-emerald-100 text-emerald-800 text-[11px] font-black uppercase tracking-wider px-3 py-1 rounded-full">
+                  Pedido #{completedOrderReceipt.orderId} Confirmado
+                </span>
+                <h2 className="text-xl sm:text-2xl font-black text-gray-900 leading-tight">
+                  ✅ Pedido #{completedOrderReceipt.orderId} enviado automaticamente no WhatsApp!
+                </h2>
+                <p className="text-sm text-gray-600 font-medium leading-relaxed">
+                  A farmácia já recebeu para separação e uma cópia com o resumo foi enviada para o seu WhatsApp ({completedOrderReceipt.customerPhone}).
+                </p>
+              </div>
+            </div>
+
+            <div className="bg-emerald-50/70 border border-emerald-200/80 rounded-2xl p-4 flex items-center justify-between text-sm font-bold text-emerald-950">
+              <span>Total do Pedido</span>
+              <span className="text-lg font-black text-emerald-700">
+                R$ {completedOrderReceipt.total.toFixed(2).replace(".", ",")}
+              </span>
+            </div>
+
+            <div className="space-y-3">
+              <a
+                href={completedOrderReceipt.whatsappChatUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="w-full py-4 px-5 rounded-2xl border-2 border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-black text-sm flex items-center justify-center gap-2.5 transition-all active:scale-[0.99]"
+              >
+                <MessageCircle size={18} />
+                Abrir conversa com a farmácia (opcional)
+                <ExternalLink size={14} />
+              </a>
+            </div>
+          </div>
+        ) : (
+          <div className="bg-white rounded-[2.5rem] border-2 border-amber-300 shadow-xl p-6 sm:p-8 space-y-6">
+            <div className="space-y-3">
+              <div className="inline-flex items-center gap-2 bg-amber-100 border border-amber-300 text-amber-900 px-3.5 py-1.5 rounded-full text-xs font-black uppercase tracking-wide">
+                ⚠️ FALTA SÓ 1 PASSO PARA ENVIAR NO WHATSAPP
+              </div>
+              <h2 className="text-xl sm:text-2xl font-black text-gray-900 leading-tight">
+                Pedido #{completedOrderReceipt.orderId} registrado! Falta enviar no WhatsApp da farmácia
+              </h2>
+              <p className="text-sm text-gray-600 font-medium">
+                Valor total: <strong className="text-gray-900">R$ {completedOrderReceipt.total.toFixed(2).replace(".", ",")}</strong>
+              </p>
+            </div>
+
+            <div className="bg-amber-50/80 border border-amber-200 rounded-2xl p-4 sm:p-5 space-y-2.5 text-sm text-amber-950 font-semibold leading-relaxed">
+              <p>
+                <strong>1.</strong> Toque no botão verde{" "}
+                <strong>📲 Enviar Pedido no WhatsApp Agora</strong> abaixo.
+              </p>
+              <p>
+                <strong>2.</strong> No WhatsApp,{" "}
+                <strong>toque na seta verde ENVIAR (➤)</strong> para concluir o envio à farmácia.
+              </p>
+            </div>
+
+            {hasClickedWhatsapp && (
+              <div className="bg-emerald-50 border border-emerald-200 rounded-2xl p-4 text-xs sm:text-sm font-bold text-emerald-900 leading-relaxed">
+                WhatsApp aberto! Caso ainda não tenha tocado na seta verde <strong>ENVIAR (➤)</strong>, você pode abrir novamente abaixo.
+              </div>
+            )}
+
+            <div className="space-y-3">
+              <a
+                href={completedOrderReceipt.whatsappSendUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={() => setHasClickedWhatsapp(true)}
+                className="w-full py-5 px-6 rounded-[1.75rem] bg-emerald-600 hover:bg-emerald-700 text-white font-black text-base sm:text-lg flex items-center justify-center gap-3 shadow-xl shadow-emerald-200 active:scale-[0.99] transition-all text-center"
+              >
+                <span>📲 Enviar Pedido no WhatsApp Agora</span>
+                <ExternalLink size={18} className="shrink-0" />
+              </a>
+
+              <button
+                type="button"
+                onClick={handleCopyOrderMessage}
+                className="w-full py-3.5 px-5 rounded-2xl border border-gray-200 bg-gray-50 hover:bg-gray-100 text-gray-700 font-bold text-xs sm:text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
+              >
+                {copiedOrderMessage ? (
+                  <>
+                    <Check size={16} className="text-emerald-600" />
+                    <span className="text-emerald-700">Mensagem copiada!</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy size={16} />
+                    <span>📋 Copiar mensagem do pedido</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {showOrderCompletePushPrompt && tenant && (
+          <PushOptInPrompt
+            tenantId={tenant.id}
+            tenantName={tenant.name}
+            primaryColor={tenant.primaryColor}
+            context="order_complete"
+            variant="inline"
+            onClose={(dismissedByUser) => onCloseOrderCompletePushPrompt?.(dismissedByUser)}
+          />
+        )}
+
+        <div className="text-center pt-2">
+          <button
+            type="button"
+            onClick={() => {
+              setCompletedOrderReceipt(null);
+              setHasClickedWhatsapp(false);
+              setCopiedOrderMessage(false);
+              onBackToStore();
+            }}
+            className="inline-flex items-center justify-center gap-2 px-6 py-3 rounded-2xl text-sm font-bold text-gray-600 hover:text-gray-900 hover:bg-gray-100 transition-colors cursor-pointer"
+          >
+            <ArrowLeft size={16} />
+            Voltar ao Catálogo da Loja
+          </button>
+        </div>
+      </div>
+    );
   }
 
   if (items.length === 0) {
@@ -2882,6 +3069,12 @@ export const Cart: React.FC<CartProps> = ({
                 </div>
               </div>
             ) : null}
+
+            {!tenant?.whatsappAutoSendOrder && (
+              <div className="bg-emerald-50/70 border border-emerald-200/80 rounded-2xl px-4 py-3 text-xs font-semibold text-emerald-900 leading-relaxed">
+                ℹ️ Ao finalizar, seu WhatsApp abrirá com o pedido pronto. Lembre-se de tocar na seta verde <strong>ENVIAR (➤)</strong> para a farmácia receber.
+              </div>
+            )}
 
             <button
               onClick={handleFinish}
