@@ -111,7 +111,7 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
   const [hubDisabledNotice, setHubDisabledNotice] = useState<string | null>(null);
 
   const [selectedBranchId, setSelectedBranchId] = useState<string>("all");
-  const [statusFilter, setStatusFilter] = useState<string>("ready");
+  const [statusFilter, setStatusFilter] = useState<string>("preparing");
   const [searchTerm, setSearchTerm] = useState<string>("");
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
@@ -138,6 +138,7 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
 
   useEffect(() => {
     setSelectedBranchId("all");
+    setStatusFilter("preparing");
     setDraftStops([]);
     setOriginTenantId(tenant.id);
     setCourierUserId("");
@@ -198,7 +199,7 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
 
       const [ordersRes, routesRes, liveMapRes] = await Promise.all([
         fetch(
-          `/api/v1/delivery-hub/orders?branchId=${encodeURIComponent(selectedBranchId)}&status=${encodeURIComponent(statusFilter)}`,
+          `/api/v1/delivery-hub/orders?branchId=${encodeURIComponent(selectedBranchId)}&status=all`,
           { headers: authHeaders }
         ),
         fetch("/api/v1/delivery-hub/routes", { headers: authHeaders }),
@@ -223,7 +224,7 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
     } finally {
       setLoading(false);
     }
-  }, [authHeaders, selectedBranchId, statusFilter, originTenantId, courierUserId]);
+  }, [authHeaders, selectedBranchId, originTenantId, courierUserId]);
 
   const refreshLiveMapOnly = useCallback(async () => {
     if (hubDisabledNotice) return;
@@ -304,9 +305,53 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
     };
   }, [tenant.id, hubDisabledNotice, originTenantId, loadAll, refreshLiveMapOnly, loadNearestCouriers]);
 
+  const branchScopedOrders = useMemo(() => {
+    if (selectedBranchId === "all") return orders;
+    return orders.filter((o) => o.branchId === selectedBranchId);
+  }, [orders, selectedBranchId]);
+
+  const statusCounts = useMemo(() => {
+    const todayStr = new Date().toISOString().split("T")[0];
+    let preparing = 0;
+    let ready = 0;
+    let inRoute = 0;
+    let delivered = 0;
+    let failed = 0;
+
+    for (const o of branchScopedOrders) {
+      if (o.hubStage === "preparing") preparing += 1;
+      else if (o.hubStage === "ready") ready += 1;
+      else if (o.hubStage === "in_route") inRoute += 1;
+      else if (o.hubStage === "failed") failed += 1;
+      else if (o.hubStage === "delivered") {
+        const oDate = String(o.date || "").split("T")[0];
+        if (oDate === todayStr) delivered += 1;
+      }
+    }
+
+    return {
+      preparing,
+      ready,
+      in_route: inRoute,
+      delivered,
+      failed,
+      all: branchScopedOrders.length,
+    } as Record<string, number>;
+  }, [branchScopedOrders, tickNow]);
+
   const filteredOrders = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
-    return orders.filter((o) => {
+    const todayStr = new Date().toISOString().split("T")[0];
+    return branchScopedOrders.filter((o) => {
+      if (statusFilter === "preparing" && o.hubStage !== "preparing") return false;
+      if (statusFilter === "ready" && o.hubStage !== "ready") return false;
+      if (statusFilter === "in_route" && o.hubStage !== "in_route") return false;
+      if (statusFilter === "failed" && o.hubStage !== "failed") return false;
+      if (statusFilter === "delivered") {
+        const oDate = String(o.date || "").split("T")[0];
+        if (o.hubStage !== "delivered" || oDate !== todayStr) return false;
+      }
+
       if (!q) return true;
       return (
         String(o.id).toLowerCase().includes(q) ||
@@ -316,7 +361,7 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
         String(o.branchName || "").toLowerCase().includes(q)
       );
     });
-  }, [orders, searchTerm, tickNow]);
+  }, [branchScopedOrders, statusFilter, searchTerm, tickNow]);
 
   const activeCourierLoads = useMemo(() => {
     const map = new Map<string, number>();
@@ -962,26 +1007,54 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
             {/* Status tabs */}
             <div className="flex flex-wrap gap-2 pt-1 border-t border-gray-100">
               {[
-                { id: "ready", label: "Prontos p/ Coleta" },
                 { id: "preparing", label: "Em Separação" },
+                { id: "ready", label: "Prontos p/ Coleta" },
                 { id: "in_route", label: "Em Rota" },
                 { id: "delivered", label: "Entregues Hoje" },
                 { id: "failed", label: "Ocorrências" },
                 { id: "all", label: "Todos" },
-              ].map((st) => (
-                <button
-                  key={st.id}
-                  type="button"
-                  onClick={() => setStatusFilter(st.id)}
-                  className={`px-3.5 py-2 rounded-xl text-xs font-black transition-all ${
-                    statusFilter === st.id
-                      ? "bg-emerald-600 text-white shadow-xs"
-                      : "bg-gray-50 text-gray-600 hover:bg-gray-100"
-                  }`}
-                >
-                  {st.label}
-                </button>
-              ))}
+              ].map((st) => {
+                const count = statusCounts[st.id] ?? 0;
+                const isActive = statusFilter === st.id;
+                const isAlertFailed = st.id === "failed" && count > 0;
+                const isAlertReady = st.id === "ready" && count > 0;
+
+                return (
+                  <button
+                    key={st.id}
+                    type="button"
+                    onClick={() => setStatusFilter(st.id)}
+                    className={`px-3.5 py-2 rounded-xl text-xs font-black transition-all flex items-center gap-1.5 cursor-pointer ${
+                      isActive
+                        ? isAlertFailed
+                          ? "bg-red-600 text-white shadow-xs"
+                          : "bg-emerald-600 text-white shadow-xs"
+                        : isAlertFailed
+                        ? "bg-red-50 text-red-800 border border-red-200 hover:bg-red-100"
+                        : isAlertReady
+                        ? "bg-amber-50 text-amber-900 border border-amber-200 hover:bg-amber-100"
+                        : "bg-gray-50 text-gray-600 hover:bg-gray-100"
+                    }`}
+                  >
+                    <span>{st.label}</span>
+                    <span
+                      className={`px-1.5 py-0.5 rounded-md text-[11px] font-black tabular-nums ${
+                        isActive
+                          ? isAlertReady
+                            ? "bg-amber-400 text-amber-950"
+                            : "bg-white/20 text-white"
+                          : isAlertFailed
+                          ? "bg-red-600 text-white"
+                          : isAlertReady
+                          ? "bg-amber-500 text-white"
+                          : "bg-gray-200/80 text-gray-700"
+                      }`}
+                    >
+                      ({count})
+                    </span>
+                  </button>
+                );
+              })}
             </div>
           </div>
 
