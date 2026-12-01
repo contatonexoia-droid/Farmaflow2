@@ -9,6 +9,7 @@ import {
   MapPin,
   Loader2,
   RefreshCw,
+  Layers,
 } from "lucide-react";
 import {
   DeliveryLiveMapBranch,
@@ -73,6 +74,7 @@ export const DeliveryLiveMap: React.FC<DeliveryLiveMapProps> = ({
 }) => {
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapInstanceRef = useRef<L.Map | null>(null);
+  const tileLayerRef = useRef<L.TileLayer | null>(null);
   const branchesLayerRef = useRef<L.LayerGroup | null>(null);
   const couriersLayerRef = useRef<L.LayerGroup | null>(null);
   const ordersLayerRef = useRef<L.LayerGroup | null>(null);
@@ -84,6 +86,7 @@ export const DeliveryLiveMap: React.FC<DeliveryLiveMapProps> = ({
   const [showBranches, setShowBranches] = useState<boolean>(true);
   const [showCouriers, setShowCouriers] = useState<boolean>(true);
   const [showOrders, setShowOrders] = useState<boolean>(true);
+  const [mapLayerMode, setMapLayerMode] = useState<"streets" | "satellite">("streets");
   const [focusedCourierId, setFocusedCourierId] = useState<string | null>(null);
 
   const branches = useMemo(() => liveMap?.branches || [], [liveMap?.branches]);
@@ -95,21 +98,23 @@ export const DeliveryLiveMap: React.FC<DeliveryLiveMapProps> = ({
     [branches]
   );
 
-  // Inicializa Leaflet 1 única vez sem expor nenhuma chave externa
+  // Inicializa Leaflet 1 única vez com OpenStreetMap oficial (sem API key)
   useEffect(() => {
-    if (!mapContainerRef.current || mapInstanceRef.current) return;
+    const containerEl = mapContainerRef.current;
+    if (!containerEl || mapInstanceRef.current) return;
 
-    const map = L.map(mapContainerRef.current, {
+    const map = L.map(containerEl, {
       center: [-22.9068, -43.1729],
       zoom: 13,
       zoomControl: true,
     });
 
-    L.tileLayer("https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png", {
-      attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> &copy; CARTO',
+    const initialTiles = L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+      attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
       maxZoom: 19,
     }).addTo(map);
 
+    tileLayerRef.current = initialTiles;
     routeLineLayerRef.current = L.layerGroup().addTo(map);
     ordersLayerRef.current = L.layerGroup().addTo(map);
     branchesLayerRef.current = L.layerGroup().addTo(map);
@@ -121,11 +126,21 @@ export const DeliveryLiveMap: React.FC<DeliveryLiveMapProps> = ({
       map.invalidateSize();
     }, 150);
 
+    let resizeObserver: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      resizeObserver = new ResizeObserver(() => {
+        map.invalidateSize();
+      });
+      resizeObserver.observe(containerEl);
+    }
+
     return () => {
       clearTimeout(resizeTimer);
+      if (resizeObserver) resizeObserver.disconnect();
       courierMarkersMapRef.current.clear();
       map.remove();
       mapInstanceRef.current = null;
+      tileLayerRef.current = null;
       branchesLayerRef.current = null;
       couriersLayerRef.current = null;
       ordersLayerRef.current = null;
@@ -133,6 +148,34 @@ export const DeliveryLiveMap: React.FC<DeliveryLiveMapProps> = ({
       hasAutoFittedRef.current = false;
     };
   }, []);
+
+  // Alterna entre Ruas (OpenStreetMap) e Satélite (Esri World Imagery) sem resetar zoom/posição
+  useEffect(() => {
+    const map = mapInstanceRef.current;
+    if (!map) return;
+
+    if (tileLayerRef.current) {
+      map.removeLayer(tileLayerRef.current);
+      tileLayerRef.current = null;
+    }
+
+    const nextTileLayer =
+      mapLayerMode === "satellite"
+        ? L.tileLayer(
+            "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+            {
+              attribution: "Tiles © Esri",
+              maxZoom: 19,
+            }
+          )
+        : L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+            attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
+            maxZoom: 19,
+          });
+
+    nextTileLayer.addTo(map);
+    tileLayerRef.current = nextTileLayer;
+  }, [mapLayerMode]);
 
   const fitNetworkBounds = useCallback(() => {
     const map = mapInstanceRef.current;
@@ -595,8 +638,36 @@ export const DeliveryLiveMap: React.FC<DeliveryLiveMapProps> = ({
       {/* Canvas do Mapa */}
       <div className="relative h-[540px] w-full bg-slate-100">
         <div ref={mapContainerRef} className="h-full w-full z-0" />
+
+        {/* Seletor discreto Ruas / Satélite (sem API key) */}
+        <div className="absolute top-3 right-3 z-[500] inline-flex items-center gap-1 bg-white/95 backdrop-blur-xs border border-gray-200 rounded-xl p-1 shadow-md">
+          <Layers size={13} className="text-gray-400 ml-1.5 mr-0.5 shrink-0" />
+          <button
+            type="button"
+            onClick={() => setMapLayerMode("streets")}
+            className={`px-2.5 py-1 rounded-lg text-[11px] font-black transition-colors cursor-pointer ${
+              mapLayerMode === "streets"
+                ? "bg-gray-900 text-white"
+                : "text-gray-600 hover:bg-gray-100"
+            }`}
+          >
+            Ruas
+          </button>
+          <button
+            type="button"
+            onClick={() => setMapLayerMode("satellite")}
+            className={`px-2.5 py-1 rounded-lg text-[11px] font-black transition-colors cursor-pointer ${
+              mapLayerMode === "satellite"
+                ? "bg-gray-900 text-white"
+                : "text-gray-600 hover:bg-gray-100"
+            }`}
+          >
+            Satélite
+          </button>
+        </div>
+
         {loading && !liveMap && (
-          <div className="absolute inset-0 bg-white/75 backdrop-blur-xs flex items-center justify-center z-10 text-sm font-bold text-gray-600">
+          <div className="absolute inset-0 bg-white/75 backdrop-blur-xs flex items-center justify-center z-[600] text-sm font-bold text-gray-600">
             <Loader2 className="animate-spin mr-2" size={18} /> Carregando mapa da rede...
           </div>
         )}
