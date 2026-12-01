@@ -63,6 +63,7 @@ export const SuperAdminManager: React.FC<SuperAdminManagerProps> = ({ session, o
   const [selectedTenantForIntegration, setSelectedTenantForIntegration] = useState<PharmacyConfig | null>(null);
   const [integrationLogs, setIntegrationLogs] = useState<any[]>([]);
   const [isSyncingInovafarma, setIsSyncingInovafarma] = useState(false);
+  const [geocodingBranch, setGeocodingBranch] = useState(false);
   const [inovafarmaSyncFeedback, setInovafarmaSyncFeedback] = useState<{
     type: 'success' | 'error';
     message: string;
@@ -2189,6 +2190,68 @@ const [editData, setEditData] = useState<Partial<PharmacyConfig>>({
                                   onChange={e => setEditData({ ...editData, longitude: e.target.value === '' ? undefined : Number(e.target.value) })}
                                 />
                               </div>
+                            </div>
+
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <button
+                                type="button"
+                                disabled={geocodingBranch}
+                                onClick={async () => {
+                                  const composedAddress = [
+                                    addressData.street ? `${addressData.street}${addressData.number ? `, ${addressData.number}` : ''}` : '',
+                                    addressData.neighborhood,
+                                    addressData.city ? `${addressData.city}${addressData.state ? ` - ${addressData.state}` : ''}` : '',
+                                    addressData.cep,
+                                  ].filter(Boolean).join(', ') || editData.fullAddress || '';
+
+                                  if (!composedAddress || composedAddress.length < 5) {
+                                    setSaveError('Preencha o endereço da loja acima antes de buscar as coordenadas.');
+                                    return;
+                                  }
+
+                                  setGeocodingBranch(true);
+                                  setSaveError(null);
+                                  try {
+                                    const headers = await getSuperAdminAuthHeaders();
+                                    const res = await fetch(
+                                      `/api/v1/delivery-hub/branches/${encodeURIComponent(editData.id || 'new')}/geocode`,
+                                      {
+                                        method: 'POST',
+                                        headers: {
+                                          'Content-Type': 'application/json',
+                                          ...headers,
+                                        },
+                                        body: JSON.stringify({
+                                          address: composedAddress,
+                                          persist: Boolean(editData.id),
+                                        }),
+                                      }
+                                    );
+                                    const json = await res.json();
+                                    if (!res.ok || json?.success === false) {
+                                      throw new Error(json?.error || 'Não foi possível localizar as coordenadas pelo endereço.');
+                                    }
+                                    setEditData((prev) => ({
+                                      ...prev,
+                                      latitude: json.latitude,
+                                      longitude: json.longitude,
+                                    }));
+                                  } catch (err: any) {
+                                    setSaveError(err?.message || 'Erro ao buscar coordenadas pelo endereço.');
+                                  } finally {
+                                    setGeocodingBranch(false);
+                                  }
+                                }}
+                                className="px-4 py-2 bg-emerald-700 hover:bg-emerald-800 text-white rounded-xl text-xs font-black flex items-center gap-2 transition-colors disabled:opacity-50"
+                              >
+                                {geocodingBranch ? <Loader2 size={14} className="animate-spin" /> : <MapPin size={14} />}
+                                Buscar coordenadas pelo endereço da loja
+                              </button>
+                              {editData.latitude !== undefined && editData.longitude !== undefined && (
+                                <span className="text-[11px] font-bold text-emerald-800 tabular-nums">
+                                  Coordenadas prontas: {Number(editData.latitude).toFixed(5)}, {Number(editData.longitude).toFixed(5)}
+                                </span>
+                              )}
                             </div>
 
                             <div className="bg-white p-4 rounded-xl border border-emerald-200/80 space-y-2">

@@ -21,17 +21,26 @@ import {
   MessageCircle,
   ClipboardList,
   X,
+  Map as MapIcon,
+  Repeat,
+  Radio,
 } from "lucide-react";
 import {
   AuthSession,
   DeliveryHubBranch,
   DeliveryHubCourier,
   DeliveryHubOrder,
+  DeliveryLiveMapData,
   DeliveryRoute,
+  NearestCourierItem,
   PharmacyConfig,
 } from "../types";
 import { supabase } from "../services/supabase";
 import { DeliveryReconciliationTab } from "./DeliveryReconciliationTab";
+
+const DeliveryLiveMap = React.lazy(() =>
+  import("./DeliveryLiveMap").then((m) => ({ default: m.DeliveryLiveMap }))
+);
 
 interface DeliveryHubManagerProps {
   tenant: PharmacyConfig;
@@ -84,10 +93,20 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
   isDeliveryManagerOnly = false,
 }) => {
   const [subTab, setSubTab] = useState<"tower" | "reconciliation">(initialSubTab);
+  const [towerMode, setTowerMode] = useState<"queue" | "map">("queue");
   const [branches, setBranches] = useState<DeliveryHubBranch[]>([]);
   const [couriers, setCouriers] = useState<DeliveryHubCourier[]>([]);
   const [orders, setOrders] = useState<DeliveryHubOrder[]>([]);
   const [routes, setRoutes] = useState<DeliveryRoute[]>([]);
+  const [liveMap, setLiveMap] = useState<DeliveryLiveMapData | null>(null);
+  const [liveMapLoading, setLiveMapLoading] = useState<boolean>(false);
+  const [geocodingBranches, setGeocodingBranches] = useState<boolean>(false);
+  const [nearestCouriers, setNearestCouriers] = useState<NearestCourierItem[]>([]);
+  const [nearestOriginName, setNearestOriginName] = useState<string>("");
+  const [nearestLoading, setNearestLoading] = useState<boolean>(false);
+  const [reassignRoute, setReassignRoute] = useState<DeliveryRoute | null>(null);
+  const [reassignCourierId, setReassignCourierId] = useState<string>("");
+  const [reassignBusy, setReassignBusy] = useState<boolean>(false);
   const [slaMinutes, setSlaMinutes] = useState<number>(tenant.deliverySlaMinutes || 45);
   const [hubDisabledNotice, setHubDisabledNotice] = useState<string | null>(null);
 
@@ -125,6 +144,9 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
     setOptimizationMeta(null);
     setOrders([]);
     setRoutes([]);
+    setLiveMap(null);
+    setNearestCouriers([]);
+    setReassignRoute(null);
     setHubDisabledNotice(null);
   }, [tenant.id]);
 
@@ -174,22 +196,27 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
         if (firstActive) setCourierUserId(firstActive.supabaseUserId || firstActive.id);
       }
 
-      const [ordersRes, routesRes] = await Promise.all([
+      const [ordersRes, routesRes, liveMapRes] = await Promise.all([
         fetch(
           `/api/v1/delivery-hub/orders?branchId=${encodeURIComponent(selectedBranchId)}&status=${encodeURIComponent(statusFilter)}`,
           { headers: authHeaders }
         ),
         fetch("/api/v1/delivery-hub/routes", { headers: authHeaders }),
+        fetch("/api/v1/delivery-hub/live-map", { headers: authHeaders }),
       ]);
 
       const ordersJson = await ordersRes.json();
       const routesJson = await routesRes.json();
+      const liveMapJson = await liveMapRes.json();
 
       if (ordersRes.ok && ordersJson?.success) {
         setOrders(ordersJson.orders || []);
       }
       if (routesRes.ok && routesJson?.success) {
         setRoutes(routesJson.routes || []);
+      }
+      if (liveMapRes.ok && liveMapJson?.success) {
+        setLiveMap(liveMapJson);
       }
     } catch (err: any) {
       setError(err?.message || "Erro ao atualizar dados do Gestor de Entregas.");
@@ -198,14 +225,59 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
     }
   }, [authHeaders, selectedBranchId, statusFilter, originTenantId, courierUserId]);
 
+  const refreshLiveMapOnly = useCallback(async () => {
+    if (hubDisabledNotice) return;
+    setLiveMapLoading(true);
+    try {
+      const res = await fetch("/api/v1/delivery-hub/live-map", { headers: authHeaders });
+      const data = await res.json();
+      if (res.ok && data?.success) {
+        setLiveMap(data);
+      }
+    } catch (_) {
+    } finally {
+      setLiveMapLoading(false);
+    }
+  }, [authHeaders, hubDisabledNotice]);
+
+  const loadNearestCouriers = useCallback(
+    async (targetOriginId: string) => {
+      if (!targetOriginId || hubDisabledNotice) return;
+      setNearestLoading(true);
+      try {
+        const res = await fetch(
+          `/api/v1/delivery-hub/nearest-couriers?originTenantId=${encodeURIComponent(targetOriginId)}`,
+          { headers: authHeaders }
+        );
+        const data = await res.json();
+        if (res.ok && data?.success) {
+          setNearestCouriers(data.couriers || []);
+          setNearestOriginName(data.originBranchName || "Filial");
+        }
+      } catch (_) {
+      } finally {
+        setNearestLoading(false);
+      }
+    },
+    [authHeaders, hubDisabledNotice]
+  );
+
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
 
-  // Realtime + 15s polling fallback
   useEffect(() => {
+    if (originTenantId && branches.length > 0 && !hubDisabledNotice) {
+      void loadNearestCouriers(originTenantId);
+    }
+  }, [originTenantId, branches.length, draftStops.length, hubDisabledNotice, loadNearestCouriers]);
+
+  // Realtime + 15s polling fallback (somente quando hub ativo)
+  useEffect(() => {
+    if (hubDisabledNotice) return;
     const poll = setInterval(() => {
       void loadAll();
+      if (originTenantId) void loadNearestCouriers(originTenantId);
     }, 15000);
 
     const channel = supabase
@@ -215,9 +287,14 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
       })
       .on("postgres_changes", { event: "*", schema: "public", table: "delivery_routes" }, () => {
         void loadAll();
+        if (originTenantId) void loadNearestCouriers(originTenantId);
       })
       .on("postgres_changes", { event: "*", schema: "public", table: "delivery_route_stops" }, () => {
         void loadAll();
+      })
+      .on("postgres_changes", { event: "*", schema: "public", table: "courier_locations" }, () => {
+        void refreshLiveMapOnly();
+        if (originTenantId) void loadNearestCouriers(originTenantId);
       })
       .subscribe();
 
@@ -225,7 +302,7 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
       clearInterval(poll);
       supabase.removeChannel(channel);
     };
-  }, [tenant.id, loadAll]);
+  }, [tenant.id, hubDisabledNotice, originTenantId, loadAll, refreshLiveMapOnly, loadNearestCouriers]);
 
   const filteredOrders = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
@@ -437,6 +514,107 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
     }
   };
 
+  const handleConfirmReassign = async () => {
+    if (!reassignRoute || !reassignCourierId) return;
+    setReassignBusy(true);
+    setError(null);
+    try {
+      const res = await fetch(
+        `/api/v1/delivery-hub/routes/${encodeURIComponent(reassignRoute.id)}/reassign`,
+        {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({ newCourierUserId: reassignCourierId }),
+        }
+      );
+      const data = await res.json();
+      if (!res.ok || data?.success === false) {
+        throw new Error(data?.error || "Não foi possível reatribuir a rota.");
+      }
+      setReassignRoute(null);
+      setReassignCourierId("");
+      setSuccessMsg("Rota reatribuída para o novo motoboy com sucesso!");
+      setTimeout(() => setSuccessMsg(null), 4000);
+      await loadAll();
+    } catch (err: any) {
+      setError(err?.message || "Erro ao reatribuir motoboy.");
+    } finally {
+      setReassignBusy(false);
+    }
+  };
+
+  const handleGeocodeMissingBranches = async (branchIds: string[]) => {
+    if (branchIds.length === 0) return;
+    setGeocodingBranches(true);
+    setError(null);
+    try {
+      for (const id of branchIds) {
+        await fetch(`/api/v1/delivery-hub/branches/${encodeURIComponent(id)}/geocode`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({ persist: true }),
+        });
+      }
+      await loadAll();
+      setSuccessMsg("Coordenadas das filiais atualizadas no mapa!");
+      setTimeout(() => setSuccessMsg(null), 3500);
+    } catch (err: any) {
+      setError(err?.message || "Erro ao buscar coordenadas das filiais.");
+    } finally {
+      setGeocodingBranches(false);
+    }
+  };
+
+  const handleSelectOrderFromMap = useCallback(
+    (orderId: string, branchId: string) => {
+      const existing = orders.find((o) => o.id === orderId);
+      if (existing) {
+        toggleSelectOrder(existing);
+        return;
+      }
+      const mapOrd = liveMap?.orders?.find((o) => o.id === orderId);
+      if (!mapOrd) return;
+      const synthetic: DeliveryHubOrder = {
+        id: mapOrd.id,
+        tenantId: mapOrd.tenantId,
+        branchId: mapOrd.branchId || branchId,
+        branchName: mapOrd.branchName,
+        branchColor: mapOrd.branchColor,
+        branchSlaMinutes: mapOrd.slaLimitMinutes,
+        requiresPrescription: mapOrd.requiresPrescription,
+        hubStage: mapOrd.hubStage,
+        items: [],
+        total: mapOrd.total,
+        date: new Date(Date.now() - mapOrd.slaElapsedMinutes * 60000).toISOString(),
+        status: "confirmed",
+        customer: {
+          name: mapOrd.customerName,
+          phone: "",
+          address: mapOrd.address || "",
+          addressNumber: "",
+          neighborhood: mapOrd.neighborhood || "",
+          city: "",
+          paymentMethod:
+            mapOrd.paymentMethod === "Cartão" ||
+            mapOrd.paymentMethod === "Dinheiro" ||
+            mapOrd.paymentMethod === "Mercado Pago" ||
+            mapOrd.paymentMethod === "Pix"
+              ? mapOrd.paymentMethod
+              : "Pix",
+        },
+        lat: mapOrd.lat,
+        lng: mapOrd.lng,
+      };
+      toggleSelectOrder(synthetic);
+    },
+    [orders, liveMap?.orders]
+  );
+
+  const recommendedNearestCourier = useMemo(
+    () => nearestCouriers.find((c) => c.isRecommended) || null,
+    [nearestCouriers]
+  );
+
   const buildCourierWhatsappUrl = (route: DeliveryRoute) => {
     const courierObj = couriers.find(
       (c) => c.supabaseUserId === route.courier_user_id || c.id === route.courier_user_id
@@ -563,7 +741,173 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
           primaryColor={tenant.primaryColor}
         />
       ) : (
-        <div className="space-y-6">
+        <div className="space-y-5">
+          {/* KPIs Operacionais Ao Vivo (clicáveis como filtro rápido) */}
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            <button
+              type="button"
+              onClick={() => setTowerMode("map")}
+              className="bg-white hover:border-emerald-300 border border-gray-100 rounded-2xl p-4 text-left shadow-2xs transition-all cursor-pointer"
+            >
+              <div className="flex items-center justify-between text-xs font-bold text-gray-500">
+                <span>Motoboys Online</span>
+                <Radio size={15} className="text-emerald-600" />
+              </div>
+              <p className="text-2xl font-black text-gray-900 mt-1 tabular-nums">
+                {liveMap?.kpis.couriersOnline ?? 0}
+              </p>
+              <p className="text-[11px] font-bold text-emerald-700 mt-0.5 tabular-nums">
+                {liveMap?.kpis.couriersAvailable ?? 0} livre(s) no GPS
+              </p>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setStatusFilter("ready");
+                setTowerMode("queue");
+              }}
+              className="bg-white hover:border-emerald-300 border border-gray-100 rounded-2xl p-4 text-left shadow-2xs transition-all cursor-pointer"
+            >
+              <div className="flex items-center justify-between text-xs font-bold text-gray-500">
+                <span>Prontos p/ Coleta</span>
+                <Package size={15} className="text-amber-600" />
+              </div>
+              <p className="text-2xl font-black text-gray-900 mt-1 tabular-nums">
+                {liveMap?.kpis.readyCount ?? 0}
+              </p>
+              <p className="text-[11px] font-bold text-gray-500 mt-0.5">Aguardando despacho</p>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setStatusFilter("in_route");
+                setTowerMode("queue");
+              }}
+              className="bg-white hover:border-blue-300 border border-gray-100 rounded-2xl p-4 text-left shadow-2xs transition-all cursor-pointer"
+            >
+              <div className="flex items-center justify-between text-xs font-bold text-gray-500">
+                <span>Em Rota</span>
+                <Bike size={15} className="text-blue-600" />
+              </div>
+              <p className="text-2xl font-black text-gray-900 mt-1 tabular-nums">
+                {liveMap?.kpis.inRouteCount ?? 0}
+              </p>
+              <p className="text-[11px] font-bold text-gray-500 mt-0.5">Pedidos na rua</p>
+            </button>
+
+            {(() => {
+              const alertsCount =
+                (liveMap?.kpis.slaBreachedCount ?? 0) + (liveMap?.kpis.failedCount ?? 0);
+              return (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setStatusFilter(
+                      (liveMap?.kpis.failedCount ?? 0) > 0 &&
+                        (liveMap?.kpis.slaBreachedCount ?? 0) === 0
+                        ? "failed"
+                        : "all"
+                    );
+                    setTowerMode("queue");
+                  }}
+                  className={`rounded-2xl p-4 text-left shadow-2xs transition-all cursor-pointer border-2 ${
+                    alertsCount > 0
+                      ? "bg-red-50 border-red-300 animate-pulse"
+                      : "bg-white border-gray-100 hover:border-gray-200"
+                  }`}
+                >
+                  <div className="flex items-center justify-between text-xs font-bold text-gray-600">
+                    <span className={alertsCount > 0 ? "text-red-800" : ""}>SLA / Ocorrências</span>
+                    <AlertTriangle
+                      size={15}
+                      className={alertsCount > 0 ? "text-red-600" : "text-gray-400"}
+                    />
+                  </div>
+                  <p
+                    className={`text-2xl font-black mt-1 tabular-nums ${
+                      alertsCount > 0 ? "text-red-700" : "text-gray-900"
+                    }`}
+                  >
+                    {alertsCount}
+                  </p>
+                  <p className="text-[11px] font-bold text-gray-500 mt-0.5 tabular-nums">
+                    {liveMap?.kpis.slaBreachedCount ?? 0} SLA · {liveMap?.kpis.failedCount ?? 0} ocorr.
+                  </p>
+                </button>
+              );
+            })()}
+          </div>
+
+          {/* Seletor de Modo: Fila & Roteirizador vs Mapa ao Vivo */}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="inline-flex bg-gray-100 p-1 rounded-2xl">
+              <button
+                type="button"
+                onClick={() => setTowerMode("queue")}
+                className={`px-4 py-2 rounded-xl text-xs font-black uppercase tracking-wider flex items-center gap-1.5 transition-all cursor-pointer ${
+                  towerMode === "queue"
+                    ? "bg-white text-gray-900 shadow-xs"
+                    : "text-gray-500 hover:text-gray-800"
+                }`}
+              >
+                <ClipboardList size={14} /> Fila & Roteirizador
+              </button>
+              <button
+                type="button"
+                onClick={() => setTowerMode("map")}
+                className={`px-4 py-2 rounded-xl text-xs font-black uppercase tracking-wider flex items-center gap-1.5 transition-all cursor-pointer ${
+                  towerMode === "map"
+                    ? "bg-white text-gray-900 shadow-xs"
+                    : "text-gray-500 hover:text-gray-800"
+                }`}
+              >
+                <MapIcon size={14} /> Mapa ao Vivo
+              </button>
+            </div>
+
+            {towerMode === "map" && draftStops.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setTowerMode("queue")}
+                className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-black uppercase tracking-wider flex items-center gap-2 shadow-sm cursor-pointer"
+              >
+                <Compass size={14} /> Montar Rota ({draftStops.length} selecionado{draftStops.length === 1 ? "" : "s"})
+              </button>
+            )}
+          </div>
+
+          {towerMode === "map" ? (
+            <React.Suspense
+              fallback={
+                <div className="bg-white rounded-3xl border border-gray-100 h-[540px] flex items-center justify-center text-gray-400">
+                  <Loader2 className="animate-spin mr-2" size={20} /> Carregando Mapa ao Vivo...
+                </div>
+              }
+            >
+              <DeliveryLiveMap
+                liveMap={liveMap}
+                loading={liveMapLoading}
+                selectedOrderIds={draftStops.map((s) => s.orderId)}
+                onRefresh={() => void refreshLiveMapOnly()}
+                onFilterBranch={(branchId) => {
+                  setSelectedBranchId(branchId);
+                  setStatusFilter("ready");
+                  setTowerMode("queue");
+                }}
+                onSelectOrderForRoute={handleSelectOrderFromMap}
+                onSelectCourierForDispatch={(cid) => {
+                  setCourierUserId(cid);
+                  setSuccessMsg("Motoboy selecionado para despacho no Montador de Rota.");
+                  setTimeout(() => setSuccessMsg(null), 3000);
+                }}
+                onGeocodeMissingBranches={handleGeocodeMissingBranches}
+                geocodingBranches={geocodingBranches}
+              />
+            </React.Suspense>
+          ) : (
+            <>
           {/* Filters */}
           <div className="bg-white rounded-3xl border border-gray-100 p-4 shadow-xs space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-3">
@@ -825,6 +1169,33 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
                   </div>
                 ) : (
                   <>
+                    {recommendedNearestCourier && (
+                      <div className="bg-emerald-50 border border-emerald-200 rounded-2xl p-3 flex flex-wrap items-center justify-between gap-2">
+                        <div className="text-xs font-bold text-emerald-950 flex items-center gap-1.5">
+                          <Zap size={14} className="text-emerald-600 shrink-0" />
+                          <span>
+                            Sugestão mais próxima: <strong>{recommendedNearestCourier.name}</strong> — a{" "}
+                            {recommendedNearestCourier.distanceLabel} da {nearestOriginName}
+                            {recommendedNearestCourier.etaMinutes !== null
+                              ? ` (~${recommendedNearestCourier.etaMinutes} min)`
+                              : ""}{" "}
+                            · 🟢 Livre
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setCourierUserId(
+                              recommendedNearestCourier.supabaseUserId || recommendedNearestCourier.id
+                            )
+                          }
+                          className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-[11px] font-black uppercase tracking-wider cursor-pointer"
+                        >
+                          Usar sugerido
+                        </button>
+                      </div>
+                    )}
+
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                       <div>
                         <label className="text-[10px] font-black uppercase tracking-wider text-gray-400 block mb-1">
@@ -847,26 +1218,52 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
                       </div>
 
                       <div>
-                        <label className="text-[10px] font-black uppercase tracking-wider text-gray-400 block mb-1">
-                          Motoboy Responsável
-                        </label>
+                        <div className="flex items-center justify-between mb-1">
+                          <label className="text-[10px] font-black uppercase tracking-wider text-gray-400 block">
+                            Motoboy Responsável
+                          </label>
+                          {nearestLoading && (
+                            <Loader2 size={11} className="animate-spin text-emerald-600" />
+                          )}
+                        </div>
                         <select
                           value={courierUserId}
                           onChange={(e) => setCourierUserId(e.target.value)}
                           className="w-full px-3 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-xs font-bold text-gray-800 outline-none focus:border-emerald-500"
                         >
                           <option value="">Selecione um motoboy...</option>
-                          {couriers
-                            .filter((c) => c.isActive !== false)
-                            .map((c) => {
-                              const cid = c.supabaseUserId || c.id;
-                              const activeCount = activeCourierLoads.get(cid) || 0;
-                              return (
-                                <option key={c.id} value={cid}>
-                                  {c.name} {c.vehicleInfo ? `(${c.vehicleInfo})` : ""} · {activeCount} em rota
-                                </option>
-                              );
-                            })}
+                          {nearestCouriers.length > 0
+                            ? nearestCouriers.map((c) => {
+                                const cid = c.supabaseUserId || c.id;
+                                const dot = !c.isOnline || c.isSignalStale
+                                  ? "⚫"
+                                  : c.availabilityStatus === "AVAILABLE"
+                                  ? "🟢"
+                                  : c.availabilityStatus === "IN_ROUTE"
+                                  ? "🟠"
+                                  : "🔵";
+                                const distTxt =
+                                  c.distanceKm !== null
+                                    ? ` — ${c.distanceLabel}${c.etaMinutes ? ` (~${c.etaMinutes} min)` : ""}`
+                                    : "";
+                                return (
+                                  <option key={c.id} value={cid}>
+                                    {dot} {c.name}
+                                    {distTxt} · {c.statusHint}
+                                  </option>
+                                );
+                              })
+                            : couriers
+                                .filter((c) => c.isActive !== false)
+                                .map((c) => {
+                                  const cid = c.supabaseUserId || c.id;
+                                  const activeCount = activeCourierLoads.get(cid) || 0;
+                                  return (
+                                    <option key={c.id} value={cid}>
+                                      {c.name} {c.vehicleInfo ? `(${c.vehicleInfo})` : ""} · {activeCount} em rota
+                                    </option>
+                                  );
+                                })}
                         </select>
                       </div>
                     </div>
@@ -1136,6 +1533,29 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
                             >
                               <MessageCircle size={12} /> WhatsApp Motoboy
                             </a>
+                            {(route.status === "PLANNED" || route.status === "IN_PROGRESS") && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setReassignRoute(route);
+                                  const firstOther = couriers.find(
+                                    (c) =>
+                                      c.isActive !== false &&
+                                      (c.supabaseUserId || c.id) !== route.courier_user_id &&
+                                      c.id !== route.courier_user_id
+                                  );
+                                  setReassignCourierId(
+                                    firstOther ? firstOther.supabaseUserId || firstOther.id : ""
+                                  );
+                                  if (route.origin_tenant_id) {
+                                    void loadNearestCouriers(route.origin_tenant_id);
+                                  }
+                                }}
+                                className="px-3 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded-xl text-[11px] font-black flex items-center gap-1 cursor-pointer"
+                              >
+                                <Repeat size={12} /> Reatribuir Motoboy
+                              </button>
+                            )}
                             {route.status === "PLANNED" && (
                               <button
                                 type="button"
@@ -1152,6 +1572,92 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
                   </div>
                 )}
               </div>
+            </div>
+          </div>
+          </>
+          )}
+        </div>
+      )}
+
+      {/* Modal de Reatribuição de Emergência */}
+      {reassignRoute && (
+        <div className="fixed inset-0 z-[220] bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white w-full max-w-md rounded-3xl p-6 space-y-4 shadow-2xl">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Repeat size={18} className="text-amber-600" />
+                <h3 className="font-black text-lg text-gray-900">Reatribuir Motoboy</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setReassignRoute(null)}
+                className="p-2 bg-gray-100 rounded-full text-gray-600 cursor-pointer"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <div className="bg-gray-50 border border-gray-200 rounded-2xl p-3 text-xs font-bold text-gray-700 space-y-1">
+              <p>Motoboy atual: {reassignRoute.courier_name || "Não definido"}</p>
+              <p>
+                Saída: {reassignRoute.originBranchName || "Filial"} ·{" "}
+                {
+                  (reassignRoute.stops || []).filter(
+                    (s) => s.status === "PENDING" || s.status === "PICKED_UP"
+                  ).length
+                }{" "}
+                entrega(s) pendente(s) serão transferidas.
+              </p>
+            </div>
+
+            <div>
+              <label className="text-[11px] font-black uppercase text-gray-500 block mb-1.5">
+                Novo Motoboy Responsável
+              </label>
+              <select
+                value={reassignCourierId}
+                onChange={(e) => setReassignCourierId(e.target.value)}
+                className="w-full px-3 py-3 bg-gray-50 border border-gray-200 rounded-xl text-xs font-bold text-gray-900 outline-none focus:border-emerald-500"
+              >
+                <option value="">Selecione outro motoboy...</option>
+                {(nearestCouriers.length > 0 ? nearestCouriers : couriers)
+                  .filter(
+                    (c: any) =>
+                      c.isActive !== false &&
+                      (c.supabaseUserId || c.id) !== reassignRoute.courier_user_id &&
+                      c.id !== reassignRoute.courier_user_id
+                  )
+                  .map((c: any) => {
+                    const cid = c.supabaseUserId || c.id;
+                    const hint = c.statusHint
+                      ? `${c.distanceKm !== null && c.distanceKm !== undefined ? `${c.distanceLabel} · ` : ""}${c.statusHint}`
+                      : `${activeCourierLoads.get(cid) || 0} em rota`;
+                    return (
+                      <option key={c.id} value={cid}>
+                        {c.name} — {hint}
+                      </option>
+                    );
+                  })}
+              </select>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setReassignRoute(null)}
+                className="px-4 py-2.5 bg-gray-100 hover:bg-gray-200 text-gray-700 rounded-xl text-xs font-black uppercase cursor-pointer"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={!reassignCourierId || reassignBusy}
+                onClick={() => void handleConfirmReassign()}
+                className="px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-black uppercase flex items-center gap-2 disabled:opacity-50 cursor-pointer"
+              >
+                {reassignBusy ? <Loader2 size={14} className="animate-spin" /> : <Repeat size={14} />}
+                Confirmar Reatribuição
+              </button>
             </div>
           </div>
         </div>

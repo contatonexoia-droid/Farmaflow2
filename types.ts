@@ -1477,6 +1477,8 @@ export interface DeliveryHubOrder extends Order {
   activeStopId?: string | null;
   lat?: number | null;
   lng?: number | null;
+  delivery_lat?: number | null;
+  delivery_lng?: number | null;
 }
 
 export interface DeliveryRouteStop {
@@ -1524,4 +1526,121 @@ export interface DeliveryRoute {
   created_at: string;
   stops: DeliveryRouteStop[];
 }
+
+export type CourierAvailabilityStatus = "OFFLINE" | "AVAILABLE" | "PLANNED_ROUTE" | "IN_ROUTE";
+
+export interface DeliveryLiveMapBranch {
+  id: string;
+  name: string;
+  slug?: string;
+  address: string;
+  primaryColor?: string;
+  lat: number | null;
+  lng: number | null;
+  readyCount: number;
+  inRouteCount: number;
+  slaMinutes: number;
+}
+
+export interface DeliveryLiveMapStopPoint {
+  stopId: string;
+  orderId: string;
+  stopOrder: number;
+  status: DeliveryStopStatus | string;
+  customerName?: string;
+  address?: string;
+  lat: number | null;
+  lng: number | null;
+}
+
+export interface DeliveryLiveMapCourier {
+  id: string;
+  supabaseUserId?: string | null;
+  courierUserId: string;
+  tenantId: string;
+  name: string;
+  phone?: string;
+  vehicleInfo?: string;
+  isOnline: boolean;
+  availabilityStatus: CourierAvailabilityStatus;
+  isSignalStale: boolean;
+  activeRouteId?: string | null;
+  activeStopsRemaining: number;
+  activeStopsTotal: number;
+  lat: number | null;
+  lng: number | null;
+  accuracyMeters?: number | null;
+  speedKmh?: number | null;
+  heading?: number | null;
+  batteryLevel?: number | null;
+  lastPingAt?: string | null;
+  lastPingSecondsAgo?: number | null;
+  lastStopCoords?: { lat: number; lng: number } | null;
+  pendingRouteStops?: DeliveryLiveMapStopPoint[];
+}
+
+export type DeliverySlaStatus = "OK" | "WARNING" | "BREACHED";
+
+export interface DeliveryLiveMapOrder {
+  id: string;
+  tenantId: string;
+  branchId: string;
+  branchName: string;
+  branchColor?: string;
+  hubStage: "preparing" | "ready" | "in_route" | "delivered" | "failed";
+  customerName: string;
+  neighborhood?: string;
+  address?: string;
+  total: number;
+  paymentMethod?: string;
+  requiresPrescription: boolean;
+  assignedRouteId?: string | null;
+  assignedCourierId?: string | null;
+  assignedCourierName?: string | null;
+  lat: number | null;
+  lng: number | null;
+  slaElapsedMinutes: number;
+  slaLimitMinutes: number;
+  slaStatus: DeliverySlaStatus;
+}
+
+export interface DeliveryLiveMapKpis {
+  couriersOnline: number;
+  couriersAvailable: number;
+  readyCount: number;
+  inRouteCount: number;
+  slaBreachedCount: number;
+  failedCount: number;
+}
+
+export interface DeliveryLiveMapData {
+  networkKey: string;
+  branches: DeliveryLiveMapBranch[];
+  couriers: DeliveryLiveMapCourier[];
+  orders: DeliveryLiveMapOrder[];
+  kpis: DeliveryLiveMapKpis;
+  serverTime: string;
+}
+
+export interface NearestCourierItem {
+  id: string;
+  supabaseUserId?: string | null;
+  courierUserId: string;
+  name: string;
+  phone?: string;
+  vehicleInfo?: string;
+  isOnline: boolean;
+  isSignalStale: boolean;
+  availabilityStatus: CourierAvailabilityStatus;
+  status: CourierAvailabilityStatus;
+  activeStopsRemaining: number;
+  activeStopsTotal: number;
+  distanceKm: number | null;
+  distanceLabel: string;
+  etaMinutes: number | null;
+  isRecommended: boolean;
+  lastPingSecondsAgo: number | null;
+  statusHint: string;
+}
+
 

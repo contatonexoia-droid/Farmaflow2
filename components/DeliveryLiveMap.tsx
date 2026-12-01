@@ -1,0 +1,633 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import L from "leaflet";
+import "leaflet/dist/leaflet.css";
+import {
+  Crosshair,
+  Building2,
+  Bike,
+  Package,
+  MapPin,
+  Loader2,
+  RefreshCw,
+} from "lucide-react";
+import {
+  DeliveryLiveMapBranch,
+  DeliveryLiveMapCourier,
+  DeliveryLiveMapData,
+  DeliveryLiveMapOrder,
+} from "../types";
+
+interface DeliveryLiveMapProps {
+  liveMap: DeliveryLiveMapData | null;
+  loading: boolean;
+  selectedOrderIds: string[];
+  onRefresh: () => void;
+  onFilterBranch: (branchId: string) => void;
+  onSelectOrderForRoute: (orderId: string, branchId: string) => void;
+  onSelectCourierForDispatch: (courierId: string) => void;
+  onGeocodeMissingBranches: (branchIds: string[]) => Promise<void>;
+  geocodingBranches?: boolean;
+}
+
+function escapeHtml(raw: unknown): string {
+  return String(raw ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#039;");
+}
+
+function formatBRL(value: number): string {
+  return (Number(value) || 0).toLocaleString("pt-BR", {
+    style: "currency",
+    currency: "BRL",
+  });
+}
+
+function formatPingAgo(secondsAgo?: number | null): string {
+  if (secondsAgo === null || secondsAgo === undefined) return "Sem leitura";
+  if (secondsAgo < 60) return `há ${secondsAgo}s`;
+  const mins = Math.floor(secondsAgo / 60);
+  if (mins < 60) return `há ${mins} min`;
+  return `há ${Math.floor(mins / 60)}h`;
+}
+
+function formatWaHref(phone?: string): string | null {
+  const digits = String(phone || "").replace(/\D/g, "");
+  if (digits.length < 10) return null;
+  const full = digits.startsWith("55") ? digits : `55${digits}`;
+  return `https://wa.me/${full}`;
+}
+
+export const DeliveryLiveMap: React.FC<DeliveryLiveMapProps> = ({
+  liveMap,
+  loading,
+  selectedOrderIds,
+  onRefresh,
+  onFilterBranch,
+  onSelectOrderForRoute,
+  onSelectCourierForDispatch,
+  onGeocodeMissingBranches,
+  geocodingBranches = false,
+}) => {
+  const mapContainerRef = useRef<HTMLDivElement | null>(null);
+  const mapInstanceRef = useRef<L.Map | null>(null);
+  const branchesLayerRef = useRef<L.LayerGroup | null>(null);
+  const couriersLayerRef = useRef<L.LayerGroup | null>(null);
+  const ordersLayerRef = useRef<L.LayerGroup | null>(null);
+  const routeLineLayerRef = useRef<L.LayerGroup | null>(null);
+
+  const courierMarkersMapRef = useRef<Map<string, L.Marker>>(new Map());
+  const hasAutoFittedRef = useRef<boolean>(false);
+
+  const [showBranches, setShowBranches] = useState<boolean>(true);
+  const [showCouriers, setShowCouriers] = useState<boolean>(true);
+  const [showOrders, setShowOrders] = useState<boolean>(true);
+  const [focusedCourierId, setFocusedCourierId] = useState<string | null>(null);
+
+  const branches = useMemo(() => liveMap?.branches || [], [liveMap?.branches]);
+  const couriers = useMemo(() => liveMap?.couriers || [], [liveMap?.couriers]);
+  const orders = useMemo(() => liveMap?.orders || [], [liveMap?.orders]);
+
+  const missingBranchCoords = useMemo(
+    () => branches.filter((b) => b.lat === null || b.lng === null),
+    [branches]
+  );
+
+  // Inicializa Leaflet 1 única vez sem expor nenhuma chave externa
+  useEffect(() => {
+    if (!mapContainerRef.current || mapInstanceRef.current) return;
+
+    const map = L.map(mapContainerRef.current, {
+      center: [-22.9068, -43.1729],
+      zoom: 13,
+      zoomControl: true,
+    });
+
+    L.tileLayer("https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png", {
+      attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> &copy; CARTO',
+      maxZoom: 19,
+    }).addTo(map);
+
+    routeLineLayerRef.current = L.layerGroup().addTo(map);
+    ordersLayerRef.current = L.layerGroup().addTo(map);
+    branchesLayerRef.current = L.layerGroup().addTo(map);
+    couriersLayerRef.current = L.layerGroup().addTo(map);
+
+    mapInstanceRef.current = map;
+
+    const resizeTimer = setTimeout(() => {
+      map.invalidateSize();
+    }, 150);
+
+    return () => {
+      clearTimeout(resizeTimer);
+      courierMarkersMapRef.current.clear();
+      map.remove();
+      mapInstanceRef.current = null;
+      branchesLayerRef.current = null;
+      couriersLayerRef.current = null;
+      ordersLayerRef.current = null;
+      routeLineLayerRef.current = null;
+      hasAutoFittedRef.current = false;
+    };
+  }, []);
+
+  const fitNetworkBounds = useCallback(() => {
+    const map = mapInstanceRef.current;
+    if (!map) return;
+
+    const points: L.LatLngExpression[] = [];
+    branches.forEach((b) => {
+      if (b.lat !== null && b.lng !== null) points.push([b.lat, b.lng]);
+    });
+    couriers.forEach((c) => {
+      if (c.lat !== null && c.lng !== null) points.push([c.lat, c.lng]);
+    });
+    orders.forEach((o) => {
+      if (o.lat !== null && o.lng !== null) points.push([o.lat, o.lng]);
+    });
+
+    if (points.length === 0) return;
+    if (points.length === 1) {
+      map.setView(points[0], 15, { animate: true });
+      return;
+    }
+    const bounds = L.latLngBounds(points);
+    map.fitBounds(bounds, { padding: [45, 45], maxZoom: 16, animate: true });
+  }, [branches, couriers, orders]);
+
+  // Auto-centraliza apenas na primeira carga com coordenadas válidas (nunca reseta zoom do usuário depois)
+  useEffect(() => {
+    if (hasAutoFittedRef.current) return;
+    const hasAnyCoord =
+      branches.some((b) => b.lat !== null && b.lng !== null) ||
+      couriers.some((c) => c.lat !== null && c.lng !== null) ||
+      orders.some((o) => o.lat !== null && o.lng !== null);
+    if (hasAnyCoord) {
+      fitNetworkBounds();
+      hasAutoFittedRef.current = true;
+    }
+  }, [branches, couriers, orders, fitNetworkBounds]);
+
+  // Constrói popup DOM seguro (textContent + addEventListener, zero HTML injection)
+  const buildBranchPopupNode = useCallback(
+    (b: DeliveryLiveMapBranch) => {
+      const root = document.createElement("div");
+      root.className = "min-w-[210px] space-y-2 text-xs font-sans";
+
+      const title = document.createElement("div");
+      title.className = "font-black text-sm text-gray-900";
+      title.textContent = b.name;
+      root.appendChild(title);
+
+      if (b.address) {
+        const addr = document.createElement("div");
+        addr.className = "text-gray-500 text-[11px] leading-snug";
+        addr.textContent = b.address;
+        root.appendChild(addr);
+      }
+
+      const stats = document.createElement("div");
+      stats.className = "flex items-center gap-2 text-[11px] font-bold text-gray-700 pt-1";
+      stats.textContent = `${b.readyCount} pronto(s) · ${b.inRouteCount} em rota`;
+      root.appendChild(stats);
+
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className =
+        "w-full mt-1 px-3 py-2 bg-gray-900 text-white rounded-lg font-black text-[11px] uppercase tracking-wider cursor-pointer";
+      btn.textContent = "Ver pedidos desta filial";
+      btn.addEventListener("click", () => onFilterBranch(b.id));
+      root.appendChild(btn);
+
+      return root;
+    },
+    [onFilterBranch]
+  );
+
+  const buildOrderPopupNode = useCallback(
+    (o: DeliveryLiveMapOrder, isSelected: boolean) => {
+      const root = document.createElement("div");
+      root.className = "min-w-[220px] space-y-1.5 text-xs font-sans";
+
+      const head = document.createElement("div");
+      head.className = "flex items-center justify-between gap-2";
+      const code = document.createElement("span");
+      code.className = "font-black text-gray-900";
+      code.textContent = `#${String(o.id).slice(-6)} · ${o.branchName}`;
+      head.appendChild(code);
+
+      const sla = document.createElement("span");
+      sla.className =
+        o.slaStatus === "BREACHED"
+          ? "font-black text-red-600"
+          : o.slaStatus === "WARNING"
+          ? "font-black text-amber-600"
+          : "font-bold text-emerald-700";
+      sla.textContent = `${o.slaElapsedMinutes}m / ${o.slaLimitMinutes}m`;
+      head.appendChild(sla);
+      root.appendChild(head);
+
+      const cust = document.createElement("div");
+      cust.className = "font-bold text-gray-800";
+      cust.textContent = o.customerName;
+      root.appendChild(cust);
+
+      if (o.address || o.neighborhood) {
+        const loc = document.createElement("div");
+        loc.className = "text-[11px] text-gray-500";
+        loc.textContent = [o.neighborhood, o.address].filter(Boolean).join(" · ");
+        root.appendChild(loc);
+      }
+
+      const val = document.createElement("div");
+      val.className = "text-[11px] font-bold text-gray-700";
+      val.textContent = `${o.paymentMethod || "Pix"} · ${formatBRL(o.total)}`;
+      root.appendChild(val);
+
+      if (!o.assignedRouteId) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = isSelected
+          ? "w-full mt-1 px-3 py-2 bg-emerald-600 text-white rounded-lg font-black text-[11px] uppercase cursor-pointer"
+          : "w-full mt-1 px-3 py-2 bg-gray-900 text-white rounded-lg font-black text-[11px] uppercase cursor-pointer";
+        btn.textContent = isSelected ? "Selecionado na rota ✓" : "Selecionar para rota";
+        btn.addEventListener("click", () => onSelectOrderForRoute(o.id, o.branchId));
+        root.appendChild(btn);
+      } else if (o.assignedCourierName) {
+        const assigned = document.createElement("div");
+        assigned.className = "text-[11px] font-bold text-blue-700 pt-1";
+        assigned.textContent = `Em rota com ${o.assignedCourierName}`;
+        root.appendChild(assigned);
+      }
+
+      return root;
+    },
+    [onSelectOrderForRoute]
+  );
+
+  const buildCourierPopupNode = useCallback(
+    (c: DeliveryLiveMapCourier) => {
+      const root = document.createElement("div");
+      root.className = "min-w-[230px] space-y-2 text-xs font-sans";
+
+      const nameEl = document.createElement("div");
+      nameEl.className = "font-black text-sm text-gray-900";
+      nameEl.textContent = c.name;
+      root.appendChild(nameEl);
+
+      if (c.vehicleInfo) {
+        const veh = document.createElement("div");
+        veh.className = "text-[11px] text-gray-500 font-semibold";
+        veh.textContent = c.vehicleInfo;
+        root.appendChild(veh);
+      }
+
+      const meta = document.createElement("div");
+      meta.className = "text-[11px] text-gray-700 space-y-0.5";
+      const speedText = c.speedKmh !== null && c.speedKmh !== undefined ? `${c.speedKmh} km/h` : "0 km/h";
+      const statusText = c.isSignalStale
+        ? "Sinal antigo (> 5 min)"
+        : c.availabilityStatus === "IN_ROUTE"
+        ? `Em rota (${c.activeStopsRemaining}/${c.activeStopsTotal} restante)`
+        : c.availabilityStatus === "PLANNED_ROUTE"
+        ? `Rota planejada (${c.activeStopsRemaining} parada${c.activeStopsRemaining === 1 ? "" : "s"})`
+        : c.isOnline
+        ? "Online e Livre"
+        : "Offline";
+
+      const line1 = document.createElement("div");
+      line1.textContent = `Status: ${statusText}`;
+      const line2 = document.createElement("div");
+      line2.textContent = `Velocidade: ${speedText} · GPS ${formatPingAgo(c.lastPingSecondsAgo)}`;
+      meta.appendChild(line1);
+      meta.appendChild(line2);
+      root.appendChild(meta);
+
+      const actions = document.createElement("div");
+      actions.className = "flex flex-col gap-1.5 pt-1";
+
+      const selectBtn = document.createElement("button");
+      selectBtn.type = "button";
+      selectBtn.className =
+        "w-full px-3 py-2 bg-emerald-600 text-white rounded-lg font-black text-[11px] uppercase cursor-pointer";
+      selectBtn.textContent = "Selecionar para despacho";
+      selectBtn.addEventListener("click", () =>
+        onSelectCourierForDispatch(c.supabaseUserId || c.id)
+      );
+      actions.appendChild(selectBtn);
+
+      const waHref = formatWaHref(c.phone);
+      if (waHref) {
+        const waLink = document.createElement("a");
+        waLink.href = waHref;
+        waLink.target = "_blank";
+        waLink.rel = "noreferrer";
+        waLink.className =
+          "w-full px-3 py-2 bg-green-600 text-white rounded-lg font-black text-[11px] uppercase text-center block";
+        waLink.textContent = "Chamar no WhatsApp";
+        actions.appendChild(waLink);
+      }
+
+      root.appendChild(actions);
+      return root;
+    },
+    [onSelectCourierForDispatch]
+  );
+
+  // Atualiza camada de Filiais
+  useEffect(() => {
+    const layer = branchesLayerRef.current;
+    if (!layer) return;
+    layer.clearLayers();
+    if (!showBranches) return;
+
+    branches.forEach((b) => {
+      if (b.lat === null || b.lng === null) return;
+      const color = b.primaryColor || "#059669";
+      const badgeHtml =
+        b.readyCount > 0
+          ? `<span style="position:absolute;top:-7px;right:-8px;background:#ef4444;color:#fff;font-size:10px;font-weight:900;min-width:18px;height:18px;border-radius:9999px;display:flex;align-items:center;justify-content:center;padding:0 4px;border:2px solid #fff;box-shadow:0 2px 4px rgba(0,0,0,0.25);">${b.readyCount}</span>`
+          : "";
+
+      const icon = L.divIcon({
+        className: "",
+        iconSize: [38, 38],
+        iconAnchor: [19, 19],
+        html: `<div style="position:relative;width:36px;height:36px;border-radius:12px;background:${escapeHtml(
+          color
+        )};color:#fff;border:2px solid #fff;box-shadow:0 4px 10px rgba(0,0,0,0.25);display:flex;align-items:center;justify-content:center;font-size:16px;font-weight:900;">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 6v12"/><path d="M6 12h12"/></svg>
+          ${badgeHtml}
+        </div>`,
+      });
+
+      const marker = L.marker([b.lat, b.lng], { icon });
+      marker.bindTooltip(`${escapeHtml(b.name)}`, { direction: "top", offset: [0, -18] });
+      marker.bindPopup(buildBranchPopupNode(b));
+      marker.addTo(layer);
+    });
+  }, [branches, showBranches, buildBranchPopupNode]);
+
+  // Atualiza camada de Pedidos
+  useEffect(() => {
+    const layer = ordersLayerRef.current;
+    if (!layer) return;
+    layer.clearLayers();
+    if (!showOrders) return;
+
+    const selectedSet = new Set(selectedOrderIds);
+
+    orders.forEach((o) => {
+      if (o.lat === null || o.lng === null) return;
+      const isSelected = selectedSet.has(o.id);
+      const isBreached = o.slaStatus === "BREACHED";
+      const color = isBreached ? "#dc2626" : o.branchColor || "#059669";
+      const ring = isSelected
+        ? "0 0 0 4px rgba(16,185,129,0.45)"
+        : isBreached
+        ? "0 0 0 4px rgba(220,38,38,0.35)"
+        : "0 2px 6px rgba(0,0,0,0.25)";
+
+      const icon = L.divIcon({
+        className: "",
+        iconSize: [24, 24],
+        iconAnchor: [12, 12],
+        html: `<div style="width:22px;height:22px;border-radius:9999px;background:${escapeHtml(
+          color
+        )};border:2px solid #fff;box-shadow:${ring};display:flex;align-items:center;justify-content:center;color:#fff;font-size:10px;font-weight:900;" class="${
+          isBreached ? "animate-pulse" : ""
+        }">${o.hubStage === "in_route" ? "→" : "P"}</div>`,
+      });
+
+      const marker = L.marker([o.lat, o.lng], { icon });
+      marker.bindPopup(buildOrderPopupNode(o, isSelected));
+      marker.addTo(layer);
+    });
+  }, [orders, showOrders, selectedOrderIds, buildOrderPopupNode]);
+
+  // Atualiza / move suavemente os pinos dos Motoboys sem recriar o mapa
+  useEffect(() => {
+    const layer = couriersLayerRef.current;
+    if (!layer) return;
+
+    if (!showCouriers) {
+      layer.clearLayers();
+      courierMarkersMapRef.current.clear();
+      return;
+    }
+
+    const activeIds = new Set<string>();
+
+    couriers.forEach((c) => {
+      if (c.lat === null || c.lng === null) return;
+      const key = c.courierUserId || c.id;
+      activeIds.add(key);
+
+      const bgColor = !c.isOnline || c.isSignalStale
+        ? "#64748b"
+        : c.availabilityStatus === "IN_ROUTE"
+        ? "#f97316"
+        : c.availabilityStatus === "PLANNED_ROUTE"
+        ? "#2563eb"
+        : "#10b981";
+
+      const badgeText =
+        c.activeStopsTotal > 0 && (c.availabilityStatus === "IN_ROUTE" || c.availabilityStatus === "PLANNED_ROUTE")
+          ? `${c.activeStopsRemaining}/${c.activeStopsTotal}`
+          : "";
+
+      const badgeHtml = badgeText
+        ? `<span style="position:absolute;top:-8px;right:-10px;background:#111827;color:#fff;font-size:9px;font-weight:900;padding:1px 5px;border-radius:9999px;border:1.5px solid #fff;white-space:nowrap;">${escapeHtml(
+            badgeText
+          )}</span>`
+        : "";
+
+      const icon = L.divIcon({
+        className: "",
+        iconSize: [38, 38],
+        iconAnchor: [19, 19],
+        html: `<div style="position:relative;width:36px;height:36px;border-radius:9999px;background:${bgColor};color:#fff;border:2.5px solid #fff;box-shadow:0 4px 12px rgba(0,0,0,0.3);display:flex;align-items:center;justify-content:center;">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="18.5" cy="17.5" r="3.5"/><circle cx="5.5" cy="17.5" r="3.5"/><circle cx="15" cy="5" r="1"/><path d="M12 17.5V14l-3-3 4-3 2 3h2"/></svg>
+          ${badgeHtml}
+        </div>`,
+      });
+
+      const existingMarker = courierMarkersMapRef.current.get(key);
+      if (existingMarker) {
+        existingMarker.setLatLng([c.lat, c.lng]);
+        existingMarker.setIcon(icon);
+        existingMarker.setPopupContent(buildCourierPopupNode(c));
+      } else {
+        const marker = L.marker([c.lat, c.lng], { icon, zIndexOffset: 500 });
+        marker.bindTooltip(`${escapeHtml(c.name)}`, { direction: "top", offset: [0, -18] });
+        marker.bindPopup(buildCourierPopupNode(c));
+        marker.on("click", () => {
+          setFocusedCourierId(key);
+        });
+        marker.addTo(layer);
+        courierMarkersMapRef.current.set(key, marker);
+      }
+    });
+
+    for (const [key, marker] of courierMarkersMapRef.current.entries()) {
+      if (!activeIds.has(key)) {
+        layer.removeLayer(marker);
+        courierMarkersMapRef.current.delete(key);
+      }
+    }
+  }, [couriers, showCouriers, buildCourierPopupNode]);
+
+  // Linha tracejada da rota do motoboy selecionado
+  useEffect(() => {
+    const lineLayer = routeLineLayerRef.current;
+    if (!lineLayer) return;
+    lineLayer.clearLayers();
+    if (!focusedCourierId) return;
+
+    const courier = couriers.find(
+      (c) => (c.courierUserId || c.id) === focusedCourierId || c.id === focusedCourierId
+    );
+    if (!courier || courier.lat === null || courier.lng === null) return;
+
+    const stopPoints = (courier.pendingRouteStops || [])
+      .filter((s) => s.lat !== null && s.lng !== null)
+      .map((s) => [Number(s.lat), Number(s.lng)] as [number, number]);
+
+    if (stopPoints.length === 0) return;
+
+    const polyPoints: [number, number][] = [[courier.lat, courier.lng], ...stopPoints];
+    L.polyline(polyPoints, {
+      color: courier.availabilityStatus === "IN_ROUTE" ? "#f97316" : "#2563eb",
+      weight: 4,
+      opacity: 0.85,
+      dashArray: "8, 8",
+    }).addTo(lineLayer);
+  }, [focusedCourierId, couriers]);
+
+  const couriersWithoutGps = useMemo(
+    () => couriers.filter((c) => c.lat === null || c.lng === null),
+    [couriers]
+  );
+
+  return (
+    <div className="bg-white rounded-3xl border border-gray-100 overflow-hidden shadow-xs">
+      {/* Top Toolbar */}
+      <div className="p-4 border-b border-gray-100 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setShowBranches((v) => !v)}
+            className={`px-3 py-1.5 rounded-xl text-xs font-black flex items-center gap-1.5 transition-colors border ${
+              showBranches
+                ? "bg-gray-900 text-white border-gray-900"
+                : "bg-white text-gray-600 border-gray-200"
+            }`}
+          >
+            <Building2 size={13} /> Filiais ({branches.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowCouriers((v) => !v)}
+            className={`px-3 py-1.5 rounded-xl text-xs font-black flex items-center gap-1.5 transition-colors border ${
+              showCouriers
+                ? "bg-emerald-600 text-white border-emerald-600"
+                : "bg-white text-gray-600 border-gray-200"
+            }`}
+          >
+            <Bike size={13} /> Motoboys ({couriers.filter((c) => c.lat !== null && c.lng !== null).length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowOrders((v) => !v)}
+            className={`px-3 py-1.5 rounded-xl text-xs font-black flex items-center gap-1.5 transition-colors border ${
+              showOrders
+                ? "bg-blue-600 text-white border-blue-600"
+                : "bg-white text-gray-600 border-gray-200"
+            }`}
+          >
+            <Package size={13} /> Pedidos ({orders.filter((o) => o.lat !== null && o.lng !== null).length})
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={fitNetworkBounds}
+            className="px-3 py-1.5 bg-gray-100 hover:bg-gray-200 text-gray-800 rounded-xl text-xs font-black flex items-center gap-1.5 transition-colors"
+          >
+            <Crosshair size={13} /> Centralizar Rede
+          </button>
+          <button
+            type="button"
+            onClick={onRefresh}
+            className="px-3 py-1.5 bg-gray-100 hover:bg-gray-200 text-gray-800 rounded-xl text-xs font-black flex items-center gap-1.5 transition-colors"
+          >
+            <RefreshCw size={13} className={loading ? "animate-spin" : ""} /> Atualizar
+          </button>
+        </div>
+      </div>
+
+      {/* Aviso de filial sem coordenadas */}
+      {missingBranchCoords.length > 0 && (
+        <div className="px-4 py-2.5 bg-amber-50 border-b border-amber-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex items-center gap-2 text-amber-900 font-bold">
+            <MapPin size={15} className="text-amber-600 shrink-0" />
+            <span>
+              {missingBranchCoords.length} filial(is) ainda sem latitude/longitude para aparecer no mapa:{" "}
+              {missingBranchCoords.map((b) => b.name).join(", ")}.
+            </span>
+          </div>
+          <button
+            type="button"
+            disabled={geocodingBranches}
+            onClick={() => void onGeocodeMissingBranches(missingBranchCoords.map((b) => b.id))}
+            className="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white rounded-xl font-black text-[11px] flex items-center gap-1.5 disabled:opacity-50"
+          >
+            {geocodingBranches ? <Loader2 size={12} className="animate-spin" /> : <MapPin size={12} />}
+            Buscar coordenadas pelo endereço da loja
+          </button>
+        </div>
+      )}
+
+      {/* Canvas do Mapa */}
+      <div className="relative h-[540px] w-full bg-slate-100">
+        <div ref={mapContainerRef} className="h-full w-full z-0" />
+        {loading && !liveMap && (
+          <div className="absolute inset-0 bg-white/75 backdrop-blur-xs flex items-center justify-center z-10 text-sm font-bold text-gray-600">
+            <Loader2 className="animate-spin mr-2" size={18} /> Carregando mapa da rede...
+          </div>
+        )}
+      </div>
+
+      {/* Legenda discreta e motoboys sem GPS */}
+      <div className="px-4 py-3 bg-gray-50 border-t border-gray-100 flex flex-wrap items-center justify-between gap-3 text-[11px] font-bold text-gray-600">
+        <div className="flex flex-wrap items-center gap-4">
+          <span className="inline-flex items-center gap-1.5">
+            <span className="w-3 h-3 rounded-full bg-emerald-500 inline-block" /> Livre
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="w-3 h-3 rounded-full bg-orange-500 inline-block" /> Em Rota
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="w-3 h-3 rounded-full bg-blue-600 inline-block" /> Rota Planejada
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="w-3 h-3 rounded-full bg-slate-500 inline-block" /> Sinal antigo / Offline
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="w-3 h-3 rounded-full bg-red-600 inline-block" /> SLA estourado
+          </span>
+        </div>
+
+        {couriersWithoutGps.length > 0 && (
+          <span className="text-gray-500">
+            Sem GPS ativo: {couriersWithoutGps.map((c) => c.name).join(", ")}
+          </span>
+        )}
+      </div>
+    </div>
+  );
+};

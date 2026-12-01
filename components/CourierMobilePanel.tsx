@@ -17,9 +17,13 @@ import {
   ExternalLink,
   X,
   ClipboardList,
+  Radio,
+  MapPinOff,
+  ShieldCheck,
 } from "lucide-react";
 import { AuthSession, DeliveryRoute, DeliveryRouteStop, PharmacyConfig } from "../types";
 import { supabase } from "../services/supabase";
+import { useCourierGps } from "../hooks/useCourierGps";
 
 interface CourierMobilePanelProps {
   tenant: PharmacyConfig;
@@ -136,10 +140,32 @@ export const CourierMobilePanel: React.FC<CourierMobilePanelProps> = ({ tenant, 
     };
   }, [tenant.id, loadCourierData]);
 
+  const plannedRoutes = routes.filter((r) => r.status === "PLANNED");
+  const activeRoutes = routes.filter((r) => r.status === "IN_PROGRESS");
+  const completedRoutes = routes.filter((r) => r.status === "COMPLETED");
+
+  const {
+    isOnline: gpsOnline,
+    gpsStatus,
+    errorMessage: gpsErrorMsg,
+    coords: gpsCoords,
+    secondsSinceLastPing,
+    wakeLockActive,
+    toggleOnline: toggleGpsOnline,
+    retryGps,
+    pingOnCriticalAction,
+  } = useCourierGps({
+    enabled: Boolean(tenant.deliveryHubEnabled),
+    tenantId: tenant.id,
+    accessToken: session?.access_token,
+    hasActiveInProgressRoute: activeRoutes.length > 0,
+  });
+
   const handleStartRoute = async (routeId: string) => {
     setBusyRouteId(routeId);
     setError(null);
     try {
+      await pingOnCriticalAction(true);
       const res = await fetch(`/api/v1/delivery-hub/routes/${encodeURIComponent(routeId)}/start`, {
         method: "POST",
         headers: authHeaders,
@@ -148,6 +174,7 @@ export const CourierMobilePanel: React.FC<CourierMobilePanelProps> = ({ tenant, 
       if (!res.ok || data?.success === false) {
         throw new Error(data?.error || "Erro ao iniciar rota.");
       }
+      await pingOnCriticalAction(true);
       setSuccessMsg("Rota iniciada! Os clientes foram notificados que o pedido saiu para entrega.");
       setTimeout(() => setSuccessMsg(null), 4000);
       await loadCourierData();
@@ -179,6 +206,7 @@ export const CourierMobilePanel: React.FC<CourierMobilePanelProps> = ({ tenant, 
       }
       setSuccessMsg("Entrega confirmada com sucesso!");
       setTimeout(() => setSuccessMsg(null), 3500);
+      await pingOnCriticalAction(false);
       await loadCourierData();
     } catch (err: any) {
       setError(err?.message || "Erro ao confirmar entrega.");
@@ -208,6 +236,7 @@ export const CourierMobilePanel: React.FC<CourierMobilePanelProps> = ({ tenant, 
       setFailureNotes("");
       setSuccessMsg("Ocorrência registrada para a farmácia.");
       setTimeout(() => setSuccessMsg(null), 3500);
+      await pingOnCriticalAction(false);
       await loadCourierData();
     } catch (err: any) {
       setError(err?.message || "Erro ao registrar ocorrência.");
@@ -215,10 +244,6 @@ export const CourierMobilePanel: React.FC<CourierMobilePanelProps> = ({ tenant, 
       setBusyStopId(null);
     }
   };
-
-  const plannedRoutes = routes.filter((r) => r.status === "PLANNED");
-  const activeRoutes = routes.filter((r) => r.status === "IN_PROGRESS");
-  const completedRoutes = routes.filter((r) => r.status === "COMPLETED");
 
   const renderPaymentBanner = (stop: DeliveryRouteStop) => {
     const pm = String(stop.order?.customer?.paymentMethod || "Pix").toLowerCase();
@@ -256,6 +281,65 @@ export const CourierMobilePanel: React.FC<CourierMobilePanelProps> = ({ tenant, 
 
   return (
     <div className="max-w-xl mx-auto pb-20 space-y-4">
+      {/* Barra de Turno & GPS em Tempo Real */}
+      <div className="bg-white rounded-3xl border border-gray-100 p-3.5 shadow-xs space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <button
+            type="button"
+            onClick={toggleGpsOnline}
+            className={`flex-1 min-h-[48px] px-4 rounded-2xl font-black text-xs sm:text-sm uppercase tracking-wider flex items-center justify-center gap-2 transition-all shadow-xs cursor-pointer ${
+              gpsOnline
+                ? "bg-emerald-600 hover:bg-emerald-700 text-white"
+                : "bg-gray-900 hover:bg-gray-800 text-white"
+            }`}
+          >
+            <span
+              className={`w-2.5 h-2.5 rounded-full ${
+                gpsOnline ? "bg-white animate-pulse" : "bg-gray-400"
+              }`}
+            />
+            {gpsOnline ? "ONLINE (GPS Ativo)" : "OFFLINE — Ficar Online"}
+          </button>
+
+          {gpsOnline && (
+            <div className="px-3 py-2 bg-gray-50 border border-gray-200 rounded-2xl text-[11px] font-bold text-gray-700 flex items-center gap-1.5 tabular-nums">
+              <Radio size={14} className={gpsStatus === "active" ? "text-emerald-600" : "text-amber-500"} />
+              <span>
+                {secondsSinceLastPing !== null
+                  ? `GPS há ${secondsSinceLastPing}s`
+                  : gpsStatus === "starting"
+                  ? "Localizando..."
+                  : "Conectado"}
+                {gpsCoords?.accuracyMeters ? ` · ±${gpsCoords.accuracyMeters}m` : ""}
+              </span>
+            </div>
+          )}
+        </div>
+
+        {gpsOnline && wakeLockActive && (
+          <div className="text-[11px] font-bold text-emerald-700 flex items-center gap-1.5 px-1">
+            <ShieldCheck size={13} className="shrink-0" />
+            <span>Tela mantida ativa durante sua rota em andamento.</span>
+          </div>
+        )}
+
+        {gpsErrorMsg && (
+          <div className="bg-amber-50 border border-amber-200 text-amber-900 px-3 py-2.5 rounded-2xl text-xs font-bold flex flex-wrap items-center justify-between gap-2">
+            <span className="flex items-center gap-1.5">
+              <MapPinOff size={15} className="text-amber-600 shrink-0" />
+              {gpsErrorMsg}
+            </span>
+            <button
+              type="button"
+              onClick={retryGps}
+              className="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-[11px] font-black uppercase cursor-pointer"
+            >
+              Tentar novamente
+            </button>
+          </div>
+        )}
+      </div>
+
       {/* Top Tabs */}
       <div className="bg-white rounded-3xl border border-gray-100 p-3 shadow-xs flex items-center justify-between gap-2 sticky top-20 z-30">
         <div className="grid grid-cols-2 gap-1.5 flex-1">

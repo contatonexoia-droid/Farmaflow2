@@ -29,6 +29,8 @@ const ORDER_READY_ALLOWED_ROLES = new Set([
 
 const GEOCODE_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const geocodeCache = new Map<string, { lat: number; lng: number; expiresAt: number }>();
+const COURIER_STALE_MS = 5 * 60 * 1000;
+const courierLocationsFallbackMap = new Map<string, any>();
 
 export function isTenantDeliveryHubEnabled(tenantRow: any): boolean {
   if (!tenantRow) return false;
@@ -380,6 +382,8 @@ async function safeUpdateOrderHubRow(
 
   if (error && isMissingTableOrColError(error)) {
     const safePatch = stripOrderHubCols(fullPatch);
+    delete safePatch.delivery_lat;
+    delete safePatch.delivery_lng;
     await supabaseAdmin
       .from("orders")
       .update(safePatch)
@@ -388,6 +392,205 @@ async function safeUpdateOrderHubRow(
   } else if (error) {
     throw error;
   }
+}
+
+async function persistBranchCoordsSafe(
+  supabaseAdmin: SupabaseClient,
+  branch: any,
+  coords: { lat: number; lng: number }
+): Promise<void> {
+  if (!branch?.id || !Number.isFinite(coords?.lat) || !Number.isFinite(coords?.lng)) return;
+  try {
+    const existingBanners =
+      branch.smart_banners && typeof branch.smart_banners === "object" ? branch.smart_banners : {};
+    const nextBanners = {
+      ...existingBanners,
+      _deliveryHub: {
+        ...(existingBanners._deliveryHub && typeof existingBanners._deliveryHub === "object"
+          ? existingBanners._deliveryHub
+          : {}),
+        latitude: coords.lat,
+        longitude: coords.lng,
+      },
+    };
+    const { error } = await supabaseAdmin
+      .from("tenants")
+      .update({
+        latitude: coords.lat,
+        longitude: coords.lng,
+        smart_banners: nextBanners,
+      })
+      .eq("id", branch.id);
+    if (error && isMissingTableOrColError(error)) {
+      await supabaseAdmin
+        .from("tenants")
+        .update({ smart_banners: nextBanners })
+        .eq("id", branch.id);
+    }
+  } catch (_) {}
+}
+
+async function persistOrderCoordsSafe(
+  supabaseAdmin: SupabaseClient,
+  order: any,
+  coords: { lat: number; lng: number }
+): Promise<void> {
+  if (!order?.id || !order?.tenant_id || !Number.isFinite(coords?.lat) || !Number.isFinite(coords?.lng)) return;
+  try {
+    await safeUpdateOrderHubRow(
+      supabaseAdmin,
+      String(order.id),
+      String(order.tenant_id),
+      { delivery_lat: coords.lat, delivery_lng: coords.lng },
+      { lat: coords.lat, lng: coords.lng }
+    );
+  } catch (_) {}
+}
+
+function getOrderStoredCoords(order: any, stop?: any): { lat: number; lng: number } | null {
+  const stopLat = Number(stop?.lat);
+  const stopLng = Number(stop?.lng);
+  if (stop?.lat !== null && stop?.lat !== undefined && stop?.lng !== null && stop?.lng !== undefined && Number.isFinite(stopLat) && Number.isFinite(stopLng) && (stopLat !== 0 || stopLng !== 0)) {
+    return { lat: stopLat, lng: stopLng };
+  }
+  const dLat = Number(order?.delivery_lat);
+  const dLng = Number(order?.delivery_lng);
+  if (order?.delivery_lat !== null && order?.delivery_lat !== undefined && order?.delivery_lng !== null && order?.delivery_lng !== undefined && Number.isFinite(dLat) && Number.isFinite(dLng) && (dLat !== 0 || dLng !== 0)) {
+    return { lat: dLat, lng: dLng };
+  }
+  const metaLat = Number(order?.customer?._deliveryHub?.lat);
+  const metaLng = Number(order?.customer?._deliveryHub?.lng);
+  if (
+    order?.customer?._deliveryHub?.lat !== null &&
+    order?.customer?._deliveryHub?.lat !== undefined &&
+    order?.customer?._deliveryHub?.lng !== null &&
+    order?.customer?._deliveryHub?.lng !== undefined &&
+    Number.isFinite(metaLat) &&
+    Number.isFinite(metaLng) &&
+    (metaLat !== 0 || metaLng !== 0)
+  ) {
+    return { lat: metaLat, lng: metaLng };
+  }
+  return extractCoordsFromLocationUrl(order?.customer?.locationUrl);
+}
+
+function formatDistanceLabelBr(distanceKm: number): string {
+  if (!Number.isFinite(distanceKm)) return "—";
+  if (distanceKm < 1) {
+    const meters = Math.max(10, Math.round((distanceKm * 1000) / 10) * 10);
+    return `${meters} m`;
+  }
+  return `${distanceKm.toFixed(1).replace(".", ",")} km`;
+}
+
+async function fetchCourierLocationsForNetwork(
+  supabaseAdmin: SupabaseClient,
+  branchIds: string[],
+  networkKey: string
+): Promise<any[]> {
+  const byId = new Map<string, any>();
+
+  for (const row of courierLocationsFallbackMap.values()) {
+    if (
+      (networkKey && row.network_key === networkKey) ||
+      (row.tenant_id && branchIds.includes(String(row.tenant_id)))
+    ) {
+      byId.set(String(row.courier_user_id), row);
+    }
+  }
+
+  try {
+    const queries: PromiseLike<any>[] = [];
+    if (networkKey) {
+      queries.push(
+        supabaseAdmin.from("courier_locations").select("*").eq("network_key", networkKey)
+      );
+    }
+    if (branchIds.length > 0) {
+      queries.push(
+        supabaseAdmin.from("courier_locations").select("*").in("tenant_id", branchIds)
+      );
+    }
+    const results = await Promise.all(queries);
+    for (const res of results) {
+      if (!res?.error && Array.isArray(res?.data)) {
+        for (const row of res.data) {
+          byId.set(String(row.courier_user_id), row);
+        }
+      }
+    }
+  } catch (_) {}
+
+  return Array.from(byId.values());
+}
+
+async function syncCourierLocationStatus(
+  supabaseAdmin: SupabaseClient,
+  candidateIds: string[],
+  branchIds: string[],
+  networkKey: string
+): Promise<void> {
+  const cleanIds = Array.from(new Set(candidateIds.map((x) => String(x || "").trim()).filter(Boolean)));
+  if (cleanIds.length === 0 || branchIds.length === 0) return;
+
+  try {
+    const { data: activeRoutes } = await supabaseAdmin
+      .from("delivery_routes")
+      .select("id, status, courier_user_id, created_at")
+      .in("origin_tenant_id", branchIds)
+      .in("courier_user_id", cleanIds)
+      .in("status", ["IN_PROGRESS", "PLANNED"])
+      .order("created_at", { ascending: false });
+
+    const inProgress = (activeRoutes || []).find((r: any) => r.status === "IN_PROGRESS");
+    const planned = (activeRoutes || []).find((r: any) => r.status === "PLANNED");
+    const chosenRoute = inProgress || planned || null;
+
+    // Atualiza fallback em memória
+    for (const id of cleanIds) {
+      const fb = courierLocationsFallbackMap.get(id);
+      if (fb) {
+        const nextStatus = !fb.is_online
+          ? "OFFLINE"
+          : inProgress
+          ? "IN_ROUTE"
+          : planned
+          ? "PLANNED_ROUTE"
+          : "AVAILABLE";
+        courierLocationsFallbackMap.set(id, {
+          ...fb,
+          availability_status: nextStatus,
+          active_route_id: chosenRoute?.id || null,
+          updated_at: new Date().toISOString(),
+        });
+      }
+    }
+
+    const { data: existingRows, error: selErr } = await supabaseAdmin
+      .from("courier_locations")
+      .select("*")
+      .in("courier_user_id", cleanIds);
+
+    if (selErr) return;
+
+    for (const row of existingRows || []) {
+      const nextStatus = !row.is_online
+        ? "OFFLINE"
+        : inProgress
+        ? "IN_ROUTE"
+        : planned
+        ? "PLANNED_ROUTE"
+        : "AVAILABLE";
+      await supabaseAdmin
+        .from("courier_locations")
+        .update({
+          availability_status: nextStatus,
+          active_route_id: chosenRoute?.id || null,
+          updated_at: new Date().toISOString(),
+        })
+        .eq("courier_user_id", row.courier_user_id);
+    }
+  } catch (_) {}
 }
 
 interface AuthContext {
@@ -935,7 +1138,7 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
             hubStage = "preparing";
           }
 
-          const urlCoords = extractCoordsFromLocationUrl(o.customer?.locationUrl);
+          const urlCoords = getOrderStoredCoords(o, activeStop);
 
           return {
             id: o.id,
@@ -974,8 +1177,8 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
             activeRouteStatus: activeRoute?.status || null,
             activeStopStatus: activeStop?.status || null,
             activeStopId: activeStop?.id || null,
-            lat: activeStop?.lat ?? urlCoords?.lat ?? null,
-            lng: activeStop?.lng ?? urlCoords?.lng ?? null,
+            lat: urlCoords?.lat ?? null,
+            lng: urlCoords?.lng ?? null,
           };
         })
         .filter((o: any) => {
@@ -1380,6 +1583,7 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
       let courierName = String(req.body?.courierName || "").trim();
       let courierPhone = String(req.body?.courierPhone || "").trim();
       let courierDefaultFee = Number(req.body?.defaultCourierFee) || 0;
+      let courierTuId: string | null = null;
 
       if (courierUserId) {
         const { data: courierTu } = await supabaseAdmin
@@ -1390,6 +1594,7 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
           .limit(1)
           .maybeSingle();
         if (courierTu) {
+          courierTuId = String(courierTu.id);
           courierName = courierTu.name || courierName;
           courierPhone = courierTu.phone || courierPhone;
           if (!courierDefaultFee && courierTu.default_delivery_fee) {
@@ -1469,6 +1674,15 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
             assignedCourierId: courierUserId,
             assignedCourierName: courierName || "Motoboy",
           }
+        );
+      }
+
+      if (courierUserId) {
+        await syncCourierLocationStatus(
+          supabaseAdmin,
+          [courierUserId, ...(courierTuId ? [courierTuId] : [])],
+          Array.from(branchMap.keys()),
+          ctx.networkKey
         );
       }
 
@@ -1579,7 +1793,7 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
       const branchSet = new Set(auth.ctx.authorizedBranches.map((b: any) => String(b.id)));
       const { data: existingRoute } = await supabaseAdmin
         .from("delivery_routes")
-        .select("id, origin_tenant_id")
+        .select("id, origin_tenant_id, courier_user_id")
         .eq("id", routeId)
         .maybeSingle();
       if (!existingRoute || !branchSet.has(String(existingRoute.origin_tenant_id))) {
@@ -1604,6 +1818,20 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
           { assigned_route_id: null, assigned_courier_id: null, assigned_courier_name: null },
           { assignedRouteId: null, assignedCourierId: null, assignedCourierName: null }
         );
+      }
+
+      if (existingRoute.courier_user_id) {
+        const branchIds = auth.ctx.authorizedBranches.map((b: any) => String(b.id));
+        const { data: tuMatch } = await supabaseAdmin
+          .from("tenant_users")
+          .select("id, supabase_user_id")
+          .or(`id.eq.${existingRoute.courier_user_id},supabase_user_id.eq.${existingRoute.courier_user_id}`)
+          .in("tenant_id", branchIds);
+        const cIds = [
+          String(existingRoute.courier_user_id),
+          ...(tuMatch || []).flatMap((tu: any) => [tu.id, tu.supabase_user_id].filter(Boolean)),
+        ];
+        await syncCourierLocationStatus(supabaseAdmin, cIds, branchIds, auth.ctx.networkKey);
       }
 
       return res.json({ success: true });
@@ -1656,6 +1884,19 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
 
       const branchMap = new Map<string, any>();
       ctx.authorizedBranches.forEach((b) => branchMap.set(String(b.id), b));
+
+      // Atualiza automaticamente courier_locations para IN_ROUTE
+      const routeCourierIds = [
+        ...(route.courier_user_id ? [String(route.courier_user_id)] : []),
+        ctx.user.id,
+        ...ctx.tenantUserRows.map((tu: any) => String(tu.id)).filter(Boolean),
+      ];
+      await syncCourierLocationStatus(
+        supabaseAdmin,
+        routeCourierIds,
+        ctx.allNetworkBranches.map((b: any) => String(b.id)),
+        ctx.networkKey
+      );
 
       // Atualiza pedidos para "dispatched" e dispara notificações não-bloqueantes
       const dispatchedOrdersForNotify: Array<{ order: any; branch: any }> = [];
@@ -1833,6 +2074,18 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
           .from("delivery_routes")
           .update({ status: "COMPLETED", completed_at: nowIso })
           .eq("id", stop.route_id);
+
+        const cIds = [
+          ...(route.courier_user_id ? [String(route.courier_user_id)] : []),
+          ctx.user.id,
+          ...ctx.tenantUserRows.map((tu: any) => String(tu.id)).filter(Boolean),
+        ];
+        await syncCourierLocationStatus(
+          supabaseAdmin,
+          cIds,
+          ctx.allNetworkBranches.map((b: any) => String(b.id)),
+          ctx.networkKey
+        );
       }
 
       return res.json({ success: true, stopId, status: "DELIVERED", routeCompleted: allResolved });
@@ -1910,6 +2163,18 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
           .from("delivery_routes")
           .update({ status: "COMPLETED", completed_at: nowIso })
           .eq("id", stop.route_id);
+
+        const cIds = [
+          ...(route.courier_user_id ? [String(route.courier_user_id)] : []),
+          ctx.user.id,
+          ...ctx.tenantUserRows.map((tu: any) => String(tu.id)).filter(Boolean),
+        ];
+        await syncCourierLocationStatus(
+          supabaseAdmin,
+          cIds,
+          ctx.allNetworkBranches.map((b: any) => String(b.id)),
+          ctx.networkKey
+        );
       }
 
       return res.json({ success: true, stopId, status: "FAILED", routeCompleted: allResolved });
@@ -2116,6 +2381,1013 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
     } catch (err: any) {
       console.error("[DeliveryHub Reconciliation Error]:", err);
       return res.status(500).json({ success: false, error: err?.message || "Erro ao calcular acerto." });
+    }
+  });
+
+  // ============================================================================
+  // ETAPA 2: TELEMETRIA GPS DO MOTOBOY + MAPA AO VIVO + PROXIMIDADE + REATRIBUIÇÃO
+  // ============================================================================
+
+  // 14. Atualizar posição GPS / status online do Motoboy
+  app.post("/api/v1/delivery-hub/courier/location", async (req: Request, res: Response) => {
+    try {
+      const auth = await authenticateDeliveryHubRequest(supabaseAdmin, req);
+      if ("error" in auth) {
+        return res.status(auth.status).json({ success: false, error: auth.error });
+      }
+      const { ctx } = auth;
+      if (!ctx.isCourier) {
+        return res.status(403).json({
+          success: false,
+          error: "Apenas usuários com perfil de motoboy podem enviar localização GPS.",
+        });
+      }
+
+      const isOnline = Boolean(req.body?.isOnline);
+      const rawLat = req.body?.lat;
+      const rawLng = req.body?.lng;
+      const hasLatLng =
+        rawLat !== undefined &&
+        rawLat !== null &&
+        rawLat !== "" &&
+        rawLng !== undefined &&
+        rawLng !== null &&
+        rawLng !== "";
+
+      let validLat: number | null = null;
+      let validLng: number | null = null;
+
+      if (hasLatLng) {
+        const latNum = Number(rawLat);
+        const lngNum = Number(rawLng);
+        if (
+          !Number.isFinite(latNum) ||
+          !Number.isFinite(lngNum) ||
+          latNum < -90 ||
+          latNum > 90 ||
+          lngNum < -180 ||
+          lngNum > 180 ||
+          (latNum === 0 && lngNum === 0)
+        ) {
+          return res.status(400).json({
+            success: false,
+            error: "Leitura geográfica inválida descartada.",
+          });
+        }
+        validLat = latNum;
+        validLng = lngNum;
+      }
+
+      const rawAcc = req.body?.accuracyMeters;
+      const accuracyMeters =
+        rawAcc !== undefined && rawAcc !== null && Number.isFinite(Number(rawAcc)) && Number(rawAcc) >= 0
+          ? Number(Number(rawAcc).toFixed(1))
+          : null;
+
+      const rawSpeed = req.body?.speedKmh;
+      const speedKmh =
+        rawSpeed !== undefined &&
+        rawSpeed !== null &&
+        Number.isFinite(Number(rawSpeed)) &&
+        Number(rawSpeed) >= 0 &&
+        Number(rawSpeed) <= 250
+          ? Number(Number(rawSpeed).toFixed(1))
+          : null;
+
+      const rawHeading = req.body?.heading;
+      const heading =
+        rawHeading !== undefined &&
+        rawHeading !== null &&
+        Number.isFinite(Number(rawHeading)) &&
+        Number(rawHeading) >= 0 &&
+        Number(rawHeading) <= 360
+          ? Number(Number(rawHeading).toFixed(1))
+          : null;
+
+      const rawBattery = req.body?.batteryLevel;
+      const batteryLevel =
+        rawBattery !== undefined &&
+        rawBattery !== null &&
+        Number.isFinite(Number(rawBattery)) &&
+        Number(rawBattery) >= 0 &&
+        Number(rawBattery) <= 100
+          ? Math.round(Number(rawBattery))
+          : null;
+
+      const networkBranchIds = ctx.allNetworkBranches.map((b: any) => String(b.id));
+      const matchedTu =
+        ctx.tenantUserRows.find((tu: any) => networkBranchIds.includes(String(tu.tenant_id || ""))) ||
+        ctx.tenantUserRows[0];
+
+      const primaryCourierUuid = isValidUuid(String(matchedTu?.id || ""))
+        ? String(matchedTu.id)
+        : String(ctx.user.id);
+      const courierTenantId = String(matchedTu?.tenant_id || ctx.requestedTenant.id);
+      const courierName =
+        String(matchedTu?.name || ctx.user.user_metadata?.name || ctx.user.email || "Motoboy").trim();
+      const vehicleInfo =
+        String(matchedTu?.vehicle_info || ctx.user.user_metadata?.vehicle_info || "").trim() || null;
+
+      const candidateIds = Array.from(
+        new Set(
+          [
+            primaryCourierUuid,
+            String(ctx.user.id),
+            ...ctx.tenantUserRows.map((tu: any) => String(tu.id || "")).filter(Boolean),
+          ].filter(Boolean)
+        )
+      );
+
+      // Verifica rotas ativas na rede do motoboy
+      let activeRouteId: string | null = null;
+      let availabilityStatus: "OFFLINE" | "AVAILABLE" | "PLANNED_ROUTE" | "IN_ROUTE" = "OFFLINE";
+
+      try {
+        const { data: activeRoutes } = await supabaseAdmin
+          .from("delivery_routes")
+          .select("id, status, created_at")
+          .in("origin_tenant_id", networkBranchIds)
+          .in("courier_user_id", candidateIds)
+          .in("status", ["IN_PROGRESS", "PLANNED"])
+          .order("created_at", { ascending: false });
+
+        const inProgress = (activeRoutes || []).find((r: any) => r.status === "IN_PROGRESS");
+        const planned = (activeRoutes || []).find((r: any) => r.status === "PLANNED");
+        activeRouteId = inProgress?.id || planned?.id || null;
+
+        if (!isOnline) {
+          availabilityStatus = "OFFLINE";
+        } else if (inProgress) {
+          availabilityStatus = "IN_ROUTE";
+        } else if (planned) {
+          availabilityStatus = "PLANNED_ROUTE";
+        } else {
+          availabilityStatus = "AVAILABLE";
+        }
+      } catch (_) {
+        availabilityStatus = isOnline ? "AVAILABLE" : "OFFLINE";
+      }
+
+      const nowIso = new Date().toISOString();
+      const prevFallback =
+        courierLocationsFallbackMap.get(primaryCourierUuid) ||
+        courierLocationsFallbackMap.get(String(ctx.user.id)) ||
+        null;
+
+      let existingDbRow: any = null;
+      try {
+        const { data: dbRow } = await supabaseAdmin
+          .from("courier_locations")
+          .select("*")
+          .eq("courier_user_id", primaryCourierUuid)
+          .maybeSingle();
+        existingDbRow = dbRow || null;
+      } catch (_) {}
+
+      const resolvedLat = validLat ?? existingDbRow?.lat ?? prevFallback?.lat ?? null;
+      const resolvedLng = validLng ?? existingDbRow?.lng ?? prevFallback?.lng ?? null;
+
+      const upsertPayload = {
+        courier_user_id: primaryCourierUuid,
+        tenant_id: courierTenantId,
+        network_key: ctx.networkKey,
+        courier_name: courierName,
+        vehicle_info: vehicleInfo,
+        is_online: isOnline,
+        availability_status: availabilityStatus,
+        active_route_id: activeRouteId,
+        lat: resolvedLat,
+        lng: resolvedLng,
+        accuracy_meters: validLat !== null ? accuracyMeters : existingDbRow?.accuracy_meters ?? null,
+        speed_kmh: validLat !== null ? speedKmh : existingDbRow?.speed_kmh ?? null,
+        heading: validLat !== null ? heading : existingDbRow?.heading ?? null,
+        battery_level: batteryLevel ?? existingDbRow?.battery_level ?? prevFallback?.battery_level ?? null,
+        last_ping_at: nowIso,
+        updated_at: nowIso,
+      };
+
+      courierLocationsFallbackMap.set(primaryCourierUuid, upsertPayload);
+      if (String(ctx.user.id) !== primaryCourierUuid) {
+        courierLocationsFallbackMap.set(String(ctx.user.id), upsertPayload);
+      }
+
+      try {
+        const { error: upsertErr } = await supabaseAdmin
+          .from("courier_locations")
+          .upsert(upsertPayload, { onConflict: "courier_user_id" });
+        if (upsertErr && !isMissingTableOrColError(upsertErr)) {
+          console.warn("[DeliveryHub CourierLocation Warning]:", upsertErr.message);
+        }
+      } catch (dbErr) {
+        console.warn("[DeliveryHub CourierLocation Resilient Catch]:", dbErr);
+      }
+
+      return res.json({
+        success: true,
+        location: upsertPayload,
+      });
+    } catch (err: any) {
+      console.error("[DeliveryHub CourierLocation Error]:", err);
+      return res.status(500).json({ success: false, error: err?.message || "Erro ao registrar localização GPS." });
+    }
+  });
+
+  // 15. Mapa ao Vivo consolidado da Rede (Filiais + Motoboys + Pedidos ativos + KPIs)
+  app.get("/api/v1/delivery-hub/live-map", async (req: Request, res: Response) => {
+    try {
+      const auth = await authenticateDeliveryHubRequest(supabaseAdmin, req);
+      if ("error" in auth) {
+        return res.status(auth.status).json({ success: false, error: auth.error });
+      }
+      const { ctx } = auth;
+      if (ctx.isCourier) {
+        return res.status(403).json({ success: false, error: "Acesso restrito aos gestores da torre." });
+      }
+
+      const branchMap = new Map<string, any>();
+      ctx.authorizedBranches.forEach((b) => branchMap.set(String(b.id), b));
+      const branchIds = Array.from(branchMap.keys());
+
+      // Busca pedidos recentes, rotas ativas, paradas e localizações em paralelo
+      const [ordersRes, routesRes, couriersBase, locationsRows] = await Promise.all([
+        branchIds.length > 0
+          ? supabaseAdmin
+              .from("orders")
+              .select("*")
+              .in("tenant_id", branchIds)
+              .order("date", { ascending: false })
+              .limit(250)
+          : Promise.resolve({ data: [] } as any),
+        branchIds.length > 0
+          ? supabaseAdmin
+              .from("delivery_routes")
+              .select("*")
+              .in("origin_tenant_id", branchIds)
+              .in("status", ["PLANNED", "IN_PROGRESS"])
+              .order("created_at", { ascending: false })
+          : Promise.resolve({ data: [] } as any),
+        fetchCouriersForNetwork(supabaseAdmin, branchIds),
+        fetchCourierLocationsForNetwork(supabaseAdmin, branchIds, ctx.networkKey),
+      ]);
+
+      const rawOrders = (ordersRes?.data || []).filter(
+        (o: any) =>
+          o &&
+          o.status !== "cancelled" &&
+          String(o.delivery_mode || o.deliveryMode || "delivery").toLowerCase() !== "pickup"
+      );
+
+      const activeRoutes: any[] = routesRes?.data || [];
+      const activeRouteIds = activeRoutes.map((r: any) => r.id);
+
+      let activeStops: any[] = [];
+      if (activeRouteIds.length > 0) {
+        const { data: stRows } = await supabaseAdmin
+          .from("delivery_route_stops")
+          .select("*")
+          .in("route_id", activeRouteIds)
+          .order("stop_order", { ascending: true });
+        activeStops = stRows || [];
+      }
+
+      const stopByOrderKey = new Map<string, { stop: any; route: any }>();
+      const routeById = new Map<string, any>();
+      activeRoutes.forEach((r) => routeById.set(r.id, r));
+
+      const stopsByRoute = new Map<string, any[]>();
+      for (const s of activeStops) {
+        const list = stopsByRoute.get(s.route_id) || [];
+        list.push(s);
+        stopsByRoute.set(s.route_id, list);
+
+        const route = routeById.get(s.route_id);
+        if (route && route.status !== "CANCELLED") {
+          const key = `${s.tenant_id}::${s.order_id}`;
+          if (!stopByOrderKey.has(key)) {
+            stopByOrderKey.set(key, { stop: s, route });
+          }
+        }
+      }
+
+      const orderLookup = new Map<string, any>();
+      for (const o of rawOrders) {
+        orderLookup.set(`${o.tenant_id}::${o.id}`, o);
+      }
+
+      // Geocodifica filiais sem coordenadas (com cache e persistência não-bloqueante)
+      const branchStats = new Map<string, { readyCount: number; inRouteCount: number }>();
+      branchIds.forEach((id) => branchStats.set(id, { readyCount: 0, inRouteCount: 0 }));
+
+      const nowMs = Date.now();
+      let slaBreachedCount = 0;
+      let failedCount = 0;
+      const geocodeQueueOrders: Array<{ order: any; address: string }> = [];
+
+      const activeMapOrders: any[] = [];
+
+      for (const o of rawOrders) {
+        const br = branchMap.get(String(o.tenant_id));
+        const stopEntry = stopByOrderKey.get(`${o.tenant_id}::${o.id}`);
+        const activeStop = stopEntry?.stop || null;
+        const activeRoute = stopEntry?.route || null;
+
+        const readyAt = o.ready_for_pickup_at || o.customer?._deliveryHub?.readyForPickupAt || undefined;
+        const failureReason =
+          activeStop?.failure_reason ||
+          o.delivery_failure_reason ||
+          o.customer?._deliveryHub?.deliveryFailureReason ||
+          undefined;
+        const isDelivered =
+          activeStop?.status === "DELIVERED" ||
+          o.entrega_finalizada === true ||
+          o.customer?._deliveryHub?.deliveryStatus === "DELIVERED";
+
+        let hubStage: "preparing" | "ready" | "in_route" | "delivered" | "failed" = "preparing";
+        if (activeStop?.status === "FAILED" || (failureReason && !isDelivered && activeRoute?.status !== "IN_PROGRESS")) {
+          hubStage = "failed";
+        } else if (isDelivered) {
+          hubStage = "delivered";
+        } else if (
+          o.status === "dispatched" ||
+          activeRoute?.status === "IN_PROGRESS" ||
+          activeRoute?.status === "PLANNED"
+        ) {
+          hubStage = "in_route";
+        } else if (readyAt || o.status === "confirmed") {
+          hubStage = "ready";
+        }
+
+        if (hubStage === "failed") {
+          const todayStr = new Date().toISOString().split("T")[0];
+          const oDate = String(o.date || o.created_at || "").split("T")[0];
+          if (oDate === todayStr) failedCount += 1;
+        }
+
+        if (hubStage === "delivered" || hubStage === "failed") {
+          continue;
+        }
+
+        const stEntry = branchStats.get(String(o.tenant_id));
+        if (stEntry) {
+          if (hubStage === "ready") stEntry.readyCount += 1;
+          if (hubStage === "in_route") stEntry.inRouteCount += 1;
+        }
+
+        const slaLimitMinutes = getTenantDeliverySlaMinutes(br);
+        const createdMs = new Date(o.date || o.created_at || Date.now()).getTime();
+        const slaElapsedMinutes = Number.isFinite(createdMs)
+          ? Math.max(0, Math.floor((nowMs - createdMs) / 60000))
+          : 0;
+        const slaStatus: "OK" | "WARNING" | "BREACHED" =
+          slaElapsedMinutes >= slaLimitMinutes
+            ? "BREACHED"
+            : slaElapsedMinutes >= Math.floor(slaLimitMinutes * 0.8)
+            ? "WARNING"
+            : "OK";
+
+        if (slaStatus === "BREACHED") {
+          slaBreachedCount += 1;
+        }
+
+        let coords = getOrderStoredCoords(o, activeStop);
+        if (!coords) {
+          const addr = formatOrderAddress(o);
+          const cached = addr ? geocodeCache.get(addr.toLowerCase()) : null;
+          if (cached && cached.expiresAt > nowMs) {
+            coords = { lat: cached.lat, lng: cached.lng };
+          } else if (addr && (hubStage === "ready" || hubStage === "in_route") && geocodeQueueOrders.length < 5) {
+            geocodeQueueOrders.push({ order: o, address: addr });
+          }
+        }
+
+        activeMapOrders.push({
+          id: o.id,
+          tenantId: o.tenant_id,
+          branchId: String(o.tenant_id),
+          branchName: br?.name || "Filial",
+          branchColor: br?.primary_color || "#059669",
+          hubStage,
+          customerName: o.customer?.name || "Cliente",
+          neighborhood: o.customer?.neighborhood || "",
+          address: formatOrderAddress(o),
+          total: Number(o.total) || 0,
+          paymentMethod: o.customer?.paymentMethod || "Pix",
+          requiresPrescription: isOrderControlledOrPrescription(o),
+          assignedRouteId: activeRoute?.id || o.assigned_route_id || null,
+          assignedCourierId: activeRoute?.courier_user_id || o.assigned_courier_id || null,
+          assignedCourierName: activeRoute?.courier_name || o.assigned_courier_name || null,
+          lat: coords?.lat ?? null,
+          lng: coords?.lng ?? null,
+          slaElapsedMinutes,
+          slaLimitMinutes,
+          slaStatus,
+        });
+      }
+
+      // Geocodifica até 5 pedidos ativos sem coordenadas em background com timeout curto
+      if (geocodeQueueOrders.length > 0) {
+        void (async () => {
+          for (const item of geocodeQueueOrders) {
+            try {
+              const coords = await geocodeAddressWithCache(item.address);
+              if (coords) {
+                await persistOrderCoordsSafe(supabaseAdmin, item.order, coords);
+              }
+            } catch (_) {}
+          }
+        })();
+      }
+
+      // Filiais com coordenadas (geocodifica 1x e persiste em background se tiver endereço)
+      const branchesOutput = await Promise.all(
+        ctx.authorizedBranches.map(async (b: any) => {
+          let coords = getTenantCoords(b);
+          const fullAddress = formatTenantFullAddress(b);
+          if (!coords && fullAddress) {
+            coords = await geocodeAddressWithCache(fullAddress);
+            if (coords) {
+              void persistBranchCoordsSafe(supabaseAdmin, b, coords);
+            }
+          }
+          const stats = branchStats.get(String(b.id)) || { readyCount: 0, inRouteCount: 0 };
+          return {
+            id: String(b.id),
+            name: b.name || "Filial",
+            slug: b.slug || "",
+            address: fullAddress,
+            primaryColor: b.primary_color || "#059669",
+            lat: coords?.lat ?? null,
+            lng: coords?.lng ?? null,
+            readyCount: stats.readyCount,
+            inRouteCount: stats.inRouteCount,
+            slaMinutes: getTenantDeliverySlaMinutes(b),
+          };
+        })
+      );
+
+      // Monta lista combinada de motoboys da rede + localização GPS + paradas pendentes
+      const locByAnyId = new Map<string, any>();
+      for (const loc of locationsRows) {
+        if (loc?.courier_user_id) {
+          locByAnyId.set(String(loc.courier_user_id), loc);
+        }
+      }
+
+      let couriersOnline = 0;
+      let couriersAvailable = 0;
+
+      const couriersOutput = couriersBase.map((c: any) => {
+        const candidateSet = new Set([c.id, c.supabaseUserId].filter(Boolean).map(String));
+        let loc: any = null;
+        for (const cid of candidateSet) {
+          if (locByAnyId.has(cid)) {
+            loc = locByAnyId.get(cid);
+            break;
+          }
+        }
+
+        const courierActiveRoutes = activeRoutes.filter(
+          (r: any) => r.courier_user_id && candidateSet.has(String(r.courier_user_id))
+        );
+        const inProgressRoute = courierActiveRoutes.find((r: any) => r.status === "IN_PROGRESS");
+        const plannedRoute = courierActiveRoutes.find((r: any) => r.status === "PLANNED");
+        const primaryRoute = inProgressRoute || plannedRoute || null;
+
+        const routeStops = primaryRoute ? stopsByRoute.get(primaryRoute.id) || [] : [];
+        const pendingStops = routeStops.filter(
+          (st: any) => st.status === "PENDING" || st.status === "PICKED_UP"
+        );
+
+        const isOnline = Boolean(loc?.is_online);
+        const lastPingMs = loc?.last_ping_at ? new Date(loc.last_ping_at).getTime() : 0;
+        const lastPingSecondsAgo =
+          lastPingMs > 0 && Number.isFinite(lastPingMs)
+            ? Math.max(0, Math.round((nowMs - lastPingMs) / 1000))
+            : null;
+        const isSignalStale = Boolean(isOnline && lastPingMs > 0 && nowMs - lastPingMs > COURIER_STALE_MS);
+
+        const availabilityStatus: "OFFLINE" | "AVAILABLE" | "PLANNED_ROUTE" | "IN_ROUTE" = !isOnline
+          ? "OFFLINE"
+          : inProgressRoute
+          ? "IN_ROUTE"
+          : plannedRoute
+          ? "PLANNED_ROUTE"
+          : "AVAILABLE";
+
+        if (isOnline) couriersOnline += 1;
+        if (isOnline && availabilityStatus === "AVAILABLE") couriersAvailable += 1;
+
+        const pendingRouteStops = pendingStops.map((st: any) => {
+          const ord = orderLookup.get(`${st.tenant_id}::${st.order_id}`);
+          const sCoords = getOrderStoredCoords(ord, st);
+          return {
+            stopId: st.id,
+            orderId: st.order_id,
+            stopOrder: st.stop_order,
+            status: st.status,
+            customerName: ord?.customer?.name || "Cliente",
+            address: ord ? formatOrderAddress(ord) : "",
+            lat: sCoords?.lat ?? null,
+            lng: sCoords?.lng ?? null,
+          };
+        });
+
+        const lastPendingWithCoords = [...pendingRouteStops]
+          .reverse()
+          .find((s) => s.lat !== null && s.lng !== null);
+
+        return {
+          id: c.id,
+          supabaseUserId: c.supabaseUserId || null,
+          courierUserId: String(loc?.courier_user_id || c.supabaseUserId || c.id),
+          tenantId: c.tenantId,
+          name: c.name,
+          phone: c.phone || "",
+          vehicleInfo: c.vehicleInfo || loc?.vehicle_info || "",
+          isOnline,
+          availabilityStatus,
+          isSignalStale,
+          activeRouteId: primaryRoute?.id || loc?.active_route_id || null,
+          activeStopsRemaining: pendingStops.length,
+          activeStopsTotal: routeStops.length,
+          lat: loc?.lat !== undefined && loc?.lat !== null ? Number(loc.lat) : null,
+          lng: loc?.lng !== undefined && loc?.lng !== null ? Number(loc.lng) : null,
+          accuracyMeters: loc?.accuracy_meters ?? null,
+          speedKmh: loc?.speed_kmh ?? null,
+          heading: loc?.heading ?? null,
+          batteryLevel: loc?.battery_level ?? null,
+          lastPingAt: loc?.last_ping_at || null,
+          lastPingSecondsAgo,
+          lastStopCoords: lastPendingWithCoords
+            ? { lat: Number(lastPendingWithCoords.lat), lng: Number(lastPendingWithCoords.lng) }
+            : null,
+          pendingRouteStops,
+        };
+      });
+
+      const readyCount = activeMapOrders.filter((o) => o.hubStage === "ready").length;
+      const inRouteCount = activeMapOrders.filter((o) => o.hubStage === "in_route").length;
+
+      return res.json({
+        success: true,
+        networkKey: ctx.networkKey,
+        branches: branchesOutput,
+        couriers: couriersOutput,
+        orders: activeMapOrders,
+        kpis: {
+          couriersOnline,
+          couriersAvailable,
+          readyCount,
+          inRouteCount,
+          slaBreachedCount,
+          failedCount,
+        },
+        serverTime: new Date().toISOString(),
+      });
+    } catch (err: any) {
+      console.error("[DeliveryHub LiveMap Error]:", err);
+      return res.status(500).json({ success: false, error: err?.message || "Erro ao carregar mapa ao vivo." });
+    }
+  });
+
+  // 16. Ranking inteligente do Motoboy Mais Próximo da Filial de Saída
+  app.get("/api/v1/delivery-hub/nearest-couriers", async (req: Request, res: Response) => {
+    try {
+      const auth = await authenticateDeliveryHubRequest(supabaseAdmin, req);
+      if ("error" in auth) {
+        return res.status(auth.status).json({ success: false, error: auth.error });
+      }
+      const { ctx } = auth;
+      if (ctx.isCourier) {
+        return res.status(403).json({ success: false, error: "Acesso restrito aos gestores da torre." });
+      }
+
+      const branchMap = new Map<string, any>();
+      ctx.authorizedBranches.forEach((b) => branchMap.set(String(b.id), b));
+      const branchIds = Array.from(branchMap.keys());
+
+      const originTenantId = String(req.query.originTenantId || ctx.requestedTenant.id).trim();
+      if (!branchMap.has(originTenantId)) {
+        return res.status(403).json({
+          success: false,
+          error: "Filial de origem não pertence à rede autorizada.",
+        });
+      }
+      const originBranch = branchMap.get(originTenantId);
+      let originCoords = getTenantCoords(originBranch);
+      if (!originCoords) {
+        const addr = formatTenantFullAddress(originBranch);
+        if (addr) {
+          originCoords = await geocodeAddressWithCache(addr);
+          if (originCoords) {
+            void persistBranchCoordsSafe(supabaseAdmin, originBranch, originCoords);
+          }
+        }
+      }
+
+      const [couriersBase, locationsRows, routesRes] = await Promise.all([
+        fetchCouriersForNetwork(supabaseAdmin, branchIds),
+        fetchCourierLocationsForNetwork(supabaseAdmin, branchIds, ctx.networkKey),
+        branchIds.length > 0
+          ? supabaseAdmin
+              .from("delivery_routes")
+              .select("id, courier_user_id, status")
+              .in("origin_tenant_id", branchIds)
+              .in("status", ["PLANNED", "IN_PROGRESS"])
+          : Promise.resolve({ data: [] } as any),
+      ]);
+
+      const activeRoutes: any[] = routesRes?.data || [];
+      const activeRouteIds = activeRoutes.map((r: any) => r.id);
+      const stopsCountByRoute = new Map<string, { pending: number; total: number }>();
+
+      if (activeRouteIds.length > 0) {
+        const { data: stops } = await supabaseAdmin
+          .from("delivery_route_stops")
+          .select("route_id, status")
+          .in("route_id", activeRouteIds);
+
+        for (const s of stops || []) {
+          const prev = stopsCountByRoute.get(s.route_id) || { pending: 0, total: 0 };
+          prev.total += 1;
+          if (s.status === "PENDING" || s.status === "PICKED_UP") prev.pending += 1;
+          stopsCountByRoute.set(s.route_id, prev);
+        }
+      }
+
+      const locByAnyId = new Map<string, any>();
+      for (const loc of locationsRows) {
+        if (loc?.courier_user_id) locByAnyId.set(String(loc.courier_user_id), loc);
+      }
+
+      const nowMs = Date.now();
+
+      const scored = couriersBase.map((c: any) => {
+        const candidateSet = new Set([c.id, c.supabaseUserId].filter(Boolean).map(String));
+        let loc: any = null;
+        for (const cid of candidateSet) {
+          if (locByAnyId.has(cid)) {
+            loc = locByAnyId.get(cid);
+            break;
+          }
+        }
+
+        const cRoutes = activeRoutes.filter(
+          (r: any) => r.courier_user_id && candidateSet.has(String(r.courier_user_id))
+        );
+        const inProgress = cRoutes.find((r: any) => r.status === "IN_PROGRESS");
+        const planned = cRoutes.find((r: any) => r.status === "PLANNED");
+
+        let activeStopsRemaining = 0;
+        let activeStopsTotal = 0;
+        for (const r of cRoutes) {
+          const st = stopsCountByRoute.get(r.id);
+          if (st) {
+            activeStopsRemaining += st.pending;
+            activeStopsTotal += st.total;
+          }
+        }
+
+        const isOnline = Boolean(loc?.is_online);
+        const lastPingMs = loc?.last_ping_at ? new Date(loc.last_ping_at).getTime() : 0;
+        const lastPingSecondsAgo =
+          lastPingMs > 0 && Number.isFinite(lastPingMs)
+            ? Math.max(0, Math.round((nowMs - lastPingMs) / 1000))
+            : null;
+        const isSignalStale = Boolean(isOnline && lastPingMs > 0 && nowMs - lastPingMs > COURIER_STALE_MS);
+
+        const availabilityStatus: "OFFLINE" | "AVAILABLE" | "PLANNED_ROUTE" | "IN_ROUTE" = !isOnline
+          ? "OFFLINE"
+          : inProgress
+          ? "IN_ROUTE"
+          : planned
+          ? "PLANNED_ROUTE"
+          : "AVAILABLE";
+
+        const cLat = loc?.lat !== undefined && loc?.lat !== null ? Number(loc.lat) : null;
+        const cLng = loc?.lng !== undefined && loc?.lng !== null ? Number(loc.lng) : null;
+        const hasGpsCoords = cLat !== null && cLng !== null && Number.isFinite(cLat) && Number.isFinite(cLng);
+
+        let distanceKm: number | null = null;
+        let etaMinutes: number | null = null;
+        if (originCoords && hasGpsCoords) {
+          const straightKm = haversineKm(originCoords.lat, originCoords.lng, cLat!, cLng!);
+          distanceKm = Number((straightKm * 1.3).toFixed(2));
+          // Velocidade média urbana moto ~28 km/h
+          etaMinutes = Math.max(1, Math.round((distanceKm / 28) * 60));
+        }
+
+        // Prioridade operacional solicitada:
+        // 1. Online e Livre (AVAILABLE) com GPS recente
+        // 2. Em Rota (IN_ROUTE) com apenas 1 entrega restante (com GPS recente)
+        // 3. Rota Planejada ou demais Em Rota (ou Online Livre sem GPS recente)
+        // 4. Offline ou sem GPS
+        let priorityTier = 4;
+        if (isOnline && !isSignalStale && hasGpsCoords) {
+          if (availabilityStatus === "AVAILABLE") {
+            priorityTier = 1;
+          } else if (availabilityStatus === "IN_ROUTE" && activeStopsRemaining === 1) {
+            priorityTier = 2;
+          } else {
+            priorityTier = 3;
+          }
+        } else if (isOnline) {
+          priorityTier = 3;
+        }
+
+        let statusHint = "Offline / Sem GPS";
+        if (isOnline && isSignalStale) {
+          statusHint = "Sinal GPS antigo (> 5 min)";
+        } else if (availabilityStatus === "AVAILABLE") {
+          statusHint = hasGpsCoords ? "Online e Livre" : "Online (sem GPS)";
+        } else if (availabilityStatus === "IN_ROUTE") {
+          statusHint =
+            activeStopsRemaining === 1
+              ? "Em rota (1 entrega restante)"
+              : `Em rota (${activeStopsRemaining} entregas restantes)`;
+        } else if (availabilityStatus === "PLANNED_ROUTE") {
+          statusHint = `Rota planejada (${activeStopsRemaining} parada${activeStopsRemaining === 1 ? "" : "s"})`;
+        }
+
+        return {
+          id: c.id,
+          supabaseUserId: c.supabaseUserId || null,
+          courierUserId: String(loc?.courier_user_id || c.supabaseUserId || c.id),
+          name: c.name,
+          phone: c.phone || "",
+          vehicleInfo: c.vehicleInfo || loc?.vehicle_info || "",
+          isOnline,
+          isSignalStale,
+          availabilityStatus,
+          status: availabilityStatus,
+          activeStopsRemaining,
+          activeStopsTotal,
+          distanceKm,
+          distanceLabel: distanceKm !== null ? formatDistanceLabelBr(distanceKm) : "Sem GPS",
+          etaMinutes,
+          isRecommended: false,
+          lastPingSecondsAgo,
+          statusHint,
+          _priorityTier: priorityTier,
+        };
+      });
+
+      scored.sort((a: any, b: any) => {
+        if (a._priorityTier !== b._priorityTier) return a._priorityTier - b._priorityTier;
+        const da = a.distanceKm !== null ? a.distanceKm : Number.POSITIVE_INFINITY;
+        const db = b.distanceKm !== null ? b.distanceKm : Number.POSITIVE_INFINITY;
+        if (da !== db) return da - db;
+        return String(a.name).localeCompare(String(b.name), "pt-BR");
+      });
+
+      const firstAvailable = scored.find((item: any) => item._priorityTier === 1);
+      if (firstAvailable) {
+        firstAvailable.isRecommended = true;
+      }
+
+      const cleaned = scored.map(({ _priorityTier, ...rest }: any) => rest);
+
+      return res.json({
+        success: true,
+        originBranchId: originBranch.id,
+        originBranchName: originBranch.name || "Filial",
+        originHasCoords: Boolean(originCoords),
+        couriers: cleaned,
+      });
+    } catch (err: any) {
+      console.error("[DeliveryHub NearestCouriers Error]:", err);
+      return res.status(500).json({ success: false, error: err?.message || "Erro ao calcular motoboys próximos." });
+    }
+  });
+
+  // 17. Reatribuição de Emergência de Rota (PLANNED ou IN_PROGRESS)
+  app.post("/api/v1/delivery-hub/routes/:routeId/reassign", async (req: Request, res: Response) => {
+    try {
+      const routeId = String(req.params.routeId || "").trim();
+      const newCourierUserId = String(req.body?.newCourierUserId || "").trim();
+      if (!isValidUuid(routeId)) {
+        return res.status(400).json({ success: false, error: "Identificador de rota inválido." });
+      }
+      if (!newCourierUserId || !isValidUuid(newCourierUserId)) {
+        return res.status(400).json({ success: false, error: "Informe um motoboy válido para reatribuição." });
+      }
+
+      const auth = await authenticateDeliveryHubRequest(supabaseAdmin, req);
+      if ("error" in auth) {
+        return res.status(auth.status).json({ success: false, error: auth.error });
+      }
+      const { ctx } = auth;
+      if (ctx.isCourier) {
+        return res.status(403).json({ success: false, error: "Apenas gestores podem reatribuir rotas." });
+      }
+
+      const branchMap = new Map<string, any>();
+      ctx.authorizedBranches.forEach((b) => branchMap.set(String(b.id), b));
+      const branchIds = Array.from(branchMap.keys());
+
+      const { data: existingRoute, error: rErr } = await supabaseAdmin
+        .from("delivery_routes")
+        .select("*")
+        .eq("id", routeId)
+        .maybeSingle();
+
+      if (rErr || !existingRoute) {
+        return res.status(404).json({ success: false, error: "Rota não encontrada." });
+      }
+      if (!branchMap.has(String(existingRoute.origin_tenant_id))) {
+        return res.status(403).json({ success: false, error: "Rota não pertence à rede autorizada." });
+      }
+      if (existingRoute.status !== "PLANNED" && existingRoute.status !== "IN_PROGRESS") {
+        return res.status(400).json({
+          success: false,
+          error: "Somente rotas planejadas ou em andamento podem ser reatribuídas.",
+        });
+      }
+
+      // Valida que o novo motoboy pertence estritamente às filiais autorizadas desta rede
+      const { data: courierRows } = await supabaseAdmin
+        .from("tenant_users")
+        .select("*")
+        .in("tenant_id", branchIds)
+        .eq("role", "courier")
+        .neq("is_active", false);
+
+      const newCourierTu = (courierRows || []).find(
+        (u: any) => String(u.id) === newCourierUserId || String(u.supabase_user_id || "") === newCourierUserId
+      ) || null;
+
+      if (!newCourierTu) {
+        return res.status(404).json({
+          success: false,
+          error: "Motoboy selecionado não encontrado ou não pertence a esta rede.",
+        });
+      }
+
+      const canonicalCourierId = String(newCourierTu.supabase_user_id || newCourierTu.id);
+      const newCourierName = String(newCourierTu.name || newCourierTu.email || "Motoboy").trim();
+      let newCourierPhone = String(newCourierTu.phone || "").trim();
+      if (!newCourierPhone && newCourierTu.supabase_user_id) {
+        try {
+          const { data: authU } = await supabaseAdmin.auth.admin.getUserById(newCourierTu.supabase_user_id);
+          newCourierPhone = String(authU?.user?.user_metadata?.phone || "");
+        } catch (_) {}
+      }
+
+      const oldCourierId = existingRoute.courier_user_id ? String(existingRoute.courier_user_id) : null;
+
+      await supabaseAdmin
+        .from("delivery_routes")
+        .update({
+          courier_user_id: canonicalCourierId,
+          courier_name: newCourierName,
+          courier_phone: newCourierPhone || null,
+        })
+        .eq("id", routeId);
+
+      // Atualiza apenas paradas ainda pendentes / em rota (não altera já entregues/falhas)
+      const { data: pendingStops } = await supabaseAdmin
+        .from("delivery_route_stops")
+        .select("order_id, tenant_id, status")
+        .eq("route_id", routeId)
+        .in("status", ["PENDING", "PICKED_UP"]);
+
+      for (const st of pendingStops || []) {
+        await safeUpdateOrderHubRow(
+          supabaseAdmin,
+          st.order_id,
+          st.tenant_id,
+          {
+            assigned_courier_id: canonicalCourierId,
+            assigned_courier_name: newCourierName,
+          },
+          {
+            assignedCourierId: canonicalCourierId,
+            assignedCourierName: newCourierName,
+          }
+        );
+      }
+
+      // Sincroniza courier_locations de ambos os motoboys (antigo e novo)
+      const oldIds: string[] = [];
+      if (oldCourierId) {
+        oldIds.push(oldCourierId);
+        const { data: oldTu } = await supabaseAdmin
+          .from("tenant_users")
+          .select("id, supabase_user_id")
+          .or(`id.eq.${oldCourierId},supabase_user_id.eq.${oldCourierId}`)
+          .in("tenant_id", branchIds);
+        (oldTu || []).forEach((tu: any) => {
+          if (tu.id) oldIds.push(String(tu.id));
+          if (tu.supabase_user_id) oldIds.push(String(tu.supabase_user_id));
+        });
+      }
+
+      await Promise.all([
+        syncCourierLocationStatus(supabaseAdmin, oldIds, branchIds, ctx.networkKey),
+        syncCourierLocationStatus(
+          supabaseAdmin,
+          [canonicalCourierId, String(newCourierTu.id)],
+          branchIds,
+          ctx.networkKey
+        ),
+      ]);
+
+      const { data: updatedRoute } = await supabaseAdmin
+        .from("delivery_routes")
+        .select("*")
+        .eq("id", routeId)
+        .single();
+      const enriched = await enrichRoutesWithStopsAndOrders(
+        supabaseAdmin,
+        updatedRoute ? [updatedRoute] : [],
+        branchMap
+      );
+
+      return res.json({
+        success: true,
+        route: enriched[0] || updatedRoute,
+      });
+    } catch (err: any) {
+      console.error("[DeliveryHub ReassignRoute Error]:", err);
+      return res.status(500).json({ success: false, error: err?.message || "Erro ao reatribuir rota." });
+    }
+  });
+
+  // 18. Geocodificar endereço da loja/filial (usado na Torre de Entregas e SuperAdminManager)
+  app.post("/api/v1/delivery-hub/branches/:branchId/geocode", async (req: Request, res: Response) => {
+    try {
+      const branchId = String(req.params.branchId || "").trim();
+      const rawAddressInput = String(req.body?.address || "").trim();
+
+      const authHeader = String(req.headers.authorization || "").trim();
+      const token = authHeader.toLowerCase().startsWith("bearer ") ? authHeader.slice(7).trim() : "";
+      if (!token || token === "undefined" || token === "null") {
+        return res.status(401).json({ success: false, error: "Sessão expirada ou não autenticada." });
+      }
+      const { data: authData, error: authErr } = await supabaseAdmin.auth.getUser(token);
+      const user = authData?.user;
+      if (authErr || !user) {
+        return res.status(401).json({ success: false, error: "Token de sessão inválido." });
+      }
+
+      const userEmail = String(user.email || "").toLowerCase().trim();
+      const isSuperAdmin =
+        SUPER_ADMIN_EMAILS.has(userEmail) ||
+        String(user.user_metadata?.role || "").toLowerCase().trim() === "super_admin";
+
+      let targetBranch: any = null;
+      if (branchId && branchId !== "new") {
+        if (isSuperAdmin) {
+          const { data: br } = await supabaseAdmin.from("tenants").select("*").eq("id", branchId).maybeSingle();
+          targetBranch = br || null;
+        } else {
+          const hubAuth = await authenticateDeliveryHubRequest(supabaseAdmin, req, branchId);
+          if ("error" in hubAuth) {
+            return res.status(hubAuth.status).json({ success: false, error: hubAuth.error });
+          }
+          if (hubAuth.ctx.isCourier) {
+            return res.status(403).json({ success: false, error: "Sem permissão para atualizar coordenadas da loja." });
+          }
+          targetBranch =
+            hubAuth.ctx.authorizedBranches.find((b: any) => String(b.id) === branchId) || null;
+          if (!targetBranch) {
+            return res.status(403).json({ success: false, error: "Filial não pertence à rede autorizada." });
+          }
+        }
+      } else if (!isSuperAdmin) {
+        return res.status(403).json({ success: false, error: "Sem permissão." });
+      }
+
+      const addressToGeocode = rawAddressInput || (targetBranch ? formatTenantFullAddress(targetBranch) : "");
+      if (!addressToGeocode || addressToGeocode.length < 5) {
+        return res.status(400).json({
+          success: false,
+          error: "Cadastre o endereço da loja (rua, cidade/UF) antes de buscar as coordenadas.",
+        });
+      }
+
+      const coords = await geocodeAddressWithCache(addressToGeocode);
+      if (!coords) {
+        return res.status(404).json({
+          success: false,
+          error: "Não foi possível localizar coordenadas para este endereço. Verifique rua, número e cidade.",
+        });
+      }
+
+      if (targetBranch && req.body?.persist !== false) {
+        await persistBranchCoordsSafe(supabaseAdmin, targetBranch, coords);
+      }
+
+      return res.json({
+        success: true,
+        branchId: targetBranch?.id || branchId,
+        latitude: coords.lat,
+        longitude: coords.lng,
+        formattedAddress: addressToGeocode,
+      });
+    } catch (err: any) {
+      console.error("[DeliveryHub BranchGeocode Error]:", err);
+      return res.status(500).json({ success: false, error: err?.message || "Erro ao geocodificar endereço da loja." });
     }
   });
 }
