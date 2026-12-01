@@ -47,8 +47,12 @@ export const Navbar: React.FC<NavbarProps> = ({
     "caixa",
     "vendedor",
     "entregador",
+    "delivery_manager",
+    "courier",
     "gerente"
   ].includes(userRole);
+  const isDeliveryProfile = userRole === "delivery_manager" || userRole === "courier";
+  const isCourierProfile = userRole === "courier";
 
   const isMatrixUser = isRestrictedRole ? false : (
     isMatrixUserProp !== undefined ? isMatrixUserProp : (
@@ -132,7 +136,7 @@ export const Navbar: React.FC<NavbarProps> = ({
           </div>
 
           {/* Center: Quick Tenant Selector for Matrix / Multi-Store Networks or Fixed Unit Chip */}
-          {currentView === ViewMode.ADMIN_PHARMACY && (
+          {currentView === ViewMode.ADMIN_PHARMACY && !isDeliveryProfile && (
             <div className="hidden lg:flex items-center mx-4">
               <TenantSelector
                 tenants={isMatrixUser ? networkTenants : [config]}
@@ -149,7 +153,7 @@ export const Navbar: React.FC<NavbarProps> = ({
           {/* Right Actions */}
           <div className="flex items-center gap-2 sm:gap-3 shrink-0">
              {/* Seletor compacto para telas médias/pequenas no topo */}
-             {currentView === ViewMode.ADMIN_PHARMACY && (
+             {currentView === ViewMode.ADMIN_PHARMACY && !isDeliveryProfile && (
                 <div className="flex lg:hidden">
                   <TenantSelector
                     tenants={isMatrixUser ? networkTenants : [config]}
@@ -173,8 +177,8 @@ export const Navbar: React.FC<NavbarProps> = ({
                 </button>
              )}
 
-             {/* Na visão de ADMIN, mostramos botão para ver a loja (oculto para Atendente de Chat) */}
-             {currentView === ViewMode.ADMIN_PHARMACY && !['chat_agent', 'chat_only', 'atendente_chat', 'atendente de chat'].includes(String(session?.role || '').toLowerCase().trim()) && (
+             {/* Na visão de ADMIN, mostramos botão para ver a loja (oculto para Atendente de Chat, Gestor de Entregas e Motoboy) */}
+             {currentView === ViewMode.ADMIN_PHARMACY && !['chat_agent', 'chat_only', 'atendente_chat', 'atendente de chat', 'delivery_manager', 'courier'].includes(String(session?.role || '').toLowerCase().trim()) && (
                  <button 
                     onClick={() => handleNavigate(ViewMode.CATALOG)}
                     className="hidden md:flex items-center gap-2 px-5 py-2.5 bg-brand/10 text-brand rounded-xl text-xs font-black uppercase tracking-wide hover:bg-brand/20 transition-colors"
@@ -194,8 +198,8 @@ export const Navbar: React.FC<NavbarProps> = ({
                  </button>
              )}
 
-              {/* Controle compacto de áudio no topo do painel */}
-              {currentView === ViewMode.ADMIN_PHARMACY && isStoreContext && (
+              {/* Controle compacto de áudio no topo do painel (oculto para motoboy e gestor de entregas) */}
+              {currentView === ViewMode.ADMIN_PHARMACY && isStoreContext && !isCourierProfile && !isDeliveryProfile && (
                 <OrderAudioControls
                   audioBlocked={audioBlocked}
                   soundType={config?.notificationSound}

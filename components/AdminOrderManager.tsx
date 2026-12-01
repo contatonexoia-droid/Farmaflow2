@@ -106,6 +106,51 @@ export const AdminOrderManager: React.FC<AdminOrderManagerProps> = ({
   });
   const [prescriptionsMap, setPrescriptionsMap] = useState<Record<string, string>>({});
   const [copiedCpfOrderId, setCopiedCpfOrderId] = useState<string | null>(null);
+  const [markingReadyOrderId, setMarkingReadyOrderId] = useState<string | null>(null);
+
+  const handleMarkReadyForPickup = async (order: Order) => {
+    if (!tenant?.deliveryHubEnabled) return;
+    setMarkingReadyOrderId(order.id);
+    try {
+      let token = "";
+      try {
+        const raw = localStorage.getItem("ff_session");
+        if (raw) token = JSON.parse(raw)?.access_token || "";
+      } catch (_) {}
+      const res = await fetch(
+        `/api/v1/delivery-hub/orders/${encodeURIComponent(order.id)}/ready-for-pickup`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-tenant-id": tenant.id,
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+          body: JSON.stringify({ tenantId: tenant.id }),
+        },
+      );
+      const data = await res.json();
+      if (!res.ok || data?.success === false) {
+        throw new Error(data?.error || "Erro ao marcar pedido como pronto para coleta.");
+      }
+      const readyAt = data.readyForPickupAt || new Date().toISOString();
+      onUpdateOrderCustomer(order.id, {
+        readyForPickupAt: readyAt,
+        ready_for_pickup_at: readyAt,
+        customer: {
+          ...(order.customer as any),
+          _deliveryHub: {
+            ...((order.customer as any)?._deliveryHub || {}),
+            readyForPickupAt: readyAt,
+          },
+        } as any,
+      });
+    } catch (err: any) {
+      alert(err?.message || "Erro ao marcar pedido como pronto.");
+    } finally {
+      setMarkingReadyOrderId(null);
+    }
+  };
 
   const getOrderPecInfo = (order: Order | null | undefined) => {
     if (!order) return { requested: false, cleanCpf: "", formattedCpf: "" };
@@ -1416,6 +1461,36 @@ export const AdminOrderManager: React.FC<AdminOrderManagerProps> = ({
                             <span>🛵</span> Notificar Entrega (WhatsApp)
                           </button>
                         )}
+
+                      {tenant?.deliveryHubEnabled === true &&
+                        !isDelivererMode &&
+                        order.deliveryMode !== "pickup" &&
+                        order.status !== "cancelled" &&
+                        order.status !== "dispatched" &&
+                        (order.readyForPickupAt || order.ready_for_pickup_at ? (
+                          <span className="px-3.5 py-2 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-xl text-xs font-black uppercase tracking-wider flex items-center gap-1.5 whitespace-nowrap shrink-0">
+                            <CheckCircle size={14} className="shrink-0" />
+                            Pronto p/ Coleta ·{" "}
+                            {new Date(
+                              String(order.readyForPickupAt || order.ready_for_pickup_at),
+                            ).toLocaleTimeString("pt-BR", {
+                              hour: "2-digit",
+                              minute: "2-digit",
+                            })}
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={markingReadyOrderId === order.id}
+                            onClick={() => void handleMarkReadyForPickup(order)}
+                            className="px-4 py-2 bg-amber-500 hover:bg-amber-600 text-white rounded-xl text-xs font-black uppercase tracking-widest transition-all flex items-center gap-2 active:scale-95 shadow-sm whitespace-nowrap shrink-0 disabled:opacity-50"
+                          >
+                            <Package size={14} className="shrink-0" />
+                            {markingReadyOrderId === order.id
+                              ? "Marcando..."
+                              : "Pronto p/ Coleta"}
+                          </button>
+                        ))}
                     </div>
                   </div>
 

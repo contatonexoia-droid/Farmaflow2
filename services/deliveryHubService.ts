@@ -1,0 +1,1934 @@
+import type { Express, Request, Response } from "express";
+import type { SupabaseClient } from "@supabase/supabase-js";
+import { evolutionApiService, isExclusiveInstanceName, isValidUuid } from "./evolutionApiService.js";
+import { botSentMessageIds, registerBotSentMessage } from "./botHandoffManager.js";
+import { sendOrderDispatchedPush } from "./webPushService.js";
+
+const SUPER_ADMIN_EMAILS = new Set(["contato.nexoia@gmail.com", "admin@drogaria.com"]);
+const DELIVERY_MANAGER_ROLES = new Set(["delivery_manager"]);
+const COURIER_ROLES = new Set(["courier"]);
+const MANAGER_ADMIN_ROLES = new Set([
+  "owner",
+  "admin",
+  "pharmacy_admin",
+  "gerente",
+  "matriz",
+  "admin_matriz",
+  "network_admin",
+  "master",
+  "super_admin",
+]);
+const ORDER_READY_ALLOWED_ROLES = new Set([
+  ...MANAGER_ADMIN_ROLES,
+  "delivery_manager",
+  "operador",
+  "operator",
+  "atendente",
+  "balconista",
+]);
+
+const GEOCODE_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+const geocodeCache = new Map<string, { lat: number; lng: number; expiresAt: number }>();
+
+export function isTenantDeliveryHubEnabled(tenantRow: any): boolean {
+  if (!tenantRow) return false;
+  return Boolean(
+    tenantRow.delivery_hub_enabled === true ||
+      tenantRow.deliveryHubEnabled === true ||
+      tenantRow.smart_banners?._deliveryHub?.enabled === true
+  );
+}
+
+export function getTenantDeliverySlaMinutes(tenantRow: any): number {
+  const raw = Number(
+    tenantRow?.delivery_sla_minutes ??
+      tenantRow?.deliverySlaMinutes ??
+      tenantRow?.smart_banners?._deliveryHub?.slaMinutes
+  );
+  return Number.isFinite(raw) && raw > 0 ? Math.round(raw) : 45;
+}
+
+function getTenantCoords(tenantRow: any): { lat: number; lng: number } | null {
+  const lat = Number(tenantRow?.latitude ?? tenantRow?.smart_banners?._deliveryHub?.latitude);
+  const lng = Number(tenantRow?.longitude ?? tenantRow?.smart_banners?._deliveryHub?.longitude);
+  if (Number.isFinite(lat) && Number.isFinite(lng) && (lat !== 0 || lng !== 0)) {
+    return { lat, lng };
+  }
+  return null;
+}
+
+function formatTenantFullAddress(t: any): string {
+  if (t?.full_address && String(t.full_address).trim()) {
+    return String(t.full_address).trim();
+  }
+  const parts = [
+    t?.street ? `${t.street}${t.address_number ? `, ${t.address_number}` : ""}` : "",
+    t?.neighborhood || "",
+    t?.city ? `${t.city}${t.state ? ` - ${t.state}` : ""}` : "",
+    t?.cep || "",
+  ]
+    .map((x) => String(x || "").trim())
+    .filter(Boolean);
+  return parts.join(", ");
+}
+
+function formatOrderAddress(order: any): string {
+  const c = order?.customer || {};
+  const streetNum = [c.address, c.addressNumber].filter((x) => String(x || "").trim()).join(", ");
+  const parts = [
+    streetNum,
+    c.neighborhood,
+    c.city,
+    c.cep,
+  ]
+    .map((x) => String(x || "").trim())
+    .filter((x) => x.length > 0 && !x.includes("*"));
+  return parts.join(", ");
+}
+
+function extractCoordsFromLocationUrl(url?: string | null): { lat: number; lng: number } | null {
+  const raw = String(url || "").trim();
+  if (!raw) return null;
+  const match =
+    raw.match(/[?&](?:q|query|ll)=(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)/i) ||
+    raw.match(/@(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)/);
+  if (match) {
+    const lat = Number(match[1]);
+    const lng = Number(match[2]);
+    if (Number.isFinite(lat) && Number.isFinite(lng) && Math.abs(lat) <= 90 && Math.abs(lng) <= 180) {
+      return { lat, lng };
+    }
+  }
+  return null;
+}
+
+function isOrderControlledOrPrescription(order: any): boolean {
+  if (!order) return false;
+  if (order.receipt_file || order.receiptFile || order.prescription_status || order.prescriptionStatus) {
+    return true;
+  }
+  const items = Array.isArray(order.items) ? order.items : [];
+  for (const item of items) {
+    if (!item) continue;
+    if (item.requires_prescription === true) return true;
+    const norm = (s: unknown) =>
+      String(s || "")
+        .toLowerCase()
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "");
+    const hay = `${norm(item.name)} ${norm(item.category)} ${norm(item.description)} ${norm(item.indications)}`;
+    if (
+      hay.includes("psicotropico") ||
+      hay.includes("controlado") ||
+      hay.includes("tarja preta") ||
+      hay.includes("tarja vermelha") ||
+      hay.includes("receita retida") ||
+      hay.includes("controle especial") ||
+      hay.includes("sngpc")
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function haversineKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const R = 6371;
+  const dLat = ((lat2 - lat1) * Math.PI) / 180;
+  const dLon = ((lon2 - lon1) * Math.PI) / 180;
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos((lat1 * Math.PI) / 180) *
+      Math.cos((lat2 * Math.PI) / 180) *
+      Math.sin(dLon / 2) *
+      Math.sin(dLon / 2);
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+function normalizeBrWaNumber(phone?: unknown): string {
+  const digits = String(phone || "").replace(/\D/g, "");
+  if (!digits) return "";
+  if (digits.startsWith("55") && digits.length >= 12) return digits;
+  if (digits.length >= 10 && digits.length <= 11) return `55${digits}`;
+  return digits;
+}
+
+async function geocodeAddressWithCache(rawAddress: string): Promise<{ lat: number; lng: number } | null> {
+  const clean = String(rawAddress || "").replace(/\s+/g, " ").trim();
+  if (!clean || clean.length < 5) return null;
+
+  const cacheKey = clean.toLowerCase();
+  const cached = geocodeCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return { lat: cached.lat, lng: cached.lng };
+  }
+
+  const googleKey = String(process.env.GOOGLE_MAPS_API_KEY || "").trim();
+  if (googleKey) {
+    try {
+      const url = `https://maps.googleapis.com/maps/api/geocode/json?address=${encodeURIComponent(clean)}&region=br&key=${encodeURIComponent(googleKey)}`;
+      const res = await fetch(url);
+      if (res.ok) {
+        const json = (await res.json()) as any;
+        const loc = json?.results?.[0]?.geometry?.location;
+        if (loc && Number.isFinite(Number(loc.lat)) && Number.isFinite(Number(loc.lng))) {
+          const coords = { lat: Number(loc.lat), lng: Number(loc.lng) };
+          geocodeCache.set(cacheKey, { ...coords, expiresAt: Date.now() + GEOCODE_CACHE_TTL_MS });
+          return coords;
+        }
+      }
+    } catch (_) {}
+  }
+
+  // Fallback seguro via Nominatim (com limpeza simples de CEP)
+  const simplified = clean
+    .replace(/\bCEP\s*:?\s*\d{5}-?\d{3}\b/gi, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  const variants = [simplified];
+  const noNum = simplified.replace(/,\s*\d+[\w/-]*/g, "");
+  if (noNum !== simplified) variants.push(noNum);
+
+  for (const variant of variants) {
+    try {
+      const res = await fetch(
+        `https://nominatim.openstreetmap.org/search?format=json&countrycodes=br&limit=1&q=${encodeURIComponent(variant)}`,
+        { headers: { "User-Agent": "FarmaFlowDeliveryHub/1.0" } }
+      );
+      if (res.ok) {
+        const arr = (await res.json()) as any[];
+        if (Array.isArray(arr) && arr[0]?.lat && arr[0]?.lon) {
+          const coords = { lat: Number(arr[0].lat), lng: Number(arr[0].lon) };
+          if (Number.isFinite(coords.lat) && Number.isFinite(coords.lng)) {
+            geocodeCache.set(cacheKey, { ...coords, expiresAt: Date.now() + GEOCODE_CACHE_TTL_MS });
+            return coords;
+          }
+        }
+      }
+    } catch (_) {}
+  }
+
+  return null;
+}
+
+function buildGoogleMapsMultiStopUrl(
+  originPoint: string,
+  stopPoints: string[]
+): string {
+  const validStops = stopPoints.filter((p) => String(p || "").trim().length > 0);
+  if (validStops.length === 0) return "";
+  const originEnc = encodeURIComponent(originPoint || validStops[0]);
+  const destEnc = encodeURIComponent(validStops[validStops.length - 1]);
+  const waypoints = validStops.slice(0, -1).map((p) => encodeURIComponent(p)).join("|");
+  return `https://www.google.com/maps/dir/?api=1&origin=${originEnc}&destination=${destEnc}${waypoints ? `&waypoints=${waypoints}` : ""}&travelmode=driving`;
+}
+
+function isMissingTableOrColError(err: any): boolean {
+  if (!err) return false;
+  const code = String(err.code || "");
+  const msg = `${err.message || ""} ${err.details || ""} ${err.hint || ""}`.toLowerCase();
+  return (
+    code === "42703" ||
+    code === "42P01" ||
+    code === "PGRST204" ||
+    code === "PGRST205" ||
+    msg.includes("does not exist") ||
+    msg.includes("schema cache") ||
+    msg.includes("could not find")
+  );
+}
+
+function stripOrderHubCols(row: any): any {
+  const copy = { ...row };
+  delete copy.ready_for_pickup_at;
+  delete copy.assigned_route_id;
+  delete copy.assigned_courier_id;
+  delete copy.assigned_courier_name;
+  delete copy.delivery_failure_reason;
+  return copy;
+}
+
+async function safeUpdateOrderHubRow(
+  supabaseAdmin: SupabaseClient,
+  orderId: string,
+  tenantId: string,
+  patchCols: Record<string, any>,
+  hubMetaPatch: Record<string, any>
+): Promise<void> {
+  const { data: existing } = await supabaseAdmin
+    .from("orders")
+    .select("id, customer")
+    .eq("id", orderId)
+    .eq("tenant_id", tenantId)
+    .maybeSingle();
+
+  const existingCust = (existing?.customer && typeof existing.customer === "object") ? existing.customer : {};
+  const nextCust = {
+    ...existingCust,
+    _deliveryHub: {
+      ...(existingCust._deliveryHub && typeof existingCust._deliveryHub === "object" ? existingCust._deliveryHub : {}),
+      ...hubMetaPatch,
+    },
+  };
+
+  const fullPatch = { ...patchCols, customer: nextCust };
+  const { error } = await supabaseAdmin
+    .from("orders")
+    .update(fullPatch)
+    .eq("id", orderId)
+    .eq("tenant_id", tenantId);
+
+  if (error && isMissingTableOrColError(error)) {
+    const safePatch = stripOrderHubCols(fullPatch);
+    await supabaseAdmin
+      .from("orders")
+      .update(safePatch)
+      .eq("id", orderId)
+      .eq("tenant_id", tenantId);
+  } else if (error) {
+    throw error;
+  }
+}
+
+interface AuthContext {
+  user: any;
+  role: string;
+  isSuperAdmin: boolean;
+  isDeliveryManager: boolean;
+  isCourier: boolean;
+  isManagerOrAdmin: boolean;
+  tenantUserRows: any[];
+  allowedBranchIds: string[] | null;
+  requestedTenant: any;
+  networkKey: string;
+  authorizedBranches: any[];
+  allNetworkBranches: any[];
+}
+
+async function authenticateDeliveryHubRequest(
+  supabaseAdmin: SupabaseClient,
+  req: Request,
+  rawTenantId?: string
+): Promise<{ ok: true; ctx: AuthContext } | { ok: false; status: number; error: string }> {
+  const authHeader = String(req.headers.authorization || "").trim();
+  const token = authHeader.toLowerCase().startsWith("bearer ") ? authHeader.slice(7).trim() : "";
+
+  if (!token || token === "undefined" || token === "null") {
+    return { ok: false, status: 401, error: "Sessão expirada ou não autenticada." };
+  }
+
+  const { data: authData, error: authErr } = await supabaseAdmin.auth.getUser(token);
+  const user = authData?.user;
+  if (authErr || !user) {
+    return { ok: false, status: 401, error: "Token de sessão inválido ou expirado." };
+  }
+
+  const userEmail = String(user.email || "").toLowerCase().trim();
+  let resolvedRole = String(user.user_metadata?.role || "").toLowerCase().trim();
+  const isSuperAdmin = SUPER_ADMIN_EMAILS.has(userEmail) || resolvedRole === "super_admin";
+
+  let userTenantRows: any[] = [];
+  try {
+    const orFilters: string[] = [`supabase_user_id.eq.${user.id}`, `id.eq.${user.id}`];
+    if (userEmail) orFilters.push(`email.ilike.${userEmail}`);
+    const { data: tuRows } = await supabaseAdmin
+      .from("tenant_users")
+      .select("*")
+      .or(orFilters.join(","));
+    if (Array.isArray(tuRows)) {
+      userTenantRows = tuRows.filter((r: any) => r.is_active !== false);
+    }
+  } catch (_) {}
+
+  const requestedId = String(
+    rawTenantId ||
+      req.query?.tenantId ||
+      req.body?.tenantId ||
+      req.headers["x-tenant-id"] ||
+      user.user_metadata?.tenant_id ||
+      user.user_metadata?.store_id ||
+      userTenantRows[0]?.tenant_id ||
+      ""
+  )
+    .trim()
+    .replace(/^store_/, "");
+
+  if (!requestedId) {
+    return { ok: false, status: 400, error: "Identificador da loja (tenantId) é obrigatório." };
+  }
+
+  let requestedTenant: any = null;
+  const { data: byId } = await supabaseAdmin.from("tenants").select("*").eq("id", requestedId).maybeSingle();
+  requestedTenant = byId || null;
+  if (!requestedTenant) {
+    const { data: bySlug } = await supabaseAdmin.from("tenants").select("*").eq("slug", requestedId).maybeSingle();
+    requestedTenant = bySlug || null;
+  }
+
+  if (!requestedTenant) {
+    return { ok: false, status: 404, error: "Loja não encontrada." };
+  }
+
+  const matchedTu =
+    userTenantRows.find(
+      (r: any) =>
+        String(r.tenant_id || "").trim() === requestedTenant.id ||
+        String(r.tenant_id || "").trim() === requestedTenant.slug
+    ) || userTenantRows[0];
+
+  if (matchedTu?.role) {
+    resolvedRole = String(matchedTu.role).toLowerCase().trim();
+  }
+  if (!resolvedRole && requestedTenant.admin_email && requestedTenant.admin_email.toLowerCase().trim() === userEmail) {
+    resolvedRole = "owner";
+  }
+
+  // Descobre todas as lojas da mesma rede (reutilizando network_id e is_network_master existentes)
+  const networkKey = String(
+    requestedTenant.network_id || (requestedTenant.is_network_master ? requestedTenant.id : requestedTenant.id)
+  ).trim();
+
+  let allNetworkBranches: any[] = [requestedTenant];
+  if (requestedTenant.network_id || requestedTenant.is_network_master) {
+    const { data: netRows } = await supabaseAdmin
+      .from("tenants")
+      .select("*")
+      .or(`id.eq.${networkKey},network_id.eq.${networkKey}`);
+    if (Array.isArray(netRows) && netRows.length > 0) {
+      allNetworkBranches = netRows;
+    }
+  }
+
+  const enabledBranches = allNetworkBranches.filter(isTenantDeliveryHubEnabled);
+  if (enabledBranches.length === 0 && !isSuperAdmin) {
+    return {
+      ok: false,
+      status: 403,
+      error: "O módulo Gestor de Entregas Multi-Filial não está ativado para esta loja ou rede.",
+    };
+  }
+
+  const poolBranches = enabledBranches.length > 0 ? enabledBranches : allNetworkBranches;
+
+  const isDeliveryManager = !isSuperAdmin && DELIVERY_MANAGER_ROLES.has(resolvedRole);
+  const isCourier = !isSuperAdmin && COURIER_ROLES.has(resolvedRole);
+  const isManagerOrAdmin = isSuperAdmin || MANAGER_ADMIN_ROLES.has(resolvedRole);
+  const canMarkReady = isManagerOrAdmin || isDeliveryManager || ORDER_READY_ALLOWED_ROLES.has(resolvedRole);
+
+  if (!canMarkReady && !isCourier) {
+    return { ok: false, status: 403, error: "Perfil sem permissão para acessar o Gestor de Entregas." };
+  }
+
+  // Valida vínculo com a loja ou rede
+  if (!isSuperAdmin) {
+    const branchIdSet = new Set(allNetworkBranches.map((b: any) => String(b.id)));
+    const metaTenantId = String(user.user_metadata?.tenant_id || user.user_metadata?.store_id || "").trim();
+    const belongsToNetwork =
+      branchIdSet.has(user.id) ||
+      (metaTenantId && branchIdSet.has(metaTenantId)) ||
+      userTenantRows.some((r: any) => branchIdSet.has(String(r.tenant_id || ""))) ||
+      allNetworkBranches.some((b: any) => b.admin_email && b.admin_email.toLowerCase().trim() === userEmail);
+
+    if (!belongsToNetwork) {
+      return { ok: false, status: 403, error: "Usuário não pertence a esta rede ou filial." };
+    }
+  }
+
+  const rawAllowed =
+    matchedTu?.allowed_branch_ids ??
+    user.user_metadata?.allowed_branch_ids ??
+    null;
+  const allowedBranchIds =
+    Array.isArray(rawAllowed) && rawAllowed.length > 0
+      ? rawAllowed.map((id: any) => String(id).trim()).filter(Boolean)
+      : null;
+
+  let authorizedBranches = poolBranches;
+  if (isDeliveryManager && allowedBranchIds && allowedBranchIds.length > 0) {
+    const allowedSet = new Set(allowedBranchIds);
+    const filtered = poolBranches.filter((b: any) => allowedSet.has(String(b.id)));
+    if (filtered.length > 0) authorizedBranches = filtered;
+  }
+
+  return {
+    ok: true,
+    ctx: {
+      user,
+      role: resolvedRole || (isSuperAdmin ? "super_admin" : "operador"),
+      isSuperAdmin,
+      isDeliveryManager,
+      isCourier,
+      isManagerOrAdmin,
+      tenantUserRows: userTenantRows,
+      allowedBranchIds,
+      requestedTenant,
+      networkKey,
+      authorizedBranches,
+      allNetworkBranches,
+    },
+  };
+}
+
+function serializeBranch(b: any) {
+  const coords = getTenantCoords(b);
+  return {
+    id: b.id,
+    slug: b.slug,
+    name: b.name || "Filial",
+    primaryColor: b.primary_color || "#059669",
+    fullAddress: formatTenantFullAddress(b),
+    street: b.street || "",
+    address_number: b.address_number || "",
+    neighborhood: b.neighborhood || "",
+    city: b.city || "",
+    state: b.state || "",
+    cep: b.cep || "",
+    whatsapp: b.whatsapp || "",
+    latitude: coords?.lat ?? null,
+    longitude: coords?.lng ?? null,
+    deliverySlaMinutes: getTenantDeliverySlaMinutes(b),
+    deliveryHubEnabled: isTenantDeliveryHubEnabled(b),
+    isNetworkMaster: Boolean(b.is_network_master),
+  };
+}
+
+async function fetchCouriersForNetwork(
+  supabaseAdmin: SupabaseClient,
+  branchIds: string[]
+) {
+  if (branchIds.length === 0) return [];
+  const { data: rows } = await supabaseAdmin
+    .from("tenant_users")
+    .select("*")
+    .in("tenant_id", branchIds)
+    .in("role", ["courier"])
+    .neq("is_active", false);
+
+  const couriers = (rows || []).map((u: any) => ({
+    id: String(u.id),
+    supabase_user_id: u.supabase_user_id || null,
+    supabaseUserId: u.supabase_user_id || null,
+    name: u.name || u.email || "Motoboy",
+    email: u.email || "",
+    phone: u.phone || "",
+    vehicleInfo: u.vehicle_info || "",
+    defaultDeliveryFee: Number(u.default_delivery_fee) || 0,
+    tenantId: String(u.tenant_id),
+    isActive: u.is_active !== false,
+    activeRoutesCount: 0,
+    activeStopsCount: 0,
+  }));
+
+  // Complementa metadata Auth caso coluna SQL de phone/vehicle ainda não exista
+  for (const c of couriers) {
+    if ((!c.phone || !c.vehicleInfo) && c.supabase_user_id) {
+      try {
+        const { data: authRes } = await supabaseAdmin.auth.admin.getUserById(c.supabase_user_id);
+        const meta = authRes?.user?.user_metadata || {};
+        if (!c.phone && meta.phone) c.phone = String(meta.phone);
+        if (!c.vehicleInfo && meta.vehicle_info) c.vehicleInfo = String(meta.vehicle_info);
+        if (!c.defaultDeliveryFee && meta.default_delivery_fee) {
+          c.defaultDeliveryFee = Number(meta.default_delivery_fee) || 0;
+        }
+      } catch (_) {}
+    }
+  }
+
+  // Contabiliza entregas ativas em rotas PLANNED ou IN_PROGRESS
+  try {
+    const { data: activeRoutes } = await supabaseAdmin
+      .from("delivery_routes")
+      .select("id, courier_user_id, status")
+      .in("origin_tenant_id", branchIds)
+      .in("status", ["PLANNED", "IN_PROGRESS"]);
+
+    if (Array.isArray(activeRoutes) && activeRoutes.length > 0) {
+      const routeIds = activeRoutes.map((r: any) => r.id);
+      const { data: activeStops } = await supabaseAdmin
+        .from("delivery_route_stops")
+        .select("route_id, status")
+        .in("route_id", routeIds)
+        .in("status", ["PENDING", "PICKED_UP"]);
+
+      const stopCountByRoute = new Map<string, number>();
+      for (const s of activeStops || []) {
+        stopCountByRoute.set(s.route_id, (stopCountByRoute.get(s.route_id) || 0) + 1);
+      }
+
+      for (const r of activeRoutes) {
+        const matched = couriers.find(
+          (c) => c.id === r.courier_user_id || (c.supabase_user_id && c.supabase_user_id === r.courier_user_id)
+        );
+        if (matched) {
+          matched.activeRoutesCount += 1;
+          matched.activeStopsCount += stopCountByRoute.get(r.id) || 0;
+        }
+      }
+    }
+  } catch (_) {}
+
+  return couriers;
+}
+
+async function enrichRoutesWithStopsAndOrders(
+  supabaseAdmin: SupabaseClient,
+  routes: any[],
+  branchMap: Map<string, any>
+) {
+  if (!Array.isArray(routes) || routes.length === 0) return [];
+  const routeIds = routes.map((r) => r.id);
+
+  const { data: stops } = await supabaseAdmin
+    .from("delivery_route_stops")
+    .select("*")
+    .in("route_id", routeIds)
+    .order("stop_order", { ascending: true });
+
+  const orderIds = Array.from(new Set((stops || []).map((s: any) => String(s.order_id)).filter(Boolean)));
+  const tenantIds = Array.from(new Set((stops || []).map((s: any) => String(s.tenant_id)).filter(Boolean)));
+
+  const orderMap = new Map<string, any>();
+  if (orderIds.length > 0 && tenantIds.length > 0) {
+    const { data: orderRows } = await supabaseAdmin
+      .from("orders")
+      .select("*")
+      .in("tenant_id", tenantIds)
+      .in("id", orderIds);
+
+    for (const o of orderRows || []) {
+      orderMap.set(`${o.tenant_id}::${o.id}`, o);
+      if (!orderMap.has(String(o.id))) orderMap.set(String(o.id), o);
+    }
+  }
+
+  const stopsByRoute = new Map<string, any[]>();
+  for (const s of stops || []) {
+    const ord = orderMap.get(`${s.tenant_id}::${s.order_id}`) || orderMap.get(String(s.order_id)) || null;
+    const br = branchMap.get(String(s.tenant_id));
+    const enrichedStop = {
+      ...s,
+      branchName: br?.name || "Filial",
+      branchColor: br?.primary_color || "#059669",
+      requiresPrescription: isOrderControlledOrPrescription(ord),
+      order: ord
+        ? {
+            id: ord.id,
+            tenantId: ord.tenant_id,
+            customer: ord.customer || {},
+            items: Array.isArray(ord.items) ? ord.items : [],
+            total: Number(ord.total) || 0,
+            date: ord.date || ord.created_at,
+            status: ord.status || "pending",
+            observation: ord.observation || "",
+            receiptFile: ord.receipt_file || "",
+            deliveryMode: ord.delivery_mode || "delivery",
+            appliedCoupon: ord.applied_coupon || undefined,
+            couponDiscount: Number(ord.coupon_discount) || 0,
+            readyForPickupAt: ord.ready_for_pickup_at || ord.customer?._deliveryHub?.readyForPickupAt || undefined,
+            deliveryFailureReason: ord.delivery_failure_reason || ord.customer?._deliveryHub?.deliveryFailureReason || undefined,
+          }
+        : null,
+    };
+    const arr = stopsByRoute.get(s.route_id) || [];
+    arr.push(enrichedStop);
+    stopsByRoute.set(s.route_id, arr);
+  }
+
+  return routes.map((r) => {
+    const originBr = branchMap.get(String(r.origin_tenant_id));
+    return {
+      ...r,
+      estimated_duration_minutes: r.estimated_duration_min ?? null,
+      originBranchName: originBr?.name || "Filial Origem",
+      originBranchAddress: originBr ? formatTenantFullAddress(originBr) : "",
+      stops: stopsByRoute.get(r.id) || [],
+    };
+  });
+}
+
+function isOrderMatchesCourier(route: any, ctx: AuthContext): boolean {
+  if (!ctx.isCourier) return true;
+  const candidateIds = new Set<string>([
+    ctx.user.id,
+    ...ctx.tenantUserRows.map((tu: any) => String(tu.id)).filter(Boolean),
+  ]);
+  return Boolean(route?.courier_user_id && candidateIds.has(String(route.courier_user_id)));
+}
+
+export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseClient): void {
+  // 1. Bootstrap (branches autorizadas + motoboys + permissões)
+  app.get("/api/v1/delivery-hub/bootstrap", async (req: Request, res: Response) => {
+    try {
+      const auth = await authenticateDeliveryHubRequest(supabaseAdmin, req);
+      if ("error" in auth) {
+        return res.status(auth.status).json({ success: false, error: auth.error });
+      }
+      const { ctx } = auth;
+      const branches = ctx.authorizedBranches.map(serializeBranch);
+      const branchIds = branches.map((b) => b.id);
+      const couriers = ctx.isCourier ? [] : await fetchCouriersForNetwork(supabaseAdmin, branchIds);
+
+      return res.json({
+        success: true,
+        networkKey: ctx.networkKey,
+        role: ctx.role,
+        isSuperAdmin: ctx.isSuperAdmin,
+        isDeliveryManager: ctx.isDeliveryManager,
+        isCourier: ctx.isCourier,
+        allowedBranchIds: ctx.allowedBranchIds,
+        slaMinutes: getTenantDeliverySlaMinutes(ctx.requestedTenant),
+        branches,
+        couriers,
+      });
+    } catch (err: any) {
+      console.error("[DeliveryHub Bootstrap Error]:", err);
+      return res.status(500).json({ success: false, error: err?.message || "Erro ao inicializar Gestor de Entregas." });
+    }
+  });
+
+  // 2. Fila de Pedidos Multi-Filial (Exclusivo Gestor / Gerente / Matriz / SuperAdmin — bloqueado para Motoboy)
+  app.get("/api/v1/delivery-hub/orders", async (req: Request, res: Response) => {
+    try {
+      const auth = await authenticateDeliveryHubRequest(supabaseAdmin, req);
+      if ("error" in auth) {
+        return res.status(auth.status).json({ success: false, error: auth.error });
+      }
+      const { ctx } = auth;
+      if (ctx.isCourier) {
+        return res.status(403).json({ success: false, error: "Acesso restrito às rotas atribuídas a você." });
+      }
+
+      const filterBranchId = String(req.query.branchId || "all").trim();
+      const filterStatus = String(req.query.status || "all").trim();
+      const search = String(req.query.search || "").toLowerCase().trim();
+      const dateStr = String(req.query.date || "").trim();
+
+      const branchMap = new Map<string, any>();
+      ctx.authorizedBranches.forEach((b) => branchMap.set(String(b.id), b));
+
+      const targetBranchIds =
+        filterBranchId !== "all" && branchMap.has(filterBranchId)
+          ? [filterBranchId]
+          : Array.from(branchMap.keys());
+
+      if (targetBranchIds.length === 0) {
+        return res.json({ success: true, orders: [] });
+      }
+
+      // Busca últimos 350 pedidos das filiais autorizadas (exclui pickup na fila de entrega)
+      const { data: rawOrders, error: ordErr } = await supabaseAdmin
+        .from("orders")
+        .select("*")
+        .in("tenant_id", targetBranchIds)
+        .order("date", { ascending: false })
+        .limit(350);
+
+      if (ordErr) throw ordErr;
+
+      const deliveryOrders = (rawOrders || []).filter((o: any) => {
+        if (!o || o.status === "cancelled") return false;
+        if (String(o.delivery_mode || o.deliveryMode || "delivery").toLowerCase() === "pickup") return false;
+        if (dateStr) {
+          const oDate = String(o.date || o.created_at || "").split("T")[0];
+          if (oDate !== dateStr) return false;
+        }
+        return true;
+      });
+
+      // Busca stops vinculados aos pedidos para estado exato de rota
+      const stopByOrderKey = new Map<string, any>();
+      const routeById = new Map<string, any>();
+      try {
+        const orderIds = deliveryOrders.map((o: any) => String(o.id));
+        if (orderIds.length > 0) {
+          const { data: stops } = await supabaseAdmin
+            .from("delivery_route_stops")
+            .select("*")
+            .in("order_id", orderIds)
+            .in("tenant_id", targetBranchIds)
+            .order("created_at", { ascending: false });
+
+          const routeIds = Array.from(new Set((stops || []).map((s: any) => s.route_id).filter(Boolean)));
+          if (routeIds.length > 0) {
+            const { data: routes } = await supabaseAdmin
+              .from("delivery_routes")
+              .select("*")
+              .in("id", routeIds);
+            for (const r of routes || []) routeById.set(r.id, r);
+          }
+
+          for (const s of stops || []) {
+            const route = routeById.get(s.route_id);
+            if (route?.status === "CANCELLED") continue;
+            const key = `${s.tenant_id}::${s.order_id}`;
+            if (!stopByOrderKey.has(key)) {
+              stopByOrderKey.set(key, { stop: s, route });
+            }
+          }
+        }
+      } catch (_) {}
+
+      const todayStr = new Date().toISOString().split("T")[0];
+
+      const enriched = deliveryOrders
+        .map((o: any) => {
+          const br = branchMap.get(String(o.tenant_id));
+          const stopEntry = stopByOrderKey.get(`${o.tenant_id}::${o.id}`);
+          const activeStop = stopEntry?.stop || null;
+          const activeRoute = stopEntry?.route || null;
+
+          const readyAt = o.ready_for_pickup_at || o.customer?._deliveryHub?.readyForPickupAt || undefined;
+          const failureReason =
+            activeStop?.failure_reason ||
+            o.delivery_failure_reason ||
+            o.customer?._deliveryHub?.deliveryFailureReason ||
+            undefined;
+          const isDelivered =
+            activeStop?.status === "DELIVERED" ||
+            o.entrega_finalizada === true ||
+            o.customer?._deliveryHub?.deliveryStatus === "DELIVERED";
+
+          let hubStage: "preparing" | "ready" | "in_route" | "delivered" | "failed" = "preparing";
+          if (activeStop?.status === "FAILED" || (failureReason && !isDelivered && activeRoute?.status !== "IN_PROGRESS")) {
+            hubStage = "failed";
+          } else if (isDelivered) {
+            hubStage = "delivered";
+          } else if (
+            o.status === "dispatched" ||
+            activeRoute?.status === "IN_PROGRESS" ||
+            activeRoute?.status === "PLANNED"
+          ) {
+            hubStage = "in_route";
+          } else if (readyAt || o.status === "confirmed") {
+            hubStage = "ready";
+          } else {
+            hubStage = "preparing";
+          }
+
+          const urlCoords = extractCoordsFromLocationUrl(o.customer?.locationUrl);
+
+          return {
+            id: o.id,
+            tenantId: o.tenant_id,
+            items: Array.isArray(o.items) ? o.items : [],
+            customer: o.customer || {},
+            total: Number(o.total) || 0,
+            date: o.date || o.created_at,
+            status: o.status || "pending",
+            observation: o.observation || "",
+            receiptFile: o.receipt_file || "",
+            appliedCoupon: o.applied_coupon || undefined,
+            couponDiscount: Number(o.coupon_discount) || 0,
+            deliveryMode: o.delivery_mode || "delivery",
+            readyForPickupAt: readyAt,
+            assignedRouteId: activeRoute?.id || o.assigned_route_id || o.customer?._deliveryHub?.assignedRouteId || undefined,
+            assignedCourierId:
+              activeRoute?.courier_user_id ||
+              o.assigned_courier_id ||
+              o.customer?._deliveryHub?.assignedCourierId ||
+              undefined,
+            assignedCourierName:
+              activeRoute?.courier_name ||
+              o.assigned_courier_name ||
+              o.customer?._deliveryHub?.assignedCourierName ||
+              undefined,
+            deliveryFailureReason: failureReason,
+            branchId: String(o.tenant_id),
+            branchName: br?.name || "Filial",
+            branchColor: br?.primary_color || "#059669",
+            branchSlaMinutes: getTenantDeliverySlaMinutes(br),
+            requiresPrescription: isOrderControlledOrPrescription(o),
+            deliveryStatus: activeStop?.status || o.customer?._deliveryHub?.deliveryStatus || undefined,
+            hubStage,
+            activeRouteId: activeRoute?.id || null,
+            activeRouteStatus: activeRoute?.status || null,
+            activeStopStatus: activeStop?.status || null,
+            activeStopId: activeStop?.id || null,
+            lat: activeStop?.lat ?? urlCoords?.lat ?? null,
+            lng: activeStop?.lng ?? urlCoords?.lng ?? null,
+          };
+        })
+        .filter((o: any) => {
+          if (filterStatus === "ready") return o.hubStage === "ready";
+          if (filterStatus === "preparing") return o.hubStage === "preparing";
+          if (filterStatus === "in_route") return o.hubStage === "in_route";
+          if (filterStatus === "delivered") {
+            const oDate = String(o.date || "").split("T")[0];
+            return o.hubStage === "delivered" && (!dateStr ? oDate === todayStr : true);
+          }
+          if (filterStatus === "failed") return o.hubStage === "failed";
+          return true;
+        })
+        .filter((o: any) => {
+          if (!search) return true;
+          const hay = [
+            o.id,
+            o.customer?.name,
+            o.customer?.phone,
+            o.customer?.address,
+            o.customer?.neighborhood,
+            o.branchName,
+            o.assignedCourierName,
+          ]
+            .map((x) => String(x || "").toLowerCase())
+            .join(" ");
+          return hay.includes(search);
+        });
+
+      return res.json({ success: true, orders: enriched });
+    } catch (err: any) {
+      console.error("[DeliveryHub Orders Error]:", err);
+      return res.status(500).json({ success: false, error: err?.message || "Erro ao listar pedidos." });
+    }
+  });
+
+  // 3. Marcar pedido como Pronto para Coleta (ready_for_pickup_at = now())
+  app.post("/api/v1/delivery-hub/orders/:orderId/ready-for-pickup", async (req: Request, res: Response) => {
+    try {
+      const orderId = String(req.params.orderId || "").trim();
+      const rawTenantId = String(req.body?.tenantId || req.query?.tenantId || req.headers["x-tenant-id"] || "").trim();
+      const auth = await authenticateDeliveryHubRequest(supabaseAdmin, req, rawTenantId);
+      if ("error" in auth) {
+        return res.status(auth.status).json({ success: false, error: auth.error });
+      }
+      const { ctx } = auth;
+      if (ctx.isCourier) {
+        return res.status(403).json({ success: false, error: "Motoboy não pode alterar prontidão de preparo." });
+      }
+
+      const branchIds = ctx.authorizedBranches.map((b) => String(b.id));
+      const { data: ordRow } = await supabaseAdmin
+        .from("orders")
+        .select("*")
+        .eq("id", orderId)
+        .in("tenant_id", branchIds)
+        .maybeSingle();
+
+      if (!ordRow) {
+        return res.status(404).json({ success: false, error: "Pedido não encontrado nas filiais autorizadas." });
+      }
+
+      const nowIso = new Date().toISOString();
+      await safeUpdateOrderHubRow(
+        supabaseAdmin,
+        ordRow.id,
+        ordRow.tenant_id,
+        { ready_for_pickup_at: nowIso },
+        { readyForPickupAt: nowIso }
+      );
+
+      return res.json({ success: true, orderId: ordRow.id, tenantId: ordRow.tenant_id, readyForPickupAt: nowIso });
+    } catch (err: any) {
+      console.error("[DeliveryHub ReadyForPickup Error]:", err);
+      return res.status(500).json({ success: false, error: err?.message || "Erro ao marcar pedido pronto." });
+    }
+  });
+
+  // 4. Roteirizador Inteligente (Google Routes API / Directions API + Priority #1 Lock + Fallback Haversine)
+  app.post("/api/v1/delivery-hub/optimize-route", async (req: Request, res: Response) => {
+    try {
+      const auth = await authenticateDeliveryHubRequest(supabaseAdmin, req);
+      if ("error" in auth) {
+        return res.status(auth.status).json({ success: false, error: auth.error });
+      }
+      const { ctx } = auth;
+      if (ctx.isCourier) {
+        return res.status(403).json({ success: false, error: "Apenas gestores podem otimizar rotas." });
+      }
+
+      const originTenantId = String(req.body?.originTenantId || ctx.requestedTenant.id).trim();
+      const rawStops = Array.isArray(req.body?.stops) ? req.body.stops : [];
+      if (rawStops.length === 0) {
+        return res.status(400).json({ success: false, error: "Selecione ao menos 1 pedido para roteirizar." });
+      }
+
+      const branchMap = new Map<string, any>();
+      ctx.authorizedBranches.forEach((b) => branchMap.set(String(b.id), b));
+      const originBranch = branchMap.get(originTenantId) || ctx.authorizedBranches[0];
+      const originAddress = formatTenantFullAddress(originBranch);
+
+      let originCoords = getTenantCoords(originBranch);
+      if (!originCoords && originAddress) {
+        originCoords = await geocodeAddressWithCache(originAddress);
+      }
+
+      const targetTenantIds = Array.from(
+        new Set(rawStops.map((s: any) => String(s.tenantId || originBranch.id).trim()))
+      );
+      const targetOrderIds = rawStops.map((s: any) => String(s.orderId || "").trim()).filter(Boolean);
+
+      const { data: orderRows } = await supabaseAdmin
+        .from("orders")
+        .select("*")
+        .in("tenant_id", targetTenantIds)
+        .in("id", targetOrderIds);
+
+      const orderMap = new Map<string, any>();
+      for (const o of orderRows || []) {
+        orderMap.set(`${o.tenant_id}::${o.id}`, o);
+        if (!orderMap.has(String(o.id))) orderMap.set(String(o.id), o);
+      }
+
+      interface StopNode {
+        orderId: string;
+        tenantId: string;
+        isPriority: boolean;
+        address: string;
+        neighborhood: string;
+        cep: string;
+        coords: { lat: number; lng: number } | null;
+      }
+
+      const nodes: StopNode[] = [];
+      for (const s of rawStops) {
+        const oid = String(s.orderId || "").trim();
+        const tid = String(s.tenantId || originBranch.id).trim();
+        const ord = orderMap.get(`${tid}::${oid}`) || orderMap.get(oid);
+        const addr = String(s.addressString || (ord ? formatOrderAddress(ord) : "")).trim();
+        let coords: { lat: number; lng: number } | null = null;
+        if (Number.isFinite(Number(s.lat)) && Number.isFinite(Number(s.lng)) && (Number(s.lat) !== 0 || Number(s.lng) !== 0)) {
+          coords = { lat: Number(s.lat), lng: Number(s.lng) };
+        } else if (ord) {
+          coords = extractCoordsFromLocationUrl(ord.customer?.locationUrl);
+        }
+        if (!coords && addr) {
+          coords = await geocodeAddressWithCache(addr);
+        }
+        nodes.push({
+          orderId: oid,
+          tenantId: tid,
+          isPriority: Boolean(s.isPriority ?? s.isPriorityFirst),
+          address: addr,
+          neighborhood: String(ord?.customer?.neighborhood || "").toLowerCase().trim(),
+          cep: String(ord?.customer?.cep || "").replace(/\D/g, ""),
+          coords,
+        });
+      }
+
+      const priorityNodes = nodes.filter((n) => n.isPriority);
+      const regularNodes = nodes.filter((n) => !n.isPriority);
+
+      // Ordena Priority #1 primeiro (por proximidade da origem se houver coords)
+      const orderNearest = (list: StopNode[], startCoords: { lat: number; lng: number } | null): StopNode[] => {
+        if (list.length <= 1) return [...list];
+        const remaining = [...list];
+        const ordered: StopNode[] = [];
+        let cursor = startCoords;
+        while (remaining.length > 0) {
+          let bestIdx = 0;
+          if (cursor) {
+            let bestDist = Infinity;
+            for (let i = 0; i < remaining.length; i++) {
+              const cand = remaining[i];
+              if (cand.coords) {
+                const d = haversineKm(cursor.lat, cursor.lng, cand.coords.lat, cand.coords.lng);
+                if (d < bestDist) {
+                  bestDist = d;
+                  bestIdx = i;
+                }
+              }
+            }
+          } else if (ordered.length > 0) {
+            const prev = ordered[ordered.length - 1];
+            const matchIdx = remaining.findIndex(
+              (r) =>
+                (prev.neighborhood && r.neighborhood === prev.neighborhood) ||
+                (prev.cep && r.cep && r.cep.slice(0, 5) === prev.cep.slice(0, 5))
+            );
+            if (matchIdx >= 0) bestIdx = matchIdx;
+          }
+          const picked = remaining.splice(bestIdx, 1)[0];
+          ordered.push(picked);
+          if (picked.coords) cursor = picked.coords;
+        }
+        return ordered;
+      };
+
+      const orderedPriority = orderNearest(priorityNodes, originCoords);
+      let anchorCoords = orderedPriority.length > 0
+        ? (orderedPriority[orderedPriority.length - 1].coords || originCoords)
+        : originCoords;
+      let orderedRegular = orderNearest(regularNodes, anchorCoords);
+
+      let usedProvider: "google" | "fallback" = "fallback";
+      let totalDistanceKm = 0;
+      let estimatedDurationMin = 0;
+
+      const googleKey = String(process.env.GOOGLE_MAPS_API_KEY || "").trim();
+      const allRegularHavePoint = orderedRegular.length >= 2 && orderedRegular.every((n) => n.coords || n.address);
+      const startPointObj = orderedPriority.length > 0
+        ? orderedPriority[orderedPriority.length - 1]
+        : null;
+      const originQueryStr = startPointObj
+        ? (startPointObj.coords ? `${startPointObj.coords.lat},${startPointObj.coords.lng}` : startPointObj.address)
+        : (originCoords ? `${originCoords.lat},${originCoords.lng}` : originAddress);
+
+      if (googleKey && allRegularHavePoint && orderedRegular.length <= 24 && originQueryStr) {
+        try {
+          // Usa Google Directions API com optimize:true sobre os stops não prioritários (último stop como destino ou volta à origem)
+          const waypointSpecs = orderedRegular.map((n) =>
+            n.coords ? `${n.coords.lat},${n.coords.lng}` : n.address
+          );
+          const destinationSpec = originCoords
+            ? `${originCoords.lat},${originCoords.lng}`
+            : (originAddress || waypointSpecs[waypointSpecs.length - 1]);
+
+          const dirUrl =
+            `https://maps.googleapis.com/maps/api/directions/json?origin=${encodeURIComponent(originQueryStr)}` +
+            `&destination=${encodeURIComponent(destinationSpec)}` +
+            `&waypoints=${encodeURIComponent(`optimize:true|${waypointSpecs.join("|")}`)}` +
+            `&mode=driving&language=pt-BR&key=${encodeURIComponent(googleKey)}`;
+
+          const dirRes = await fetch(dirUrl);
+          if (dirRes.ok) {
+            const dirJson = (await dirRes.json()) as any;
+            const routeObj = dirJson?.routes?.[0];
+            if (dirJson?.status === "OK" && routeObj) {
+              const wpOrder: number[] = Array.isArray(routeObj.waypoint_order) ? routeObj.waypoint_order : [];
+              if (wpOrder.length === orderedRegular.length) {
+                orderedRegular = wpOrder.map((idx) => orderedRegular[idx]).filter(Boolean);
+              }
+              const legs: any[] = Array.isArray(routeObj.legs) ? routeObj.legs : [];
+              const legsExcludingReturn = originCoords || originAddress ? legs.slice(0, Math.max(1, legs.length - 1)) : legs;
+              const meters = legsExcludingReturn.reduce((acc, l) => acc + (Number(l?.distance?.value) || 0), 0);
+              const secs = legsExcludingReturn.reduce((acc, l) => acc + (Number(l?.duration?.value) || 0), 0);
+              totalDistanceKm = Number((meters / 1000).toFixed(2));
+              estimatedDurationMin = Math.max(orderedRegular.length * 4, Math.round(secs / 60) + orderedRegular.length * 3);
+              usedProvider = "google";
+            }
+          }
+        } catch (_) {}
+      }
+
+      const finalNodes = [...orderedPriority, ...orderedRegular];
+
+      if (usedProvider === "fallback") {
+        let cursor = originCoords;
+        let kmSum = 0;
+        for (const n of finalNodes) {
+          if (cursor && n.coords) {
+            kmSum += haversineKm(cursor.lat, cursor.lng, n.coords.lat, n.coords.lng) * 1.28;
+          } else {
+            kmSum += 2.2;
+          }
+          if (n.coords) cursor = n.coords;
+        }
+        totalDistanceKm = Number(kmSum.toFixed(2));
+        // Velocidade média urbana moto ~28 km/h (~2.14 min/km) + 4 min por parada
+        estimatedDurationMin = Math.max(finalNodes.length * 5, Math.round(kmSum * 2.15 + finalNodes.length * 4));
+      }
+
+      const mapOriginStr = originCoords
+        ? `${originCoords.lat},${originCoords.lng}`
+        : (originAddress || (finalNodes[0]?.address || ""));
+      const mapStopPoints = finalNodes.map((n) =>
+        n.coords ? `${n.coords.lat},${n.coords.lng}` : n.address
+      );
+      const googleMapsUrl = buildGoogleMapsMultiStopUrl(mapOriginStr, mapStopPoints);
+
+      return res.json({
+        success: true,
+        usedProvider,
+        optimizationSource: usedProvider === "google" ? "google_directions" : "haversine",
+        originBranchId: originBranch.id,
+        totalDistanceKm,
+        estimatedDurationMin,
+        estimatedDurationMinutes: estimatedDurationMin,
+        googleMapsUrl,
+        orderedStops: finalNodes.map((n, index) => ({
+          orderId: n.orderId,
+          tenantId: n.tenantId,
+          stopOrder: index + 1,
+          isPriority: n.isPriority,
+          isPriorityFirst: n.isPriority,
+          lat: n.coords?.lat ?? null,
+          lng: n.coords?.lng ?? null,
+        })),
+      });
+    } catch (err: any) {
+      console.error("[DeliveryHub OptimizeRoute Error]:", err);
+      return res.status(500).json({ success: false, error: err?.message || "Erro ao otimizar rota." });
+    }
+  });
+
+  // 5. Listar Rotas (Manager vê todas da rede autorizada; Courier vê EXCLUSIVAMENTE as suas)
+  app.get("/api/v1/delivery-hub/routes", async (req: Request, res: Response) => {
+    try {
+      const auth = await authenticateDeliveryHubRequest(supabaseAdmin, req);
+      if ("error" in auth) {
+        return res.status(auth.status).json({ success: false, error: auth.error });
+      }
+      const { ctx } = auth;
+      const statusFilter = String(req.query.status || "").trim();
+      const dateStr = String(req.query.date || "").trim();
+
+      const branchMap = new Map<string, any>();
+      ctx.authorizedBranches.forEach((b) => branchMap.set(String(b.id), b));
+
+      let query = supabaseAdmin
+        .from("delivery_routes")
+        .select("*")
+        .order("created_at", { ascending: false })
+        .limit(80);
+
+      if (ctx.isCourier) {
+        const courierIds = Array.from(
+          new Set([ctx.user.id, ...ctx.tenantUserRows.map((tu: any) => String(tu.id)).filter(Boolean)])
+        );
+        query = query.in("courier_user_id", courierIds);
+      } else {
+        query = query.in("origin_tenant_id", Array.from(branchMap.keys()));
+      }
+
+      if (statusFilter && statusFilter !== "ALL") {
+        query = query.eq("status", statusFilter);
+      }
+
+      const { data: rawRoutes, error: rErr } = await query;
+      if (rErr) {
+        if (isMissingTableOrColError(rErr)) {
+          return res.json({ success: true, routes: [], schemaPending: true });
+        }
+        throw rErr;
+      }
+
+      let filteredRoutes = rawRoutes || [];
+      if (dateStr) {
+        filteredRoutes = filteredRoutes.filter(
+          (r: any) => String(r.created_at || "").split("T")[0] === dateStr
+        );
+      }
+
+      const enriched = await enrichRoutesWithStopsAndOrders(supabaseAdmin, filteredRoutes, branchMap);
+      return res.json({ success: true, routes: enriched });
+    } catch (err: any) {
+      console.error("[DeliveryHub ListRoutes Error]:", err);
+      return res.status(500).json({ success: false, error: err?.message || "Erro ao listar rotas." });
+    }
+  });
+
+  // 6. Criar Rota e Atribuir ao Motoboy
+  app.post("/api/v1/delivery-hub/routes", async (req: Request, res: Response) => {
+    try {
+      const auth = await authenticateDeliveryHubRequest(supabaseAdmin, req);
+      if ("error" in auth) {
+        return res.status(auth.status).json({ success: false, error: auth.error });
+      }
+      const { ctx } = auth;
+      if (ctx.isCourier) {
+        return res.status(403).json({ success: false, error: "Motoboy não pode criar rotas." });
+      }
+
+      const originTenantId = String(req.body?.originTenantId || ctx.requestedTenant.id).trim();
+      const courierUserId = String(req.body?.courierUserId || "").trim() || null;
+      const stopsInput = Array.isArray(req.body?.stops) ? req.body.stops : [];
+      if (stopsInput.length === 0) {
+        return res.status(400).json({ success: false, error: "Selecione ao menos 1 pedido para criar a rota." });
+      }
+
+      const branchMap = new Map<string, any>();
+      ctx.authorizedBranches.forEach((b) => branchMap.set(String(b.id), b));
+      const originBranch = branchMap.get(originTenantId) || ctx.authorizedBranches[0];
+
+      let courierName = String(req.body?.courierName || "").trim();
+      let courierPhone = String(req.body?.courierPhone || "").trim();
+      let courierDefaultFee = Number(req.body?.defaultCourierFee) || 0;
+
+      if (courierUserId) {
+        const { data: courierTu } = await supabaseAdmin
+          .from("tenant_users")
+          .select("*")
+          .or(`id.eq.${courierUserId},supabase_user_id.eq.${courierUserId}`)
+          .limit(1)
+          .maybeSingle();
+        if (courierTu) {
+          courierName = courierTu.name || courierName;
+          courierPhone = courierTu.phone || courierPhone;
+          if (!courierDefaultFee && courierTu.default_delivery_fee) {
+            courierDefaultFee = Number(courierTu.default_delivery_fee) || 0;
+          }
+          if (!courierPhone && courierTu.supabase_user_id) {
+            try {
+              const { data: authU } = await supabaseAdmin.auth.admin.getUserById(courierTu.supabase_user_id);
+              courierPhone = String(authU?.user?.user_metadata?.phone || courierPhone || "");
+            } catch (_) {}
+          }
+        }
+      }
+
+      const rawDuration = req.body?.estimatedDurationMin ?? req.body?.estimatedDurationMinutes;
+      const routeInsertPayload = {
+        network_key: ctx.networkKey,
+        origin_tenant_id: originBranch.id,
+        courier_user_id: courierUserId,
+        courier_name: courierName || "Motoboy",
+        courier_phone: courierPhone || null,
+        status: "PLANNED",
+        total_distance_km: Number.isFinite(Number(req.body?.totalDistanceKm)) ? Number(req.body.totalDistanceKm) : null,
+        estimated_duration_min: Number.isFinite(Number(rawDuration))
+          ? Math.round(Number(rawDuration))
+          : null,
+        google_maps_url: String(req.body?.googleMapsUrl || "").trim() || null,
+        created_by: String(ctx.user.email || ctx.user.id),
+      };
+
+      const { data: createdRoute, error: routeErr } = await supabaseAdmin
+        .from("delivery_routes")
+        .insert(routeInsertPayload)
+        .select("*")
+        .single();
+
+      if (routeErr) {
+        if (isMissingTableOrColError(routeErr)) {
+          return res.status(400).json({
+            success: false,
+            error: "Execute a migration SQL delivery_hub_stage1.sql no Supabase antes de criar rotas.",
+          });
+        }
+        throw routeErr;
+      }
+
+      const stopRowsToInsert = stopsInput.map((s: any, idx: number) => ({
+        route_id: createdRoute.id,
+        order_id: String(s.orderId).trim(),
+        tenant_id: String(s.tenantId || originBranch.id).trim(),
+        stop_order: Number(s.stopOrder) || idx + 1,
+        is_priority: Boolean(s.isPriority ?? s.isPriorityFirst),
+        status: "PENDING",
+        courier_fee: Number.isFinite(Number(s.courierFee)) ? Number(s.courierFee) : courierDefaultFee,
+        lat: Number.isFinite(Number(s.lat)) ? Number(s.lat) : null,
+        lng: Number.isFinite(Number(s.lng)) ? Number(s.lng) : null,
+      }));
+
+      const { error: stopsErr } = await supabaseAdmin
+        .from("delivery_route_stops")
+        .insert(stopRowsToInsert);
+      if (stopsErr) throw stopsErr;
+
+      // Atualiza referência nos pedidos
+      for (const st of stopRowsToInsert) {
+        await safeUpdateOrderHubRow(
+          supabaseAdmin,
+          st.order_id,
+          st.tenant_id,
+          {
+            assigned_route_id: createdRoute.id,
+            assigned_courier_id: courierUserId,
+            assigned_courier_name: courierName || "Motoboy",
+          },
+          {
+            assignedRouteId: createdRoute.id,
+            assignedCourierId: courierUserId,
+            assignedCourierName: courierName || "Motoboy",
+          }
+        );
+      }
+
+      const enrichedList = await enrichRoutesWithStopsAndOrders(supabaseAdmin, [createdRoute], branchMap);
+      const fullRoute = enrichedList[0];
+
+      // Monta resumo para WhatsApp do Motoboy
+      let waText = `*🏍️ NOVA ROTA DE ENTREGA - ${originBranch.name}*\n`;
+      if (courierName) waText += `👤 *Motoboy:* ${courierName}\n`;
+      if (fullRoute.total_distance_km) waText += `📍 *Distância est.:* ${fullRoute.total_distance_km} km (${fullRoute.estimated_duration_min || "—"} min)\n`;
+      waText += `\n*📦 PARADAS (${fullRoute.stops.length}):*\n`;
+      for (const st of fullRoute.stops) {
+        const ord = st.order;
+        const pay = ord?.customer?.paymentMethod || "Pix";
+        const troco = ord?.customer?.changeFor ? ` (Troco p/ ${ord.customer.changeFor})` : "";
+        const sngpc = st.requiresPrescription ? " ⚠️ *RECOLHER RECEITA*" : "";
+        waText += `\n*${st.stop_order}. ${st.is_priority ? "⚡ PRIORIDADE — " : ""}[${st.branchName}] Pedido #${st.order_id}*${sngpc}\n`;
+        waText += `Cliente: ${ord?.customer?.name || "—"} | ${ord?.customer?.phone || ""}\n`;
+        waText += `Endereço: ${ord ? formatOrderAddress(ord) : "Ver painel"}\n`;
+        waText += `Pagamento: ${pay} · R$ ${(Number(ord?.total) || 0).toFixed(2)}${troco}\n`;
+      }
+      if (fullRoute.google_maps_url) {
+        waText += `\n🗺️ *Abrir Rota Completa no Maps:*\n${fullRoute.google_maps_url}\n`;
+      }
+      waText += `\n📲 Acesse o Painel do Motoboy no sistema para dar saída e confirmar as entregas.`;
+
+      let whatsappAutoSent = false;
+      const cleanCourierWa = normalizeBrWaNumber(courierPhone);
+      if (req.body?.sendWhatsapp === true && cleanCourierWa.length >= 12) {
+        try {
+          const inst = await evolutionApiService.resolveConnectedInstanceForSending({ storeId: originBranch.id });
+          if (inst?.instance_name && !isExclusiveInstanceName(inst.instance_name)) {
+            const sendRes = await evolutionApiService.sendTextMessage(inst.instance_name, cleanCourierWa, waText, {
+              linkPreview: false,
+            });
+            if (sendRes?.success) {
+              whatsappAutoSent = true;
+              const sentId = sendRes?.data?.key?.id || sendRes?.data?.id;
+              if (sentId) {
+                botSentMessageIds.add(String(sentId).trim());
+                registerBotSentMessage(String(sentId).trim(), undefined, cleanCourierWa);
+              }
+            }
+          }
+        } catch (waErr) {
+          console.warn("[DeliveryHub Route WhatsApp Courier Warning]:", waErr);
+        }
+      }
+
+      const whatsappFallbackUrl = cleanCourierWa
+        ? `https://api.whatsapp.com/send?phone=${cleanCourierWa}&text=${encodeURIComponent(waText)}`
+        : `https://api.whatsapp.com/send?text=${encodeURIComponent(waText)}`;
+
+      return res.status(201).json({
+        success: true,
+        route: fullRoute,
+        whatsappText: waText,
+        whatsappAutoSent,
+        whatsappFallbackUrl,
+      });
+    } catch (err: any) {
+      console.error("[DeliveryHub CreateRoute Error]:", err);
+      return res.status(500).json({ success: false, error: err?.message || "Erro ao criar rota." });
+    }
+  });
+
+  // 7. Reordenar paradas de rota PLANNED manualmente
+  app.patch("/api/v1/delivery-hub/routes/:routeId/reorder", async (req: Request, res: Response) => {
+    try {
+      const routeId = String(req.params.routeId || "").trim();
+      const auth = await authenticateDeliveryHubRequest(supabaseAdmin, req);
+      if ("error" in auth) return res.status(auth.status).json({ success: false, error: auth.error });
+      if (auth.ctx.isCourier) return res.status(403).json({ success: false, error: "Apenas gestores podem reordenar." });
+
+      const orderedStopIds = Array.isArray(req.body?.orderedStopIds) ? req.body.orderedStopIds : [];
+      for (let i = 0; i < orderedStopIds.length; i++) {
+        await supabaseAdmin
+          .from("delivery_route_stops")
+          .update({ stop_order: i + 1 })
+          .eq("id", orderedStopIds[i])
+          .eq("route_id", routeId);
+      }
+
+      return res.json({ success: true });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || "Erro ao reordenar rota." });
+    }
+  });
+
+  // 8. Cancelar rota PLANNED
+  app.delete("/api/v1/delivery-hub/routes/:routeId", async (req: Request, res: Response) => {
+    try {
+      const routeId = String(req.params.routeId || "").trim();
+      const auth = await authenticateDeliveryHubRequest(supabaseAdmin, req);
+      if ("error" in auth) return res.status(auth.status).json({ success: false, error: auth.error });
+      if (auth.ctx.isCourier) return res.status(403).json({ success: false, error: "Sem permissão para cancelar rota." });
+
+      const { data: stops } = await supabaseAdmin
+        .from("delivery_route_stops")
+        .select("order_id, tenant_id")
+        .eq("route_id", routeId);
+
+      await supabaseAdmin
+        .from("delivery_routes")
+        .update({ status: "CANCELLED" })
+        .eq("id", routeId);
+
+      for (const st of stops || []) {
+        await safeUpdateOrderHubRow(
+          supabaseAdmin,
+          st.order_id,
+          st.tenant_id,
+          { assigned_route_id: null, assigned_courier_id: null, assigned_courier_name: null },
+          { assignedRouteId: null, assignedCourierId: null, assignedCourierName: null }
+        );
+      }
+
+      return res.json({ success: true });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || "Erro ao cancelar rota." });
+    }
+  });
+
+  // 9. Dar Saída / Iniciar Rota (atualiza stops -> PICKED_UP, orders -> dispatched, Web Push + WhatsApp)
+  app.post("/api/v1/delivery-hub/routes/:routeId/start", async (req: Request, res: Response) => {
+    try {
+      const routeId = String(req.params.routeId || "").trim();
+      const auth = await authenticateDeliveryHubRequest(supabaseAdmin, req);
+      if ("error" in auth) return res.status(auth.status).json({ success: false, error: auth.error });
+      const { ctx } = auth;
+
+      const { data: route, error: rErr } = await supabaseAdmin
+        .from("delivery_routes")
+        .select("*")
+        .eq("id", routeId)
+        .maybeSingle();
+
+      if (rErr || !route) {
+        return res.status(404).json({ success: false, error: "Rota não encontrada." });
+      }
+      if (!isOrderMatchesCourier(route, ctx)) {
+        return res.status(403).json({ success: false, error: "Esta rota pertence a outro entregador." });
+      }
+      if (route.status === "CANCELLED" || route.status === "COMPLETED") {
+        return res.status(400).json({ success: false, error: "Esta rota já foi finalizada ou cancelada." });
+      }
+
+      const nowIso = new Date().toISOString();
+      await supabaseAdmin
+        .from("delivery_routes")
+        .update({ status: "IN_PROGRESS", started_at: route.started_at || nowIso })
+        .eq("id", routeId);
+
+      await supabaseAdmin
+        .from("delivery_route_stops")
+        .update({ status: "PICKED_UP", picked_up_at: nowIso })
+        .eq("route_id", routeId)
+        .eq("status", "PENDING");
+
+      const { data: stops } = await supabaseAdmin
+        .from("delivery_route_stops")
+        .select("*")
+        .eq("route_id", routeId);
+
+      const branchMap = new Map<string, any>();
+      ctx.authorizedBranches.forEach((b) => branchMap.set(String(b.id), b));
+
+      // Atualiza pedidos para "dispatched" e dispara notificações não-bloqueantes
+      const dispatchedOrdersForNotify: Array<{ order: any; branch: any }> = [];
+      for (const st of stops || []) {
+        const { data: ord } = await supabaseAdmin
+          .from("orders")
+          .select("*")
+          .eq("id", st.order_id)
+          .eq("tenant_id", st.tenant_id)
+          .maybeSingle();
+
+        if (ord) {
+          const prevStatus = String(ord.status || "").toLowerCase();
+          await safeUpdateOrderHubRow(
+            supabaseAdmin,
+            ord.id,
+            ord.tenant_id,
+            {
+              status: "dispatched",
+              assigned_route_id: routeId,
+              assigned_courier_id: route.courier_user_id || null,
+              assigned_courier_name: route.courier_name || "Motoboy",
+            },
+            {
+              assignedRouteId: routeId,
+              assignedCourierId: route.courier_user_id || null,
+              assignedCourierName: route.courier_name || "Motoboy",
+              deliveryStatus: "PICKED_UP",
+              pickedUpAt: nowIso,
+            }
+          );
+          if (prevStatus !== "dispatched") {
+            dispatchedOrdersForNotify.push({ order: ord, branch: branchMap.get(String(ord.tenant_id)) });
+          }
+        }
+      }
+
+      // Disparo assíncrono não-bloqueante (Web Push + WhatsApp via instância compartilhada)
+      if (dispatchedOrdersForNotify.length > 0) {
+        void (async () => {
+          for (const entry of dispatchedOrdersForNotify) {
+            const ord = entry.order;
+            const br = entry.branch || ctx.requestedTenant;
+            const cust = ord.customer || {};
+            const slug = String(br?.slug || br?.id || ord.tenant_id).trim();
+            try {
+              await sendOrderDispatchedPush(supabaseAdmin, {
+                tenantId: ord.tenant_id,
+                orderId: String(ord.id),
+                customerPhone: cust.phone || "",
+                customerName: cust.name || "",
+                tenantName: br?.name || "Nossa Farmácia",
+                tenantSlug: slug,
+                deliveryMode: ord.delivery_mode || "delivery",
+              });
+            } catch (_) {}
+
+            const custWa = normalizeBrWaNumber(cust.phone);
+            if (custWa.length >= 12) {
+              try {
+                const inst = await evolutionApiService.resolveConnectedInstanceForSending({ storeId: ord.tenant_id });
+                if (inst?.instance_name && !isExclusiveInstanceName(inst.instance_name)) {
+                  const courierLabel = route.courier_name ? ` com nosso motoboy *${route.courier_name}*` : "";
+                  const msg =
+                    `🛵 Olá, *${cust.name || "cliente"}*! Seu pedido *#${ord.id}* da *${br?.name || "Farmácia"}* ` +
+                    `acabou de sair para entrega${courierLabel}. Em breve estará aí!`;
+                  const resWa = await evolutionApiService.sendTextMessage(inst.instance_name, custWa, msg, {
+                    linkPreview: false,
+                  });
+                  const sentId = resWa?.data?.key?.id || resWa?.data?.id;
+                  if (sentId) {
+                    botSentMessageIds.add(String(sentId).trim());
+                    registerBotSentMessage(String(sentId).trim(), undefined, custWa);
+                  }
+                }
+              } catch (_) {}
+            }
+          }
+        })();
+      }
+
+      return res.json({ success: true, routeId, status: "IN_PROGRESS", startedAt: nowIso });
+    } catch (err: any) {
+      console.error("[DeliveryHub StartRoute Error]:", err);
+      return res.status(500).json({ success: false, error: err?.message || "Erro ao iniciar rota." });
+    }
+  });
+
+  // 10. Confirmar Entrega de Parada
+  app.post("/api/v1/delivery-hub/stops/:stopId/complete", async (req: Request, res: Response) => {
+    try {
+      const stopId = String(req.params.stopId || "").trim();
+      const auth = await authenticateDeliveryHubRequest(supabaseAdmin, req);
+      if ("error" in auth) return res.status(auth.status).json({ success: false, error: auth.error });
+      const { ctx } = auth;
+
+      const { data: stop, error: sErr } = await supabaseAdmin
+        .from("delivery_route_stops")
+        .select("*")
+        .eq("id", stopId)
+        .maybeSingle();
+
+      if (sErr || !stop) return res.status(404).json({ success: false, error: "Parada não encontrada." });
+
+      const { data: route } = await supabaseAdmin
+        .from("delivery_routes")
+        .select("*")
+        .eq("id", stop.route_id)
+        .maybeSingle();
+
+      if (!route || !isOrderMatchesCourier(route, ctx)) {
+        return res.status(403).json({ success: false, error: "Sem permissão para dar baixa nesta parada." });
+      }
+
+      const { data: ord } = await supabaseAdmin
+        .from("orders")
+        .select("*")
+        .eq("id", stop.order_id)
+        .eq("tenant_id", stop.tenant_id)
+        .maybeSingle();
+
+      const needsPrescription = isOrderControlledOrPrescription(ord);
+      const prescriptionCollected = Boolean(req.body?.prescriptionCollected);
+      if (needsPrescription && !prescriptionCollected) {
+        return res.status(400).json({
+          success: false,
+          error: "Este pedido exige retenção de receita médica (SNGPC). Confirme o recolhimento da receita antes de finalizar.",
+        });
+      }
+
+      const nowIso = new Date().toISOString();
+      const deliveryNotes = String(req.body?.deliveryNotes || "").trim() || null;
+      const proofPhotoUrl = String(req.body?.proofPhotoUrl || "").trim() || null;
+
+      await supabaseAdmin
+        .from("delivery_route_stops")
+        .update({
+          status: "DELIVERED",
+          delivered_at: nowIso,
+          prescription_collected: prescriptionCollected,
+          delivery_notes: deliveryNotes,
+          proof_photo_url: proofPhotoUrl,
+          failure_reason: null,
+        })
+        .eq("id", stopId);
+
+      if (ord) {
+        await safeUpdateOrderHubRow(
+          supabaseAdmin,
+          ord.id,
+          ord.tenant_id,
+          { entrega_finalizada: true, delivery_failure_reason: null },
+          {
+            deliveryStatus: "DELIVERED",
+            deliveredAt: nowIso,
+            prescriptionCollected,
+            deliveryNotes,
+            deliveryFailureReason: null,
+          }
+        );
+      }
+
+      // Verifica se todas as paradas da rota foram resolvidas
+      const { data: allStops } = await supabaseAdmin
+        .from("delivery_route_stops")
+        .select("status")
+        .eq("route_id", stop.route_id);
+      const allResolved = (allStops || []).every((st: any) => st.status === "DELIVERED" || st.status === "FAILED");
+      if (allResolved) {
+        await supabaseAdmin
+          .from("delivery_routes")
+          .update({ status: "COMPLETED", completed_at: nowIso })
+          .eq("id", stop.route_id);
+      }
+
+      return res.json({ success: true, stopId, status: "DELIVERED", routeCompleted: allResolved });
+    } catch (err: any) {
+      console.error("[DeliveryHub CompleteStop Error]:", err);
+      return res.status(500).json({ success: false, error: err?.message || "Erro ao confirmar entrega." });
+    }
+  });
+
+  // 11. Registrar Ocorrência / Não Entregue
+  app.post("/api/v1/delivery-hub/stops/:stopId/fail", async (req: Request, res: Response) => {
+    try {
+      const stopId = String(req.params.stopId || "").trim();
+      const failureReason = String(req.body?.failureReason || "").trim();
+      if (!failureReason) {
+        return res.status(400).json({ success: false, error: "Informe o motivo da ocorrência." });
+      }
+
+      const auth = await authenticateDeliveryHubRequest(supabaseAdmin, req);
+      if ("error" in auth) return res.status(auth.status).json({ success: false, error: auth.error });
+      const { ctx } = auth;
+
+      const { data: stop } = await supabaseAdmin
+        .from("delivery_route_stops")
+        .select("*")
+        .eq("id", stopId)
+        .maybeSingle();
+      if (!stop) return res.status(404).json({ success: false, error: "Parada não encontrada." });
+
+      const { data: route } = await supabaseAdmin
+        .from("delivery_routes")
+        .select("*")
+        .eq("id", stop.route_id)
+        .maybeSingle();
+      if (!route || !isOrderMatchesCourier(route, ctx)) {
+        return res.status(403).json({ success: false, error: "Sem permissão para registrar ocorrência nesta parada." });
+      }
+
+      const nowIso = new Date().toISOString();
+      const deliveryNotes = String(req.body?.deliveryNotes || "").trim() || null;
+
+      await supabaseAdmin
+        .from("delivery_route_stops")
+        .update({
+          status: "FAILED",
+          failure_reason: failureReason,
+          delivery_notes: deliveryNotes,
+        })
+        .eq("id", stopId);
+
+      await safeUpdateOrderHubRow(
+        supabaseAdmin,
+        stop.order_id,
+        stop.tenant_id,
+        { delivery_failure_reason: failureReason },
+        {
+          deliveryStatus: "FAILED",
+          deliveryFailureReason: failureReason,
+          deliveryNotes,
+          failedAt: nowIso,
+        }
+      );
+
+      const { data: allStops } = await supabaseAdmin
+        .from("delivery_route_stops")
+        .select("status")
+        .eq("route_id", stop.route_id);
+      const allResolved = (allStops || []).every((st: any) => st.status === "DELIVERED" || st.status === "FAILED");
+      if (allResolved) {
+        await supabaseAdmin
+          .from("delivery_routes")
+          .update({ status: "COMPLETED", completed_at: nowIso })
+          .eq("id", stop.route_id);
+      }
+
+      return res.json({ success: true, stopId, status: "FAILED", routeCompleted: allResolved });
+    } catch (err: any) {
+      console.error("[DeliveryHub FailStop Error]:", err);
+      return res.status(500).json({ success: false, error: err?.message || "Erro ao registrar ocorrência." });
+    }
+  });
+
+  // 12. Atualizar comissão/taxa do motoboy por parada (Acerto de Turno)
+  app.patch("/api/v1/delivery-hub/stops/:stopId/fee", async (req: Request, res: Response) => {
+    try {
+      const stopId = String(req.params.stopId || "").trim();
+      const fee = Number(req.body?.courierFee);
+      if (!Number.isFinite(fee) || fee < 0) {
+        return res.status(400).json({ success: false, error: "Valor de taxa inválido." });
+      }
+
+      const auth = await authenticateDeliveryHubRequest(supabaseAdmin, req);
+      if ("error" in auth) return res.status(auth.status).json({ success: false, error: auth.error });
+      if (auth.ctx.isCourier) return res.status(403).json({ success: false, error: "Apenas gestores podem ajustar comissão." });
+
+      const { error } = await supabaseAdmin
+        .from("delivery_route_stops")
+        .update({ courier_fee: Number(fee.toFixed(2)) })
+        .eq("id", stopId);
+      if (error) throw error;
+
+      return res.json({ success: true, stopId, courierFee: Number(fee.toFixed(2)) });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || "Erro ao atualizar taxa." });
+    }
+  });
+
+  // 13. Acerto de Turno / Resumo por Filial (e resumo individual do Motoboy)
+  app.get("/api/v1/delivery-hub/reconciliation", async (req: Request, res: Response) => {
+    try {
+      const auth = await authenticateDeliveryHubRequest(supabaseAdmin, req);
+      if ("error" in auth) return res.status(auth.status).json({ success: false, error: auth.error });
+      const { ctx } = auth;
+
+      const dateStr = String(req.query.date || new Date().toISOString().split("T")[0]).trim();
+      const filterCourierId = String(req.query.courierId || "all").trim();
+      const filterBranchId = String(req.query.branchId || "all").trim();
+
+      const branchMap = new Map<string, any>();
+      ctx.authorizedBranches.forEach((b) => branchMap.set(String(b.id), b));
+
+      let routesQuery = supabaseAdmin
+        .from("delivery_routes")
+        .select("*")
+        .neq("status", "CANCELLED")
+        .order("created_at", { ascending: false })
+        .limit(300);
+
+      if (ctx.isCourier) {
+        const courierIds = Array.from(
+          new Set([ctx.user.id, ...ctx.tenantUserRows.map((tu: any) => String(tu.id)).filter(Boolean)])
+        );
+        routesQuery = routesQuery.in("courier_user_id", courierIds);
+      } else {
+        routesQuery = routesQuery.in("origin_tenant_id", Array.from(branchMap.keys()));
+      }
+
+      const { data: rawRoutes, error: rErr } = await routesQuery;
+      if (rErr) {
+        if (isMissingTableOrColError(rErr)) {
+          return res.json({ success: true, date: dateStr, branches: [], summary: {}, stops: [] });
+        }
+        throw rErr;
+      }
+
+      let dayRoutes = (rawRoutes || []).filter(
+        (r: any) => String(r.created_at || "").split("T")[0] === dateStr
+      );
+
+      if (!ctx.isCourier && filterCourierId && filterCourierId !== "all") {
+        dayRoutes = dayRoutes.filter((r: any) => String(r.courier_user_id || "") === filterCourierId);
+      }
+
+      const enrichedRoutes = await enrichRoutesWithStopsAndOrders(supabaseAdmin, dayRoutes, branchMap);
+
+      const branchSummaryMap = new Map<string, any>();
+      const stopsList: any[] = [];
+
+      const totals = {
+        totalStops: 0,
+        deliveredCount: 0,
+        failedCount: 0,
+        pendingCount: 0,
+        pixTotal: 0,
+        cardTotal: 0,
+        cashTotal: 0,
+        mercadoPagoTotal: 0,
+        otherTotal: 0,
+        prescriptionsCollected: 0,
+        courierFeeTotal: 0,
+      };
+
+      for (const route of enrichedRoutes) {
+        for (const st of route.stops || []) {
+          if (filterBranchId !== "all" && String(st.tenant_id) !== filterBranchId) continue;
+
+          const bId = String(st.tenant_id);
+          const br = branchMap.get(bId);
+          if (!branchSummaryMap.has(bId)) {
+            branchSummaryMap.set(bId, {
+              branchId: bId,
+              branchName: br?.name || st.branchName || "Filial",
+              branchColor: br?.primary_color || "#059669",
+              totalStops: 0,
+              deliveredCount: 0,
+              failedCount: 0,
+              pendingCount: 0,
+              pixTotal: 0,
+              cardTotal: 0,
+              cashTotal: 0,
+              mercadoPagoTotal: 0,
+              prescriptionsCollected: 0,
+              courierFeeTotal: 0,
+            });
+          }
+
+          const bEntry = branchSummaryMap.get(bId);
+          const ord = st.order;
+          const orderTotal = Number(ord?.total) || 0;
+          const fee = Number(st.courier_fee) || 0;
+          const pm = String(ord?.customer?.paymentMethod || "Pix").toLowerCase();
+
+          bEntry.totalStops += 1;
+          totals.totalStops += 1;
+
+          if (st.status === "DELIVERED") {
+            bEntry.deliveredCount += 1;
+            totals.deliveredCount += 1;
+            bEntry.courierFeeTotal += fee;
+            totals.courierFeeTotal += fee;
+
+            if (pm.includes("dinheiro")) {
+              bEntry.cashTotal += orderTotal;
+              totals.cashTotal += orderTotal;
+            } else if (pm.includes("cart") || pm.includes("créd") || pm.includes("déb") || pm.includes("maq")) {
+              bEntry.cardTotal += orderTotal;
+              totals.cardTotal += orderTotal;
+            } else if (pm.includes("mercado")) {
+              bEntry.mercadoPagoTotal += orderTotal;
+              totals.mercadoPagoTotal += orderTotal;
+            } else {
+              bEntry.pixTotal += orderTotal;
+              totals.pixTotal += orderTotal;
+            }
+
+            if (st.prescription_collected) {
+              bEntry.prescriptionsCollected += 1;
+              totals.prescriptionsCollected += 1;
+            }
+          } else if (st.status === "FAILED") {
+            bEntry.failedCount += 1;
+            totals.failedCount += 1;
+          } else {
+            bEntry.pendingCount += 1;
+            totals.pendingCount += 1;
+          }
+
+          stopsList.push({
+            stopId: st.id,
+            routeId: route.id,
+            courierUserId: route.courier_user_id,
+            courierName: route.courier_name || "Motoboy",
+            branchId: bId,
+            branchName: bEntry.branchName,
+            branchColor: bEntry.branchColor,
+            orderId: st.order_id,
+            customerName: ord?.customer?.name || "Cliente",
+            paymentMethod: ord?.customer?.paymentMethod || "Pix",
+            orderTotal,
+            courierFee: fee,
+            status: st.status,
+            prescriptionCollected: Boolean(st.prescription_collected),
+            requiresPrescription: Boolean(st.requiresPrescription),
+            failureReason: st.failure_reason || null,
+            deliveredAt: st.delivered_at || null,
+          });
+        }
+      }
+
+      return res.json({
+        success: true,
+        date: dateStr,
+        branches: Array.from(branchSummaryMap.values()),
+        summary: totals,
+        stops: stopsList,
+      });
+    } catch (err: any) {
+      console.error("[DeliveryHub Reconciliation Error]:", err);
+      return res.status(500).json({ success: false, error: err?.message || "Erro ao calcular acerto." });
+    }
+  });
+}

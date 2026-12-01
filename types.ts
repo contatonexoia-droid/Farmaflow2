@@ -174,6 +174,16 @@ export interface Order {
   customer_cpf?: string;
   pecLoyaltyRequested?: boolean;
   pec_loyalty_requested?: boolean;
+  readyForPickupAt?: string;
+  ready_for_pickup_at?: string;
+  assignedRouteId?: string;
+  assigned_route_id?: string;
+  assignedCourierId?: string;
+  assigned_courier_id?: string;
+  assignedCourierName?: string;
+  assigned_courier_name?: string;
+  deliveryFailureReason?: string;
+  delivery_failure_reason?: string;
 }
 
 export interface AppReview {
@@ -390,6 +400,12 @@ export interface PharmacyConfig {
   whatsapp_auto_send_order?: boolean;
   orderNotificationWhatsapp?: string;
   order_notification_whatsapp?: string;
+  deliveryHubEnabled?: boolean;
+  delivery_hub_enabled?: boolean;
+  deliverySlaMinutes?: number;
+  delivery_sla_minutes?: number;
+  latitude?: number;
+  longitude?: number;
   updatedAt?: string;
 }
 
@@ -464,7 +480,7 @@ export interface AuthSession {
   originalTenantId?: string;
   masterTenantId?: string;
   isMatrixUser?: boolean;
-  role?: "owner" | "admin" | "gerente" | "operador" | "chat_agent" | "entregador" | "matriz" | "MATRIZ" | string;
+  role?: "owner" | "admin" | "gerente" | "operador" | "chat_agent" | "delivery_manager" | "courier" | "entregador" | "matriz" | "MATRIZ" | string;
   user?: any;
   access_token?: string;
   refresh_token?: string;
@@ -1405,3 +1421,104 @@ export const hasValidProductImage = (p: Product | null | undefined): boolean => 
   if (img.includes("imgur.com")) return false;
   return true;
 };
+
+export type DeliveryRouteStatus = "PLANNED" | "IN_PROGRESS" | "COMPLETED" | "CANCELLED";
+export type DeliveryStopStatus = "PENDING" | "PICKED_UP" | "DELIVERED" | "FAILED";
+
+export interface DeliveryHubBranch {
+  id: string;
+  slug?: string;
+  name: string;
+  primaryColor?: string;
+  fullAddress?: string;
+  street?: string;
+  address_number?: string;
+  neighborhood?: string;
+  city?: string;
+  state?: string;
+  cep?: string;
+  whatsapp?: string;
+  latitude?: number | null;
+  longitude?: number | null;
+  deliverySlaMinutes: number;
+  deliveryHubEnabled: boolean;
+  isNetworkMaster?: boolean;
+}
+
+export interface DeliveryHubCourier {
+  id: string;
+  supabase_user_id?: string | null;
+  supabaseUserId?: string | null;
+  name: string;
+  email?: string;
+  phone?: string;
+  vehicleInfo?: string;
+  defaultDeliveryFee?: number;
+  tenantId: string;
+  isActive?: boolean;
+  activeRoutesCount?: number;
+  activeStopsCount?: number;
+}
+
+export interface DeliveryHubOrder extends Order {
+  branchId?: string;
+  branchName: string;
+  branchColor?: string;
+  branchSlaMinutes: number;
+  requiresPrescription: boolean;
+  deliveryStatus?: DeliveryStopStatus | string;
+  hubStage: "preparing" | "ready" | "in_route" | "delivered" | "failed";
+  activeRouteId?: string | null;
+  activeRouteStatus?: DeliveryRouteStatus | null;
+  activeStopStatus?: DeliveryStopStatus | null;
+  activeStopId?: string | null;
+  lat?: number | null;
+  lng?: number | null;
+}
+
+export interface DeliveryRouteStop {
+  id: string;
+  route_id: string;
+  order_id: string;
+  tenant_id: string;
+  stop_order: number;
+  is_priority: boolean;
+  status: DeliveryStopStatus;
+  picked_up_at?: string | null;
+  delivered_at?: string | null;
+  failure_reason?: string | null;
+  delivery_notes?: string | null;
+  proof_photo_url?: string | null;
+  prescription_collected: boolean;
+  courier_fee?: number;
+  lat?: number | null;
+  lng?: number | null;
+  created_at?: string;
+  branchName?: string;
+  branchColor?: string;
+  order?: Order | null;
+  requiresPrescription?: boolean;
+}
+
+export interface DeliveryRoute {
+  id: string;
+  network_key: string;
+  origin_tenant_id: string;
+  originBranchName?: string;
+  originBranchAddress?: string;
+  courier_user_id?: string | null;
+  courier_name?: string | null;
+  courier_phone?: string | null;
+  status: DeliveryRouteStatus;
+  total_distance_km?: number | null;
+  estimated_duration_min?: number | null;
+  estimated_duration_minutes?: number | null;
+  notes?: string | null;
+  google_maps_url?: string | null;
+  started_at?: string | null;
+  completed_at?: string | null;
+  created_by?: string | null;
+  created_at: string;
+  stops: DeliveryRouteStop[];
+}
+

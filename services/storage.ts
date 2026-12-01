@@ -544,6 +544,36 @@ export const mapDbTenantToApp = (t: any): PharmacyConfig => {
     whatsapp_auto_send_order: resolvedWhatsappAutoSendOrder,
     orderNotificationWhatsapp: resolvedOrderNotificationWhatsapp,
     order_notification_whatsapp: resolvedOrderNotificationWhatsapp,
+    deliveryHubEnabled: Boolean(
+      t.delivery_hub_enabled ?? t.deliveryHubEnabled ?? smartBannersObj?._deliveryHub?.enabled ?? false,
+    ),
+    delivery_hub_enabled: Boolean(
+      t.delivery_hub_enabled ?? t.deliveryHubEnabled ?? smartBannersObj?._deliveryHub?.enabled ?? false,
+    ),
+    deliverySlaMinutes: (() => {
+      const raw = Number(
+        t.delivery_sla_minutes ?? t.deliverySlaMinutes ?? smartBannersObj?._deliveryHub?.slaMinutes,
+      );
+      return Number.isFinite(raw) && raw > 0 ? Math.round(raw) : 45;
+    })(),
+    delivery_sla_minutes: (() => {
+      const raw = Number(
+        t.delivery_sla_minutes ?? t.deliverySlaMinutes ?? smartBannersObj?._deliveryHub?.slaMinutes,
+      );
+      return Number.isFinite(raw) && raw > 0 ? Math.round(raw) : 45;
+    })(),
+    latitude:
+      t.latitude !== undefined && t.latitude !== null && t.latitude !== ""
+        ? Number(t.latitude)
+        : smartBannersObj?._deliveryHub?.latitude !== undefined && smartBannersObj?._deliveryHub?.latitude !== null
+          ? Number(smartBannersObj._deliveryHub.latitude)
+          : undefined,
+    longitude:
+      t.longitude !== undefined && t.longitude !== null && t.longitude !== ""
+        ? Number(t.longitude)
+        : smartBannersObj?._deliveryHub?.longitude !== undefined && smartBannersObj?._deliveryHub?.longitude !== null
+          ? Number(smartBannersObj._deliveryHub.longitude)
+          : undefined,
   };
 };
 
@@ -884,6 +914,35 @@ export const saveTenant = async (
     payload.whatsapp_auto_send_order = resolvedWhatsappAutoSendOrder;
     payload.order_notification_whatsapp = resolvedOrderNotificationWhatsapp;
 
+    const hasDeliveryHubFields =
+      tenant.deliveryHubEnabled !== undefined || tenant.delivery_hub_enabled !== undefined;
+    const resolvedDeliveryHubEnabled = Boolean(
+      tenant.deliveryHubEnabled ?? tenant.delivery_hub_enabled ?? false,
+    );
+    const resolvedDeliverySlaMinutes = (() => {
+      const raw = Number(tenant.deliverySlaMinutes ?? tenant.delivery_sla_minutes);
+      return Number.isFinite(raw) && raw > 0 ? Math.round(raw) : 45;
+    })();
+    const resolvedLat =
+      tenant.latitude !== undefined && tenant.latitude !== null && String(tenant.latitude).trim() !== ""
+        ? Number(tenant.latitude)
+        : undefined;
+    const resolvedLng =
+      tenant.longitude !== undefined && tenant.longitude !== null && String(tenant.longitude).trim() !== ""
+        ? Number(tenant.longitude)
+        : undefined;
+
+    if (hasDeliveryHubFields) {
+      payload.delivery_hub_enabled = resolvedDeliveryHubEnabled;
+      payload.delivery_sla_minutes = resolvedDeliverySlaMinutes;
+    }
+    if (resolvedLat !== undefined && Number.isFinite(resolvedLat)) {
+      payload.latitude = resolvedLat;
+    }
+    if (resolvedLng !== undefined && Number.isFinite(resolvedLng)) {
+      payload.longitude = resolvedLng;
+    }
+
     payload.smart_banners = {
       ...(payload.smart_banners || {}),
       _storeType:
@@ -902,6 +961,16 @@ export const saveTenant = async (
               enabled: resolvedPecEnabled,
               name: resolvedPecName,
               notice: resolvedPecNotice,
+            },
+          }
+        : {}),
+      ...(hasDeliveryHubFields
+        ? {
+            _deliveryHub: {
+              enabled: resolvedDeliveryHubEnabled,
+              slaMinutes: resolvedDeliverySlaMinutes,
+              ...(resolvedLat !== undefined && Number.isFinite(resolvedLat) ? { latitude: resolvedLat } : {}),
+              ...(resolvedLng !== undefined && Number.isFinite(resolvedLng) ? { longitude: resolvedLng } : {}),
             },
           }
         : {}),
@@ -1003,9 +1072,12 @@ export const saveTenant = async (
         delete safePayload.pec_loyalty_enabled;
         delete safePayload.pec_loyalty_name;
         delete safePayload.pec_loyalty_notice;
+        delete safePayload.delivery_hub_enabled;
+        delete safePayload.delivery_sla_minutes;
         if (safePayload.smart_banners && typeof safePayload.smart_banners === "object") {
           const sbCopy = { ...safePayload.smart_banners };
           delete sbCopy._pecLoyalty;
+          delete sbCopy._deliveryHub;
           safePayload.smart_banners = sbCopy;
         }
       }
@@ -1230,6 +1302,29 @@ export const mapDbOrderToApp = (o: any): Order => {
         pec_loyalty_requested: requested,
       };
     })(),
+    readyForPickupAt:
+      o.ready_for_pickup_at || o.readyForPickupAt || cust?._deliveryHub?.readyForPickupAt || undefined,
+    ready_for_pickup_at:
+      o.ready_for_pickup_at || o.readyForPickupAt || cust?._deliveryHub?.readyForPickupAt || undefined,
+    assignedRouteId:
+      o.assigned_route_id || o.assignedRouteId || cust?._deliveryHub?.assignedRouteId || undefined,
+    assigned_route_id:
+      o.assigned_route_id || o.assignedRouteId || cust?._deliveryHub?.assignedRouteId || undefined,
+    assignedCourierId:
+      o.assigned_courier_id || o.assignedCourierId || cust?._deliveryHub?.assignedCourierId || undefined,
+    assigned_courier_id:
+      o.assigned_courier_id || o.assignedCourierId || cust?._deliveryHub?.assignedCourierId || undefined,
+    assignedCourierName:
+      o.assigned_courier_name || o.assignedCourierName || cust?._deliveryHub?.assignedCourierName || undefined,
+    assigned_courier_name:
+      o.assigned_courier_name || o.assignedCourierName || cust?._deliveryHub?.assignedCourierName || undefined,
+    deliveryFailureReason:
+      o.delivery_failure_reason || o.deliveryFailureReason || cust?._deliveryHub?.deliveryFailureReason || undefined,
+    delivery_failure_reason:
+      o.delivery_failure_reason || o.deliveryFailureReason || cust?._deliveryHub?.deliveryFailureReason || undefined,
+    entregaFinalizada: Boolean(
+      o.entrega_finalizada ?? o.entregaFinalizada ?? cust?._deliveryHub?.deliveryStatus === "DELIVERED",
+    ),
   };
 };
 

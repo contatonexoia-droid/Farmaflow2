@@ -177,7 +177,9 @@ import {
   Check,
   MapPin,
   Smartphone,
-  RotateCcw
+  RotateCcw,
+  Truck,
+  Bike
 } from "lucide-react";
 
 
@@ -259,6 +261,16 @@ const AdminRepurchaseRadar = lazy(() =>
 const SuperAdminManager = lazy(() =>
   import("./components/SuperAdminManager").then((m) => ({
     default: m.SuperAdminManager,
+  })),
+);
+const DeliveryHubManager = lazy(() =>
+  import("./components/DeliveryHubManager").then((m) => ({
+    default: m.DeliveryHubManager,
+  })),
+);
+const CourierMobilePanel = lazy(() =>
+  import("./components/CourierMobilePanel").then((m) => ({
+    default: m.CourierMobilePanel,
   })),
 );
 const Login = lazy(() =>
@@ -619,6 +631,14 @@ function isChatOnlyRole(role?: string | null): boolean {
   return CHAT_ONLY_ROLES.includes(String(role || "").toLowerCase().trim());
 }
 
+function isDeliveryManagerRole(role?: string | null): boolean {
+  return String(role || "").toLowerCase().trim() === "delivery_manager";
+}
+
+function isCourierRole(role?: string | null): boolean {
+  return String(role || "").toLowerCase().trim() === "courier";
+}
+
 const App: React.FC = () => {
   const [session, setSession] = useState<AuthSession>(() => {
     const saved = localStorage.getItem("ff_session");
@@ -691,6 +711,9 @@ const App: React.FC = () => {
     | "desktop"
     | "chat"
     | "inboxes"
+    | "delivery-hub"
+    | "delivery-reconciliation"
+    | "courier-panel"
   >(() => {
     try {
       const savedSessionRaw = localStorage.getItem("ff_session");
@@ -699,12 +722,30 @@ const App: React.FC = () => {
         localStorage.setItem("ff_admin_tab", "chat");
         return "chat";
       }
+      if (savedSession?.type === "PHARMACY_ADMIN" && isDeliveryManagerRole(savedSession?.role)) {
+        const savedTab = localStorage.getItem("ff_admin_tab");
+        if (savedTab === "delivery-reconciliation") return "delivery-reconciliation";
+        localStorage.setItem("ff_admin_tab", "delivery-hub");
+        return "delivery-hub";
+      }
+      if (savedSession?.type === "PHARMACY_ADMIN" && isCourierRole(savedSession?.role)) {
+        localStorage.setItem("ff_admin_tab", "courier-panel");
+        return "courier-panel";
+      }
     } catch (_) {}
     return (localStorage.getItem("ff_admin_tab") as any) || "dashboard";
   });
 
   const isChatOnlyUser = useMemo(() => {
     return session?.type === "PHARMACY_ADMIN" && isChatOnlyRole(session?.role);
+  }, [session?.type, session?.role]);
+
+  const isDeliveryManagerUser = useMemo(() => {
+    return session?.type === "PHARMACY_ADMIN" && isDeliveryManagerRole(session?.role);
+  }, [session?.type, session?.role]);
+
+  const isCourierUser = useMemo(() => {
+    return session?.type === "PHARMACY_ADMIN" && isCourierRole(session?.role);
   }, [session?.type, session?.role]);
 
   const [repeatOrderBanner, setRepeatOrderBanner] = useState<{
@@ -750,7 +791,9 @@ const App: React.FC = () => {
       "farmaceutico", 
       "caixa", 
       "vendedor", 
-      "entregador", 
+      "entregador",
+      "delivery_manager",
+      "courier",
       "gerente"
     ].includes(role);
     if (isRestrictedRole) return false;
@@ -872,7 +915,10 @@ const App: React.FC = () => {
   }, [currentTenant?.notificationSound, currentTenant?.notificationVolume]);
 
   const isOrderMonitorActive =
-    view === ViewMode.ADMIN_PHARMACY && Boolean(currentTenant?.id);
+    view === ViewMode.ADMIN_PHARMACY &&
+    Boolean(currentTenant?.id) &&
+    !isCourierUser &&
+    !isDeliveryManagerUser;
 
   const resetOrderMonitorState = useCallback((nextTenantId: string | null) => {
     monitoredTenantIdRef.current = nextTenantId;
@@ -1657,13 +1703,27 @@ const App: React.FC = () => {
         if (isChatOnlyUser && state.view !== ViewMode.LOGIN) {
           setView(ViewMode.ADMIN_PHARMACY);
           setAdminTab("chat");
+        } else if (isDeliveryManagerUser && state.view !== ViewMode.LOGIN) {
+          setView(ViewMode.ADMIN_PHARMACY);
+          setAdminTab(state.adminTab === "delivery-reconciliation" ? "delivery-reconciliation" : "delivery-hub");
+        } else if (isCourierUser && state.view !== ViewMode.LOGIN) {
+          setView(ViewMode.ADMIN_PHARMACY);
+          setAdminTab("courier-panel");
         } else {
           setView(state.view);
         }
       } else if (view === ViewMode.CART) {
-        setView(isChatOnlyUser ? ViewMode.ADMIN_PHARMACY : ViewMode.CATALOG);
+        setView(isChatOnlyUser || isDeliveryManagerUser || isCourierUser ? ViewMode.ADMIN_PHARMACY : ViewMode.CATALOG);
       } else if (view === ViewMode.ADMIN_PHARMACY && adminTab !== "dashboard") {
-        setAdminTab(isChatOnlyUser ? "chat" : "dashboard");
+        setAdminTab(
+          isChatOnlyUser
+            ? "chat"
+            : isDeliveryManagerUser
+              ? "delivery-hub"
+              : isCourierUser
+                ? "courier-panel"
+                : "dashboard"
+        );
       }
     };
 
@@ -1768,19 +1828,49 @@ const App: React.FC = () => {
       if (localStorage.getItem("ff_admin_tab") !== "chat") {
         localStorage.setItem("ff_admin_tab", "chat");
       }
+    } else if (isDeliveryManagerUser) {
+      const allowedDeliveryTab =
+        adminTab === "delivery-reconciliation" ? "delivery-reconciliation" : "delivery-hub";
+      if (adminTab !== allowedDeliveryTab) {
+        setAdminTab(allowedDeliveryTab);
+      }
+      if (view !== ViewMode.LOGIN && view !== ViewMode.ADMIN_PHARMACY) {
+        setView(ViewMode.ADMIN_PHARMACY);
+      }
+      if (localStorage.getItem("ff_admin_tab") !== allowedDeliveryTab) {
+        localStorage.setItem("ff_admin_tab", allowedDeliveryTab);
+      }
+    } else if (isCourierUser) {
+      if (adminTab !== "courier-panel") {
+        setAdminTab("courier-panel");
+      }
+      if (view !== ViewMode.LOGIN && view !== ViewMode.ADMIN_PHARMACY) {
+        setView(ViewMode.ADMIN_PHARMACY);
+      }
+      if (localStorage.getItem("ff_admin_tab") !== "courier-panel") {
+        localStorage.setItem("ff_admin_tab", "courier-panel");
+      }
     }
-  }, [isChatOnlyUser, adminTab, view]);
+  }, [isChatOnlyUser, isDeliveryManagerUser, isCourierUser, adminTab, view]);
 
   useEffect(() => {
+    const lockedToAdminPharmacy = isChatOnlyUser || isDeliveryManagerUser || isCourierUser;
+    const resolvedTab = isChatOnlyUser
+      ? "chat"
+      : isDeliveryManagerUser
+        ? (adminTab === "delivery-reconciliation" ? "delivery-reconciliation" : "delivery-hub")
+        : isCourierUser
+          ? "courier-panel"
+          : adminTab;
     localStorage.setItem("ff_session", JSON.stringify(session));
-    localStorage.setItem("ff_view", isChatOnlyUser && view !== ViewMode.LOGIN ? ViewMode.ADMIN_PHARMACY : view);
-    localStorage.setItem("ff_admin_tab", isChatOnlyUser ? "chat" : adminTab);
+    localStorage.setItem("ff_view", lockedToAdminPharmacy && view !== ViewMode.LOGIN ? ViewMode.ADMIN_PHARMACY : view);
+    localStorage.setItem("ff_admin_tab", resolvedTab);
     if (currentTenant) {
       localStorage.setItem("ff_tenant", JSON.stringify(currentTenant));
     } else {
       localStorage.removeItem("ff_tenant");
     }
-  }, [session, view, adminTab, currentTenant, isChatOnlyUser]);
+  }, [session, view, adminTab, currentTenant, isChatOnlyUser, isDeliveryManagerUser, isCourierUser]);
 
   useEffect(() => {
     if (currentTenant) {
@@ -1798,6 +1888,7 @@ const App: React.FC = () => {
   useEffect(() => {
     const tenantId = currentTenant?.id;
     if (!tenantId || isLoading) return;
+    if (isCourierUser || isDeliveryManagerUser) return;
 
     getProductsByTenant(tenantId, setProducts).then(setProducts);
     if (
@@ -1811,7 +1902,7 @@ const App: React.FC = () => {
     }
     getPromotionsByTenant(tenantId, currentTenant.networkId).then(setPromotions);
     getCouponsByTenant(tenantId, currentTenant.networkId).then(setCoupons);
-  }, [currentTenant?.id, isLoading, isOrderMonitorActive, applyFetchedOrders]);
+  }, [currentTenant?.id, isLoading, isOrderMonitorActive, isCourierUser, isDeliveryManagerUser, applyFetchedOrders]);
 
   useEffect(() => {
     const tenantId = currentTenant?.id;
@@ -3818,6 +3909,10 @@ const App: React.FC = () => {
         delete safeUpdates.pec_loyalty_name;
         delete safeUpdates.pecLoyaltyNotice;
         delete safeUpdates.pec_loyalty_notice;
+        delete safeUpdates.deliveryHubEnabled;
+        delete safeUpdates.delivery_hub_enabled;
+        delete safeUpdates.deliverySlaMinutes;
+        delete safeUpdates.delivery_sla_minutes;
       }
       const newConfig = { ...currentTenant, ...safeUpdates };
       tenantSoundConfigRef.current = {
@@ -3869,7 +3964,7 @@ const App: React.FC = () => {
     } else if (auth.type === "PHARMACY_ADMIN" && tenant) {
       const isMaster = Boolean(tenant.isNetworkMaster);
       const roleStr = (auth.role || "").toLowerCase().trim();
-      const isRestrictedRole = ["operador", "balconista", "atendente", "chat_agent", "chat_only", "atendente_chat", "atendente de chat", "farmaceutico", "caixa", "vendedor", "entregador", "gerente"].includes(roleStr);
+      const isRestrictedRole = ["operador", "balconista", "atendente", "chat_agent", "chat_only", "atendente_chat", "atendente de chat", "delivery_manager", "courier", "farmaceutico", "caixa", "vendedor", "entregador", "gerente"].includes(roleStr);
       const isMatrizRole = roleStr === "matriz" || roleStr === "admin_matriz" || roleStr === "network_admin" || roleStr === "master" || roleStr === "super_admin";
       const isMasterUser = !isRestrictedRole && (isMatrizRole || (isMaster && (roleStr === "owner" || roleStr === "admin" || !roleStr)) || Boolean(auth.isMatrixUser));
       const masterTenantId = isMasterUser ? (isMaster ? tenant.id : (tenant.networkId || auth.masterTenantId)) : undefined;
@@ -3884,35 +3979,51 @@ const App: React.FC = () => {
       localStorage.setItem("ff_session", JSON.stringify(enrichedAuth));
 
       const isChatOnlyLogin = isChatOnlyRole(roleStr);
-      const targetTab = isChatOnlyLogin ? "chat" : adminTab;
-      if (isChatOnlyLogin) {
-        setAdminTab("chat");
-        localStorage.setItem("ff_admin_tab", "chat");
+      const isDeliveryMgrLogin = isDeliveryManagerRole(roleStr);
+      const isCourierLogin = isCourierRole(roleStr);
+      const targetTab = isChatOnlyLogin
+        ? "chat"
+        : isDeliveryMgrLogin
+          ? "delivery-hub"
+          : isCourierLogin
+            ? "courier-panel"
+            : adminTab;
+      if (isChatOnlyLogin || isDeliveryMgrLogin || isCourierLogin) {
+        setAdminTab(targetTab);
+        localStorage.setItem("ff_admin_tab", targetTab);
       }
 
       setCurrentTenant(tenant);
       localStorage.setItem("ff_tenant", JSON.stringify(tenant));
-      setIsLoading(true);
-      try {
-        const [prods, ords, promos, coups] = await Promise.all([
-          getProductsByTenant(tenant.id, setProducts),
-          getOrdersByTenant(tenant.id),
-          getPromotionsByTenant(tenant.id, tenant.networkId),
-          getCouponsByTenant(tenant.id, tenant.networkId),
-        ]);
-        setProducts(prods);
-        applyFetchedOrders(tenant.id, ords);
-        setPromotions(promos);
-        setCoupons(coups);
+      if (isDeliveryMgrLogin || isCourierLogin) {
         setView(ViewMode.ADMIN_PHARMACY);
         window.history.pushState(
           { view: ViewMode.ADMIN_PHARMACY, adminTab: targetTab },
           "",
         );
-      } catch (error) {
-        console.error("Erro ao carregar dados do tenant:", error);
-      } finally {
-        setIsLoading(false);
+      } else {
+        setIsLoading(true);
+        try {
+          const [prods, ords, promos, coups] = await Promise.all([
+            getProductsByTenant(tenant.id, setProducts),
+            getOrdersByTenant(tenant.id),
+            getPromotionsByTenant(tenant.id, tenant.networkId),
+            getCouponsByTenant(tenant.id, tenant.networkId),
+          ]);
+          setProducts(prods);
+          applyFetchedOrders(tenant.id, ords);
+          setPromotions(promos);
+          setCoupons(coups);
+          setView(ViewMode.ADMIN_PHARMACY);
+          window.history.pushState(
+            { view: ViewMode.ADMIN_PHARMACY, adminTab: targetTab },
+            "",
+          );
+        } catch (error) {
+          console.error("Erro ao carregar dados do tenant:", error);
+        } finally {
+          setIsLoading(false);
+        }
       }
     }
   };
@@ -4528,8 +4639,8 @@ const App: React.FC = () => {
             }
             session={session}
             onToggleSidebar={
-              view === ViewMode.ADMIN_PHARMACY || view === ViewMode.ADMIN_SUPER
-                ? () => setIsSidebarOpen(true)
+              !isCourierUser && (view === ViewMode.ADMIN_PHARMACY || view === ViewMode.ADMIN_SUPER)
+                ? () => setIsSidebarOpen((v) => !v)
                 : undefined
             }
             networkTenants={networkTenants}
@@ -4591,6 +4702,29 @@ const App: React.FC = () => {
                     Central de Chat
                     {!currentTenant?.isChatEnabled && <Lock size={14} className="ml-auto opacity-50" />}
                   </button>
+                ) : isDeliveryManagerUser ? (
+                  <>
+                    <button
+                      onClick={() => {
+                        setAdminTab("delivery-hub");
+                        setIsSidebarOpen(false);
+                      }}
+                      className={`w-full flex items-center gap-3 px-6 py-4 rounded-2xl font-bold text-[15px] mb-2 ${adminTab === "delivery-hub" ? "bg-brand text-brand-contrast" : "text-gray-500 hover:bg-gray-50"}`}
+                    >
+                      <Truck size={20} />
+                      Torre de Entregas
+                    </button>
+                    <button
+                      onClick={() => {
+                        setAdminTab("delivery-reconciliation");
+                        setIsSidebarOpen(false);
+                      }}
+                      className={`w-full flex items-center gap-3 px-6 py-4 rounded-2xl font-bold text-[15px] mb-2 ${adminTab === "delivery-reconciliation" ? "bg-brand text-brand-contrast" : "text-gray-500 hover:bg-gray-50"}`}
+                    >
+                      <ClipboardList size={20} />
+                      Acerto de Turno
+                    </button>
+                  </>
                 ) : (
                 <>
                   {isFullAccess && (
@@ -4615,6 +4749,18 @@ const App: React.FC = () => {
                     <ShoppingCart size={20} />
                     Pedidos
                   </button>
+                  {currentTenant?.deliveryHubEnabled === true && !isDeliverer && (
+                    <button
+                      onClick={() => {
+                        setAdminTab("delivery-hub");
+                        setIsSidebarOpen(false);
+                      }}
+                      className={`w-full flex items-center gap-3 px-6 py-4 rounded-2xl font-bold text-[15px] mb-2 ${adminTab === "delivery-hub" || adminTab === "delivery-reconciliation" ? "bg-brand text-brand-contrast" : "text-gray-500 hover:bg-gray-50"}`}
+                    >
+                      <Truck size={20} />
+                      Gestor de Entregas
+                    </button>
+                  )}
                   <button
                     onClick={() => {
                       setAdminTab("prescriptions");
@@ -4911,7 +5057,8 @@ const App: React.FC = () => {
           )}
           {view === ViewMode.ADMIN_PHARMACY && currentTenant && (
             <>
-              {/* DESKTOP SIDEBAR WITH COLLAPSIBLE TOGGLE & TOOLTIPS */}
+              {/* DESKTOP SIDEBAR WITH COLLAPSIBLE TOGGLE & TOOLTIPS (oculta para Motoboy mobile) */}
+              {!isCourierUser && (
               <aside 
                 className={`hidden md:flex flex-col bg-white rounded-[1.5rem] border border-gray-100 p-3 ${
                   isChatWorkspace ? "max-h-full overflow-y-auto self-start" : "h-fit sticky top-8"
@@ -5047,6 +5194,60 @@ const App: React.FC = () => {
                         )}
                       </button>
                     </>
+                  ) : isDeliveryManagerUser ? (
+                    <>
+                      <button
+                        onClick={() => setAdminTab("delivery-hub")}
+                        title={isSidebarCollapsed ? "Torre de Entregas" : undefined}
+                        className={`group relative w-full flex items-center rounded-2xl font-bold text-[14px] transition-all ${
+                          isSidebarCollapsed ? "justify-center p-3.5" : "gap-3 px-4 py-3.5"
+                        } ${adminTab === "delivery-hub" ? "bg-brand text-brand-contrast shadow-sm" : "text-gray-600 hover:bg-gray-50 hover:text-gray-900"}`}
+                        style={adminTab === "delivery-hub" ? { backgroundColor: currentTenant.primaryColor } : {}}
+                      >
+                        <Truck size={19} className="shrink-0" />
+                        {!isSidebarCollapsed && <span className="truncate">Torre de Entregas</span>}
+                        {isSidebarCollapsed && (
+                          <div className="fixed left-24 z-50 pointer-events-none hidden group-hover:flex items-center px-3 py-1.5 bg-gray-900 text-white text-xs font-bold rounded-xl shadow-lg whitespace-nowrap animate-in fade-in zoom-in-95 duration-150">
+                            Torre de Entregas
+                          </div>
+                        )}
+                      </button>
+
+                      <button
+                        onClick={() => setAdminTab("delivery-reconciliation")}
+                        title={isSidebarCollapsed ? "Acerto de Turno" : undefined}
+                        className={`group relative w-full flex items-center rounded-2xl font-bold text-[14px] transition-all ${
+                          isSidebarCollapsed ? "justify-center p-3.5" : "gap-3 px-4 py-3.5"
+                        } ${adminTab === "delivery-reconciliation" ? "bg-brand text-brand-contrast shadow-sm" : "text-gray-600 hover:bg-gray-50 hover:text-gray-900"}`}
+                        style={adminTab === "delivery-reconciliation" ? { backgroundColor: currentTenant.primaryColor } : {}}
+                      >
+                        <ClipboardList size={19} className="shrink-0" />
+                        {!isSidebarCollapsed && <span className="truncate">Acerto de Turno</span>}
+                        {isSidebarCollapsed && (
+                          <div className="fixed left-24 z-50 pointer-events-none hidden group-hover:flex items-center px-3 py-1.5 bg-gray-900 text-white text-xs font-bold rounded-xl shadow-lg whitespace-nowrap animate-in fade-in zoom-in-95 duration-150">
+                            Acerto de Turno
+                          </div>
+                        )}
+                      </button>
+
+                      <div className="my-2 border-t border-gray-100"></div>
+
+                      <button
+                        onClick={() => handleViewChange(ViewMode.LOGIN)}
+                        title={isSidebarCollapsed ? "Sair" : undefined}
+                        className={`group relative w-full flex items-center rounded-2xl font-bold text-[14px] text-red-500 hover:bg-red-50 transition-all ${
+                          isSidebarCollapsed ? "justify-center p-3.5" : "gap-3 px-4 py-3.5"
+                        }`}
+                      >
+                        <Ban size={19} className="shrink-0" />
+                        {!isSidebarCollapsed && <span className="truncate">Sair</span>}
+                        {isSidebarCollapsed && (
+                          <div className="fixed left-24 z-50 pointer-events-none hidden group-hover:flex items-center px-3 py-1.5 bg-gray-900 text-white text-xs font-bold rounded-xl shadow-lg whitespace-nowrap animate-in fade-in zoom-in-95 duration-150">
+                            Sair
+                          </div>
+                        )}
+                      </button>
+                    </>
                   ) : (
                   <>
                   {isFullAccess && (
@@ -5096,6 +5297,31 @@ const App: React.FC = () => {
                       </div>
                     )}
                   </button>
+
+                  {currentTenant?.deliveryHubEnabled === true && !isDeliverer && (
+                    <button
+                      onClick={() => setAdminTab("delivery-hub")}
+                      title={isSidebarCollapsed ? "Gestor de Entregas" : undefined}
+                      className={`group relative w-full flex items-center rounded-2xl font-bold text-[14px] transition-all ${
+                        isSidebarCollapsed 
+                          ? "justify-center p-3.5" 
+                          : "gap-3 px-4 py-3.5"
+                      } ${adminTab === "delivery-hub" || adminTab === "delivery-reconciliation" ? "bg-brand text-brand-contrast shadow-sm" : "text-gray-600 hover:bg-gray-50 hover:text-gray-900"}`}
+                      style={
+                        adminTab === "delivery-hub" || adminTab === "delivery-reconciliation"
+                          ? { backgroundColor: currentTenant.primaryColor }
+                          : {}
+                      }
+                    >
+                      <Truck size={19} className="shrink-0" />
+                      {!isSidebarCollapsed && <span className="truncate">Gestor de Entregas</span>}
+                      {isSidebarCollapsed && (
+                        <div className="fixed left-24 z-50 pointer-events-none hidden group-hover:flex items-center px-3 py-1.5 bg-gray-900 text-white text-xs font-bold rounded-xl shadow-lg whitespace-nowrap animate-in fade-in zoom-in-95 duration-150">
+                          Gestor de Entregas
+                        </div>
+                      )}
+                    </button>
+                  )}
 
                   <button
                     onClick={() => setAdminTab("prescriptions")}
@@ -5497,6 +5723,7 @@ const App: React.FC = () => {
                   )}
                 </div>
               </aside>
+              )}
 
               {/* MAIN CONTENT AREA (Dynamically expands when sidebar is collapsed) */}
               <div className={`flex-1 min-w-0 transition-all duration-300 ease-in-out ${isChatWorkspace ? "h-full min-h-0 flex flex-col overflow-hidden" : ""}`}>
@@ -5515,7 +5742,7 @@ const App: React.FC = () => {
                     </button>
                   </div>
                 )}
-                {!isChatOnlyUser && licenseDays >= 0 && licenseDays <= 2 && (
+                {!isChatOnlyUser && !isDeliveryManagerUser && !isCourierUser && licenseDays >= 0 && licenseDays <= 2 && (
                   <div className="mb-8 p-6 bg-amber-50 border-2 border-amber-200 rounded-[2.5rem] flex items-center justify-between animate-in slide-in-from-top-4">
                     <div className="flex items-center gap-4">
                       <div className="w-12 h-12 bg-amber-100 text-amber-600 rounded-2xl flex items-center justify-center">
@@ -5535,7 +5762,55 @@ const App: React.FC = () => {
                     </div>
                   </div>
                 )}
-                {!isChatOnlyUser && adminTab === "dashboard" && (
+                {isCourierUser && (
+                  currentTenant?.deliveryHubEnabled ? (
+                    <React.Suspense fallback={<div className="p-8 text-center text-gray-400">Carregando Painel do Motoboy...</div>}>
+                      <CourierMobilePanel tenant={currentTenant} session={session} />
+                    </React.Suspense>
+                  ) : (
+                    <div className="bg-white rounded-[2rem] border border-gray-100 p-10 text-center max-w-lg mx-auto mt-10 shadow-sm">
+                      <div className="w-14 h-14 bg-gray-100 text-gray-500 rounded-2xl flex items-center justify-center mx-auto mb-4">
+                        <Bike size={26} />
+                      </div>
+                      <h3 className="text-lg font-black text-gray-900 mb-2">Gestor de Entregas Desativado</h3>
+                      <p className="text-sm text-gray-500">
+                        Este módulo ainda não está habilitado para a loja no momento.
+                      </p>
+                    </div>
+                  )
+                )}
+                {isDeliveryManagerUser && (
+                  currentTenant?.deliveryHubEnabled ? (
+                    <React.Suspense fallback={<div className="p-8 text-center text-gray-400">Carregando Gestor de Entregas...</div>}>
+                      <DeliveryHubManager
+                        tenant={currentTenant}
+                        session={session}
+                        initialSubTab={adminTab === "delivery-reconciliation" ? "reconciliation" : "tower"}
+                        isDeliveryManagerOnly={true}
+                      />
+                    </React.Suspense>
+                  ) : (
+                    <div className="bg-white rounded-[2rem] border border-gray-100 p-10 text-center max-w-lg mx-auto mt-10 shadow-sm">
+                      <div className="w-14 h-14 bg-gray-100 text-gray-500 rounded-2xl flex items-center justify-center mx-auto mb-4">
+                        <Truck size={26} />
+                      </div>
+                      <h3 className="text-lg font-black text-gray-900 mb-2">Gestor de Entregas Desativado</h3>
+                      <p className="text-sm text-gray-500">
+                        O módulo Gestor de Entregas Multi-Filial não está habilitado para esta loja no momento.
+                      </p>
+                    </div>
+                  )
+                )}
+                {!isChatOnlyUser && !isDeliveryManagerUser && !isCourierUser && (adminTab === "delivery-hub" || adminTab === "delivery-reconciliation") && currentTenant?.deliveryHubEnabled === true && (
+                  <React.Suspense fallback={<div className="p-8 text-center text-gray-400">Carregando Gestor de Entregas...</div>}>
+                    <DeliveryHubManager
+                      tenant={currentTenant}
+                      session={session}
+                      initialSubTab={adminTab === "delivery-reconciliation" ? "reconciliation" : "tower"}
+                    />
+                  </React.Suspense>
+                )}
+                {!isChatOnlyUser && !isDeliveryManagerUser && !isCourierUser && adminTab === "dashboard" && (
                   <AdminDashboard
                     orders={uniqueOrders}
                     tenantId={currentTenant.id}
@@ -5548,7 +5823,7 @@ const App: React.FC = () => {
                     promotions={promotions}
                   />
                 )}
-                {!isChatOnlyUser && adminTab === "orders" && (
+                {!isChatOnlyUser && !isDeliveryManagerUser && !isCourierUser && adminTab === "orders" && (
                   <AdminOrderManager
                     orders={uniqueOrders}
                     products={products}
@@ -5566,7 +5841,7 @@ const App: React.FC = () => {
                     audioBlocked={audioBlocked}
                   />
                 )}
-                {!isChatOnlyUser && adminTab === "prescriptions" && (
+                {!isChatOnlyUser && !isDeliveryManagerUser && !isCourierUser && adminTab === "prescriptions" && (
                   <React.Suspense
                     fallback={
                       <div className="p-8 text-center text-gray-400">
@@ -5577,7 +5852,7 @@ const App: React.FC = () => {
                     <AdminPrescriptions tenantId={currentTenant.id} session={session} />
                   </React.Suspense>
                 )}
-                {!isChatOnlyUser && adminTab === "products" && (
+                {!isChatOnlyUser && !isDeliveryManagerUser && !isCourierUser && adminTab === "products" && (
                   <AdminProductManager
                     products={products}
                     tenant={currentTenant}
@@ -5591,7 +5866,7 @@ const App: React.FC = () => {
                     onNavigateToPriceTags={() => setAdminTab("price-tags")}
                   />
                 )}
-                {!isChatOnlyUser && adminTab === "promotions" && (
+                {!isChatOnlyUser && !isDeliveryManagerUser && !isCourierUser && adminTab === "promotions" && (
                   <React.Suspense
                     fallback={
                       <div className="p-8 text-center text-gray-400">
@@ -5607,7 +5882,7 @@ const App: React.FC = () => {
                     />
                   </React.Suspense>
                 )}
-                {!isChatOnlyUser && adminTab === "coupons" && (
+                {!isChatOnlyUser && !isDeliveryManagerUser && !isCourierUser && adminTab === "coupons" && (
                   <React.Suspense
                     fallback={
                       <div className="p-8 text-center text-gray-400">
@@ -5623,7 +5898,7 @@ const App: React.FC = () => {
                     />
                   </React.Suspense>
                 )}
-                {!isChatOnlyUser && adminTab === "price-tags" && (
+                {!isChatOnlyUser && !isDeliveryManagerUser && !isCourierUser && adminTab === "price-tags" && (
                   <React.Suspense
                     fallback={
                       <div className="p-8 text-center text-gray-400">
@@ -5638,7 +5913,7 @@ const App: React.FC = () => {
                     />
                   </React.Suspense>
                 )}
-                {!isChatOnlyUser && adminTab === "stories" && (
+                {!isChatOnlyUser && !isDeliveryManagerUser && !isCourierUser && adminTab === "stories" && (
                   <React.Suspense
                     fallback={
                       <div className="p-8 text-center text-gray-400">
@@ -5653,7 +5928,7 @@ const App: React.FC = () => {
                     />
                   </React.Suspense>
                 )}
-                {!isChatOnlyUser && adminTab === "repurchase" && (
+                {!isChatOnlyUser && !isDeliveryManagerUser && !isCourierUser && adminTab === "repurchase" && (
                   <React.Suspense
                     fallback={
                       <div className="p-8 text-center text-gray-400">
@@ -5669,13 +5944,18 @@ const App: React.FC = () => {
                     />
                   </React.Suspense>
                 )}
-                {!isChatOnlyUser && adminTab === "history" && (
+                {!isChatOnlyUser && !isDeliveryManagerUser && !isCourierUser && adminTab === "history" && (
                   <AdminImportHistory tenant={currentTenant} />
                 )}
-                {!isChatOnlyUser && adminTab === "team" && (
-                  <TeamManagement tenantId={currentTenant.id} session={session} />
+                {!isChatOnlyUser && !isDeliveryManagerUser && !isCourierUser && adminTab === "team" && (
+                  <TeamManagement
+                    tenantId={currentTenant.id}
+                    session={session}
+                    deliveryHubEnabled={Boolean(currentTenant?.deliveryHubEnabled)}
+                    networkTenants={networkTenants}
+                  />
                 )}
-                {!isChatOnlyUser && adminTab === "inboxes" && (
+                {!isChatOnlyUser && !isDeliveryManagerUser && !isCourierUser && adminTab === "inboxes" && (
                   currentTenant?.isChatEnabled ? (
                     <React.Suspense fallback={<div className="flex h-full items-center justify-center p-8"><Loader2 className="w-8 h-8 text-emerald-600 animate-spin" /></div>}>
                       <InboxManagement tenantId={currentTenant.id} />
@@ -5692,10 +5972,10 @@ const App: React.FC = () => {
                     />
                   )
                 )}
-                {!isChatOnlyUser && adminTab === "analytics" && (
+                {!isChatOnlyUser && !isDeliveryManagerUser && !isCourierUser && adminTab === "analytics" && (
                   <AdminAnalytics tenant={currentTenant} />
                 )}
-                {!isChatOnlyUser && adminTab === "settings" && (
+                {!isChatOnlyUser && !isDeliveryManagerUser && !isCourierUser && adminTab === "settings" && (
                   <AdminSettings
                     config={currentTenant}
                     onConfigUpdate={handleUpdateConfig}
@@ -5705,7 +5985,7 @@ const App: React.FC = () => {
                     isMatrixUser={isMatrixAdmin}
                   />
                 )}
-                {!isChatOnlyUser && adminTab === "desktop" && (
+                {!isChatOnlyUser && !isDeliveryManagerUser && !isCourierUser && adminTab === "desktop" && (
                   <React.Suspense
                     fallback={
                       <div className="p-8 text-center text-gray-400">
@@ -5716,7 +5996,7 @@ const App: React.FC = () => {
                     <AdminDesktopApp tenant={currentTenant!} />
                   </React.Suspense>
                 )}
-                {(adminTab === "chat" || isChatOnlyUser) && (
+                {!isDeliveryManagerUser && !isCourierUser && (adminTab === "chat" || isChatOnlyUser) && (
                   currentTenant?.isChatEnabled ? (
                     <ChatCentral
                       currentUser={session?.user}
@@ -5756,7 +6036,7 @@ const App: React.FC = () => {
                   )
                 )}
 
-                {!isChatOnlyUser && adminTab === "manual" && <AdminManual />}
+                {!isChatOnlyUser && !isDeliveryManagerUser && !isCourierUser && adminTab === "manual" && <AdminManual />}
               </div>
             </>
           )}

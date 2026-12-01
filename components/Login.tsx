@@ -85,7 +85,7 @@ export const Login: React.FC<LoginProps> = ({ onLogin }) => {
                const userRole = resolvedRole;
                
                const isMaster = Boolean(validTenant.is_network_master);
-               const isRestrictedMatrix = ['operador', 'balconista', 'atendente', 'chat_agent', 'chat_only', 'atendente_chat', 'atendente de chat', 'gerente', 'entregador'].includes(userRole);
+               const isRestrictedMatrix = ['operador', 'balconista', 'atendente', 'chat_agent', 'chat_only', 'atendente_chat', 'atendente de chat', 'delivery_manager', 'courier', 'gerente', 'entregador'].includes(userRole);
                const isMatrizRole = userRole === "matriz" || userRole === "admin_matriz" || userRole === "network_admin";
                const isMatrixUser = !isRestrictedMatrix && (isMaster || isMatrizRole);
                const masterTenantId = isMatrixUser ? (isMaster ? validTenant.id : (validTenant.network_id || undefined)) : undefined;

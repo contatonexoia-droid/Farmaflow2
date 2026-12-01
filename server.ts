@@ -18,6 +18,11 @@ import { checkTenantAccess } from "./checkTenantAccess.js";
 import { calculateDeliveryDistance } from "./lib/maps.js";
 import { sanitizeCpf, isValidCpf, formatCpf, DEFAULT_PEC_LOYALTY_NAME } from "./utils/cpf.js";
 import { normalizeOrderOrigin } from "./lib/orderOrigin.js";
+import {
+  registerDeliveryHubRoutes,
+  isTenantDeliveryHubEnabled,
+  getTenantDeliverySlaMinutes,
+} from "./services/deliveryHubService.js";
 
 import { dispatcher } from "./services/asyncDispatcher.js";
 import { whatsappHealthManager } from "./services/whatsappHealthManager.js";
@@ -792,6 +797,8 @@ app.get("/api/v1/tenants/admin", async (req, res) => {
     res.status(500).json({ error: e.message });
   }
 });
+
+registerDeliveryHubRoutes(app, supabaseAdmin);
 
 app.get("/api/v1/version", (req, res) => {
   res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
@@ -3074,7 +3081,28 @@ app.get("/api/v1/team/users", checkTenantAccess, async (req, res) => {
     
     if (error) throw error;
 
-    const enrichedData = (users || []).map(u => ({
+    const rawUsers = users || [];
+    const needsAuthFallback = rawUsers.some(
+      (u: any) =>
+        ["delivery_manager", "courier"].includes(String(u.role || "").toLowerCase()) &&
+        u.phone === undefined &&
+        u.vehicle_info === undefined &&
+        u.allowed_branch_ids === undefined
+    );
+
+    const authMetaByUserId = new Map<string, any>();
+    if (needsAuthFallback) {
+      try {
+        const { data: authList } = await supabaseAdmin.auth.admin.listUsers({ perPage: 1000 });
+        for (const au of authList?.users || []) {
+          authMetaByUserId.set(au.id, au.user_metadata || {});
+        }
+      } catch (_) {}
+    }
+
+    const enrichedData = rawUsers.map((u: any) => {
+      const meta = authMetaByUserId.get(u.supabase_user_id) || {};
+      return {
         id: u.id,
         supabase_user_id: u.supabase_user_id,
         full_name: u.name,
@@ -3082,8 +3110,13 @@ app.get("/api/v1/team/users", checkTenantAccess, async (req, res) => {
         role: u.role,
         store_id: u.tenant_id,
         is_active: u.is_active !== undefined ? u.is_active : true,
-        created_at: u.created_at || null
-    }));
+        created_at: u.created_at || null,
+        phone: u.phone ?? meta.phone ?? null,
+        vehicle_info: u.vehicle_info ?? meta.vehicle_info ?? null,
+        default_delivery_fee: u.default_delivery_fee ?? meta.default_delivery_fee ?? null,
+        allowed_branch_ids: u.allowed_branch_ids ?? meta.allowed_branch_ids ?? null,
+      };
+    });
 
     res.json({ data: enrichedData });
   } catch (e: any) {
@@ -3093,8 +3126,31 @@ app.get("/api/v1/team/users", checkTenantAccess, async (req, res) => {
 
 // Roles estritamente permitidas para cadastro e gestão por estabelecimentos (lojas)
 const CHAT_ONLY_ROLE_ALIASES = ["chat_agent", "chat_only", "atendente_chat", "atendente de chat"];
-const OPERATOR_LIKE_ROLES = ["operador", "operator", "atendente", "balconista", ...CHAT_ONLY_ROLE_ALIASES];
+const DELIVERY_HUB_ROLES = ["delivery_manager", "courier"];
+const OPERATOR_LIKE_ROLES = ["operador", "operator", "atendente", "balconista", ...CHAT_ONLY_ROLE_ALIASES, ...DELIVERY_HUB_ROLES];
 const STORE_ALLOWED_OPERATIONAL_ROLES = ["gerente", "operador", "balconista", "chat_agent", "chat_only", "atendente_chat"];
+
+async function isStoreDeliveryHubActive(storeId?: unknown): Promise<boolean> {
+  const cleanStoreId = String(storeId || "").trim();
+  if (!cleanStoreId) return false;
+  try {
+    const { data: storeRow } = await supabaseAdmin
+      .from("tenants")
+      .select("id, network_id, is_network_master, delivery_hub_enabled, smart_banners")
+      .eq("id", cleanStoreId)
+      .maybeSingle();
+    if (isTenantDeliveryHubEnabled(storeRow)) return true;
+    const networkId = String(storeRow?.network_id || (storeRow?.is_network_master ? storeRow.id : "")).trim();
+    if (!networkId) return false;
+    const { data: networkRows } = await supabaseAdmin
+      .from("tenants")
+      .select("id, delivery_hub_enabled, smart_banners")
+      .or(`id.eq.${networkId},network_id.eq.${networkId}`);
+    return (networkRows || []).some((row: any) => isTenantDeliveryHubEnabled(row));
+  } catch (_) {
+    return false;
+  }
+}
 
 function normalizeStoreOperationalRole(role?: unknown): string {
   const clean = String(role || "").trim().toLowerCase();
@@ -3184,7 +3240,17 @@ const requireNonRestrictedChatAdmin = async (req: any, res: any, next: any) => {
 
 app.post("/api/v1/team/users", checkTenantAccess, async (req, res) => {
   try {
-    const { email, password, full_name, role, store_id } = req.body;
+    const {
+      email,
+      password,
+      full_name,
+      role,
+      store_id,
+      phone,
+      vehicle_info,
+      default_delivery_fee,
+      allowed_branch_ids,
+    } = req.body;
     
     if (!email || !password || !full_name || !role) {
       return res.status(400).json({ error: "Nome, e-mail, função e senha são obrigatórios." });
@@ -3193,14 +3259,30 @@ app.post("/api/v1/team/users", checkTenantAccess, async (req, res) => {
     const cleanEmail = email.trim().toLowerCase();
     const rawCleanRole = String(role).trim().toLowerCase();
     const cleanStoreId = store_id || req.headers["x-tenant-id"] || req.query.tenantId;
+    const isDeliveryRoleRequested = DELIVERY_HUB_ROLES.includes(rawCleanRole);
 
-    // Validação de Segurança RBAC: Lojas só podem cadastrar colaboradores com papéis operacionais
-    if (!STORE_ALLOWED_OPERATIONAL_ROLES.includes(rawCleanRole)) {
+    if (isDeliveryRoleRequested) {
+      const hubEnabled = await isStoreDeliveryHubActive(cleanStoreId);
+      if (!hubEnabled) {
+        return res.status(403).json({
+          error: "O módulo Gestor de Entregas não está habilitado para esta empresa/rede."
+        });
+      }
+    } else if (!STORE_ALLOWED_OPERATIONAL_ROLES.includes(rawCleanRole)) {
       return res.status(403).json({ 
-        error: "Permissão negada: As lojas podem cadastrar apenas colaboradores operacionais (Gerente, Operador/Balconista ou Atendente de Chat). Cargos administrativos/matriz são de exclusividade do Super Admin." 
+        error: "Permissão negada: As lojas podem cadastrar apenas colaboradores operacionais permitidos. Cargos administrativos/matriz são de exclusividade do Super Admin." 
       });
     }
     const cleanRole = normalizeStoreOperationalRole(rawCleanRole);
+    const cleanPhone = phone !== undefined && phone !== null ? String(phone).trim() || null : null;
+    const cleanVehicleInfo = vehicle_info !== undefined && vehicle_info !== null ? String(vehicle_info).trim() || null : null;
+    const cleanDefaultFee =
+      default_delivery_fee !== undefined && default_delivery_fee !== null && default_delivery_fee !== ""
+        ? Number(default_delivery_fee)
+        : null;
+    const cleanAllowedBranches = Array.isArray(allowed_branch_ids)
+      ? allowed_branch_ids.map((id: any) => String(id).trim()).filter(Boolean)
+      : null;
 
     let authUserId = "";
     
@@ -3212,7 +3294,11 @@ app.post("/api/v1/team/users", checkTenantAccess, async (req, res) => {
         full_name,
         role: cleanRole,
         store_id: cleanStoreId,
-        tenant_id: cleanStoreId
+        tenant_id: cleanStoreId,
+        ...(cleanPhone ? { phone: cleanPhone } : {}),
+        ...(cleanVehicleInfo ? { vehicle_info: cleanVehicleInfo } : {}),
+        ...(cleanDefaultFee !== null && Number.isFinite(cleanDefaultFee) ? { default_delivery_fee: cleanDefaultFee } : {}),
+        ...(cleanAllowedBranches ? { allowed_branch_ids: cleanAllowedBranches } : {}),
       }
     });
 
@@ -3253,17 +3339,36 @@ app.post("/api/v1/team/users", checkTenantAccess, async (req, res) => {
       authUserId = user.user.id;
     }
     
-    // Inserir no tenant_users
-    const { error: userError } = await supabaseAdmin
+    // Inserir no tenant_users (com fallback defensivo caso colunas opcionais ainda não existam)
+    const baseInsert: Record<string, any> = {
+      supabase_user_id: authUserId,
+      tenant_id: cleanStoreId,
+      name: full_name,
+      email: cleanEmail,
+      role: cleanRole,
+      is_active: true,
+    };
+    const fullInsert: Record<string, any> = {
+      ...baseInsert,
+      ...(cleanPhone !== null ? { phone: cleanPhone } : {}),
+      ...(cleanVehicleInfo !== null ? { vehicle_info: cleanVehicleInfo } : {}),
+      ...(cleanDefaultFee !== null && Number.isFinite(cleanDefaultFee) ? { default_delivery_fee: cleanDefaultFee } : {}),
+      ...(cleanAllowedBranches !== null ? { allowed_branch_ids: cleanAllowedBranches } : {}),
+    };
+
+    let { error: userError } = await supabaseAdmin
       .from("tenant_users")
-      .insert({
-        supabase_user_id: authUserId,
-        tenant_id: cleanStoreId,
-        name: full_name,
-        email: cleanEmail,
-        role: cleanRole,
-        is_active: true
-      });
+      .insert(fullInsert);
+
+    if (
+      userError &&
+      (userError.code === "42703" ||
+        userError.code === "PGRST204" ||
+        /does not exist|Could not find/i.test(String(userError.message || "")))
+    ) {
+      const retry = await supabaseAdmin.from("tenant_users").insert(baseInsert);
+      userError = retry.error;
+    }
 
     if (userError) {
        console.error("[Team API] Erro ao inserir no tenant_users:", userError);
@@ -3284,14 +3389,37 @@ app.patch("/api/v1/team/users/:id", checkTenantAccess, async (req, res) => {
     if (!uuidPattern.test(userId)) {
       return res.status(400).json({ error: "ID de usuário inválido (UUID esperado)." });
     }
-    const { full_name, role, is_active } = req.body;
+    const {
+      full_name,
+      role,
+      is_active,
+      phone,
+      vehicle_info,
+      default_delivery_fee,
+      allowed_branch_ids,
+    } = req.body;
+
+    const { data: existingMember } = await supabaseAdmin
+      .from("tenant_users")
+      .select("id, tenant_id, supabase_user_id")
+      .eq("id", userId)
+      .maybeSingle();
+
+    const targetStoreId = existingMember?.tenant_id || req.headers["x-tenant-id"] || req.query.tenantId;
 
     let cleanRole: string | undefined = undefined;
     if (role !== undefined && role !== null) {
       const rawRole = String(role).trim().toLowerCase();
-      if (!STORE_ALLOWED_OPERATIONAL_ROLES.includes(rawRole)) {
+      if (DELIVERY_HUB_ROLES.includes(rawRole)) {
+        const hubEnabled = await isStoreDeliveryHubActive(targetStoreId);
+        if (!hubEnabled) {
+          return res.status(403).json({
+            error: "O módulo Gestor de Entregas não está habilitado para esta empresa/rede."
+          });
+        }
+      } else if (!STORE_ALLOWED_OPERATIONAL_ROLES.includes(rawRole)) {
         return res.status(403).json({ 
-          error: "Permissão negada: As lojas podem atribuir apenas cargos operacionais (Gerente, Operador/Balconista ou Atendente de Chat)." 
+          error: "Permissão negada: As lojas podem atribuir apenas cargos operacionais permitidos." 
         });
       }
       cleanRole = normalizeStoreOperationalRole(rawRole);
@@ -3302,18 +3430,59 @@ app.patch("/api/v1/team/users/:id", checkTenantAccess, async (req, res) => {
     if (cleanRole !== undefined) updatePayload.role = cleanRole;
     if (is_active !== undefined) updatePayload.is_active = is_active;
 
-    const { data, error } = await supabaseAdmin
+    const optionalFields: any = {};
+    if (phone !== undefined) optionalFields.phone = phone ? String(phone).trim() : null;
+    if (vehicle_info !== undefined) optionalFields.vehicle_info = vehicle_info ? String(vehicle_info).trim() : null;
+    if (default_delivery_fee !== undefined) {
+      optionalFields.default_delivery_fee =
+        default_delivery_fee !== null && default_delivery_fee !== "" && Number.isFinite(Number(default_delivery_fee))
+          ? Number(default_delivery_fee)
+          : null;
+    }
+    if (allowed_branch_ids !== undefined) {
+      optionalFields.allowed_branch_ids = Array.isArray(allowed_branch_ids)
+        ? allowed_branch_ids.map((id: any) => String(id).trim()).filter(Boolean)
+        : null;
+    }
+
+    let { data, error } = await supabaseAdmin
       .from("tenant_users")
-      .update(updatePayload)
+      .update({ ...updatePayload, ...optionalFields })
       .eq("id", userId)
       .select()
       .single();
 
+    if (
+      error &&
+      (error.code === "42703" ||
+        error.code === "PGRST204" ||
+        /does not exist|Could not find/i.test(String(error.message || "")))
+    ) {
+      const retry = await supabaseAdmin
+        .from("tenant_users")
+        .update(updatePayload)
+        .eq("id", userId)
+        .select()
+        .single();
+      data = retry.data;
+      error = retry.error;
+    }
+
     if (error) throw error;
     
     if (data && data.supabase_user_id) {
+       let existingMeta: Record<string, any> = {};
+       try {
+         const { data: authInfo } = await supabaseAdmin.auth.admin.getUserById(data.supabase_user_id);
+         existingMeta = authInfo?.user?.user_metadata || {};
+       } catch (_) {}
        await supabaseAdmin.auth.admin.updateUserById(data.supabase_user_id, {
-          user_metadata: { role: data.role, full_name: data.name },
+          user_metadata: {
+            ...existingMeta,
+            role: data.role,
+            full_name: data.name,
+            ...optionalFields,
+          },
           ban_duration: data.is_active ? 'none' : '876000h'
        });
     }
@@ -6813,6 +6982,73 @@ app.post("/api/v1/tenants/admin", async (req, res) => {
     enrichedPayload.pec_loyalty_name = finalPecName;
     enrichedPayload.pec_loyalty_notice = finalPecNotice;
 
+    // Trava de segurança: apenas Super Admin autenticado pode ativar/alterar Gestor de Entregas Multi-Filial e SLA
+    const existingDeliveryHubEnabled = isTenantDeliveryHubEnabled(existingTenantRow);
+    const existingDeliverySlaMinutes = getTenantDeliverySlaMinutes(existingTenantRow);
+    const existingLatitude =
+      existingTenantRow?.latitude !== undefined && existingTenantRow?.latitude !== null
+        ? Number(existingTenantRow.latitude)
+        : existingTenantRow?.smart_banners?._deliveryHub?.latitude !== undefined
+          ? Number(existingTenantRow.smart_banners._deliveryHub.latitude)
+          : null;
+    const existingLongitude =
+      existingTenantRow?.longitude !== undefined && existingTenantRow?.longitude !== null
+        ? Number(existingTenantRow.longitude)
+        : existingTenantRow?.smart_banners?._deliveryHub?.longitude !== undefined
+          ? Number(existingTenantRow.smart_banners._deliveryHub.longitude)
+          : null;
+
+    const requestedDeliveryHubEnabledRaw =
+      enrichedPayload.delivery_hub_enabled !== undefined
+        ? enrichedPayload.delivery_hub_enabled
+        : enrichedPayload.deliveryHubEnabled !== undefined
+          ? enrichedPayload.deliveryHubEnabled
+          : enrichedPayload.smart_banners?._deliveryHub?.enabled;
+    const requestedDeliveryHubEnabled =
+      requestedDeliveryHubEnabledRaw !== undefined
+        ? Boolean(requestedDeliveryHubEnabledRaw)
+        : existingDeliveryHubEnabled;
+
+    if (!isCallerSuperAdmin && requestedDeliveryHubEnabled && !existingDeliveryHubEnabled) {
+      return res.status(403).json({
+        error: "Apenas o Super Admin pode ativar o módulo Gestor de Entregas Multi-Filial.",
+      });
+    }
+
+    const finalDeliveryHubEnabled = isCallerSuperAdmin
+      ? requestedDeliveryHubEnabled
+      : existingDeliveryHubEnabled;
+
+    const rawRequestedSla =
+      enrichedPayload.delivery_sla_minutes ??
+      enrichedPayload.deliverySlaMinutes ??
+      enrichedPayload.smart_banners?._deliveryHub?.slaMinutes;
+    const finalDeliverySlaMinutes = isCallerSuperAdmin
+      ? Number.isFinite(Number(rawRequestedSla)) && Number(rawRequestedSla) > 0
+        ? Math.round(Number(rawRequestedSla))
+        : existingDeliverySlaMinutes
+      : existingDeliverySlaMinutes;
+
+    const rawLat =
+      enrichedPayload.latitude ?? enrichedPayload.smart_banners?._deliveryHub?.latitude;
+    const rawLng =
+      enrichedPayload.longitude ?? enrichedPayload.smart_banners?._deliveryHub?.longitude;
+    const finalLatitude =
+      rawLat !== undefined && rawLat !== null && rawLat !== "" && Number.isFinite(Number(rawLat))
+        ? Number(rawLat)
+        : existingLatitude;
+    const finalLongitude =
+      rawLng !== undefined && rawLng !== null && rawLng !== "" && Number.isFinite(Number(rawLng))
+        ? Number(rawLng)
+        : existingLongitude;
+
+    delete enrichedPayload.deliveryHubEnabled;
+    delete enrichedPayload.deliverySlaMinutes;
+    enrichedPayload.delivery_hub_enabled = finalDeliveryHubEnabled;
+    enrichedPayload.delivery_sla_minutes = finalDeliverySlaMinutes;
+    if (finalLatitude !== null) enrichedPayload.latitude = finalLatitude;
+    if (finalLongitude !== null) enrichedPayload.longitude = finalLongitude;
+
     const existingOrderWhatsappMeta = existingTenantRow?.smart_banners?._orderWhatsapp || {};
     const existingOrderWhatsappExplicit = Boolean(existingOrderWhatsappMeta?.explicit);
     const existingOrderWhatsappAuto = existingOrderWhatsappExplicit
@@ -6866,6 +7102,12 @@ app.post("/api/v1/tenants/admin", async (req, res) => {
         ? enrichedPayload.smart_banners
         : {}),
       _storeType: resolvedStoreType,
+      _deliveryHub: {
+        enabled: finalDeliveryHubEnabled,
+        slaMinutes: finalDeliverySlaMinutes,
+        ...(finalLatitude !== null ? { latitude: finalLatitude } : {}),
+        ...(finalLongitude !== null ? { longitude: finalLongitude } : {}),
+      },
       _orderWhatsapp: {
         autoSendOrder: requestedWhatsappAutoSendOrder,
         explicit: existingOrderWhatsappExplicit || incomingOrderWhatsappExplicit,
@@ -6900,6 +7142,10 @@ app.post("/api/v1/tenants/admin", async (req, res) => {
     const stripStructuredHoursFields = (obj: any) => {
       const copy = { ...obj };
       delete copy.store_type;
+      delete copy.delivery_hub_enabled;
+      delete copy.delivery_sla_minutes;
+      delete copy.latitude;
+      delete copy.longitude;
       delete copy.pec_loyalty_enabled;
       delete copy.pec_loyalty_name;
       delete copy.pec_loyalty_notice;

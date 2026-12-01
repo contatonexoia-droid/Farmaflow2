@@ -3,10 +3,13 @@ import { Users, UserPlus, Shield, CheckCircle, Trash2, Edit3, X, Loader2, Search
 import toast, { Toaster } from 'react-hot-toast';
 import { supabase } from '../services/supabase';
 import { deleteTeamMember } from '../services/storage';
+import { PharmacyConfig } from '../types';
 
 interface TeamManagementProps {
   tenantId: string;
   session?: any;
+  deliveryHubEnabled?: boolean;
+  networkTenants?: PharmacyConfig[];
 }
 
 // Perfis permitidos para cadastro e edição pelo painel da loja
@@ -47,14 +50,35 @@ const ROLE_DISPLAY_MAP: Record<string, { label: string; color: string; border: s
   chat_only: { label: 'Atendente de Chat', color: 'bg-teal-100 text-teal-800', border: 'border-teal-200' },
   atendente_chat: { label: 'Atendente de Chat', color: 'bg-teal-100 text-teal-800', border: 'border-teal-200' },
   'atendente de chat': { label: 'Atendente de Chat', color: 'bg-teal-100 text-teal-800', border: 'border-teal-200' },
+  delivery_manager: { label: 'Gestor de Entregas', color: 'bg-cyan-100 text-cyan-800', border: 'border-cyan-200' },
+  courier: { label: 'Motoboy / Entregador', color: 'bg-amber-100 text-amber-800', border: 'border-amber-200' },
   entregador: { label: 'Entregador', color: 'bg-orange-100 text-orange-800', border: 'border-orange-200' }
 };
+
+const DELIVERY_HUB_ALLOWED_ROLES = [
+  {
+    id: 'delivery_manager',
+    label: 'Gestor de Entregas',
+    color: 'bg-cyan-100 text-cyan-800',
+    border: 'border-cyan-200',
+    desc: 'Acesso exclusivo à Torre de Entregas e Acerto'
+  },
+  {
+    id: 'courier',
+    label: 'Motoboy / Entregador',
+    color: 'bg-amber-100 text-amber-800',
+    border: 'border-amber-200',
+    desc: 'Painel mobile exclusivo com suas rotas'
+  }
+];
 
 function normalizeEditableRole(role?: string | null): string {
   const clean = String(role || 'operador').trim().toLowerCase();
   if (['chat_agent', 'chat_only', 'atendente_chat', 'atendente de chat'].includes(clean)) return 'chat_agent';
   if (['operador', 'operator', 'atendente', 'balconista'].includes(clean)) return 'operador';
   if (clean === 'gerente') return 'gerente';
+  if (clean === 'delivery_manager') return 'delivery_manager';
+  if (clean === 'courier') return 'courier';
   return clean;
 }
 
@@ -67,16 +91,37 @@ function formatCreatedAt(value?: string | null): string {
 
 import { TeamsSettings } from './TeamsSettings';
 
-export const TeamManagement: React.FC<TeamManagementProps> = ({ tenantId, session }) => {
+export const TeamManagement: React.FC<TeamManagementProps> = ({
+  tenantId,
+  session,
+  deliveryHubEnabled = false,
+  networkTenants = [],
+}) => {
   const [activeTab, setActiveTab] = useState<'users' | 'teams'>('users');
   const [team, setTeam] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [searchTerm, setSearchTerm] = useState('');
   
   const [isModalOpen, setIsModalOpen] = useState(false);
-  const [formData, setFormData] = useState({ id: '', full_name: '', email: '', role: 'operador', is_active: true, password: '', store_id: tenantId });
+  const [formData, setFormData] = useState({
+    id: '',
+    full_name: '',
+    email: '',
+    role: 'operador',
+    is_active: true,
+    password: '',
+    store_id: tenantId,
+    phone: '',
+    vehicle_info: '',
+    default_delivery_fee: '',
+    allowed_branch_ids: [] as string[],
+  });
   const [formLoading, setFormLoading] = useState(false);
   const [error, setError] = useState('');
+
+  const availableRoles = deliveryHubEnabled
+    ? [...STORE_ALLOWED_ROLES, ...DELIVERY_HUB_ALLOWED_ROLES]
+    : STORE_ALLOWED_ROLES;
   
   // Estado para exclusão definitiva de membro da equipe
   const [userToDelete, setUserToDelete] = useState<any | null>(null);
@@ -146,7 +191,19 @@ export const TeamManagement: React.FC<TeamManagementProps> = ({ tenantId, sessio
   };
 
   const openAddModal = () => {
-    setFormData({ id: '', full_name: '', email: '', role: 'operador', is_active: true, password: '', store_id: tenantId });
+    setFormData({
+      id: '',
+      full_name: '',
+      email: '',
+      role: 'operador',
+      is_active: true,
+      password: '',
+      store_id: tenantId,
+      phone: '',
+      vehicle_info: '',
+      default_delivery_fee: '',
+      allowed_branch_ids: [],
+    });
     setError('');
     setIsModalOpen(true);
   };
@@ -159,7 +216,16 @@ export const TeamManagement: React.FC<TeamManagementProps> = ({ tenantId, sessio
       role: normalizeEditableRole(userProfile.role),
       is_active: userProfile.is_active !== false,
       password: '',
-      store_id: userProfile.store_id || tenantId
+      store_id: userProfile.store_id || tenantId,
+      phone: userProfile.phone || '',
+      vehicle_info: userProfile.vehicle_info || '',
+      default_delivery_fee:
+        userProfile.default_delivery_fee !== undefined && userProfile.default_delivery_fee !== null
+          ? String(userProfile.default_delivery_fee)
+          : '',
+      allowed_branch_ids: Array.isArray(userProfile.allowed_branch_ids)
+        ? userProfile.allowed_branch_ids
+        : [],
     });
     setError('');
     setIsModalOpen(true);
@@ -179,13 +245,33 @@ export const TeamManagement: React.FC<TeamManagementProps> = ({ tenantId, sessio
         ? `/api/v1/team/users/${formData.id}` 
         : `/api/v1/team/users`;
 
+      const deliveryExtraPayload =
+        deliveryHubEnabled && (formData.role === 'courier' || formData.role === 'delivery_manager')
+          ? {
+              phone: formData.phone.trim() || null,
+              vehicle_info: formData.role === 'courier' ? formData.vehicle_info.trim() || null : null,
+              default_delivery_fee:
+                formData.role === 'courier' && formData.default_delivery_fee !== ''
+                  ? Number(formData.default_delivery_fee.replace(',', '.'))
+                  : null,
+              allowed_branch_ids:
+                formData.role === 'delivery_manager' && formData.allowed_branch_ids.length > 0
+                  ? formData.allowed_branch_ids
+                  : null,
+            }
+          : {};
+
       const payload = formData.id
         ? {
             full_name: formData.full_name.trim(),
             role: formData.role,
-            is_active: formData.is_active
+            is_active: formData.is_active,
+            ...deliveryExtraPayload,
           }
-        : formData;
+        : {
+            ...formData,
+            ...deliveryExtraPayload,
+          };
 
       const res = await fetch(url, {
         method,
@@ -427,7 +513,7 @@ export const TeamManagement: React.FC<TeamManagementProps> = ({ tenantId, sessio
                <div className="space-y-1.5">
                   <label className="text-[11px] font-black text-gray-500 uppercase tracking-widest">Perfil de Permissão (Role)</label>
                   <div className="grid grid-cols-1 gap-2">
-                    {STORE_ALLOWED_ROLES.map(role => (
+                    {availableRoles.map(role => (
                        <label key={role.id} className={`flex items-center justify-between p-3 rounded-xl border-2 cursor-pointer transition-all ${formData.role === role.id ? 'border-emerald-500 bg-emerald-50' : 'border-gray-100 hover:border-gray-200'}`}>
                           <div className="flex flex-col">
                             <span className="font-bold text-sm text-gray-900">{role.label}</span>
@@ -438,6 +524,77 @@ export const TeamManagement: React.FC<TeamManagementProps> = ({ tenantId, sessio
                     ))}
                   </div>
                </div>
+
+               {deliveryHubEnabled && formData.role === 'courier' && (
+                 <div className="p-4 bg-amber-50/60 border border-amber-200 rounded-2xl space-y-3">
+                    <div className="text-[11px] font-black text-amber-800 uppercase tracking-widest">
+                      Dados do Motoboy (Opcional)
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div className="space-y-1">
+                        <label className="text-[10px] font-black text-gray-500 uppercase">WhatsApp</label>
+                        <input
+                          type="text"
+                          value={formData.phone}
+                          onChange={e => setFormData({...formData, phone: e.target.value})}
+                          placeholder="21999999999"
+                          className="w-full bg-white border border-gray-200 rounded-xl py-2.5 px-3 text-sm font-bold text-gray-800 outline-none focus:border-emerald-500"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-[10px] font-black text-gray-500 uppercase">Taxa Padrão (R$)</label>
+                        <input
+                          type="number"
+                          step="0.50"
+                          min="0"
+                          value={formData.default_delivery_fee}
+                          onChange={e => setFormData({...formData, default_delivery_fee: e.target.value})}
+                          placeholder="Ex: 7.00"
+                          className="w-full bg-white border border-gray-200 rounded-xl py-2.5 px-3 text-sm font-bold text-gray-800 outline-none focus:border-emerald-500"
+                        />
+                      </div>
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-[10px] font-black text-gray-500 uppercase">Veículo / Placa</label>
+                      <input
+                        type="text"
+                        value={formData.vehicle_info}
+                        onChange={e => setFormData({...formData, vehicle_info: e.target.value})}
+                        placeholder="Ex: Honda CG 160 · ABC-1234"
+                        className="w-full bg-white border border-gray-200 rounded-xl py-2.5 px-3 text-sm font-bold text-gray-800 outline-none focus:border-emerald-500"
+                      />
+                    </div>
+                 </div>
+               )}
+
+               {deliveryHubEnabled && formData.role === 'delivery_manager' && networkTenants.length > 1 && (
+                 <div className="p-4 bg-cyan-50/60 border border-cyan-200 rounded-2xl space-y-2.5">
+                    <div className="text-[11px] font-black text-cyan-800 uppercase tracking-widest">
+                      Filiais Autorizadas (Opcional — vazio = todas da rede)
+                    </div>
+                    <div className="space-y-1.5 max-h-36 overflow-y-auto">
+                      {networkTenants.map((branch) => {
+                        const checked = formData.allowed_branch_ids.includes(branch.id);
+                        return (
+                          <label key={branch.id} className="flex items-center gap-2.5 text-xs font-bold text-gray-800 cursor-pointer bg-white px-3 py-2 rounded-xl border border-cyan-100">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={e => {
+                                const next = e.target.checked
+                                  ? [...formData.allowed_branch_ids, branch.id]
+                                  : formData.allowed_branch_ids.filter(id => id !== branch.id);
+                                setFormData({...formData, allowed_branch_ids: next});
+                              }}
+                              className="accent-emerald-600 w-4 h-4"
+                            />
+                            <span className="truncate">{branch.name}</span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                 </div>
+               )}
 
                {error && <div className="text-red-500 text-xs font-bold p-3 bg-red-50 rounded-xl border border-red-100">{error}</div>}
             </div>
