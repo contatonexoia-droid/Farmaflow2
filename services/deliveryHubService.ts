@@ -48,6 +48,106 @@ export function getTenantDeliverySlaMinutes(tenantRow: any): number {
   return Number.isFinite(raw) && raw > 0 ? Math.round(raw) : 45;
 }
 
+export function getTenantDeliveryNetworkId(tenantRow: any): string {
+  return String(
+    tenantRow?.delivery_network_id ??
+      tenantRow?.deliveryNetworkId ??
+      tenantRow?.smart_banners?._deliveryHub?.deliveryNetworkId ??
+      tenantRow?.smart_banners?._deliveryHub?.networkId ??
+      ""
+  ).trim();
+}
+
+export async function resolveDeliveryNetworkTenants(
+  supabaseAdmin: SupabaseClient,
+  tenantId: string
+): Promise<{ currentTenant: any | null; branches: any[]; networkKey: string }> {
+  const cleanId = String(tenantId || "").trim().replace(/^store_/, "");
+  if (!cleanId) {
+    return { currentTenant: null, branches: [], networkKey: "" };
+  }
+
+  let currentTenant: any = null;
+  const { data: byId } = await supabaseAdmin.from("tenants").select("*").eq("id", cleanId).maybeSingle();
+  currentTenant = byId || null;
+  if (!currentTenant) {
+    const { data: bySlug } = await supabaseAdmin.from("tenants").select("*").eq("slug", cleanId).maybeSingle();
+    currentTenant = bySlug || null;
+  }
+
+  // Regra 1: Se a própria loja não existe ou não tem o Gestor de Entregas ativo, retorna []
+  if (!currentTenant || !isTenantDeliveryHubEnabled(currentTenant)) {
+    return { currentTenant, branches: [], networkKey: currentTenant?.id ? String(currentTenant.id) : "" };
+  }
+
+  const { data: allRows } = await supabaseAdmin.from("tenants").select("*");
+  const allTenants = Array.isArray(allRows) && allRows.length > 0 ? allRows : [currentTenant];
+
+  // Regra A: Grupo de Rede Explícito (delivery_network_id não vazio)
+  const explicitNetId = getTenantDeliveryNetworkId(currentTenant).toLowerCase();
+  if (explicitNetId.length > 0) {
+    const matched = allTenants.filter(
+      (t: any) =>
+        isTenantDeliveryHubEnabled(t) &&
+        getTenantDeliveryNetworkId(t).toLowerCase() === explicitNetId
+    );
+    const hasCurrent = matched.some((t: any) => String(t.id) === String(currentTenant.id));
+    const finalBranches = hasCurrent ? matched : [currentTenant, ...matched];
+    return {
+      currentTenant,
+      branches: finalBranches,
+      networkKey: explicitNetId,
+    };
+  }
+
+  // Regra B: Rede Matriz/Filial tradicional (delivery_network_id vazio)
+  const currentIdStr = String(currentTenant.id);
+  const currentParentOrNet = String(
+    currentTenant.parent_tenant_id ??
+      currentTenant.parentId ??
+      currentTenant.network_id ??
+      ""
+  ).trim();
+  const isCurrentMatrix = Boolean(
+    currentTenant.is_network_master === true || currentTenant.is_matrix === true
+  );
+  const hasChildren = allTenants.some((t: any) => {
+    if (String(t.id) === currentIdStr) return false;
+    const tParent = String(t.parent_tenant_id ?? t.parentId ?? t.network_id ?? "").trim();
+    return tParent === currentIdStr;
+  });
+
+  if (currentParentOrNet.length > 0 || isCurrentMatrix || hasChildren) {
+    const rawParentOnly = String(currentTenant.parent_tenant_id ?? currentTenant.parentId ?? "").trim();
+    const rawNetId = String(currentTenant.network_id ?? "").trim();
+    const matrixId = rawParentOnly || (!isCurrentMatrix && rawNetId ? rawNetId : currentIdStr);
+
+    const matched = allTenants.filter((t: any) => {
+      if (!isTenantDeliveryHubEnabled(t)) return false;
+      // Lojas que pertencem explicitamente a um grupo delivery_network_id distinto não entram na Regra B
+      if (getTenantDeliveryNetworkId(t).length > 0) return false;
+      const tId = String(t.id);
+      const tParent = String(t.parent_tenant_id ?? t.parentId ?? t.network_id ?? "").trim();
+      return tId === matrixId || tParent === matrixId;
+    });
+
+    const hasCurrent = matched.some((t: any) => String(t.id) === currentIdStr);
+    const finalBranches = hasCurrent ? matched : [currentTenant, ...matched];
+    return {
+      currentTenant,
+      branches: finalBranches,
+      networkKey: matrixId,
+    };
+  }
+
+  // Regra C: Loja Individual / Tradicional (exclusivamente ela mesma)
+  return {
+    currentTenant,
+    branches: [currentTenant],
+    networkKey: currentIdStr,
+  };
+}
+
 function getTenantCoords(tenantRow: any): { lat: number; lng: number } | null {
   const lat = Number(tenantRow?.latitude ?? tenantRow?.smart_banners?._deliveryHub?.latitude);
   const lng = Number(tenantRow?.longitude ?? tenantRow?.smart_banners?._deliveryHub?.longitude);
@@ -309,7 +409,7 @@ async function authenticateDeliveryHubRequest(
   supabaseAdmin: SupabaseClient,
   req: Request,
   rawTenantId?: string
-): Promise<{ ok: true; ctx: AuthContext } | { ok: false; status: number; error: string }> {
+): Promise<{ ok: true; ctx: AuthContext } | { ok: false; status: number; error: string; code?: string }> {
   const authHeader = String(req.headers.authorization || "").trim();
   const token = authHeader.toLowerCase().startsWith("bearer ") ? authHeader.slice(7).trim() : "";
 
@@ -383,32 +483,23 @@ async function authenticateDeliveryHubRequest(
     resolvedRole = "owner";
   }
 
-  // Descobre todas as lojas da mesma rede (reutilizando network_id e is_network_master existentes)
-  const networkKey = String(
-    requestedTenant.network_id || (requestedTenant.is_network_master ? requestedTenant.id : requestedTenant.id)
-  ).trim();
+  // Escopo blindado pela função única resolveDeliveryNetworkTenants(tenantId)
+  const { branches: resolvedBranches, networkKey } = await resolveDeliveryNetworkTenants(
+    supabaseAdmin,
+    requestedTenant.id
+  );
 
-  let allNetworkBranches: any[] = [requestedTenant];
-  if (requestedTenant.network_id || requestedTenant.is_network_master) {
-    const { data: netRows } = await supabaseAdmin
-      .from("tenants")
-      .select("*")
-      .or(`id.eq.${networkKey},network_id.eq.${networkKey}`);
-    if (Array.isArray(netRows) && netRows.length > 0) {
-      allNetworkBranches = netRows;
-    }
-  }
-
-  const enabledBranches = allNetworkBranches.filter(isTenantDeliveryHubEnabled);
-  if (enabledBranches.length === 0 && !isSuperAdmin) {
+  if (resolvedBranches.length === 0) {
     return {
       ok: false,
       status: 403,
-      error: "O módulo Gestor de Entregas Multi-Filial não está ativado para esta loja ou rede.",
+      code: "DELIVERY_HUB_DISABLED",
+      error: "O módulo Gestor de Entregas Multi-Filial não está ativado para esta loja.",
     };
   }
 
-  const poolBranches = enabledBranches.length > 0 ? enabledBranches : allNetworkBranches;
+  const allNetworkBranches = resolvedBranches;
+  const poolBranches = resolvedBranches;
 
   const isDeliveryManager = !isSuperAdmin && DELIVERY_MANAGER_ROLES.has(resolvedRole);
   const isCourier = !isSuperAdmin && COURIER_ROLES.has(resolvedRole);
@@ -419,7 +510,7 @@ async function authenticateDeliveryHubRequest(
     return { ok: false, status: 403, error: "Perfil sem permissão para acessar o Gestor de Entregas." };
   }
 
-  // Valida vínculo com a loja ou rede
+  // Valida vínculo com a loja ou rede (nunca permite acesso cruzado de outra empresa)
   if (!isSuperAdmin) {
     const branchIdSet = new Set(allNetworkBranches.map((b: any) => String(b.id)));
     const metaTenantId = String(user.user_metadata?.tenant_id || user.user_metadata?.store_id || "").trim();
@@ -434,14 +525,15 @@ async function authenticateDeliveryHubRequest(
     }
   }
 
+  const poolBranchIdSet = new Set(poolBranches.map((b: any) => String(b.id)));
   const rawAllowed =
     matchedTu?.allowed_branch_ids ??
     user.user_metadata?.allowed_branch_ids ??
     null;
-  const allowedBranchIds =
-    Array.isArray(rawAllowed) && rawAllowed.length > 0
-      ? rawAllowed.map((id: any) => String(id).trim()).filter(Boolean)
-      : null;
+  const intersectedAllowed = Array.isArray(rawAllowed)
+    ? rawAllowed.map((id: any) => String(id).trim()).filter((id: string) => poolBranchIdSet.has(id))
+    : [];
+  const allowedBranchIds = intersectedAllowed.length > 0 ? intersectedAllowed : null;
 
   let authorizedBranches = poolBranches;
   if (isDeliveryManager && allowedBranchIds && allowedBranchIds.length > 0) {
@@ -488,6 +580,7 @@ function serializeBranch(b: any) {
     longitude: coords?.lng ?? null,
     deliverySlaMinutes: getTenantDeliverySlaMinutes(b),
     deliveryHubEnabled: isTenantDeliveryHubEnabled(b),
+    deliveryNetworkId: getTenantDeliveryNetworkId(b),
     isNetworkMaster: Boolean(b.is_network_master),
   };
 }
@@ -656,12 +749,49 @@ function isOrderMatchesCourier(route: any, ctx: AuthContext): boolean {
 }
 
 export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseClient): void {
+  // 0. Unidades autorizadas na rede de entregas (usado pelo modal de Colaboradores e Torre de Entregas)
+  app.get("/api/v1/delivery-hub/network-tenants", async (req: Request, res: Response) => {
+    try {
+      const auth = await authenticateDeliveryHubRequest(supabaseAdmin, req);
+      if ("error" in auth) {
+        if ((auth as any).code === "DELIVERY_HUB_DISABLED") {
+          return res.status(200).json({
+            success: true,
+            deliveryHubEnabled: false,
+            isIndividualStore: true,
+            networkKey: "",
+            tenants: [],
+          });
+        }
+        return res.status(auth.status).json({ success: false, error: auth.error });
+      }
+      const { ctx } = auth;
+      const serialized = ctx.authorizedBranches.map(serializeBranch);
+      return res.json({
+        success: true,
+        deliveryHubEnabled: true,
+        activeTenantId: ctx.requestedTenant.id,
+        activeTenantName: ctx.requestedTenant.name || "Loja",
+        networkKey: ctx.networkKey,
+        isIndividualStore: serialized.length <= 1,
+        tenants: serialized,
+      });
+    } catch (err: any) {
+      console.error("[DeliveryHub NetworkTenants Error]:", err);
+      return res.status(500).json({ success: false, error: err?.message || "Erro ao resolver unidades da rede." });
+    }
+  });
+
   // 1. Bootstrap (branches autorizadas + motoboys + permissões)
   app.get("/api/v1/delivery-hub/bootstrap", async (req: Request, res: Response) => {
     try {
       const auth = await authenticateDeliveryHubRequest(supabaseAdmin, req);
       if ("error" in auth) {
-        return res.status(auth.status).json({ success: false, error: auth.error });
+        return res.status(auth.status).json({
+          success: false,
+          code: (auth as any).code,
+          error: auth.error,
+        });
       }
       const { ctx } = auth;
       const branches = ctx.authorizedBranches.map(serializeBranch);
@@ -944,6 +1074,9 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
 
       const branchMap = new Map<string, any>();
       ctx.authorizedBranches.forEach((b) => branchMap.set(String(b.id), b));
+      if (!branchMap.has(originTenantId) && req.body?.originTenantId) {
+        return res.status(403).json({ success: false, error: "Filial de origem não pertence à rede autorizada." });
+      }
       const originBranch = branchMap.get(originTenantId) || ctx.authorizedBranches[0];
       const originAddress = formatTenantFullAddress(originBranch);
 
@@ -952,9 +1085,13 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
         originCoords = await geocodeAddressWithCache(originAddress);
       }
 
-      const targetTenantIds = Array.from(
-        new Set(rawStops.map((s: any) => String(s.tenantId || originBranch.id).trim()))
+      const rawTargetTenantIds: string[] = Array.from(
+        new Set<string>(rawStops.map((s: any) => String(s.tenantId || originBranch.id).trim()))
       );
+      if (rawTargetTenantIds.some((tid) => !branchMap.has(tid))) {
+        return res.status(403).json({ success: false, error: "Um ou mais pedidos selecionados pertencem a outra empresa/rede." });
+      }
+      const targetTenantIds = rawTargetTenantIds;
       const targetOrderIds = rawStops.map((s: any) => String(s.orderId || "").trim()).filter(Boolean);
 
       const { data: orderRows } = await supabaseAdmin
@@ -1228,7 +1365,17 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
 
       const branchMap = new Map<string, any>();
       ctx.authorizedBranches.forEach((b) => branchMap.set(String(b.id), b));
+      if (req.body?.originTenantId && !branchMap.has(originTenantId)) {
+        return res.status(403).json({ success: false, error: "Filial de origem não pertence à rede autorizada." });
+      }
       const originBranch = branchMap.get(originTenantId) || ctx.authorizedBranches[0];
+
+      for (const s of stopsInput) {
+        const stopTenantId = String(s.tenantId || originBranch.id).trim();
+        if (!branchMap.has(stopTenantId)) {
+          return res.status(403).json({ success: false, error: "Parada informada não pertence às filiais autorizadas desta rede." });
+        }
+      }
 
       let courierName = String(req.body?.courierName || "").trim();
       let courierPhone = String(req.body?.courierPhone || "").trim();
@@ -1239,6 +1386,7 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
           .from("tenant_users")
           .select("*")
           .or(`id.eq.${courierUserId},supabase_user_id.eq.${courierUserId}`)
+          .in("tenant_id", Array.from(branchMap.keys()))
           .limit(1)
           .maybeSingle();
         if (courierTu) {
@@ -1395,6 +1543,16 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
       if ("error" in auth) return res.status(auth.status).json({ success: false, error: auth.error });
       if (auth.ctx.isCourier) return res.status(403).json({ success: false, error: "Apenas gestores podem reordenar." });
 
+      const branchSet = new Set(auth.ctx.authorizedBranches.map((b: any) => String(b.id)));
+      const { data: existingRoute } = await supabaseAdmin
+        .from("delivery_routes")
+        .select("id, origin_tenant_id")
+        .eq("id", routeId)
+        .maybeSingle();
+      if (!existingRoute || !branchSet.has(String(existingRoute.origin_tenant_id))) {
+        return res.status(403).json({ success: false, error: "Rota não pertence às filiais autorizadas." });
+      }
+
       const orderedStopIds = Array.isArray(req.body?.orderedStopIds) ? req.body.orderedStopIds : [];
       for (let i = 0; i < orderedStopIds.length; i++) {
         await supabaseAdmin
@@ -1417,6 +1575,16 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
       const auth = await authenticateDeliveryHubRequest(supabaseAdmin, req);
       if ("error" in auth) return res.status(auth.status).json({ success: false, error: auth.error });
       if (auth.ctx.isCourier) return res.status(403).json({ success: false, error: "Sem permissão para cancelar rota." });
+
+      const branchSet = new Set(auth.ctx.authorizedBranches.map((b: any) => String(b.id)));
+      const { data: existingRoute } = await supabaseAdmin
+        .from("delivery_routes")
+        .select("id, origin_tenant_id")
+        .eq("id", routeId)
+        .maybeSingle();
+      if (!existingRoute || !branchSet.has(String(existingRoute.origin_tenant_id))) {
+        return res.status(403).json({ success: false, error: "Rota não pertence às filiais autorizadas." });
+      }
 
       const { data: stops } = await supabaseAdmin
         .from("delivery_route_stops")
@@ -1451,6 +1619,7 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
       const auth = await authenticateDeliveryHubRequest(supabaseAdmin, req);
       if ("error" in auth) return res.status(auth.status).json({ success: false, error: auth.error });
       const { ctx } = auth;
+      const branchSet = new Set(ctx.authorizedBranches.map((b: any) => String(b.id)));
 
       const { data: route, error: rErr } = await supabaseAdmin
         .from("delivery_routes")
@@ -1461,8 +1630,8 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
       if (rErr || !route) {
         return res.status(404).json({ success: false, error: "Rota não encontrada." });
       }
-      if (!isOrderMatchesCourier(route, ctx)) {
-        return res.status(403).json({ success: false, error: "Esta rota pertence a outro entregador." });
+      if (!branchSet.has(String(route.origin_tenant_id)) || !isOrderMatchesCourier(route, ctx)) {
+        return res.status(403).json({ success: false, error: "Sem permissão para iniciar esta rota." });
       }
       if (route.status === "CANCELLED" || route.status === "COMPLETED") {
         return res.status(400).json({ success: false, error: "Esta rota já foi finalizada ou cancelada." });
@@ -1583,6 +1752,7 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
       if ("error" in auth) return res.status(auth.status).json({ success: false, error: auth.error });
       const { ctx } = auth;
 
+      const branchSet = new Set(ctx.authorizedBranches.map((b: any) => String(b.id)));
       const { data: stop, error: sErr } = await supabaseAdmin
         .from("delivery_route_stops")
         .select("*")
@@ -1590,6 +1760,9 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
         .maybeSingle();
 
       if (sErr || !stop) return res.status(404).json({ success: false, error: "Parada não encontrada." });
+      if (!branchSet.has(String(stop.tenant_id))) {
+        return res.status(403).json({ success: false, error: "Parada não pertence às filiais autorizadas." });
+      }
 
       const { data: route } = await supabaseAdmin
         .from("delivery_routes")
@@ -1597,7 +1770,7 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
         .eq("id", stop.route_id)
         .maybeSingle();
 
-      if (!route || !isOrderMatchesCourier(route, ctx)) {
+      if (!route || !branchSet.has(String(route.origin_tenant_id)) || !isOrderMatchesCourier(route, ctx)) {
         return res.status(403).json({ success: false, error: "Sem permissão para dar baixa nesta parada." });
       }
 
@@ -1682,19 +1855,23 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
       if ("error" in auth) return res.status(auth.status).json({ success: false, error: auth.error });
       const { ctx } = auth;
 
+      const branchSet = new Set(ctx.authorizedBranches.map((b: any) => String(b.id)));
       const { data: stop } = await supabaseAdmin
         .from("delivery_route_stops")
         .select("*")
         .eq("id", stopId)
         .maybeSingle();
       if (!stop) return res.status(404).json({ success: false, error: "Parada não encontrada." });
+      if (!branchSet.has(String(stop.tenant_id))) {
+        return res.status(403).json({ success: false, error: "Parada não pertence às filiais autorizadas." });
+      }
 
       const { data: route } = await supabaseAdmin
         .from("delivery_routes")
         .select("*")
         .eq("id", stop.route_id)
         .maybeSingle();
-      if (!route || !isOrderMatchesCourier(route, ctx)) {
+      if (!route || !branchSet.has(String(route.origin_tenant_id)) || !isOrderMatchesCourier(route, ctx)) {
         return res.status(403).json({ success: false, error: "Sem permissão para registrar ocorrência nesta parada." });
       }
 
@@ -1754,6 +1931,16 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
       const auth = await authenticateDeliveryHubRequest(supabaseAdmin, req);
       if ("error" in auth) return res.status(auth.status).json({ success: false, error: auth.error });
       if (auth.ctx.isCourier) return res.status(403).json({ success: false, error: "Apenas gestores podem ajustar comissão." });
+
+      const branchSet = new Set(auth.ctx.authorizedBranches.map((b: any) => String(b.id)));
+      const { data: existingStop } = await supabaseAdmin
+        .from("delivery_route_stops")
+        .select("id, tenant_id")
+        .eq("id", stopId)
+        .maybeSingle();
+      if (!existingStop || !branchSet.has(String(existingStop.tenant_id))) {
+        return res.status(403).json({ success: false, error: "Parada não pertence às filiais autorizadas." });
+      }
 
       const { error } = await supabaseAdmin
         .from("delivery_route_stops")
@@ -1834,9 +2021,9 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
 
       for (const route of enrichedRoutes) {
         for (const st of route.stops || []) {
-          if (filterBranchId !== "all" && String(st.tenant_id) !== filterBranchId) continue;
-
           const bId = String(st.tenant_id);
+          if (!branchMap.has(bId)) continue;
+          if (filterBranchId !== "all" && bId !== filterBranchId) continue;
           const br = branchMap.get(bId);
           if (!branchSummaryMap.has(bId)) {
             branchSummaryMap.set(bId, {

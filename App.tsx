@@ -828,14 +828,21 @@ const App: React.FC = () => {
         const allStores = await getTenants();
         if (allStores && allStores.length > 0) {
           // Identifica o ID da Matriz da rede atual:
-          const sessionStore = allStores.find(s => s.id === session?.tenantId || s.id === session?.originalTenantId);
+          // Quando SUPER_ADMIN acessa uma loja específica, o escopo vem EXCLUSIVAMENTE da loja atualmente selecionada (nunca herda rede anterior da sessão).
+          const isSuperAdmin = session.type === "SUPER_ADMIN";
+          const sessionStore = isSuperAdmin
+            ? undefined
+            : allStores.find(s => s.id === session?.tenantId || s.id === session?.originalTenantId);
           const isSessionStoreMaster = Boolean(sessionStore?.isNetworkMaster);
 
-          const masterNetworkId = 
-            (session?.masterTenantId && session.masterTenantId.trim() !== "") ? session.masterTenantId.trim() :
-            (currentTenant.networkId && currentTenant.networkId.trim() !== "") ? currentTenant.networkId.trim() :
-            (currentTenant.isNetworkMaster ? currentTenant.id : 
-            (isSessionStoreMaster ? sessionStore?.id : (sessionStore?.networkId || null)));
+          const masterNetworkId = isSuperAdmin
+            ? ((currentTenant.networkId && currentTenant.networkId.trim() !== "")
+                ? currentTenant.networkId.trim()
+                : (currentTenant.isNetworkMaster ? currentTenant.id : null))
+            : ((session?.masterTenantId && session.masterTenantId.trim() !== "") ? session.masterTenantId.trim() :
+              (currentTenant.networkId && currentTenant.networkId.trim() !== "") ? currentTenant.networkId.trim() :
+              (currentTenant.isNetworkMaster ? currentTenant.id :
+              (isSessionStoreMaster ? sessionStore?.id : (sessionStore?.networkId || null))));
 
           if (masterNetworkId) {
             // Pertence a ESTA rede se:
@@ -849,10 +856,10 @@ const App: React.FC = () => {
 
             if (related.length > 0) {
               setNetworkTenants(related);
-              // Garante que o status de matriz/rede persista na sessão apenas para quem tem permissão real
-              if (isMatrixAdmin && (!session.masterTenantId || !session.isMatrixUser)) {
+              // Garante que o status de matriz/rede persista na sessão apenas para usuários reais da matriz (nunca sobrescreve sessão do SUPER_ADMIN)
+              if (!isSuperAdmin && isMatrixAdmin && (!session.masterTenantId || !session.isMatrixUser)) {
                 setSession(prev => {
-                  if (!prev || prev.type === "GUEST") return prev;
+                  if (!prev || prev.type === "GUEST" || prev.type === "SUPER_ADMIN") return prev;
                   const updated: AuthSession = {
                     ...prev,
                     isMatrixUser: true,
@@ -1158,7 +1165,19 @@ const App: React.FC = () => {
     // Preserva rigorosamente o privilégio de Administrador de Matriz/Rede ao alternar entre filiais
     setSession(prev => {
       if (!prev || prev.type === "GUEST") return prev;
-      const isCurrentlyMatrix = isMatrixAdmin || prev.isMatrixUser === true || prev.type === "SUPER_ADMIN";
+      if (prev.type === "SUPER_ADMIN") {
+        const selectedMasterId = selected.isNetworkMaster
+          ? selected.id
+          : (selected.networkId && selected.networkId.trim() !== "" ? selected.networkId.trim() : undefined);
+        const updated: AuthSession = {
+          ...prev,
+          masterTenantId: selectedMasterId,
+          originalTenantId: selected.id
+        };
+        localStorage.setItem("ff_session", JSON.stringify(updated));
+        return updated;
+      }
+      const isCurrentlyMatrix = isMatrixAdmin || prev.isMatrixUser === true;
       const masterId = prev.masterTenantId || (currentTenant?.isNetworkMaster ? currentTenant.id : currentTenant?.networkId) || (selected.isNetworkMaster ? selected.id : selected.networkId);
       
       const updated: AuthSession = {
@@ -4043,7 +4062,24 @@ const App: React.FC = () => {
     setPromotions([]);
     setCoupons([]);
 
+    if (session?.type === "SUPER_ADMIN") {
+      const targetMasterId = tenant.isNetworkMaster
+        ? tenant.id
+        : (tenant.networkId && tenant.networkId.trim() !== "" ? tenant.networkId.trim() : undefined);
+      setSession((prev) => {
+        if (!prev || prev.type !== "SUPER_ADMIN") return prev;
+        const updated: AuthSession = {
+          ...prev,
+          masterTenantId: targetMasterId,
+          originalTenantId: tenant.id,
+        };
+        localStorage.setItem("ff_session", JSON.stringify(updated));
+        return updated;
+      });
+    }
+
     setCurrentTenant(tenant);
+    localStorage.setItem("ff_tenant", JSON.stringify(tenant));
     setIsSwitchingTenant(true);
     setView(ViewMode.ADMIN_PHARMACY); // Set view immediately so skeleton renders
     window.history.pushState({ view: ViewMode.ADMIN_PHARMACY, adminTab }, "");
@@ -5950,6 +5986,7 @@ const App: React.FC = () => {
                 {!isChatOnlyUser && !isDeliveryManagerUser && !isCourierUser && adminTab === "team" && (
                   <TeamManagement
                     tenantId={currentTenant.id}
+                    tenantName={currentTenant.name}
                     session={session}
                     deliveryHubEnabled={Boolean(currentTenant?.deliveryHubEnabled)}
                     networkTenants={networkTenants}

@@ -7,6 +7,7 @@ import { PharmacyConfig } from '../types';
 
 interface TeamManagementProps {
   tenantId: string;
+  tenantName?: string;
   session?: any;
   deliveryHubEnabled?: boolean;
   networkTenants?: PharmacyConfig[];
@@ -93,14 +94,17 @@ import { TeamsSettings } from './TeamsSettings';
 
 export const TeamManagement: React.FC<TeamManagementProps> = ({
   tenantId,
+  tenantName,
   session,
   deliveryHubEnabled = false,
-  networkTenants = [],
 }) => {
   const [activeTab, setActiveTab] = useState<'users' | 'teams'>('users');
   const [team, setTeam] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [searchTerm, setSearchTerm] = useState('');
+  const [hubBranches, setHubBranches] = useState<Array<{ id: string; name: string }>>([]);
+  const [hubBranchesLoading, setHubBranchesLoading] = useState(false);
+  const [activeBranchName, setActiveBranchName] = useState<string>(tenantName || 'esta loja');
   
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [formData, setFormData] = useState({
@@ -151,10 +155,45 @@ export const TeamManagement: React.FC<TeamManagementProps> = ({
   }, []);
 
   useEffect(() => {
+    setActiveBranchName(tenantName || 'esta loja');
+  }, [tenantName]);
+
+  const fetchDeliveryHubBranches = async () => {
+    if (!deliveryHubEnabled || !tenantId) {
+      setHubBranches([]);
+      return;
+    }
+    setHubBranches([]);
+    setHubBranchesLoading(true);
+    try {
+      const headers = await getAuthHeaders();
+      const res = await fetch(
+        `/api/v1/delivery-hub/network-tenants?tenantId=${encodeURIComponent(tenantId)}`,
+        { headers }
+      );
+      if (res.ok) {
+        const json = await res.json();
+        const list = Array.isArray(json?.tenants) ? json.tenants : [];
+        setHubBranches(list.map((b: any) => ({ id: String(b.id), name: String(b.name || 'Filial') })));
+        if (json?.activeTenantName) {
+          setActiveBranchName(String(json.activeTenantName));
+        }
+      } else {
+        setHubBranches([]);
+      }
+    } catch (_) {
+      setHubBranches([]);
+    } finally {
+      setHubBranchesLoading(false);
+    }
+  };
+
+  useEffect(() => {
     if (!loadingAuth && user) {
       fetchTeam();
+      void fetchDeliveryHubBranches();
     }
-  }, [tenantId, loadingAuth, user]);
+  }, [tenantId, deliveryHubEnabled, loadingAuth, user]);
 
   const getAuthHeaders = async () => {
     let token = session?.access_token;
@@ -245,6 +284,12 @@ export const TeamManagement: React.FC<TeamManagementProps> = ({
         ? `/api/v1/team/users/${formData.id}` 
         : `/api/v1/team/users`;
 
+      const allowedHubIdSet = new Set(hubBranches.map((b) => b.id));
+      const intersectedBranchIds =
+        hubBranches.length > 1
+          ? formData.allowed_branch_ids.filter((id) => allowedHubIdSet.has(id))
+          : [];
+
       const deliveryExtraPayload =
         deliveryHubEnabled && (formData.role === 'courier' || formData.role === 'delivery_manager')
           ? {
@@ -255,8 +300,8 @@ export const TeamManagement: React.FC<TeamManagementProps> = ({
                   ? Number(formData.default_delivery_fee.replace(',', '.'))
                   : null,
               allowed_branch_ids:
-                formData.role === 'delivery_manager' && formData.allowed_branch_ids.length > 0
-                  ? formData.allowed_branch_ids
+                formData.role === 'delivery_manager' && intersectedBranchIds.length > 0
+                  ? intersectedBranchIds
                   : null,
             }
           : {};
@@ -567,32 +612,44 @@ export const TeamManagement: React.FC<TeamManagementProps> = ({
                  </div>
                )}
 
-               {deliveryHubEnabled && formData.role === 'delivery_manager' && networkTenants.length > 1 && (
+               {deliveryHubEnabled && formData.role === 'delivery_manager' && (
                  <div className="p-4 bg-cyan-50/60 border border-cyan-200 rounded-2xl space-y-2.5">
-                    <div className="text-[11px] font-black text-cyan-800 uppercase tracking-widest">
-                      Filiais Autorizadas (Opcional — vazio = todas da rede)
-                    </div>
-                    <div className="space-y-1.5 max-h-36 overflow-y-auto">
-                      {networkTenants.map((branch) => {
-                        const checked = formData.allowed_branch_ids.includes(branch.id);
-                        return (
-                          <label key={branch.id} className="flex items-center gap-2.5 text-xs font-bold text-gray-800 cursor-pointer bg-white px-3 py-2 rounded-xl border border-cyan-100">
-                            <input
-                              type="checkbox"
-                              checked={checked}
-                              onChange={e => {
-                                const next = e.target.checked
-                                  ? [...formData.allowed_branch_ids, branch.id]
-                                  : formData.allowed_branch_ids.filter(id => id !== branch.id);
-                                setFormData({...formData, allowed_branch_ids: next});
-                              }}
-                              className="accent-emerald-600 w-4 h-4"
-                            />
-                            <span className="truncate">{branch.name}</span>
-                          </label>
-                        );
-                      })}
-                    </div>
+                    {hubBranchesLoading ? (
+                      <div className="flex items-center gap-2 text-xs font-bold text-cyan-800">
+                        <Loader2 size={14} className="animate-spin" /> Carregando unidades da rede...
+                      </div>
+                    ) : hubBranches.length <= 1 ? (
+                      <p className="text-xs font-bold text-cyan-900">
+                        📍 Loja Individual: este colaborador terá acesso exclusivo às entregas de {tenantName || activeBranchName}.
+                      </p>
+                    ) : (
+                      <>
+                        <div className="text-[11px] font-black text-cyan-800 uppercase tracking-widest">
+                          Filiais Autorizadas (Opcional — vazio = todas as unidades desta rede)
+                        </div>
+                        <div className="space-y-1.5 max-h-36 overflow-y-auto">
+                          {hubBranches.map((branch) => {
+                            const checked = formData.allowed_branch_ids.includes(branch.id);
+                            return (
+                              <label key={branch.id} className="flex items-center gap-2.5 text-xs font-bold text-gray-800 cursor-pointer bg-white px-3 py-2 rounded-xl border border-cyan-100">
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={e => {
+                                    const next = e.target.checked
+                                      ? [...formData.allowed_branch_ids, branch.id]
+                                      : formData.allowed_branch_ids.filter(id => id !== branch.id);
+                                    setFormData({...formData, allowed_branch_ids: next});
+                                  }}
+                                  className="accent-emerald-600 w-4 h-4"
+                                />
+                                <span className="truncate">{branch.name}</span>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      </>
+                    )}
                  </div>
                )}
 

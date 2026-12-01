@@ -562,6 +562,20 @@ export const mapDbTenantToApp = (t: any): PharmacyConfig => {
       );
       return Number.isFinite(raw) && raw > 0 ? Math.round(raw) : 45;
     })(),
+    deliveryNetworkId: String(
+      t.delivery_network_id ??
+        t.deliveryNetworkId ??
+        smartBannersObj?._deliveryHub?.deliveryNetworkId ??
+        smartBannersObj?._deliveryHub?.networkId ??
+        "",
+    ).trim(),
+    delivery_network_id: String(
+      t.delivery_network_id ??
+        t.deliveryNetworkId ??
+        smartBannersObj?._deliveryHub?.deliveryNetworkId ??
+        smartBannersObj?._deliveryHub?.networkId ??
+        "",
+    ).trim(),
     latitude:
       t.latitude !== undefined && t.latitude !== null && t.latitude !== ""
         ? Number(t.latitude)
@@ -932,6 +946,13 @@ export const saveTenant = async (
         ? Number(tenant.longitude)
         : undefined;
 
+    const resolvedDeliveryNetworkId = String(
+      tenant.deliveryNetworkId ??
+        tenant.delivery_network_id ??
+        tenant.smartBanners?._deliveryHub?.deliveryNetworkId ??
+        "",
+    ).trim();
+
     if (hasDeliveryHubFields) {
       payload.delivery_hub_enabled = resolvedDeliveryHubEnabled;
       payload.delivery_sla_minutes = resolvedDeliverySlaMinutes;
@@ -964,11 +985,14 @@ export const saveTenant = async (
             },
           }
         : {}),
-      ...(hasDeliveryHubFields
+      ...(hasDeliveryHubFields ||
+      tenant.deliveryNetworkId !== undefined ||
+      tenant.delivery_network_id !== undefined
         ? {
             _deliveryHub: {
               enabled: resolvedDeliveryHubEnabled,
               slaMinutes: resolvedDeliverySlaMinutes,
+              deliveryNetworkId: resolvedDeliveryNetworkId,
               ...(resolvedLat !== undefined && Number.isFinite(resolvedLat) ? { latitude: resolvedLat } : {}),
               ...(resolvedLng !== undefined && Number.isFinite(resolvedLng) ? { longitude: resolvedLng } : {}),
             },

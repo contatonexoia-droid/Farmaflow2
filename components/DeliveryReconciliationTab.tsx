@@ -97,6 +97,14 @@ export const DeliveryReconciliationTab: React.FC<DeliveryReconciliationTabProps>
   const [savingFee, setSavingFee] = useState<boolean>(false);
   const [copiedSummary, setCopiedSummary] = useState<boolean>(false);
 
+  useEffect(() => {
+    setSelectedBranchId("all");
+    setSelectedCourierId("all");
+    setBranchSummaries([]);
+    setStops([]);
+    setSummary({});
+  }, [tenantId]);
+
   const authHeaders = useMemo(
     () => ({
       "Content-Type": "application/json",

@@ -118,6 +118,17 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
   }, [initialSubTab]);
 
   useEffect(() => {
+    setSelectedBranchId("all");
+    setDraftStops([]);
+    setOriginTenantId(tenant.id);
+    setCourierUserId("");
+    setOptimizationMeta(null);
+    setOrders([]);
+    setRoutes([]);
+    setHubDisabledNotice(null);
+  }, [tenant.id]);
+
+  useEffect(() => {
     const t = setInterval(() => setTickNow(Date.now()), 30000);
     return () => clearInterval(t);
   }, []);
@@ -152,6 +163,9 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
       setCouriers(loadedCouriers);
       if (bootData.slaMinutes) setSlaMinutes(Number(bootData.slaMinutes));
 
+      if (selectedBranchId !== "all" && !loadedBranches.some((b) => b.id === selectedBranchId)) {
+        setSelectedBranchId("all");
+      }
       if (loadedBranches.length > 0 && !loadedBranches.some((b) => b.id === originTenantId)) {
         setOriginTenantId(loadedBranches[0].id);
       }

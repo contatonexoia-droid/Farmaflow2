@@ -22,6 +22,8 @@ import {
   registerDeliveryHubRoutes,
   isTenantDeliveryHubEnabled,
   getTenantDeliverySlaMinutes,
+  getTenantDeliveryNetworkId,
+  resolveDeliveryNetworkTenants,
 } from "./services/deliveryHubService.js";
 
 import { dispatcher } from "./services/asyncDispatcher.js";
@@ -3100,8 +3102,25 @@ app.get("/api/v1/team/users", checkTenantAccess, async (req, res) => {
       } catch (_) {}
     }
 
+    let allowedPoolIds: Set<string> | null = null;
+    if (tenantId) {
+      try {
+        const { branches } = await resolveDeliveryNetworkTenants(supabaseAdmin, String(tenantId));
+        if (branches.length > 0) {
+          allowedPoolIds = new Set(branches.map((b: any) => String(b.id)));
+        }
+      } catch (_) {}
+    }
+
     const enrichedData = rawUsers.map((u: any) => {
       const meta = authMetaByUserId.get(u.supabase_user_id) || {};
+      const rawAllowed = u.allowed_branch_ids ?? meta.allowed_branch_ids ?? null;
+      const safeAllowed =
+        Array.isArray(rawAllowed) && allowedPoolIds
+          ? rawAllowed.map((id: any) => String(id).trim()).filter((id: string) => allowedPoolIds!.has(id))
+          : Array.isArray(rawAllowed)
+            ? rawAllowed
+            : null;
       return {
         id: u.id,
         supabase_user_id: u.supabase_user_id,
@@ -3114,7 +3133,7 @@ app.get("/api/v1/team/users", checkTenantAccess, async (req, res) => {
         phone: u.phone ?? meta.phone ?? null,
         vehicle_info: u.vehicle_info ?? meta.vehicle_info ?? null,
         default_delivery_fee: u.default_delivery_fee ?? meta.default_delivery_fee ?? null,
-        allowed_branch_ids: u.allowed_branch_ids ?? meta.allowed_branch_ids ?? null,
+        allowed_branch_ids: safeAllowed && safeAllowed.length > 0 ? safeAllowed : null,
       };
     });
 
@@ -3134,19 +3153,8 @@ async function isStoreDeliveryHubActive(storeId?: unknown): Promise<boolean> {
   const cleanStoreId = String(storeId || "").trim();
   if (!cleanStoreId) return false;
   try {
-    const { data: storeRow } = await supabaseAdmin
-      .from("tenants")
-      .select("id, network_id, is_network_master, delivery_hub_enabled, smart_banners")
-      .eq("id", cleanStoreId)
-      .maybeSingle();
-    if (isTenantDeliveryHubEnabled(storeRow)) return true;
-    const networkId = String(storeRow?.network_id || (storeRow?.is_network_master ? storeRow.id : "")).trim();
-    if (!networkId) return false;
-    const { data: networkRows } = await supabaseAdmin
-      .from("tenants")
-      .select("id, delivery_hub_enabled, smart_banners")
-      .or(`id.eq.${networkId},network_id.eq.${networkId}`);
-    return (networkRows || []).some((row: any) => isTenantDeliveryHubEnabled(row));
+    const { branches } = await resolveDeliveryNetworkTenants(supabaseAdmin, cleanStoreId);
+    return branches.length > 0;
   } catch (_) {
     return false;
   }
@@ -3280,9 +3288,17 @@ app.post("/api/v1/team/users", checkTenantAccess, async (req, res) => {
       default_delivery_fee !== undefined && default_delivery_fee !== null && default_delivery_fee !== ""
         ? Number(default_delivery_fee)
         : null;
-    const cleanAllowedBranches = Array.isArray(allowed_branch_ids)
-      ? allowed_branch_ids.map((id: any) => String(id).trim()).filter(Boolean)
-      : null;
+    let cleanAllowedBranches: string[] | null = null;
+    if (isDeliveryRoleRequested && cleanRole === "delivery_manager" && Array.isArray(allowed_branch_ids)) {
+      const { branches } = await resolveDeliveryNetworkTenants(supabaseAdmin, String(cleanStoreId || ""));
+      if (branches.length > 1) {
+        const allowedPoolSet = new Set(branches.map((b: any) => String(b.id)));
+        const intersected = allowed_branch_ids
+          .map((id: any) => String(id).trim())
+          .filter((id: string) => allowedPoolSet.has(id));
+        cleanAllowedBranches = intersected.length > 0 ? intersected : null;
+      }
+    }
 
     let authUserId = "";
     
@@ -3440,9 +3456,20 @@ app.patch("/api/v1/team/users/:id", checkTenantAccess, async (req, res) => {
           : null;
     }
     if (allowed_branch_ids !== undefined) {
-      optionalFields.allowed_branch_ids = Array.isArray(allowed_branch_ids)
-        ? allowed_branch_ids.map((id: any) => String(id).trim()).filter(Boolean)
-        : null;
+      if (Array.isArray(allowed_branch_ids)) {
+        const { branches } = await resolveDeliveryNetworkTenants(supabaseAdmin, String(targetStoreId || ""));
+        if (branches.length > 1) {
+          const allowedPoolSet = new Set(branches.map((b: any) => String(b.id)));
+          const intersected = allowed_branch_ids
+            .map((id: any) => String(id).trim())
+            .filter((id: string) => allowedPoolSet.has(id));
+          optionalFields.allowed_branch_ids = intersected.length > 0 ? intersected : null;
+        } else {
+          optionalFields.allowed_branch_ids = null;
+        }
+      } else {
+        optionalFields.allowed_branch_ids = null;
+      }
     }
 
     let { data, error } = await supabaseAdmin
@@ -7042,8 +7069,23 @@ app.post("/api/v1/tenants/admin", async (req, res) => {
         ? Number(rawLng)
         : existingLongitude;
 
+    const existingDeliveryNetworkId = getTenantDeliveryNetworkId(existingTenantRow);
+    const rawRequestedDeliveryNetworkId =
+      enrichedPayload.delivery_network_id !== undefined
+        ? enrichedPayload.delivery_network_id
+        : enrichedPayload.deliveryNetworkId !== undefined
+          ? enrichedPayload.deliveryNetworkId
+          : enrichedPayload.smart_banners?._deliveryHub?.deliveryNetworkId;
+    const finalDeliveryNetworkId = isCallerSuperAdmin
+      ? rawRequestedDeliveryNetworkId !== undefined
+        ? String(rawRequestedDeliveryNetworkId || "").trim()
+        : existingDeliveryNetworkId
+      : existingDeliveryNetworkId;
+
     delete enrichedPayload.deliveryHubEnabled;
     delete enrichedPayload.deliverySlaMinutes;
+    delete enrichedPayload.deliveryNetworkId;
+    delete enrichedPayload.delivery_network_id;
     enrichedPayload.delivery_hub_enabled = finalDeliveryHubEnabled;
     enrichedPayload.delivery_sla_minutes = finalDeliverySlaMinutes;
     if (finalLatitude !== null) enrichedPayload.latitude = finalLatitude;
@@ -7105,6 +7147,7 @@ app.post("/api/v1/tenants/admin", async (req, res) => {
       _deliveryHub: {
         enabled: finalDeliveryHubEnabled,
         slaMinutes: finalDeliverySlaMinutes,
+        deliveryNetworkId: finalDeliveryNetworkId,
         ...(finalLatitude !== null ? { latitude: finalLatitude } : {}),
         ...(finalLongitude !== null ? { longitude: finalLongitude } : {}),
       },

@@ -404,6 +404,8 @@ export interface PharmacyConfig {
   delivery_hub_enabled?: boolean;
   deliverySlaMinutes?: number;
   delivery_sla_minutes?: number;
+  deliveryNetworkId?: string;
+  delivery_network_id?: string;
   latitude?: number;
   longitude?: number;
   updatedAt?: string;
@@ -1442,6 +1444,7 @@ export interface DeliveryHubBranch {
   longitude?: number | null;
   deliverySlaMinutes: number;
   deliveryHubEnabled: boolean;
+  deliveryNetworkId?: string;
   isNetworkMaster?: boolean;
 }
 

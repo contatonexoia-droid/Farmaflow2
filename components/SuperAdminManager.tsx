@@ -271,6 +271,7 @@ const [editData, setEditData] = useState<Partial<PharmacyConfig>>({
     pecLoyaltyNotice: DEFAULT_PEC_LOYALTY_NOTICE,
     deliveryHubEnabled: false,
     deliverySlaMinutes: 45,
+    deliveryNetworkId: '',
     latitude: undefined,
     longitude: undefined,
   });
@@ -758,6 +759,7 @@ const [editData, setEditData] = useState<Partial<PharmacyConfig>>({
         pecLoyaltyNotice: (tenant.pecLoyaltyNotice ?? tenant.pec_loyalty_notice ?? DEFAULT_PEC_LOYALTY_NOTICE) || DEFAULT_PEC_LOYALTY_NOTICE,
         deliveryHubEnabled: Boolean(tenant.deliveryHubEnabled ?? tenant.delivery_hub_enabled ?? false),
         deliverySlaMinutes: Number(tenant.deliverySlaMinutes ?? tenant.delivery_sla_minutes ?? 45) || 45,
+        deliveryNetworkId: String(tenant.deliveryNetworkId ?? tenant.delivery_network_id ?? ''),
         latitude: tenant.latitude,
         longitude: tenant.longitude,
     });
@@ -966,6 +968,8 @@ const [editData, setEditData] = useState<Partial<PharmacyConfig>>({
           delivery_hub_enabled: Boolean(editData.deliveryHubEnabled),
           deliverySlaMinutes: Number(editData.deliverySlaMinutes) > 0 ? Math.round(Number(editData.deliverySlaMinutes)) : 45,
           delivery_sla_minutes: Number(editData.deliverySlaMinutes) > 0 ? Math.round(Number(editData.deliverySlaMinutes)) : 45,
+          deliveryNetworkId: String(editData.deliveryNetworkId ?? '').trim(),
+          delivery_network_id: String(editData.deliveryNetworkId ?? '').trim(),
           ...(editData.latitude !== undefined && editData.latitude !== null && String(editData.latitude).trim() !== '' ? { latitude: Number(editData.latitude) } : {}),
           ...(editData.longitude !== undefined && editData.longitude !== null && String(editData.longitude).trim() !== '' ? { longitude: Number(editData.longitude) } : {}),
         };
@@ -1454,7 +1458,7 @@ const [editData, setEditData] = useState<Partial<PharmacyConfig>>({
 
         <button 
             onClick={() => {
-              setEditData({ name: '', whatsapp: '', primaryColor: '#059669', secondaryColor: '#047857', accentColor: '#10b981', id: '', logo: '', admin_email: '', admin_password: '', isBlocked: false, licenseExpiration: '', type: 'PHARMACY', store_type: 'drogaria', storeType: 'drogaria', erpUrl: '', erpType: '', cnpj: '', fullAddress: '', corporateEmail: '', isNetworkMaster: false, networkId: '', pecLoyaltyEnabled: false, pecLoyaltyName: DEFAULT_PEC_LOYALTY_NAME, pecLoyaltyNotice: DEFAULT_PEC_LOYALTY_NOTICE });
+              setEditData({ name: '', whatsapp: '', primaryColor: '#059669', secondaryColor: '#047857', accentColor: '#10b981', id: '', logo: '', admin_email: '', admin_password: '', isBlocked: false, licenseExpiration: '', type: 'PHARMACY', store_type: 'drogaria', storeType: 'drogaria', erpUrl: '', erpType: '', cnpj: '', fullAddress: '', corporateEmail: '', isNetworkMaster: false, networkId: '', pecLoyaltyEnabled: false, pecLoyaltyName: DEFAULT_PEC_LOYALTY_NAME, pecLoyaltyNotice: DEFAULT_PEC_LOYALTY_NOTICE, deliveryHubEnabled: false, deliverySlaMinutes: 45, deliveryNetworkId: '', latitude: undefined, longitude: undefined });
               setIsNewTenant(true);
               setIsEditing(true);
               setAttemptedSave(false);
@@ -2144,45 +2148,77 @@ const [editData, setEditData] = useState<Partial<PharmacyConfig>>({
                         </label>
 
                         {editData.deliveryHubEnabled && (
-                          <div className="pt-3 border-t border-emerald-200/70 grid grid-cols-1 md:grid-cols-3 gap-4 animate-in fade-in slide-in-from-top-2">
-                            <div className="space-y-1">
-                              <label className="text-[11px] font-black uppercase text-gray-800 ml-1">
-                                SLA Alvo de Entrega (min)
-                              </label>
-                              <input
-                                type="number"
-                                min={10}
-                                max={240}
-                                className="w-full bg-white p-3.5 rounded-xl border-2 border-emerald-200 focus:border-emerald-500 outline-none font-bold text-black text-sm"
-                                value={editData.deliverySlaMinutes ?? 45}
-                                onChange={e => setEditData({ ...editData, deliverySlaMinutes: Number(e.target.value) || 45 })}
-                              />
+                          <div className="pt-3 border-t border-emerald-200/70 space-y-4 animate-in fade-in slide-in-from-top-2">
+                            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                              <div className="space-y-1">
+                                <label className="text-[11px] font-black uppercase text-gray-800 ml-1">
+                                  SLA Alvo de Entrega (min)
+                                </label>
+                                <input
+                                  type="number"
+                                  min={10}
+                                  max={240}
+                                  className="w-full bg-white p-3.5 rounded-xl border-2 border-emerald-200 focus:border-emerald-500 outline-none font-bold text-black text-sm"
+                                  value={editData.deliverySlaMinutes ?? 45}
+                                  onChange={e => setEditData({ ...editData, deliverySlaMinutes: Number(e.target.value) || 45 })}
+                                />
+                              </div>
+                              <div className="space-y-1">
+                                <label className="text-[11px] font-black uppercase text-gray-800 ml-1">
+                                  Latitude da Filial (Opcional)
+                                </label>
+                                <input
+                                  type="number"
+                                  step="any"
+                                  className="w-full bg-white p-3.5 rounded-xl border-2 border-emerald-200 focus:border-emerald-500 outline-none font-bold text-black text-sm"
+                                  placeholder="-22.9068"
+                                  value={editData.latitude ?? ''}
+                                  onChange={e => setEditData({ ...editData, latitude: e.target.value === '' ? undefined : Number(e.target.value) })}
+                                />
+                              </div>
+                              <div className="space-y-1">
+                                <label className="text-[11px] font-black uppercase text-gray-800 ml-1">
+                                  Longitude da Filial (Opcional)
+                                </label>
+                                <input
+                                  type="number"
+                                  step="any"
+                                  className="w-full bg-white p-3.5 rounded-xl border-2 border-emerald-200 focus:border-emerald-500 outline-none font-bold text-black text-sm"
+                                  placeholder="-43.1729"
+                                  value={editData.longitude ?? ''}
+                                  onChange={e => setEditData({ ...editData, longitude: e.target.value === '' ? undefined : Number(e.target.value) })}
+                                />
+                              </div>
                             </div>
-                            <div className="space-y-1">
-                              <label className="text-[11px] font-black uppercase text-gray-800 ml-1">
-                                Latitude da Filial (Opcional)
+
+                            <div className="bg-white p-4 rounded-xl border border-emerald-200/80 space-y-2">
+                              <label className="text-[11px] font-black uppercase text-gray-800 block">
+                                Código da Rede de Entregas (`delivery_network_id` — Opcional)
                               </label>
                               <input
-                                type="number"
-                                step="any"
-                                className="w-full bg-white p-3.5 rounded-xl border-2 border-emerald-200 focus:border-emerald-500 outline-none font-bold text-black text-sm"
-                                placeholder="-22.9068"
-                                value={editData.latitude ?? ''}
-                                onChange={e => setEditData({ ...editData, latitude: e.target.value === '' ? undefined : Number(e.target.value) })}
+                                type="text"
+                                list="delivery-network-id-suggestions"
+                                className="w-full bg-gray-50 focus:bg-white p-3 rounded-xl border-2 border-emerald-100 focus:border-emerald-500 outline-none font-bold text-black text-sm"
+                                placeholder="Deixe vazio para operar isolada ou informe o código comum do grupo (ex: rede-macabu)"
+                                value={editData.deliveryNetworkId ?? ''}
+                                onChange={e => setEditData({ ...editData, deliveryNetworkId: e.target.value })}
                               />
-                            </div>
-                            <div className="space-y-1">
-                              <label className="text-[11px] font-black uppercase text-gray-800 ml-1">
-                                Longitude da Filial (Opcional)
-                              </label>
-                              <input
-                                type="number"
-                                step="any"
-                                className="w-full bg-white p-3.5 rounded-xl border-2 border-emerald-200 focus:border-emerald-500 outline-none font-bold text-black text-sm"
-                                placeholder="-43.1729"
-                                value={editData.longitude ?? ''}
-                                onChange={e => setEditData({ ...editData, longitude: e.target.value === '' ? undefined : Number(e.target.value) })}
-                              />
+                              <datalist id="delivery-network-id-suggestions">
+                                {Array.from(
+                                  new Set(
+                                    tenants
+                                      .map((t) => String(t.deliveryNetworkId ?? t.delivery_network_id ?? '').trim())
+                                      .filter(Boolean)
+                                  )
+                                ).map((code) => (
+                                  <option key={code} value={code} />
+                                ))}
+                              </datalist>
+                              <p className="text-[11px] text-gray-600 leading-relaxed">
+                                {!String(editData.deliveryNetworkId ?? '').trim() && !editData.isNetworkMaster && !editData.networkId
+                                  ? '📍 Loja Individual isolada: com este campo vazio, a loja enxergará exclusivamente suas próprias entregas, motoboys e colaboradores.'
+                                  : '🔗 Para agrupar múltiplas lojas (mesmo individuais ou duas matrizes do mesmo grupo) na mesma Torre de Entregas, ative o módulo em cada uma e preencha exatamente o mesmo Código da Rede de Entregas.'}
+                              </p>
                             </div>
                           </div>
                         )}

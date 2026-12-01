@@ -68,6 +68,14 @@ export const CourierMobilePanel: React.FC<CourierMobilePanelProps> = ({ tenant, 
   const [failureReason, setFailureReason] = useState<string>(FAILURE_PRESETS[0]);
   const [failureNotes, setFailureNotes] = useState<string>("");
 
+  useEffect(() => {
+    setRoutes([]);
+    setReconciliation(null);
+    setCheckedStops({});
+    setPrescriptionChecked({});
+    setFailingStop(null);
+  }, [tenant.id]);
+
   const authHeaders = useMemo(
     () => ({
       "Content-Type": "application/json",
