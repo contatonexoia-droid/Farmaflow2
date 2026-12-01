@@ -9,6 +9,8 @@ const {
     updateLastSyncDate,
     loadSyncCache,
     saveSyncCache,
+    clearSyncCacheFile,
+    isLastSyncDateEmpty,
     extractProductKey,
     buildProductSignature
 } = require('./shared/state');
@@ -16,6 +18,7 @@ const {
     validateToken,
     sendData,
     sendHeartbeat,
+    ackForceFullSync,
     fetchPendingOrders,
     confirmOrderInErp,
     reportOrderErpError,
@@ -330,6 +333,40 @@ async function startAgent(expectedErpType, ConnectorClass) {
     connector.enablePdvPreSale = enablePdvPreSale;
     const processedOrderIds = new Map();
     const syncCache = loadSyncCache();
+    let syncTimer = null;
+    let pendingForceSyncToken = null;
+    let lastCompletedForceSyncToken = config.lastCompletedForceSyncToken || null;
+    let runAnotherCycleImmediately = false;
+
+    const resetLocalCacheForFullSync = (reasonLabel) => {
+        if (reasonLabel) {
+            console.log(reasonLabel);
+        }
+        syncCache.lastFullSyncAt = 0;
+        syncCache.items = {};
+        clearSyncCacheFile();
+        if (connector.knownActiveProductKeys && typeof connector.knownActiveProductKeys.clear === 'function') {
+            connector.knownActiveProductKeys.clear();
+        }
+    };
+
+    const triggerImmediateSync = () => {
+        if (isSyncRunning) {
+            runAnotherCycleImmediately = true;
+            return;
+        }
+        if (syncTimer) {
+            clearTimeout(syncTimer);
+            syncTimer = null;
+        }
+        void loop();
+    };
+
+    // Regra 1 (Inicialização): Se lastSyncDate estiver vazio/ausente/null em farmaflow_config.json, limpa cache local imediatamente
+    const initialDiskCfg = loadConfig() || config;
+    if (isLastSyncDateEmpty(initialDiskCfg)) {
+        resetLocalCacheForFullSync('[Sync] lastSyncDate vazio detectado — cache local limpo para carga completa.');
+    }
 
     async function heartbeatLoop() {
         try {
@@ -369,6 +406,27 @@ async function startAgent(expectedErpType, ConnectorClass) {
                 saveConfig(config);
                 syncCache.lastFullSyncAt = 0;
                 saveSyncCache(syncCache);
+            }
+
+            // Regra 2: Escuta do comando remoto forceFullSync vindo do Heartbeat
+            const remoteForceFullSync = Boolean(hbData?.forceFullSync ?? hbData?.force_full_sync);
+            const rawForceToken = hbData?.forceSyncToken ?? hbData?.force_sync_token ?? null;
+            if (remoteForceFullSync) {
+                const tokenKey = rawForceToken ? String(rawForceToken) : 'remote-force-sync';
+                if (tokenKey === lastCompletedForceSyncToken) {
+                    // Já concluído localmente neste agente: tenta reenviar ACK caso a confirmação anterior não tenha chegado
+                    try {
+                        await ackForceFullSync(config.apiKey, rawForceToken);
+                    } catch (_) {}
+                } else if (tokenKey !== pendingForceSyncToken) {
+                    pendingForceSyncToken = tokenKey;
+                    resetLocalCacheForFullSync(
+                        '\n🔄 [Sync] Comando remoto "Forçar Carga Completa" recebido do painel. Reiniciando envio completo...'
+                    );
+                    config.lastSyncDate = '';
+                    saveConfig(config);
+                    triggerImmediateSync();
+                }
             }
         } catch (hbError) {
             console.log(`⚠️ Alerta: Não foi possível atualizar o status (heartbeat) com o servidor: ${hbError.message}`);
@@ -428,14 +486,32 @@ async function startAgent(expectedErpType, ConnectorClass) {
         }
 
         isSyncRunning = true;
+        runAnotherCycleImmediately = false;
         let nextDelayMs = currentSyncIntervalMs;
+        const activeForceToken = pendingForceSyncToken;
 
         try {
             console.log(`\n[${new Date().toISOString()}] Verificando atualizações no banco (READ UNCOMMITTED)...`);
+
+            // Regra 1 (Início do ciclo): Verifica se farmaflow_config.json tem lastSyncDate vazio
+            const latestDiskConfig = loadConfig();
+            const isConfigLastSyncEmpty = isLastSyncDateEmpty(latestDiskConfig);
+            if (isConfigLastSyncEmpty) {
+                const hasCachedData =
+                    Object.keys(syncCache.items || {}).length > 0 || Number(syncCache.lastFullSyncAt || 0) > 0;
+                if (hasCachedData || !activeForceToken) {
+                    resetLocalCacheForFullSync(
+                        '[Sync] lastSyncDate vazio detectado — cache local limpo para carga completa.'
+                    );
+                }
+            }
+
             const lastSync = getLastSyncDate();
             const nowMs = Date.now();
             const cachedKeysCount = Object.keys(syncCache.items || {}).length;
             const isFullSyncDue =
+                Boolean(activeForceToken) ||
+                isConfigLastSyncEmpty ||
                 cachedKeysCount === 0 ||
                 !syncCache.lastFullSyncAt ||
                 (nowMs - Number(syncCache.lastFullSyncAt) >= FULL_SYNC_INTERVAL_MS);
@@ -462,7 +538,7 @@ async function startAgent(expectedErpType, ConnectorClass) {
                 }
             }
 
-            // Filtra os registros usando o Delta Sync Inteligente por Hash (estoque|preco|preco_promocional|nome)
+            // Filtra os registros usando o Delta Sync Inteligente por Hash (estoque|preco|precoOriginal|precoPromocional|promotionType|nome)
             const recordsToSend = [];
             const pendingSignatures = new Map();
 
@@ -480,14 +556,14 @@ async function startAgent(expectedErpType, ConnectorClass) {
                 const isActive = record.active !== false;
 
                 if (isFullSyncDue) {
-                    // No Full Sync (1ª execução ou a cada 6h), envia todos os produtos válidos com estoque > 0
+                    // No Full Sync (1ª execução, lastSyncDate vazio, comando remoto ou a cada 6h), envia todos os produtos válidos com estoque > 0
                     // ou produtos que estavam ativos no cache e zeraram estoque
                     if ((stockVal > 0 && isActive) || (prevSig && prevSig !== sig)) {
                         recordsToSend.push(record);
                         pendingSignatures.set(key, sig);
                     }
                 } else {
-                    // No Delta Sync, envia APENAS produtos cujo estoque, preço, promoção ou nome mudaram
+                    // No Delta Sync, envia APENAS produtos cujo estoque, preço, PMC, promoção ou nome mudaram
                     if (!prevSig) {
                         if (stockVal > 0 && isActive) {
                             recordsToSend.push(record);
@@ -500,15 +576,26 @@ async function startAgent(expectedErpType, ConnectorClass) {
                 }
             }
 
+            let cycleSucceededWithoutBatchErrors = false;
+
             if (recordsToSend.length === 0) {
                 console.log(
                     `[Sincronizando] ${totalRead} lidos | 0 alterados desde o último ciclo. Nenhum lote precisou ser enviado.`
                 );
+                cycleSucceededWithoutBatchErrors = true;
+                if (isFullSyncDue) {
+                    syncCache.lastFullSyncAt = Date.now();
+                    saveSyncCache(syncCache);
+                }
             } else {
                 const totalBatches = Math.ceil(recordsToSend.length / BATCH_SIZE);
-                const syncModeLabel = isFullSyncDue
-                    ? (cachedKeysCount === 0 ? 'Carga Inicial Completa' : 'Full Sync Programado 6h')
-                    : 'Delta Sync Inteligente';
+                const syncModeLabel = activeForceToken
+                    ? 'Carga Completa Forçada (Remota)'
+                    : isConfigLastSyncEmpty
+                        ? 'Carga Completa (lastSyncDate vazio)'
+                        : isFullSyncDue
+                            ? (cachedKeysCount === 0 ? 'Carga Inicial Completa' : 'Full Sync Programado 6h')
+                            : 'Delta Sync Inteligente';
 
                 console.log(
                     `[Sincronizando] ${totalRead} lidos | ${recordsToSend.length} alterados desde o último ciclo (${syncModeLabel} - ${totalBatches} lotes de até ${BATCH_SIZE} produtos).`
@@ -525,14 +612,44 @@ async function startAgent(expectedErpType, ConnectorClass) {
                     }
                     saveSyncCache(syncCache);
 
-                    const nextSyncIso = resolveMaxSyncDate(recordsToSend);
+                    const nextSyncIso = (activeForceToken || isConfigLastSyncEmpty)
+                        ? new Date().toISOString()
+                        : resolveMaxSyncDate(recordsToSend);
+                    config.lastSyncDate = nextSyncIso;
                     updateLastSyncDate(nextSyncIso);
+                    cycleSucceededWithoutBatchErrors = true;
                     console.log(`✅ Todos os ${totalBatches} lotes (${recordsToSend.length} produtos) foram sincronizados e salvos no cache local.`);
                 } else {
                     console.warn(
                         `⚠️ Sincronização concluída parcialmente (${syncResult.successBatches}/${syncResult.totalBatches} lotes). ` +
-                        `Os itens pendentes serão reenviados no próximo ciclo.`
+                        `Cache completo e ACK NÃO gravados para permitir nova tentativa no próximo ciclo.`
                     );
+                }
+            }
+
+            if (cycleSucceededWithoutBatchErrors && isConfigLastSyncEmpty) {
+                const completedIso = new Date().toISOString();
+                config.lastSyncDate = completedIso;
+                updateLastSyncDate(completedIso);
+            }
+
+            if (cycleSucceededWithoutBatchErrors && activeForceToken) {
+                try {
+                    await ackForceFullSync(
+                        config.apiKey,
+                        activeForceToken === 'remote-force-sync' ? null : activeForceToken
+                    );
+                    lastCompletedForceSyncToken = activeForceToken;
+                    if (pendingForceSyncToken === activeForceToken) {
+                        pendingForceSyncToken = null;
+                    }
+                    const latestCfg = loadConfig() || config;
+                    latestCfg.lastCompletedForceSyncToken = activeForceToken;
+                    config.lastCompletedForceSyncToken = activeForceToken;
+                    saveConfig(latestCfg);
+                    console.log(`✅ [Sync] Confirmação (ACK) de carga completa enviada ao painel (token: ${activeForceToken}).`);
+                } catch (ackErr) {
+                    console.warn('⚠️ [Sync] Carga completa concluída, mas ACK ao painel falhou. Será reenviado no próximo heartbeat.');
                 }
             }
 
@@ -543,7 +660,12 @@ async function startAgent(expectedErpType, ConnectorClass) {
             nextDelayMs = RETRY_INTERVAL_MS;
         } finally {
             isSyncRunning = false;
-            setTimeout(loop, nextDelayMs);
+            if (runAnotherCycleImmediately) {
+                runAnotherCycleImmediately = false;
+                syncTimer = setTimeout(loop, 100);
+            } else {
+                syncTimer = setTimeout(loop, nextDelayMs);
+            }
         }
     }
 

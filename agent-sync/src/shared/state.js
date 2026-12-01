@@ -61,6 +61,27 @@ function loadSyncCache() {
     };
 }
 
+function clearSyncCacheFile() {
+    try {
+        if (fs.existsSync(SYNC_CACHE_FILE)) {
+            fs.unlinkSync(SYNC_CACHE_FILE);
+        }
+    } catch (err) {
+        console.warn('⚠️ Aviso: Não foi possível remover farmaflow_sync_cache.json:', err.message);
+    }
+    return {
+        lastFullSyncAt: 0,
+        items: {}
+    };
+}
+
+function isLastSyncDateEmpty(config) {
+    if (!config || typeof config !== 'object') return true;
+    const raw = config.lastSyncDate;
+    if (raw === undefined || raw === null) return true;
+    return String(raw).trim() === '';
+}
+
 /**
  * Salva o mapa de assinaturas de produtos no arquivo farmaflow_sync_cache.json
  */
@@ -99,7 +120,8 @@ function extractProductKey(record) {
 
 /**
  * Constrói a assinatura determinística dos dados reais do produto:
- * `${estoque}|${preco}|${preco_promocional}|${nome}`
+ * `${estoque}|${preco}|${precoOriginal}|${precoPromocional}|${promotionType}|${nome}`
+ * Mantém `${estoque}|` na primeira posição por compatibilidade com checagem de estoque zero.
  */
 function buildProductSignature(record) {
     if (!record || typeof record !== 'object') return '';
@@ -123,15 +145,36 @@ function buildProductSignature(record) {
         ]);
     const preco = parsePriceValue(rawPrice).toFixed(2);
 
+    const rawOriginalPrice =
+        record.original_price ??
+        record.preco_original ??
+        record.pmc ??
+        record.PMC ??
+        record.Vl_PMC ??
+        getFieldIgnoreCase(record, [
+            'original_price', 'preco_original', 'pmc', 'PMC', 'Vl_PMC', 'vl_pmc',
+            'Preco_PMC', 'preco_pmc', 'Valor_PMC', 'Preco_Tabela', 'preco_tabela'
+        ]);
+    const originalVal = parsePriceValue(rawOriginalPrice);
+    const precoOriginal = originalVal > 0 ? originalVal.toFixed(2) : preco;
+
     const rawPromo =
         record.promotional_price ??
         record.preco_promocional ??
+        record.promoPrice ??
         getFieldIgnoreCase(record, [
             'preco_promocional', 'Preco_Promocional', 'vl_promocao', 'Vl_Promocao',
-            'preco_oferta', 'Preco_Oferta', 'promotional_price'
+            'preco_oferta', 'Preco_Oferta', 'promotional_price', 'promoPrice'
         ]);
     const promoVal = parsePriceValue(rawPromo);
     const precoPromocional = promoVal > 0 ? promoVal.toFixed(2) : '0.00';
+
+    const rawPromoType =
+        record.promotion_type ??
+        record.promotionType ??
+        getFieldIgnoreCase(record, ['promotion_type', 'promotionType', 'tipo_promocao', 'Tipo_Promocao']) ??
+        '';
+    const promotionType = String(rawPromoType).trim().toUpperCase();
 
     const rawName =
         record.name ??
@@ -145,7 +188,7 @@ function buildProductSignature(record) {
         '';
     const nome = String(rawName).trim().replace(/\s+/g, ' ').toUpperCase();
 
-    return `${estoque}|${preco}|${precoPromocional}|${nome}`;
+    return `${estoque}|${preco}|${precoOriginal}|${precoPromocional}|${promotionType}|${nome}`;
 }
 
 module.exports = {
@@ -155,6 +198,8 @@ module.exports = {
     updateLastSyncDate,
     loadSyncCache,
     saveSyncCache,
+    clearSyncCacheFile,
+    isLastSyncDateEmpty,
     extractProductKey,
     buildProductSignature
 };

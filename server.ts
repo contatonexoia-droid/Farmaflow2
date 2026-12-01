@@ -12981,17 +12981,145 @@ const normalizeAgentBranchCode = (val: any): string | null => {
   return cleaned.length > 0 ? cleaned : null;
 };
 
+interface AgentForceFullSyncState {
+  force_full_sync: boolean;
+  force_full_sync_requested_at: string | null;
+  force_full_sync_requested_by: string | null;
+  force_full_sync_completed_at: string | null;
+}
+
+// Fallback em memória caso o servidor suba antes da execução do SQL idempotente em agent_integrations
+const agentForceFullSyncFallbackMap = new Map<string, AgentForceFullSyncState>();
+
+const isMissingForceSyncColumnError = (err: any): boolean => {
+  const code = String(err?.code || "").trim();
+  const msg = String(err?.message || err?.details || "").toLowerCase();
+  return (
+    code === "42703" ||
+    code === "PGRST204" ||
+    msg.includes("force_full_sync") ||
+    (msg.includes("column") && msg.includes("does not exist"))
+  );
+};
+
+const getTenantForceFullSyncState = (
+  tenantId: string,
+  integrationRow?: any,
+): AgentForceFullSyncState => {
+  const mem = agentForceFullSyncFallbackMap.get(tenantId);
+  if (integrationRow && Object.prototype.hasOwnProperty.call(integrationRow, "force_full_sync")) {
+    return {
+      force_full_sync: Boolean(integrationRow.force_full_sync),
+      force_full_sync_requested_at: integrationRow.force_full_sync_requested_at || null,
+      force_full_sync_requested_by: integrationRow.force_full_sync_requested_by || null,
+      force_full_sync_completed_at: integrationRow.force_full_sync_completed_at || null,
+    };
+  }
+  if (mem) {
+    return mem;
+  }
+  return {
+    force_full_sync: false,
+    force_full_sync_requested_at: null,
+    force_full_sync_requested_by: null,
+    force_full_sync_completed_at: null,
+  };
+};
+
+const applyForceFullSyncAck = async (
+  tenantId: string,
+  incomingToken?: string | null,
+): Promise<{ ok: true; completedAt: string } | { ok: false; status: number; error: string }> => {
+  const nowIso = new Date().toISOString();
+  let currentRow: any = null;
+  try {
+    const { data } = await supabaseAdmin
+      .from("agent_integrations")
+      .select("*")
+      .eq("tenant_id", tenantId)
+      .limit(1);
+    if (Array.isArray(data) && data.length > 0) {
+      currentRow = data[0];
+    }
+  } catch (_) {}
+
+  const currentState = getTenantForceFullSyncState(tenantId, currentRow);
+  const currentToken = currentState.force_full_sync_requested_at;
+  const cleanedIncoming = incomingToken ? String(incomingToken).trim() : null;
+
+  if (currentToken && cleanedIncoming && cleanedIncoming !== currentToken) {
+    const inMs = new Date(cleanedIncoming).getTime();
+    const curMs = new Date(currentToken).getTime();
+    if (!Number.isFinite(inMs) || !Number.isFinite(curMs) || inMs > curMs + 1000) {
+      return {
+        ok: false,
+        status: 409,
+        error: "forceSyncToken inválido ou posterior à solicitação atual.",
+      };
+    }
+  }
+
+  const nextMemState: AgentForceFullSyncState = {
+    force_full_sync: false,
+    force_full_sync_requested_at: currentState.force_full_sync_requested_at,
+    force_full_sync_requested_by: currentState.force_full_sync_requested_by,
+    force_full_sync_completed_at: nowIso,
+  };
+  agentForceFullSyncFallbackMap.set(tenantId, nextMemState);
+
+  try {
+    const { data: updatedRows, error: updErr } = await supabaseAdmin
+      .from("agent_integrations")
+      .update({
+        force_full_sync: false,
+        force_full_sync_completed_at: nowIso,
+      })
+      .eq("tenant_id", tenantId)
+      .select("*");
+
+    if (updErr) {
+      if (!isMissingForceSyncColumnError(updErr)) {
+        console.warn(`[AgentForceSync] Aviso ao gravar ACK no banco para tenant=${tenantId}:`, updErr.message);
+      }
+    } else if (!updatedRows || updatedRows.length === 0) {
+      await supabaseAdmin.from("agent_integrations").upsert(
+        {
+          tenant_id: tenantId,
+          is_active: true,
+          force_full_sync: false,
+          force_full_sync_completed_at: nowIso,
+        },
+        { onConflict: "tenant_id" },
+      );
+    }
+  } catch (err: any) {
+    if (!isMissingForceSyncColumnError(err)) {
+      console.warn(`[AgentForceSync] Erro ao confirmar ACK para tenant=${tenantId}:`, err?.message || err);
+    }
+  }
+
+  console.log(
+    `[AgentForceSync] tenant=${tenantId} status=COMPLETED token=${cleanedIncoming || currentToken || "none"}`,
+  );
+  return { ok: true, completedAt: nowIso };
+};
+
 const resolveTenantAgentSettings = async (
   tenantId: string,
   tenantObj?: any,
   tokenObj?: any,
   reqBody?: any,
-): Promise<{ branchCode: string | null; viewName: string | null }> => {
-  let integrationRow: { branch_code?: string | null; view_name?: string | null } | null = null;
+): Promise<{
+  branchCode: string | null;
+  viewName: string | null;
+  forceFullSync: boolean;
+  forceSyncToken: string | null;
+}> => {
+  let integrationRow: any = null;
   try {
     const { data } = await supabaseAdmin
       .from('agent_integrations')
-      .select('branch_code, view_name')
+      .select('*')
       .eq('tenant_id', tenantId)
       .limit(1);
     if (Array.isArray(data) && data.length > 0) {
@@ -13016,7 +13144,14 @@ const resolveTenantAgentSettings = async (
     (integrationRow?.view_name && String(integrationRow.view_name).trim()) ||
     null;
 
-  return { branchCode, viewName };
+  const forceSyncState = getTenantForceFullSyncState(tenantId, integrationRow);
+
+  return {
+    branchCode,
+    viewName,
+    forceFullSync: forceSyncState.force_full_sync,
+    forceSyncToken: forceSyncState.force_full_sync_requested_at || null,
+  };
 };
 
 const validateTokenHandler = async (req: express.Request, res: express.Response) => {
@@ -13136,11 +13271,22 @@ const handleHeartbeat = async (req: express.Request, res: express.Response) => {
     if (tenantId) {
       // Dispara atualização no banco em background sem bloquear a resposta HTTP (< 5ms)
       void touchAgentHeartbeat(tenantId, machineId, activationToken, true);
+
+      // Suporte opcional: agente atualizado pode enviar confirmação de full sync inline no heartbeat
+      if (req.body?.fullSyncCompleted === true) {
+        const inlineToken = req.body?.forceSyncToken || req.body?.force_sync_token || null;
+        await applyForceFullSyncAck(tenantId, inlineToken);
+      }
+
       const ignorePromotionCampaigns = Boolean(
         tenant?.ignore_promotion_campaigns === true ||
         tenant?.delivery_settings?.ignore_promotion_campaigns === true
       );
-      const { branchCode: resolvedBranchCode } = await resolveTenantAgentSettings(tenantId, tenant);
+      const {
+        branchCode: resolvedBranchCode,
+        forceFullSync,
+        forceSyncToken,
+      } = await resolveTenantAgentSettings(tenantId, tenant);
       return res.json({ 
         success: true, 
         ok: true,
@@ -13151,7 +13297,9 @@ const handleHeartbeat = async (req: express.Request, res: express.Response) => {
         branchCode: resolvedBranchCode,
         ignore_promotion_campaigns: ignorePromotionCampaigns,
         ignorePromotionCampaigns,
-        last_seen: now 
+        last_seen: now,
+        forceFullSync,
+        forceSyncToken,
       });
     }
 
@@ -13175,8 +13323,16 @@ const handleHeartbeat = async (req: express.Request, res: express.Response) => {
           .select();
 
         if (!updateError && updateData && updateData.length > 0) {
+          const row = updateData[0];
+          const fState = getTenantForceFullSyncState(String(row.tenant_id || ''), row);
           console.log(`[DESKTOP AGENT PING] Heartbeat atualizado pelo activation_token: "${actToken}"`);
-          return res.json({ success: true, ok: true, last_seen: now });
+          return res.json({
+            success: true,
+            ok: true,
+            last_seen: now,
+            forceFullSync: fState.force_full_sync,
+            forceSyncToken: fState.force_full_sync_requested_at || null,
+          });
         }
       } catch (e) {}
     }
@@ -13211,6 +13367,262 @@ app.all([
   "/api/v1/ping",
   "/api/ping"
 ], handleHeartbeat);
+
+// Rota autenticada (JWT: SUPER_ADMIN ou ADMIN da loja) para solicitar carga completa remota do agente
+app.post(["/api/v1/agent/force-full-sync", "/api/v1/integration/force-full-sync"], async (req, res) => {
+  try {
+    const authHeader = String(req.headers.authorization || "").trim();
+    const token = authHeader.toLowerCase().startsWith("bearer ") ? authHeader.slice(7).trim() : "";
+
+    if (!token || token === "undefined" || token === "null") {
+      return res.status(401).json({ success: false, error: "Sessão expirada ou não autenticada." });
+    }
+
+    const { data: authData, error: authErr } = await supabaseAdmin.auth.getUser(token);
+    const user = authData?.user;
+    if (authErr || !user) {
+      return res.status(401).json({ success: false, error: "Token de sessão inválido ou expirado." });
+    }
+
+    const userEmail = String(user.email || "").toLowerCase().trim();
+    const metaRole = String(user.user_metadata?.role || "").toLowerCase().trim();
+    const superAdminEmails = new Set(["contato.nexoia@gmail.com", "admin@drogaria.com"]);
+    const isSuperAdmin = superAdminEmails.has(userEmail) || metaRole === "super_admin";
+
+    const rawAgentId = String(req.body?.agentId || req.body?.agent_id || "").trim();
+    let targetTenantId = String(
+      req.body?.tenantId || req.body?.tenant_id || req.headers["x-tenant-id"] || ""
+    )
+      .trim()
+      .replace(/^store_/, "")
+      .replace(/^tenant_/, "");
+
+    if (rawAgentId) {
+      try {
+        const { data: agentLookup } = await supabaseAdmin
+          .from("agent_integrations")
+          .select("id, tenant_id")
+          .eq("id", rawAgentId)
+          .maybeSingle();
+        if (agentLookup?.tenant_id) {
+          targetTenantId = String(agentLookup.tenant_id);
+        } else if (!targetTenantId) {
+          targetTenantId = rawAgentId;
+        }
+      } catch (_) {
+        if (!targetTenantId) targetTenantId = rawAgentId;
+      }
+    }
+
+    if (!targetTenantId) {
+      return res.status(400).json({ success: false, error: "agentId ou tenantId é obrigatório." });
+    }
+
+    let tenantRow: any = null;
+    const { data: tById } = await supabaseAdmin
+      .from("tenants")
+      .select("*")
+      .eq("id", targetTenantId)
+      .maybeSingle();
+    tenantRow = tById || null;
+    if (!tenantRow) {
+      const { data: tBySlug } = await supabaseAdmin
+        .from("tenants")
+        .select("*")
+        .eq("slug", targetTenantId)
+        .maybeSingle();
+      tenantRow = tBySlug || null;
+    }
+
+    if (!tenantRow) {
+      return res.status(404).json({ success: false, error: "Loja não encontrada." });
+    }
+    targetTenantId = String(tenantRow.id);
+
+    // Autorização estrita: SUPER_ADMIN (qualquer loja) ou ADMIN/OWNER/GERENTE desta própria loja
+    if (!isSuperAdmin) {
+      const metaTenantId = String(user.user_metadata?.tenant_id || user.user_metadata?.store_id || "")
+        .trim()
+        .replace(/^store_/, "");
+      const adminAllowedRoles = new Set([
+        "owner",
+        "admin",
+        "pharmacy_admin",
+        "gerente",
+        "matriz",
+        "admin_matriz",
+        "network_admin",
+      ]);
+
+      let isTenantAdmin =
+        user.id === targetTenantId ||
+        (metaTenantId !== "" && (metaTenantId === targetTenantId || metaTenantId === tenantRow.slug)) ||
+        Boolean(tenantRow.admin_email && tenantRow.admin_email.toLowerCase().trim() === userEmail);
+
+      if (!isTenantAdmin) {
+        try {
+          const orFilters: string[] = [`id.eq.${user.id}`, `supabase_user_id.eq.${user.id}`];
+          if (userEmail) orFilters.push(`email.ilike.${userEmail}`);
+          const { data: tuRows } = await supabaseAdmin
+            .from("tenant_users")
+            .select("tenant_id, role, is_active")
+            .or(orFilters.join(","));
+
+          const activeTu = (tuRows || []).filter((r: any) => r.is_active !== false);
+          isTenantAdmin = activeTu.some((r: any) => {
+            const roleNorm = String(r.role || "").toLowerCase().trim();
+            if (!adminAllowedRoles.has(roleNorm)) return false;
+            const tuTenant = String(r.tenant_id || "").trim();
+            if (tuTenant === targetTenantId || tuTenant === tenantRow.slug) return true;
+            // Se for admin da matriz desta rede, permite também filiais da mesma matriz
+            const isMatrixRole = ["owner", "admin", "pharmacy_admin", "matriz", "admin_matriz", "network_admin"].includes(roleNorm);
+            return Boolean(isMatrixRole && tenantRow.network_id && tuTenant === String(tenantRow.network_id).trim());
+          });
+        } catch (_) {}
+      }
+
+      if (!isTenantAdmin) {
+        return res.status(403).json({
+          success: false,
+          error: "Acesso negado. Apenas Super Admin ou Administrador desta loja podem solicitar carga completa.",
+        });
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    const requestedBy = String(
+      user.email || user.user_metadata?.name || user.user_metadata?.full_name || user.id
+    ).trim();
+
+    let existingCompletedAt: string | null = null;
+    try {
+      const { data: existingRows } = await supabaseAdmin
+        .from("agent_integrations")
+        .select("*")
+        .eq("tenant_id", targetTenantId)
+        .limit(1);
+      if (existingRows?.[0]?.force_full_sync_completed_at) {
+        existingCompletedAt = existingRows[0].force_full_sync_completed_at;
+      }
+    } catch (_) {}
+
+    const forceState: AgentForceFullSyncState = {
+      force_full_sync: true,
+      force_full_sync_requested_at: nowIso,
+      force_full_sync_requested_by: requestedBy,
+      force_full_sync_completed_at: existingCompletedAt,
+    };
+    agentForceFullSyncFallbackMap.set(targetTenantId, forceState);
+
+    let savedRow: any = null;
+    const { data: updatedRows, error: updateErr } = await supabaseAdmin
+      .from("agent_integrations")
+      .update({
+        force_full_sync: true,
+        force_full_sync_requested_at: nowIso,
+        force_full_sync_requested_by: requestedBy,
+      })
+      .eq("tenant_id", targetTenantId)
+      .select("*");
+
+    if (updateErr) {
+      if (!isMissingForceSyncColumnError(updateErr)) {
+        throw updateErr;
+      }
+      console.warn(
+        `[AgentForceSync] Colunas force_full_sync ausentes em agent_integrations (SQL pendente). Usando fallback em memória para tenant=${targetTenantId}.`,
+      );
+    } else if (updatedRows && updatedRows.length > 0) {
+      savedRow = updatedRows[0];
+    } else {
+      const { data: insertedRows, error: insertErr } = await supabaseAdmin
+        .from("agent_integrations")
+        .upsert(
+          {
+            tenant_id: targetTenantId,
+            is_active: true,
+            force_full_sync: true,
+            force_full_sync_requested_at: nowIso,
+            force_full_sync_requested_by: requestedBy,
+          },
+          { onConflict: "tenant_id" },
+        )
+        .select("*");
+
+      if (insertErr && !isMissingForceSyncColumnError(insertErr)) {
+        throw insertErr;
+      }
+      if (insertedRows && insertedRows.length > 0) {
+        savedRow = insertedRows[0];
+      }
+    }
+
+    // Limpa caches em memória do backend para garantir reavaliação real quando os lotes chegarem
+    tenantProductHashCache.delete(targetTenantId);
+    agentTenantResolutionCache.delete(targetTenantId);
+
+    console.log(
+      `[AgentForceSync] tenant=${targetTenantId} status=REQUESTED by=${requestedBy} token=${nowIso}`,
+    );
+
+    return res.json({
+      success: true,
+      data: savedRow
+        ? {
+            ...savedRow,
+            force_full_sync: true,
+            force_full_sync_requested_at: savedRow.force_full_sync_requested_at || nowIso,
+            force_full_sync_requested_by: savedRow.force_full_sync_requested_by || requestedBy,
+            force_full_sync_completed_at: savedRow.force_full_sync_completed_at || existingCompletedAt,
+          }
+        : {
+            tenant_id: targetTenantId,
+            ...forceState,
+          },
+    });
+  } catch (error: any) {
+    console.error("[AgentForceSync REQUEST ERROR]", error);
+    return res.status(500).json({
+      success: false,
+      error: error?.message || "Erro ao solicitar carga completa do agente.",
+    });
+  }
+});
+
+// Confirmação (ACK) enviada pelo Agente Desktop após concluir os lotes da carga completa forçada
+app.post(["/api/v1/agent/force-full-sync/ack", "/api/v1/integration/force-full-sync/ack"], async (req, res) => {
+  try {
+    const { tenantId } = await resolveTenantForAgent(req);
+    if (!tenantId) {
+      return res.status(401).json({
+        success: false,
+        error: "Agente ou loja não identificado. Verifique a apiKey enviada.",
+      });
+    }
+
+    const incomingToken = req.body?.forceSyncToken || req.body?.force_sync_token || null;
+    const ackResult = await applyForceFullSyncAck(tenantId, incomingToken);
+    if (ackResult.ok === false) {
+      return res.status(ackResult.status).json({
+        success: false,
+        error: ackResult.error,
+      });
+    }
+
+    return res.json({
+      success: true,
+      tenant_id: tenantId,
+      force_full_sync: false,
+      force_full_sync_completed_at: ackResult.completedAt,
+    });
+  } catch (error: any) {
+    console.error("[AgentForceSync ACK ERROR]", error);
+    return res.status(500).json({
+      success: false,
+      error: error?.message || "Erro ao confirmar conclusão da carga completa.",
+    });
+  }
+});
 
 const handleAgentStatus = async (req: express.Request, res: express.Response) => {
   try {
@@ -13356,6 +13768,8 @@ const handleAgentStatus = async (req: express.Request, res: express.Response) =>
             )
           : false;
 
+        const forceSyncState = getTenantForceFullSyncState(t.id, agent);
+
         finalIntegrations.push({
           id: agent?.id || t.id,
           tenant_id: t.id,
@@ -13368,6 +13782,10 @@ const handleAgentStatus = async (req: express.Request, res: express.Response) =>
           last_seen: latestTimestamp,
           last_product_sync: safeLastProductSync,
           activation_token: agent?.activation_token || t.integration_token || null,
+          force_full_sync: forceSyncState.force_full_sync,
+          force_full_sync_requested_at: forceSyncState.force_full_sync_requested_at,
+          force_full_sync_requested_by: forceSyncState.force_full_sync_requested_by,
+          force_full_sync_completed_at: forceSyncState.force_full_sync_completed_at,
           tenants: {
             id: t.id,
             name: t.name,
@@ -13384,6 +13802,7 @@ const handleAgentStatus = async (req: express.Request, res: express.Response) =>
       for (const agent of agentRows) {
         if (agent.tenant_id && !processedTenantIds.has(agent.tenant_id)) {
           const isInovaAgent = String(agent.machine_id || '').includes('Inovafarma');
+          const forceSyncState = getTenantForceFullSyncState(agent.tenant_id, agent);
           finalIntegrations.push({
             id: agent.id,
             tenant_id: agent.tenant_id,
@@ -13394,6 +13813,10 @@ const handleAgentStatus = async (req: express.Request, res: express.Response) =>
             is_active: agent.is_active ?? true,
             last_seen: agent.last_seen || null,
             activation_token: agent.activation_token || null,
+            force_full_sync: forceSyncState.force_full_sync,
+            force_full_sync_requested_at: forceSyncState.force_full_sync_requested_at,
+            force_full_sync_requested_by: forceSyncState.force_full_sync_requested_by,
+            force_full_sync_completed_at: forceSyncState.force_full_sync_completed_at,
             tenants: {
               id: agent.tenant_id,
               name: 'Farmácia',

@@ -459,6 +459,29 @@ async function sendHeartbeat(apiKey) {
     }
 }
 
+async function ackForceFullSync(apiKey, forceSyncToken) {
+    const machineId = getMachineId();
+    try {
+        const { response } = await postWithFallback('/agent/force-full-sync/ack', {
+            apiKey,
+            machineId,
+            machine_id: machineId,
+            forceSyncToken: forceSyncToken || null
+        }, {
+            headers: {
+                'x-api-key': apiKey,
+                'x-machine-id': machineId,
+                'Content-Type': 'application/json'
+            },
+            timeout: 15000
+        });
+        return response?.data || null;
+    } catch (error) {
+        console.warn(`⚠️ Falha ao enviar ACK de carga completa para a nuvem: ${error.message}`);
+        throw error;
+    }
+}
+
 /**
  * Busca pedidos marcados como 'pending_erp' para esta farmácia no servidor FarmaFlow
  */
@@ -566,6 +589,7 @@ module.exports = {
     validateToken,
     sendData,
     sendHeartbeat,
+    ackForceFullSync,
     fetchPendingOrders,
     confirmOrderInErp,
     reportOrderErpError,
