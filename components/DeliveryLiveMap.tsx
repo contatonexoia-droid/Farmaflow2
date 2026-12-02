@@ -10,6 +10,9 @@ import {
   Loader2,
   RefreshCw,
   Layers,
+  CheckCircle2,
+  AlertTriangle,
+  X,
 } from "lucide-react";
 import {
   DeliveryLiveMapBranch,
@@ -88,6 +91,14 @@ export const DeliveryLiveMap: React.FC<DeliveryLiveMapProps> = ({
   const [showOrders, setShowOrders] = useState<boolean>(true);
   const [mapLayerMode, setMapLayerMode] = useState<"streets" | "satellite">("streets");
   const [focusedCourierId, setFocusedCourierId] = useState<string | null>(null);
+  const [localGeocoding, setLocalGeocoding] = useState<boolean>(false);
+  const [pendingGeocodeAttempt, setPendingGeocodeAttempt] = useState<
+    Array<{ id: string; name: string; address?: string }> | null
+  >(null);
+  const [geocodeBannerFeedback, setGeocodeBannerFeedback] = useState<{
+    type: "info" | "success" | "warning" | "error";
+    message: string;
+  } | null>(null);
 
   const branches = useMemo(() => liveMap?.branches || [], [liveMap?.branches]);
   const couriers = useMemo(() => liveMap?.couriers || [], [liveMap?.couriers]);
@@ -213,6 +224,76 @@ export const DeliveryLiveMap: React.FC<DeliveryLiveMapProps> = ({
       hasAutoFittedRef.current = true;
     }
   }, [branches, couriers, orders, fitNetworkBounds]);
+
+  // Avalia resultado após concluir geocodificação em lote no banner do mapa
+  useEffect(() => {
+    if (!pendingGeocodeAttempt) return;
+    const located: string[] = [];
+    const failed: string[] = [];
+
+    for (const target of pendingGeocodeAttempt) {
+      const updated = branches.find((b) => b.id === target.id);
+      if (updated && updated.lat !== null && updated.lng !== null) {
+        located.push(target.name);
+      } else {
+        const hasAddr = Boolean((updated?.address || target.address || "").trim());
+        failed.push(
+          `${target.name} (${
+            hasAddr
+              ? "endereço não localizado — confira no Super Admin"
+              : "sem endereço cadastrado"
+          })`
+        );
+      }
+    }
+
+    if (located.length > 0 && failed.length === 0) {
+      setGeocodeBannerFeedback({
+        type: "success",
+        message: `${located.length} filial(is) localizada(s) e pinos atualizados no mapa: ${located.join(", ")}.`,
+      });
+      fitNetworkBounds();
+    } else if (located.length > 0 && failed.length > 0) {
+      setGeocodeBannerFeedback({
+        type: "warning",
+        message: `${located.length} filial(is) localizada(s) (${located.join(", ")}). Falha em: ${failed.join("; ")}.`,
+      });
+      fitNetworkBounds();
+    } else {
+      setGeocodeBannerFeedback({
+        type: "error",
+        message: `Não foi possível localizar coordenadas para: ${failed.join("; ")}.`,
+      });
+    }
+
+    setPendingGeocodeAttempt(null);
+  }, [pendingGeocodeAttempt, branches, fitNetworkBounds]);
+
+  const handleGeocodeBannerClick = async () => {
+    if (missingBranchCoords.length === 0 || localGeocoding || geocodingBranches) return;
+    const targets = missingBranchCoords.map((b) => ({
+      id: b.id,
+      name: b.name,
+      address: b.address,
+    }));
+    setLocalGeocoding(true);
+    setGeocodeBannerFeedback({
+      type: "info",
+      message: `Buscando coordenadas pelo endereço de ${targets.length} filial(is)...`,
+    });
+    try {
+      await onGeocodeMissingBranches(targets.map((t) => t.id));
+      onRefresh();
+      setPendingGeocodeAttempt(targets);
+    } catch (err: any) {
+      setGeocodeBannerFeedback({
+        type: "error",
+        message: err?.message || "Erro ao buscar coordenadas das filiais.",
+      });
+    } finally {
+      setLocalGeocoding(false);
+    }
+  };
 
   // Constrói popup DOM seguro (textContent + addEventListener, zero HTML injection)
   const buildBranchPopupNode = useCallback(
@@ -550,8 +631,13 @@ export const DeliveryLiveMap: React.FC<DeliveryLiveMapProps> = ({
     }).addTo(lineLayer);
   }, [focusedCourierId, couriers]);
 
-  const couriersWithoutGps = useMemo(
-    () => couriers.filter((c) => c.lat === null || c.lng === null),
+  const onlineCouriersWithoutGps = useMemo(
+    () => couriers.filter((c) => c.isOnline && !c.isSignalStale && (c.lat === null || c.lng === null)),
+    [couriers]
+  );
+
+  const offlineCouriers = useMemo(
+    () => couriers.filter((c) => (!c.isOnline || c.isSignalStale) && (c.lat === null || c.lng === null)),
     [couriers]
   );
 
@@ -613,25 +699,78 @@ export const DeliveryLiveMap: React.FC<DeliveryLiveMapProps> = ({
         </div>
       </div>
 
-      {/* Aviso de filial sem coordenadas */}
-      {missingBranchCoords.length > 0 && (
-        <div className="px-4 py-2.5 bg-amber-50 border-b border-amber-200 flex flex-wrap items-center justify-between gap-2 text-xs">
-          <div className="flex items-center gap-2 text-amber-900 font-bold">
-            <MapPin size={15} className="text-amber-600 shrink-0" />
-            <span>
-              {missingBranchCoords.length} filial(is) ainda sem latitude/longitude para aparecer no mapa:{" "}
-              {missingBranchCoords.map((b) => b.name).join(", ")}.
-            </span>
-          </div>
-          <button
-            type="button"
-            disabled={geocodingBranches}
-            onClick={() => void onGeocodeMissingBranches(missingBranchCoords.map((b) => b.id))}
-            className="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white rounded-xl font-black text-[11px] flex items-center gap-1.5 disabled:opacity-50"
-          >
-            {geocodingBranches ? <Loader2 size={12} className="animate-spin" /> : <MapPin size={12} />}
-            Buscar coordenadas pelo endereço da loja
-          </button>
+      {/* Aviso de filial sem coordenadas e resultado da busca */}
+      {(missingBranchCoords.length > 0 || geocodeBannerFeedback) && (
+        <div
+          className={`px-4 py-2.5 border-b space-y-2 text-xs ${
+            geocodeBannerFeedback?.type === "success" && missingBranchCoords.length === 0
+              ? "bg-emerald-50 border-emerald-200"
+              : geocodeBannerFeedback?.type === "error"
+              ? "bg-red-50 border-red-200"
+              : "bg-amber-50 border-amber-200"
+          }`}
+        >
+          {missingBranchCoords.length > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-amber-900 font-bold">
+                <MapPin size={15} className="text-amber-600 shrink-0" />
+                <span>
+                  {missingBranchCoords.length} filial(is) ainda sem latitude/longitude para aparecer no mapa:{" "}
+                  {missingBranchCoords.map((b) => b.name).join(", ")}.
+                </span>
+              </div>
+              <button
+                type="button"
+                disabled={geocodingBranches || localGeocoding}
+                onClick={() => void handleGeocodeBannerClick()}
+                className="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white rounded-xl font-black text-[11px] flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+              >
+                {geocodingBranches || localGeocoding ? (
+                  <Loader2 size={12} className="animate-spin" />
+                ) : (
+                  <MapPin size={12} />
+                )}
+                {geocodingBranches || localGeocoding
+                  ? "Buscando coordenadas..."
+                  : "Buscar coordenadas pelo endereço da loja"}
+              </button>
+            </div>
+          )}
+
+          {geocodeBannerFeedback && (
+            <div
+              className={`flex items-start justify-between gap-2 font-bold ${
+                geocodeBannerFeedback.type === "success"
+                  ? "text-emerald-800"
+                  : geocodeBannerFeedback.type === "error"
+                  ? "text-red-700"
+                  : geocodeBannerFeedback.type === "warning"
+                  ? "text-amber-900"
+                  : "text-amber-800"
+              }`}
+            >
+              <div className="flex items-start gap-1.5">
+                {geocodeBannerFeedback.type === "success" ? (
+                  <CheckCircle2 size={14} className="text-emerald-600 shrink-0 mt-0.5" />
+                ) : geocodeBannerFeedback.type === "info" ? (
+                  <Loader2 size={14} className="animate-spin text-amber-600 shrink-0 mt-0.5" />
+                ) : (
+                  <AlertTriangle size={14} className="shrink-0 mt-0.5" />
+                )}
+                <span>{geocodeBannerFeedback.message}</span>
+              </div>
+              {geocodeBannerFeedback.type !== "info" && (
+                <button
+                  type="button"
+                  onClick={() => setGeocodeBannerFeedback(null)}
+                  className="p-0.5 rounded hover:bg-black/5 shrink-0 cursor-pointer"
+                  aria-label="Fechar aviso"
+                >
+                  <X size={13} />
+                </button>
+              )}
+            </div>
+          )}
         </div>
       )}
 
@@ -693,10 +832,19 @@ export const DeliveryLiveMap: React.FC<DeliveryLiveMapProps> = ({
           </span>
         </div>
 
-        {couriersWithoutGps.length > 0 && (
-          <span className="text-gray-500">
-            Sem GPS ativo: {couriersWithoutGps.map((c) => c.name).join(", ")}
-          </span>
+        {(onlineCouriersWithoutGps.length > 0 || offlineCouriers.length > 0) && (
+          <div className="flex flex-wrap items-center gap-3 text-gray-500">
+            {onlineCouriersWithoutGps.length > 0 && (
+              <span className="text-emerald-700 font-bold">
+                Online (sem GPS): {onlineCouriersWithoutGps.map((c) => c.name).join(", ")}
+              </span>
+            )}
+            {offlineCouriers.length > 0 && (
+              <span>
+                Offline / Sem sinal: {offlineCouriers.map((c) => c.name).join(", ")}
+              </span>
+            )}
+          </div>
         )}
       </div>
     </div>

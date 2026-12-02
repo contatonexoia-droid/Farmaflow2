@@ -160,18 +160,53 @@ function getTenantCoords(tenantRow: any): { lat: number; lng: number } | null {
 }
 
 function formatTenantFullAddress(t: any): string {
-  if (t?.full_address && String(t.full_address).trim()) {
-    return String(t.full_address).trim();
-  }
-  const parts = [
-    t?.street ? `${t.street}${t.address_number ? `, ${t.address_number}` : ""}` : "",
-    t?.neighborhood || "",
-    t?.city ? `${t.city}${t.state ? ` - ${t.state}` : ""}` : "",
-    t?.cep || "",
+  if (!t || typeof t !== "object") return "";
+  const reg = t.smart_banners?._regulatoryData || {};
+  const addrObj = t.smart_banners?._address || t.settings?.address || {};
+
+  const street = String(
+    t.street ?? t.logradouro ?? reg.street ?? addrObj.street ?? ""
+  ).trim();
+  const number = String(
+    t.address_number ?? t.addressnumber ?? t.numero ?? t.number ?? reg.number ?? addrObj.number ?? ""
+  ).trim();
+  const neighborhood = String(
+    t.neighborhood ?? t.bairro ?? reg.neighborhood ?? addrObj.neighborhood ?? ""
+  ).trim();
+  const city = String(
+    t.city ?? t.cidade ?? reg.city ?? addrObj.city ?? ""
+  ).trim();
+  const state = String(
+    t.state ?? t.uf ?? reg.state ?? addrObj.state ?? ""
+  ).trim();
+  const cep = String(
+    t.cep ?? t.zip_code ?? t.zipCode ?? t.postal_code ?? reg.cep ?? addrObj.cep ?? ""
+  ).trim();
+
+  const discreteParts = [
+    street ? `${street}${number ? `, ${number}` : ""}` : "",
+    neighborhood,
+    city ? `${city}${state ? ` - ${state}` : ""}` : state,
+    cep,
   ]
     .map((x) => String(x || "").trim())
     .filter(Boolean);
-  return parts.join(", ");
+
+  if (discreteParts.length >= 2 || (street && (city || cep))) {
+    return discreteParts.join(", ");
+  }
+
+  const fullFallback = String(
+    t.full_address ??
+      t.fulladdress ??
+      t.fullAddress ??
+      (typeof t.address === "string" ? t.address : "") ??
+      t.endereco ??
+      ""
+  ).trim();
+
+  if (fullFallback) return fullFallback;
+  return discreteParts.join(", ");
 }
 
 function formatOrderAddress(order: any): string {
@@ -255,59 +290,258 @@ function normalizeBrWaNumber(phone?: unknown): string {
   return digits;
 }
 
-async function geocodeAddressWithCache(rawAddress: string): Promise<{ lat: number; lng: number } | null> {
-  const clean = String(rawAddress || "").replace(/\s+/g, " ").trim();
-  if (!clean || clean.length < 5) return null;
+interface GeocodeResult {
+  lat: number;
+  lng: number;
+  formattedAddress: string;
+  source: string;
+  approximate: boolean;
+}
 
-  const cacheKey = clean.toLowerCase();
-  const cached = geocodeCache.get(cacheKey);
-  if (cached && cached.expiresAt > Date.now()) {
-    return { lat: cached.lat, lng: cached.lng };
+function isValidGeoPair(lat: number, lng: number): boolean {
+  return (
+    Number.isFinite(lat) &&
+    Number.isFinite(lng) &&
+    Math.abs(lat) <= 90 &&
+    Math.abs(lng) <= 180 &&
+    (lat !== 0 || lng !== 0)
+  );
+}
+
+function extractDirectCoordinatesOrMapUrl(rawInput: string): { lat: number; lng: number } | null {
+  const raw = String(rawInput || "").trim();
+  if (!raw) return null;
+
+  const urlMatch =
+    raw.match(/[?&](?:q|query|ll|center)=(-?\d{1,2}(?:\.\d+)?)\s*,\s*(-?\d{1,3}(?:\.\d+)?)/i) ||
+    raw.match(/@(-?\d{1,2}(?:\.\d+)?)\s*,\s*(-?\d{1,3}(?:\.\d+)?)/) ||
+    raw.match(/!3d(-?\d{1,2}(?:\.\d+)?)!4d(-?\d{1,3}(?:\.\d+)?)/);
+  if (urlMatch) {
+    const lat = Number(urlMatch[1]);
+    const lng = Number(urlMatch[2]);
+    if (isValidGeoPair(lat, lng)) return { lat, lng };
   }
 
+  const pairMatch = raw.match(/^\s*\(?(-?\d{1,2}\.\d{3,})\s*[,;\s]\s*(-?\d{1,3}\.\d{3,})\)?\s*$/);
+  if (pairMatch) {
+    const lat = Number(pairMatch[1]);
+    const lng = Number(pairMatch[2]);
+    if (isValidGeoPair(lat, lng)) return { lat, lng };
+  }
+
+  return null;
+}
+
+function stripAddressComplements(text: string): string {
+  return String(text || "")
+    .replace(/\([^)]*\)/g, " ")
+    .replace(/\b(?:loja|lj|sala|sl|conj|conjunto|bloco|bl|andar|and|apto|ap|fundos|sobreloja|box|quiosque)\s*\.?\s*[a-z0-9/-]*\b/gi, " ")
+    .replace(/\bpr[oó]x\.?(?:imo)?\s*(?:a|ao|à|de)?\s*[^,]+/gi, " ")
+    .replace(/\bCEP\s*:?\s*\d{5}-?\d{3}\b/gi, " ")
+    .replace(/\s*,\s*,+/g, ", ")
+    .replace(/\s+/g, " ")
+    .replace(/^[,\s-]+|[,\s-]+$/g, "")
+    .trim();
+}
+
+async function geocodeAddressWithCache(
+  rawAddress: string,
+  options?: { bypassCache?: boolean }
+): Promise<GeocodeResult | null> {
+  const clean = String(rawAddress || "").replace(/\s+/g, " ").trim();
+  if (!clean || clean.length < 4) return null;
+
+  // Passo 1: Se o texto já for coordenada ou link do Google Maps
+  const directCoords = extractDirectCoordinatesOrMapUrl(clean);
+  if (directCoords) {
+    return {
+      lat: directCoords.lat,
+      lng: directCoords.lng,
+      formattedAddress: clean,
+      source: "Coordenada direta / Google Maps",
+      approximate: false,
+    };
+  }
+
+  const cacheKey = clean.toLowerCase();
+  if (!options?.bypassCache) {
+    const cached = geocodeCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return {
+        lat: cached.lat,
+        lng: cached.lng,
+        formattedAddress: clean,
+        source: "Cache",
+        approximate: false,
+      };
+    }
+  }
+
+  // Passo 2: Google Geocoding API no servidor (se GOOGLE_MAPS_API_KEY existir)
   const googleKey = String(process.env.GOOGLE_MAPS_API_KEY || "").trim();
   if (googleKey) {
     try {
-      const url = `https://maps.googleapis.com/maps/api/geocode/json?address=${encodeURIComponent(clean)}&region=br&key=${encodeURIComponent(googleKey)}`;
-      const res = await fetch(url);
+      const url = `https://maps.googleapis.com/maps/api/geocode/json?address=${encodeURIComponent(clean)}&region=br&language=pt-BR&key=${encodeURIComponent(googleKey)}`;
+      const res = await fetch(url, { signal: AbortSignal.timeout(8000) });
       if (res.ok) {
         const json = (await res.json()) as any;
         const loc = json?.results?.[0]?.geometry?.location;
-        if (loc && Number.isFinite(Number(loc.lat)) && Number.isFinite(Number(loc.lng))) {
+        if (json?.status === "OK" && loc && isValidGeoPair(Number(loc.lat), Number(loc.lng))) {
           const coords = { lat: Number(loc.lat), lng: Number(loc.lng) };
           geocodeCache.set(cacheKey, { ...coords, expiresAt: Date.now() + GEOCODE_CACHE_TTL_MS });
-          return coords;
+          return {
+            lat: coords.lat,
+            lng: coords.lng,
+            formattedAddress: String(json?.results?.[0]?.formatted_address || clean),
+            source: "Google Maps",
+            approximate: false,
+          };
+        }
+        console.warn(
+          `[DeliveryGeocode] Google Geocoding não retornou coordenadas (status=${json?.status || "unknown"}): ${json?.error_message || "sem resultados"}. Seguindo para fallback OpenStreetMap.`
+        );
+      } else {
+        console.warn(`[DeliveryGeocode] Google Geocoding HTTP ${res.status}. Seguindo para fallback OpenStreetMap.`);
+      }
+    } catch (err: any) {
+      console.warn(`[DeliveryGeocode] Erro Google Geocoding (${err?.message || "timeout"}). Seguindo para fallback OpenStreetMap.`);
+    }
+  }
+
+  // Passo 3: Enriquecimento por CEP via ViaCEP + Nominatim OpenStreetMap em cascata
+  let viaCepData: { logradouro?: string; bairro?: string; localidade?: string; uf?: string } | null = null;
+  const cepMatch = clean.match(/\b(\d{5})-?(\d{3})\b/);
+  if (cepMatch) {
+    const cep8 = `${cepMatch[1]}${cepMatch[2]}`;
+    try {
+      const cepRes = await fetch(`https://viacep.com.br/ws/${cep8}/json/`, {
+        signal: AbortSignal.timeout(5000),
+      });
+      if (cepRes.ok) {
+        const json = (await cepRes.json()) as any;
+        if (json && !json.erro && (json.localidade || json.logradouro)) {
+          viaCepData = {
+            logradouro: String(json.logradouro || "").trim(),
+            bairro: String(json.bairro || "").trim(),
+            localidade: String(json.localidade || "").trim(),
+            uf: String(json.uf || "").trim(),
+          };
         }
       }
     } catch (_) {}
   }
 
-  // Fallback seguro via Nominatim (com limpeza simples de CEP)
-  const simplified = clean
-    .replace(/\bCEP\s*:?\s*\d{5}-?\d{3}\b/gi, "")
-    .replace(/\s+/g, " ")
-    .trim();
-  const variants = [simplified];
-  const noNum = simplified.replace(/,\s*\d+[\w/-]*/g, "");
-  if (noNum !== simplified) variants.push(noNum);
+  const candidates: Array<{ query: string; approximate: boolean; usedViaCep?: boolean }> = [];
+  const seenQueries = new Set<string>();
+  const pushCandidate = (query: string, approximate: boolean, usedViaCep = false) => {
+    const normalized = String(query || "").replace(/\s+/g, " ").replace(/^[,\s-]+|[,\s-]+$/g, "").trim();
+    if (!normalized || normalized.length < 4) return;
+    const key = normalized.toLowerCase();
+    if (seenQueries.has(key)) return;
+    seenQueries.add(key);
+    candidates.push({ query: normalized, approximate, usedViaCep });
+  };
 
-  for (const variant of variants) {
+  const withoutCep = clean.replace(/\bCEP\s*:?\s*\d{5}-?\d{3}\b/gi, "").replace(/\b\d{5}-\d{3}\b/g, "").trim();
+  const noComplements = stripAddressComplements(clean);
+  const noNumber = noComplements.replace(/,\s*\d+[\w/-]*/g, "").trim();
+
+  // 1) Endereço completo e sem complemento
+  pushCandidate(withoutCep || clean, false);
+  pushCandidate(noComplements, false);
+  if (noNumber !== noComplements) pushCandidate(noNumber, false);
+
+  // 2) Enriquecido por ViaCEP (Rua, Bairro, Cidade, UF, Brasil)
+  if (viaCepData) {
+    const streetWithOriginalNumMatch = clean.match(/,\s*(\d{1,5}[a-zA-Z]?)\b/);
+    const streetWithNum =
+      viaCepData.logradouro && streetWithOriginalNumMatch
+        ? `${viaCepData.logradouro}, ${streetWithOriginalNumMatch[1]}`
+        : viaCepData.logradouro;
+
+    if (streetWithNum && viaCepData.localidade) {
+      pushCandidate(
+        [streetWithNum, viaCepData.bairro, viaCepData.localidade, viaCepData.uf, "Brasil"]
+          .filter(Boolean)
+          .join(", "),
+        false,
+        true
+      );
+      pushCandidate(
+        [viaCepData.logradouro, viaCepData.bairro, viaCepData.localidade, viaCepData.uf, "Brasil"]
+          .filter(Boolean)
+          .join(", "),
+        false,
+        true
+      );
+    }
+    if (viaCepData.bairro && viaCepData.localidade) {
+      pushCandidate(
+        [viaCepData.bairro, viaCepData.localidade, viaCepData.uf, "Brasil"]
+          .filter(Boolean)
+          .join(", "),
+        true,
+        true
+      );
+    }
+    if (viaCepData.localidade) {
+      pushCandidate(
+        [viaCepData.localidade, viaCepData.uf, "Brasil"].filter(Boolean).join(", "),
+        true,
+        true
+      );
+    }
+  }
+
+  // 3) Variações progressivas extraídas das vírgulas / traços (Rua, Bairro, Cidade, UF, Brasil -> Bairro, Cidade, UF, Brasil)
+  const commaParts = noComplements
+    .split(",")
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (commaParts.length >= 3) {
+    const cityState = commaParts[commaParts.length - 1];
+    const neighborhoodOrStreet = commaParts[commaParts.length - 2];
+    const streetPart = commaParts[0].replace(/,\s*\d+.*$/, "").trim();
+    pushCandidate(`${streetPart}, ${neighborhoodOrStreet}, ${cityState}, Brasil`, false);
+    pushCandidate(`${neighborhoodOrStreet}, ${cityState}, Brasil`, true);
+    pushCandidate(`${cityState}, Brasil`, true);
+  } else if (commaParts.length === 2) {
+    pushCandidate(`${commaParts[0]}, ${commaParts[1]}, Brasil`, false);
+    pushCandidate(`${commaParts[1]}, Brasil`, true);
+  }
+
+  for (const candidate of candidates) {
     try {
       const res = await fetch(
-        `https://nominatim.openstreetmap.org/search?format=json&countrycodes=br&limit=1&q=${encodeURIComponent(variant)}`,
-        { headers: { "User-Agent": "FarmaFlowDeliveryHub/1.0" } }
+        `https://nominatim.openstreetmap.org/search?format=json&limit=1&countrycodes=br&q=${encodeURIComponent(candidate.query)}`,
+        {
+          headers: {
+            "User-Agent": "FarmaFlow-DeliveryHub/1.0",
+            "Accept-Language": "pt-BR",
+          },
+          signal: AbortSignal.timeout(6000),
+        }
       );
       if (res.ok) {
         const arr = (await res.json()) as any[];
         if (Array.isArray(arr) && arr[0]?.lat && arr[0]?.lon) {
-          const coords = { lat: Number(arr[0].lat), lng: Number(arr[0].lon) };
-          if (Number.isFinite(coords.lat) && Number.isFinite(coords.lng)) {
-            geocodeCache.set(cacheKey, { ...coords, expiresAt: Date.now() + GEOCODE_CACHE_TTL_MS });
-            return coords;
+          const lat = Number(arr[0].lat);
+          const lng = Number(arr[0].lon);
+          if (isValidGeoPair(lat, lng)) {
+            geocodeCache.set(cacheKey, { lat, lng, expiresAt: Date.now() + GEOCODE_CACHE_TTL_MS });
+            return {
+              lat,
+              lng,
+              formattedAddress: String(arr[0].display_name || candidate.query),
+              source: candidate.usedViaCep ? "ViaCEP + OpenStreetMap" : "OpenStreetMap",
+              approximate: candidate.approximate,
+            };
           }
         }
       }
-    } catch (_) {}
+    } catch (err: any) {
+      console.warn(`[DeliveryGeocode] Nominatim tentativa falhou (${candidate.query}):`, err?.message || err);
+    }
   }
 
   return null;
@@ -486,42 +720,68 @@ function formatDistanceLabelBr(distanceKm: number): string {
 async function fetchCourierLocationsForNetwork(
   supabaseAdmin: SupabaseClient,
   branchIds: string[],
-  networkKey: string
+  _networkKey?: string
 ): Promise<any[]> {
+  const cleanBranchIds = Array.from(new Set(branchIds.map((id) => String(id || "").trim()).filter(Boolean)));
+  if (cleanBranchIds.length === 0) return [];
+  const branchIdSet = new Set(cleanBranchIds);
+
   const byId = new Map<string, any>();
+  const setIfFresher = (row: any) => {
+    if (!row?.courier_user_id) return;
+    if (!row.tenant_id || !branchIdSet.has(String(row.tenant_id))) return;
+    const key = String(row.courier_user_id);
+    const prev = byId.get(key);
+    if (!prev) {
+      byId.set(key, row);
+      return;
+    }
+    const prevMs = new Date(prev.last_ping_at || prev.updated_at || 0).getTime() || 0;
+    const nextMs = new Date(row.last_ping_at || row.updated_at || 0).getTime() || 0;
+    if (nextMs >= prevMs) {
+      byId.set(key, row);
+    }
+  };
 
   for (const row of courierLocationsFallbackMap.values()) {
-    if (
-      (networkKey && row.network_key === networkKey) ||
-      (row.tenant_id && branchIds.includes(String(row.tenant_id)))
-    ) {
-      byId.set(String(row.courier_user_id), row);
-    }
+    setIfFresher(row);
   }
 
   try {
-    const queries: PromiseLike<any>[] = [];
-    if (networkKey) {
-      queries.push(
-        supabaseAdmin.from("courier_locations").select("*").eq("network_key", networkKey)
-      );
-    }
-    if (branchIds.length > 0) {
-      queries.push(
-        supabaseAdmin.from("courier_locations").select("*").in("tenant_id", branchIds)
-      );
-    }
-    const results = await Promise.all(queries);
-    for (const res of results) {
-      if (!res?.error && Array.isArray(res?.data)) {
-        for (const row of res.data) {
-          byId.set(String(row.courier_user_id), row);
-        }
+    const { data, error } = await supabaseAdmin
+      .from("courier_locations")
+      .select("*")
+      .in("tenant_id", cleanBranchIds);
+
+    if (!error && Array.isArray(data)) {
+      for (const row of data) {
+        setIfFresher(row);
       }
     }
   } catch (_) {}
 
   return Array.from(byId.values());
+}
+
+function pickFreshestCourierLocation(locationsRows: any[], candidateIds: Iterable<string>): any | null {
+  const candidateSet = new Set(Array.from(candidateIds).map((id) => String(id || "").trim()).filter(Boolean));
+  if (candidateSet.size === 0) return null;
+
+  let best: any = null;
+  let bestMs = -1;
+
+  for (const row of locationsRows || []) {
+    const cid = String(row?.courier_user_id || "").trim();
+    if (!cid || !candidateSet.has(cid)) continue;
+    const pingMs = new Date(row.last_ping_at || row.updated_at || 0).getTime();
+    const scoreMs = Number.isFinite(pingMs) ? pingMs : 0;
+    if (!best || scoreMs >= bestMs) {
+      best = row;
+      bestMs = scoreMs;
+    }
+  }
+
+  return best;
 }
 
 async function syncCourierLocationStatus(
@@ -614,7 +874,10 @@ async function authenticateDeliveryHubRequest(
   rawTenantId?: string
 ): Promise<{ ok: true; ctx: AuthContext } | { ok: false; status: number; error: string; code?: string }> {
   const authHeader = String(req.headers.authorization || "").trim();
-  const token = authHeader.toLowerCase().startsWith("bearer ") ? authHeader.slice(7).trim() : "";
+  let token = authHeader.toLowerCase().startsWith("bearer ") ? authHeader.slice(7).trim() : "";
+  if (token.toLowerCase().startsWith("bearer ")) {
+    token = token.slice(7).trim();
+  }
 
   if (!token || token === "undefined" || token === "null") {
     return { ok: false, status: 401, error: "Sessão expirada ou não autenticada." };
@@ -623,11 +886,21 @@ async function authenticateDeliveryHubRequest(
   const { data: authData, error: authErr } = await supabaseAdmin.auth.getUser(token);
   const user = authData?.user;
   if (authErr || !user) {
+    console.warn(
+      "[DeliveryHub Auth 401]:",
+      authErr?.message || "Usuário não encontrado para o token",
+      "| path:",
+      req.path
+    );
     return { ok: false, status: 401, error: "Token de sessão inválido ou expirado." };
   }
 
   const userEmail = String(user.email || "").toLowerCase().trim();
-  let resolvedRole = String(user.user_metadata?.role || "").toLowerCase().trim();
+  let resolvedRole = String(
+    user.user_metadata?.role || user.app_metadata?.role || ""
+  )
+    .toLowerCase()
+    .trim();
   const isSuperAdmin = SUPER_ADMIN_EMAILS.has(userEmail) || resolvedRole === "super_admin";
 
   let userTenantRows: any[] = [];
@@ -797,10 +1070,13 @@ async function fetchCouriersForNetwork(
     .from("tenant_users")
     .select("*")
     .in("tenant_id", branchIds)
-    .in("role", ["courier"])
     .neq("is_active", false);
 
-  const couriers = (rows || []).map((u: any) => ({
+  const courierRows = (rows || []).filter(
+    (u: any) => String(u?.role || "").toLowerCase().trim() === "courier"
+  );
+
+  const couriers = courierRows.map((u: any) => ({
     id: String(u.id),
     supabase_user_id: u.supabase_user_id || null,
     supabaseUserId: u.supabase_user_id || null,
@@ -2529,19 +2805,23 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
       }
 
       const nowIso = new Date().toISOString();
-      const prevFallback =
-        courierLocationsFallbackMap.get(primaryCourierUuid) ||
-        courierLocationsFallbackMap.get(String(ctx.user.id)) ||
-        null;
+      let prevFallback: any = null;
+      for (const cid of candidateIds) {
+        const fb = courierLocationsFallbackMap.get(cid);
+        if (fb) {
+          prevFallback = fb;
+          break;
+        }
+      }
 
       let existingDbRow: any = null;
       try {
-        const { data: dbRow } = await supabaseAdmin
+        const { data: dbRows } = await supabaseAdmin
           .from("courier_locations")
           .select("*")
-          .eq("courier_user_id", primaryCourierUuid)
-          .maybeSingle();
-        existingDbRow = dbRow || null;
+          .in("courier_user_id", candidateIds)
+          .order("last_ping_at", { ascending: false });
+        existingDbRow = Array.isArray(dbRows) && dbRows.length > 0 ? dbRows[0] : null;
       } catch (_) {}
 
       const resolvedLat = validLat ?? existingDbRow?.lat ?? prevFallback?.lat ?? null;
@@ -2568,7 +2848,7 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
 
       courierLocationsFallbackMap.set(primaryCourierUuid, upsertPayload);
       if (String(ctx.user.id) !== primaryCourierUuid) {
-        courierLocationsFallbackMap.set(String(ctx.user.id), upsertPayload);
+        courierLocationsFallbackMap.delete(String(ctx.user.id));
       }
 
       try {
@@ -2577,10 +2857,22 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
           .upsert(upsertPayload, { onConflict: "courier_user_id" });
         if (upsertErr && !isMissingTableOrColError(upsertErr)) {
           console.warn("[DeliveryHub CourierLocation Warning]:", upsertErr.message);
+        } else if (String(ctx.user.id) !== primaryCourierUuid) {
+          await supabaseAdmin
+            .from("courier_locations")
+            .delete()
+            .eq("courier_user_id", String(ctx.user.id))
+            .in("tenant_id", networkBranchIds);
         }
       } catch (dbErr) {
         console.warn("[DeliveryHub CourierLocation Resilient Catch]:", dbErr);
       }
+
+      console.log(
+        `[DeliveryGps] courier=${primaryCourierUuid} tenant=${courierTenantId} online=${isOnline} lat=${
+          resolvedLat ?? "null"
+        } lng=${resolvedLng ?? "null"}`
+      );
 
       return res.json({
         success: true,
@@ -2826,25 +3118,12 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
       );
 
       // Monta lista combinada de motoboys da rede + localização GPS + paradas pendentes
-      const locByAnyId = new Map<string, any>();
-      for (const loc of locationsRows) {
-        if (loc?.courier_user_id) {
-          locByAnyId.set(String(loc.courier_user_id), loc);
-        }
-      }
-
       let couriersOnline = 0;
       let couriersAvailable = 0;
 
       const couriersOutput = couriersBase.map((c: any) => {
         const candidateSet = new Set([c.id, c.supabaseUserId].filter(Boolean).map(String));
-        let loc: any = null;
-        for (const cid of candidateSet) {
-          if (locByAnyId.has(cid)) {
-            loc = locByAnyId.get(cid);
-            break;
-          }
-        }
+        const loc = pickFreshestCourierLocation(locationsRows, candidateSet);
 
         const courierActiveRoutes = activeRoutes.filter(
           (r: any) => r.courier_user_id && candidateSet.has(String(r.courier_user_id))
@@ -2864,7 +3143,16 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
           lastPingMs > 0 && Number.isFinite(lastPingMs)
             ? Math.max(0, Math.round((nowMs - lastPingMs) / 1000))
             : null;
-        const isSignalStale = Boolean(isOnline && lastPingMs > 0 && nowMs - lastPingMs > COURIER_STALE_MS);
+        const isSignalStale = Boolean(
+          isOnline && (!lastPingMs || !Number.isFinite(lastPingMs) || nowMs - lastPingMs > COURIER_STALE_MS)
+        );
+        const hasValidCoords =
+          loc?.lat !== undefined &&
+          loc?.lat !== null &&
+          loc?.lng !== undefined &&
+          loc?.lng !== null &&
+          Number.isFinite(Number(loc.lat)) &&
+          Number.isFinite(Number(loc.lng));
 
         const availabilityStatus: "OFFLINE" | "AVAILABLE" | "PLANNED_ROUTE" | "IN_ROUTE" = !isOnline
           ? "OFFLINE"
@@ -2874,8 +3162,11 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
           ? "PLANNED_ROUTE"
           : "AVAILABLE";
 
-        if (isOnline) couriersOnline += 1;
-        if (isOnline && availabilityStatus === "AVAILABLE") couriersAvailable += 1;
+        const isFreshOnline = isOnline && !isSignalStale;
+        if (isFreshOnline) couriersOnline += 1;
+        if (isFreshOnline && availabilityStatus === "AVAILABLE" && hasValidCoords) {
+          couriersAvailable += 1;
+        }
 
         const pendingRouteStops = pendingStops.map((st: any) => {
           const ord = orderLookup.get(`${st.tenant_id}::${st.order_id}`);
@@ -3015,22 +3306,11 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
         }
       }
 
-      const locByAnyId = new Map<string, any>();
-      for (const loc of locationsRows) {
-        if (loc?.courier_user_id) locByAnyId.set(String(loc.courier_user_id), loc);
-      }
-
       const nowMs = Date.now();
 
       const scored = couriersBase.map((c: any) => {
         const candidateSet = new Set([c.id, c.supabaseUserId].filter(Boolean).map(String));
-        let loc: any = null;
-        for (const cid of candidateSet) {
-          if (locByAnyId.has(cid)) {
-            loc = locByAnyId.get(cid);
-            break;
-          }
-        }
+        const loc = pickFreshestCourierLocation(locationsRows, candidateSet);
 
         const cRoutes = activeRoutes.filter(
           (r: any) => r.courier_user_id && candidateSet.has(String(r.courier_user_id))
@@ -3054,7 +3334,9 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
           lastPingMs > 0 && Number.isFinite(lastPingMs)
             ? Math.max(0, Math.round((nowMs - lastPingMs) / 1000))
             : null;
-        const isSignalStale = Boolean(isOnline && lastPingMs > 0 && nowMs - lastPingMs > COURIER_STALE_MS);
+        const isSignalStale = Boolean(
+          isOnline && (!lastPingMs || !Number.isFinite(lastPingMs) || nowMs - lastPingMs > COURIER_STALE_MS)
+        );
 
         const availabilityStatus: "OFFLINE" | "AVAILABLE" | "PLANNED_ROUTE" | "IN_ROUTE" = !isOnline
           ? "OFFLINE"
@@ -3318,6 +3600,7 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
     try {
       const branchId = String(req.params.branchId || "").trim();
       const rawAddressInput = String(req.body?.address || "").trim();
+      const shouldSave = req.body?.save !== false && req.body?.persist !== false;
 
       const authHeader = String(req.headers.authorization || "").trim();
       const token = authHeader.toLowerCase().startsWith("bearer ") ? authHeader.slice(7).trim() : "";
@@ -3331,15 +3614,23 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
       }
 
       const userEmail = String(user.email || "").toLowerCase().trim();
-      const isSuperAdmin =
-        SUPER_ADMIN_EMAILS.has(userEmail) ||
-        String(user.user_metadata?.role || "").toLowerCase().trim() === "super_admin";
+      const metaRole = String(user.user_metadata?.role || user.app_metadata?.role || "")
+        .toLowerCase()
+        .trim();
+      const isSuperAdmin = SUPER_ADMIN_EMAILS.has(userEmail) || metaRole === "super_admin";
 
       let targetBranch: any = null;
       if (branchId && branchId !== "new") {
         if (isSuperAdmin) {
-          const { data: br } = await supabaseAdmin.from("tenants").select("*").eq("id", branchId).maybeSingle();
-          targetBranch = br || null;
+          const { data: byId } = await supabaseAdmin.from("tenants").select("*").eq("id", branchId).maybeSingle();
+          targetBranch = byId || null;
+          if (!targetBranch) {
+            const { data: bySlug } = await supabaseAdmin.from("tenants").select("*").eq("slug", branchId).maybeSingle();
+            targetBranch = bySlug || null;
+          }
+          if (!targetBranch) {
+            return res.status(404).json({ success: false, error: "Loja não encontrada no cadastro." });
+          }
         } else {
           const hubAuth = await authenticateDeliveryHubRequest(supabaseAdmin, req, branchId);
           if ("error" in hubAuth) {
@@ -3359,31 +3650,41 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
       }
 
       const addressToGeocode = rawAddressInput || (targetBranch ? formatTenantFullAddress(targetBranch) : "");
-      if (!addressToGeocode || addressToGeocode.length < 5) {
+      if (!addressToGeocode || addressToGeocode.length < 4) {
         return res.status(400).json({
           success: false,
-          error: "Cadastre o endereço da loja (rua, cidade/UF) antes de buscar as coordenadas.",
+          error:
+            "Esta loja não possui endereço cadastrado. Preencha o endereço em Dados da Loja ou digite o endereço/CEP abaixo para buscar.",
         });
       }
 
-      const coords = await geocodeAddressWithCache(addressToGeocode);
-      if (!coords) {
+      const result = await geocodeAddressWithCache(addressToGeocode, { bypassCache: true });
+      if (!result) {
         return res.status(404).json({
           success: false,
-          error: "Não foi possível localizar coordenadas para este endereço. Verifique rua, número e cidade.",
+          error: `Não foi possível localizar coordenadas para: "${addressToGeocode}". Confira rua, bairro, cidade/UF ou cole um link do Google Maps.`,
         });
       }
 
-      if (targetBranch && req.body?.persist !== false) {
-        await persistBranchCoordsSafe(supabaseAdmin, targetBranch, coords);
+      if (targetBranch && shouldSave) {
+        await persistBranchCoordsSafe(supabaseAdmin, targetBranch, {
+          lat: result.lat,
+          lng: result.lng,
+        });
+        geocodeCache.clear();
       }
 
       return res.json({
+        ok: true,
         success: true,
         branchId: targetBranch?.id || branchId,
-        latitude: coords.lat,
-        longitude: coords.lng,
-        formattedAddress: addressToGeocode,
+        lat: result.lat,
+        lng: result.lng,
+        latitude: result.lat,
+        longitude: result.lng,
+        formattedAddress: result.formattedAddress,
+        source: result.source,
+        approximate: result.approximate,
       });
     } catch (err: any) {
       console.error("[DeliveryHub BranchGeocode Error]:", err);

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { supabase } from "../services/supabase";
 
 export type CourierGpsStatus =
   | "idle"
@@ -24,7 +25,128 @@ interface UseCourierGpsOptions {
 }
 
 const MIN_PING_INTERVAL_MS = 15000;
+const HEARTBEAT_INTERVAL_MS = 45000;
 const MIN_DISPLACEMENT_METERS = 40;
+const TOKEN_EXPIRY_BUFFER_MS = 60000;
+
+let refreshInFlightPromise: Promise<string | null> | null = null;
+
+function syncFfSessionStorage(accessToken?: string | null, refreshToken?: string | null) {
+  if (!accessToken || typeof window === "undefined") return;
+  try {
+    const raw = window.localStorage.getItem("ff_session");
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (!parsed || parsed.type === "GUEST") return;
+    const updated = {
+      ...parsed,
+      access_token: accessToken,
+      ...(refreshToken ? { refresh_token: refreshToken } : {}),
+    };
+    window.localStorage.setItem("ff_session", JSON.stringify(updated));
+  } catch {
+    // Ignore storage sync errors
+  }
+}
+
+export async function refreshDeliveryHubTokenOnce(): Promise<string | null> {
+  if (refreshInFlightPromise) {
+    return refreshInFlightPromise;
+  }
+
+  refreshInFlightPromise = (async () => {
+    try {
+      const { data, error } = await supabase.auth.refreshSession();
+      if (!error && data?.session?.access_token) {
+        syncFfSessionStorage(data.session.access_token, data.session.refresh_token);
+        return data.session.access_token;
+      }
+    } catch {
+      // Ignore refresh failure
+    }
+    return null;
+  })();
+
+  try {
+    return await refreshInFlightPromise;
+  } finally {
+    refreshInFlightPromise = null;
+  }
+}
+
+export async function getFreshDeliveryHubToken(fallbackToken?: string): Promise<string | null> {
+  try {
+    const { data, error } = await supabase.auth.getSession();
+    const currentSession = !error ? data?.session : null;
+    if (currentSession?.access_token) {
+      const expiresAtMs = currentSession.expires_at ? currentSession.expires_at * 1000 : 0;
+      const isExpiringSoon = expiresAtMs > 0 && expiresAtMs - Date.now() < TOKEN_EXPIRY_BUFFER_MS;
+      if (!isExpiringSoon) {
+        return currentSession.access_token;
+      }
+      const refreshed = await refreshDeliveryHubTokenOnce();
+      if (refreshed) return refreshed;
+      return currentSession.access_token;
+    }
+
+    const refreshed = await refreshDeliveryHubTokenOnce();
+    if (refreshed) return refreshed;
+  } catch {
+    // Fallback below
+  }
+  return fallbackToken || null;
+}
+
+export async function deliveryHubFetch(
+  input: RequestInfo | URL,
+  init: RequestInit | undefined,
+  options: { tenantId: string; fallbackToken?: string }
+): Promise<Response> {
+  const token = await getFreshDeliveryHubToken(options.fallbackToken);
+  const buildHeaders = (bearerToken: string | null): Record<string, string> => ({
+    "Content-Type": "application/json",
+    ...(init?.headers ? (init.headers as Record<string, string>) : {}),
+    "x-tenant-id": options.tenantId,
+    ...(bearerToken ? { Authorization: `Bearer ${bearerToken}` } : {}),
+  });
+
+  let res = await fetch(input, {
+    ...init,
+    headers: buildHeaders(token),
+  });
+
+  if (res.status === 401) {
+    const refreshedToken = await refreshDeliveryHubTokenOnce();
+    if (refreshedToken && refreshedToken !== token) {
+      res = await fetch(input, {
+        ...init,
+        headers: buildHeaders(refreshedToken),
+      });
+    }
+  }
+
+  return res;
+}
+
+export async function forceDeliveryHubRelogin(): Promise<void> {
+  try {
+    await supabase.auth.signOut();
+  } catch {
+    // Ignore signOut error
+  }
+  if (typeof window !== "undefined") {
+    try {
+      window.localStorage.removeItem("ff_session");
+      window.localStorage.removeItem("ff_tenant");
+      window.localStorage.removeItem("ff_admin_tab");
+      window.localStorage.removeItem("ff_view");
+      window.sessionStorage.clear();
+    } catch {
+      // Ignore storage errors
+    }
+    window.location.href = "/login";
+  }
+}
 
 function haversineMeters(lat1: number, lon1: number, lat2: number, lon2: number): number {
   const R = 6371000;
@@ -63,6 +185,8 @@ export function useCourierGps({
   const [isOnline, setIsOnline] = useState<boolean>(false);
   const [gpsStatus, setGpsStatus] = useState<CourierGpsStatus>("idle");
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [syncErrorMessage, setSyncErrorMessage] = useState<string | null>(null);
+  const [authExpired, setAuthExpired] = useState<boolean>(false);
   const [coords, setCoords] = useState<CourierGpsCoords | null>(null);
   const [lastPingAt, setLastPingAt] = useState<number | null>(null);
   const [secondsSinceLastPing, setSecondsSinceLastPing] = useState<number | null>(null);
@@ -74,15 +198,22 @@ export function useCourierGps({
   const coordsRef = useRef<CourierGpsCoords | null>(null);
   const lastSentAtRef = useRef<number>(0);
   const lastSentCoordsRef = useRef<{ lat: number; lng: number } | null>(null);
-  const headersRef = useRef<Record<string, string>>({});
+
+  const enabledRef = useRef<boolean>(enabled);
+  const tenantIdRef = useRef<string>(tenantId);
+  const accessTokenRef = useRef<string | undefined>(accessToken);
 
   useEffect(() => {
-    headersRef.current = {
-      "Content-Type": "application/json",
-      "x-tenant-id": tenantId,
-      ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
-    };
-  }, [tenantId, accessToken]);
+    enabledRef.current = enabled;
+  }, [enabled]);
+
+  useEffect(() => {
+    tenantIdRef.current = tenantId;
+  }, [tenantId]);
+
+  useEffect(() => {
+    accessTokenRef.current = accessToken;
+  }, [accessToken]);
 
   useEffect(() => {
     isOnlineRef.current = isOnline;
@@ -111,10 +242,10 @@ export function useCourierGps({
       onlineState: boolean,
       posCoords: CourierGpsCoords | null,
       options?: { keepalive?: boolean }
-    ) => {
-      if (!enabled || !headersRef.current["Authorization"]) return;
+    ): Promise<boolean> => {
+      if (!enabledRef.current || !tenantIdRef.current) return false;
       try {
-        const batteryLevel = onlineState ? await readBatteryLevelSafe() : null;
+        const batteryLevel = onlineState && !options?.keepalive ? await readBatteryLevelSafe() : null;
         const payload: Record<string, any> = {
           isOnline: onlineState,
           ...(posCoords
@@ -128,12 +259,35 @@ export function useCourierGps({
             : {}),
           ...(batteryLevel !== null ? { batteryLevel } : {}),
         };
-        const res = await fetch("/api/v1/delivery-hub/courier/location", {
-          method: "POST",
-          headers: headersRef.current,
-          body: JSON.stringify(payload),
-          ...(options?.keepalive ? { keepalive: true } : {}),
-        });
+
+        let res: Response;
+        if (options?.keepalive) {
+          const syncToken = accessTokenRef.current;
+          if (!syncToken) return false;
+          res = await fetch("/api/v1/delivery-hub/courier/location", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "x-tenant-id": tenantIdRef.current,
+              Authorization: `Bearer ${syncToken}`,
+            },
+            body: JSON.stringify(payload),
+            keepalive: true,
+          });
+        } else {
+          res = await deliveryHubFetch(
+            "/api/v1/delivery-hub/courier/location",
+            {
+              method: "POST",
+              body: JSON.stringify(payload),
+            },
+            {
+              tenantId: tenantIdRef.current,
+              fallbackToken: accessTokenRef.current,
+            }
+          );
+        }
+
         if (res.ok) {
           const now = Date.now();
           lastSentAtRef.current = now;
@@ -141,13 +295,47 @@ export function useCourierGps({
             lastSentCoordsRef.current = { lat: posCoords.lat, lng: posCoords.lng };
           }
           setLastPingAt(now);
+          setSyncErrorMessage(null);
+          setAuthExpired(false);
+          return true;
         }
+
+        if (onlineState && !options?.keepalive) {
+          if (res.status === 401) {
+            setAuthExpired(true);
+            setSyncErrorMessage(
+              "⚠️ GPS local ativo, mas sua sessão expirou ao sincronizar com a farmácia."
+            );
+          } else {
+            setSyncErrorMessage(
+              "⚠️ GPS local ativo, mas falha ao sincronizar com a farmácia (tentando reconectar...)"
+            );
+          }
+        }
+        return false;
       } catch {
-        // Falha silenciosa de rede não bloqueia operação do motoboy
+        if (onlineState && !options?.keepalive) {
+          setSyncErrorMessage(
+            "⚠️ GPS local ativo, mas falha ao sincronizar com a farmácia (tentando reconectar...)"
+          );
+        }
+        return false;
       }
     },
-    [enabled]
+    []
   );
+
+  // Heartbeat automático para manter sinal < 5 minutos mesmo com motoboy aguardando parado na loja
+  useEffect(() => {
+    if (!enabled || !isOnline) return;
+    const timer = setInterval(() => {
+      if (!isOnlineRef.current) return;
+      if (Date.now() - lastSentAtRef.current >= HEARTBEAT_INTERVAL_MS) {
+        void postLocation(true, coordsRef.current);
+      }
+    }, HEARTBEAT_INTERVAL_MS);
+    return () => clearInterval(timer);
+  }, [enabled, isOnline, postLocation]);
 
   const releaseWakeLock = useCallback(async () => {
     try {
@@ -208,7 +396,7 @@ export function useCourierGps({
   }, []);
 
   const startWatch = useCallback(() => {
-    if (!enabled) return;
+    if (!enabledRef.current) return;
     stopWatch();
     setErrorMessage(null);
 
@@ -220,6 +408,8 @@ export function useCourierGps({
     }
 
     setGpsStatus("starting");
+    // Registra presença ONLINE imediata enquanto o GPS adquire a primeira coordenada
+    void postLocation(true, coordsRef.current);
 
     const handlePosition = (pos: GeolocationPosition, forceImmediate = false) => {
       const lat = Number(pos.coords.latitude);
@@ -274,13 +464,11 @@ export function useCourierGps({
         setGpsStatus("error");
         setErrorMessage("Ative a localização do celular para aparecer no mapa da farmácia.");
       }
-      // Mantém status online mesmo sem GPS para nunca bloquear entregas
       if (lastSentAtRef.current === 0) {
         void postLocation(true, coordsRef.current);
       }
     };
 
-    // Dispara leitura inicial imediata + watchPosition contínuo com throttle
     navigator.geolocation.getCurrentPosition(
       (pos) => handlePosition(pos, true),
       () => {},
@@ -292,21 +480,23 @@ export function useCourierGps({
       handleGeoError,
       { enableHighAccuracy: true, maximumAge: 10000, timeout: 15000 }
     );
-  }, [enabled, postLocation, stopWatch]);
+  }, [postLocation, stopWatch]);
 
   const goOnline = useCallback(() => {
-    if (!enabled) return;
+    if (!enabledRef.current) return;
     isOnlineRef.current = true;
     setIsOnline(true);
+    setSyncErrorMessage(null);
     lastSentAtRef.current = 0;
     startWatch();
-  }, [enabled, startWatch]);
+  }, [startWatch]);
 
   const goOffline = useCallback(async () => {
     isOnlineRef.current = false;
     setIsOnline(false);
     setGpsStatus("idle");
     setErrorMessage(null);
+    setSyncErrorMessage(null);
     stopWatch();
     await releaseWakeLock();
     await postLocation(false, coordsRef.current);
@@ -321,18 +511,18 @@ export function useCourierGps({
   }, [goOffline, goOnline]);
 
   const retryGps = useCallback(() => {
-    if (!enabled) return;
+    if (!enabledRef.current) return;
     if (!isOnlineRef.current) {
       goOnline();
       return;
     }
     lastSentAtRef.current = 0;
     startWatch();
-  }, [enabled, goOnline, startWatch]);
+  }, [goOnline, startWatch]);
 
   const pingOnCriticalAction = useCallback(
     async (forceActivateOnline = false) => {
-      if (!enabled) return;
+      if (!enabledRef.current) return;
       if (forceActivateOnline && !isOnlineRef.current) {
         isOnlineRef.current = true;
         setIsOnline(true);
@@ -343,10 +533,10 @@ export function useCourierGps({
         await postLocation(true, coordsRef.current);
       }
     },
-    [enabled, postLocation, startWatch]
+    [postLocation, startWatch]
   );
 
-  // Encerramento limpo ao desmontar (ex.: logout) ou fechar aba
+  // Encerramento limpo apenas ao desmontar de verdade ou desativar o módulo
   useEffect(() => {
     if (!enabled) return;
     const handlePageHide = () => {
@@ -369,6 +559,8 @@ export function useCourierGps({
     isOnline,
     gpsStatus,
     errorMessage,
+    syncErrorMessage,
+    authExpired,
     coords,
     lastPingAt,
     secondsSinceLastPing,
@@ -380,3 +572,4 @@ export function useCourierGps({
     pingOnCriticalAction,
   };
 }
+

@@ -23,7 +23,11 @@ import {
 } from "lucide-react";
 import { AuthSession, DeliveryRoute, DeliveryRouteStop, PharmacyConfig } from "../types";
 import { supabase } from "../services/supabase";
-import { useCourierGps } from "../hooks/useCourierGps";
+import {
+  deliveryHubFetch,
+  forceDeliveryHubRelogin,
+  useCourierGps,
+} from "../hooks/useCourierGps";
 
 interface CourierMobilePanelProps {
   tenant: PharmacyConfig;
@@ -58,6 +62,7 @@ export const CourierMobilePanel: React.FC<CourierMobilePanelProps> = ({ tenant, 
   const [reconciliation, setReconciliation] = useState<any>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
+  const [authExpired, setAuthExpired] = useState<boolean>(false);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
   // Local check-off per stop before starting PLANNED route
@@ -78,14 +83,16 @@ export const CourierMobilePanel: React.FC<CourierMobilePanelProps> = ({ tenant, 
     setCheckedStops({});
     setPrescriptionChecked({});
     setFailingStop(null);
+    setAuthExpired(false);
+    setError(null);
   }, [tenant.id]);
 
-  const authHeaders = useMemo(
-    () => ({
-      "Content-Type": "application/json",
-      "x-tenant-id": tenant.id,
-      ...(session?.access_token ? { Authorization: `Bearer ${session.access_token}` } : {}),
-    }),
+  const courierFetch = useCallback(
+    (input: RequestInfo | URL, init?: RequestInit) =>
+      deliveryHubFetch(input, init, {
+        tenantId: tenant.id,
+        fallbackToken: session?.access_token,
+      }),
     [tenant.id, session?.access_token]
   );
 
@@ -93,17 +100,21 @@ export const CourierMobilePanel: React.FC<CourierMobilePanelProps> = ({ tenant, 
     setError(null);
     try {
       const [routesRes, recRes] = await Promise.all([
-        fetch("/api/v1/delivery-hub/routes", { headers: authHeaders }),
-        fetch(`/api/v1/delivery-hub/reconciliation?date=${encodeURIComponent(getTodayIso())}`, {
-          headers: authHeaders,
-        }),
+        courierFetch("/api/v1/delivery-hub/routes"),
+        courierFetch(`/api/v1/delivery-hub/reconciliation?date=${encodeURIComponent(getTodayIso())}`),
       ]);
       const routesJson = await routesRes.json();
       const recJson = await recRes.json();
 
+      if (routesRes.status === 401 || recRes.status === 401) {
+        setAuthExpired(true);
+        throw new Error(routesJson?.error || "Sua sessão expirou. Faça login novamente.");
+      }
+
       if (!routesRes.ok || routesJson?.success === false) {
         throw new Error(routesJson?.error || "Erro ao carregar suas rotas.");
       }
+      setAuthExpired(false);
       setRoutes(routesJson.routes || []);
       if (recRes.ok && recJson?.success) {
         setReconciliation(recJson);
@@ -113,7 +124,7 @@ export const CourierMobilePanel: React.FC<CourierMobilePanelProps> = ({ tenant, 
     } finally {
       setLoading(false);
     }
-  }, [authHeaders]);
+  }, [courierFetch]);
 
   useEffect(() => {
     void loadCourierData();
@@ -148,6 +159,8 @@ export const CourierMobilePanel: React.FC<CourierMobilePanelProps> = ({ tenant, 
     isOnline: gpsOnline,
     gpsStatus,
     errorMessage: gpsErrorMsg,
+    syncErrorMessage: gpsSyncErrorMsg,
+    authExpired: gpsAuthExpired,
     coords: gpsCoords,
     secondsSinceLastPing,
     wakeLockActive,
@@ -166,14 +179,18 @@ export const CourierMobilePanel: React.FC<CourierMobilePanelProps> = ({ tenant, 
     setError(null);
     try {
       await pingOnCriticalAction(true);
-      const res = await fetch(`/api/v1/delivery-hub/routes/${encodeURIComponent(routeId)}/start`, {
+      const res = await courierFetch(`/api/v1/delivery-hub/routes/${encodeURIComponent(routeId)}/start`, {
         method: "POST",
-        headers: authHeaders,
       });
       const data = await res.json();
+      if (res.status === 401) {
+        setAuthExpired(true);
+        throw new Error(data?.error || "Sua sessão expirou. Faça login novamente.");
+      }
       if (!res.ok || data?.success === false) {
         throw new Error(data?.error || "Erro ao iniciar rota.");
       }
+      setAuthExpired(false);
       await pingOnCriticalAction(true);
       setSuccessMsg("Rota iniciada! Os clientes foram notificados que o pedido saiu para entrega.");
       setTimeout(() => setSuccessMsg(null), 4000);
@@ -193,17 +210,21 @@ export const CourierMobilePanel: React.FC<CourierMobilePanelProps> = ({ tenant, 
     setBusyStopId(stop.id);
     setError(null);
     try {
-      const res = await fetch(`/api/v1/delivery-hub/stops/${encodeURIComponent(stop.id)}/complete`, {
+      const res = await courierFetch(`/api/v1/delivery-hub/stops/${encodeURIComponent(stop.id)}/complete`, {
         method: "POST",
-        headers: authHeaders,
         body: JSON.stringify({
           prescriptionCollected: Boolean(prescriptionChecked[stop.id]),
         }),
       });
       const data = await res.json();
+      if (res.status === 401) {
+        setAuthExpired(true);
+        throw new Error(data?.error || "Sua sessão expirou. Faça login novamente.");
+      }
       if (!res.ok || data?.success === false) {
         throw new Error(data?.error || "Erro ao confirmar entrega.");
       }
+      setAuthExpired(false);
       setSuccessMsg("Entrega confirmada com sucesso!");
       setTimeout(() => setSuccessMsg(null), 3500);
       await pingOnCriticalAction(false);
@@ -220,18 +241,22 @@ export const CourierMobilePanel: React.FC<CourierMobilePanelProps> = ({ tenant, 
     setBusyStopId(failingStop.id);
     setError(null);
     try {
-      const res = await fetch(`/api/v1/delivery-hub/stops/${encodeURIComponent(failingStop.id)}/fail`, {
+      const res = await courierFetch(`/api/v1/delivery-hub/stops/${encodeURIComponent(failingStop.id)}/fail`, {
         method: "POST",
-        headers: authHeaders,
         body: JSON.stringify({
           failureReason,
           deliveryNotes: failureNotes,
         }),
       });
       const data = await res.json();
+      if (res.status === 401) {
+        setAuthExpired(true);
+        throw new Error(data?.error || "Sua sessão expirou. Faça login novamente.");
+      }
       if (!res.ok || data?.success === false) {
         throw new Error(data?.error || "Erro ao registrar ocorrência.");
       }
+      setAuthExpired(false);
       setFailingStop(null);
       setFailureNotes("");
       setSuccessMsg("Ocorrência registrada para a farmácia.");
@@ -323,6 +348,31 @@ export const CourierMobilePanel: React.FC<CourierMobilePanelProps> = ({ tenant, 
           </div>
         )}
 
+        {gpsOnline && gpsSyncErrorMsg && (
+          <div className="bg-red-50 border border-red-200 text-red-800 px-3 py-2.5 rounded-2xl text-xs font-bold flex flex-wrap items-center justify-between gap-2">
+            <span>{gpsSyncErrorMsg}</span>
+            <div className="flex items-center gap-2 shrink-0">
+              {gpsAuthExpired ? (
+                <button
+                  type="button"
+                  onClick={() => void forceDeliveryHubRelogin()}
+                  className="px-3 py-1.5 bg-red-600 hover:bg-red-700 text-white rounded-xl text-[11px] font-black uppercase cursor-pointer"
+                >
+                  Fazer login novamente
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => void pingOnCriticalAction(true)}
+                  className="px-3 py-1.5 bg-red-600 hover:bg-red-700 text-white rounded-xl text-[11px] font-black uppercase cursor-pointer"
+                >
+                  Reconectar
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
         {gpsErrorMsg && (
           <div className="bg-amber-50 border border-amber-200 text-amber-900 px-3 py-2.5 rounded-2xl text-xs font-bold flex flex-wrap items-center justify-between gap-2">
             <span className="flex items-center gap-1.5">
@@ -378,11 +428,25 @@ export const CourierMobilePanel: React.FC<CourierMobilePanelProps> = ({ tenant, 
       </div>
 
       {error && (
-        <div className="bg-red-50 border-2 border-red-200 text-red-800 px-4 py-3 rounded-2xl text-sm font-bold flex items-center justify-between gap-2">
+        <div className="bg-red-50 border-2 border-red-200 text-red-800 px-4 py-3 rounded-2xl text-sm font-bold flex flex-wrap items-center justify-between gap-2">
           <span>{error}</span>
-          <button type="button" onClick={() => setError(null)} className="p-1">
-            <X size={16} />
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            {(authExpired ||
+              gpsAuthExpired ||
+              error.toLowerCase().includes("expir") ||
+              error.toLowerCase().includes("token de sessão")) && (
+              <button
+                type="button"
+                onClick={() => void forceDeliveryHubRelogin()}
+                className="px-3 py-1.5 bg-red-600 hover:bg-red-700 text-white rounded-xl text-xs font-black uppercase cursor-pointer"
+              >
+                Fazer login novamente
+              </button>
+            )}
+            <button type="button" onClick={() => setError(null)} className="p-1 cursor-pointer">
+              <X size={16} />
+            </button>
+          </div>
         </div>
       )}
 

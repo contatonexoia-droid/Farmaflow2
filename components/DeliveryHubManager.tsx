@@ -36,6 +36,7 @@ import {
   PharmacyConfig,
 } from "../types";
 import { supabase } from "../services/supabase";
+import { deliveryHubFetch, forceDeliveryHubRelogin } from "../hooks/useCourierGps";
 import { DeliveryReconciliationTab } from "./DeliveryReconciliationTab";
 
 const DeliveryLiveMap = React.lazy(() =>
@@ -115,6 +116,7 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
   const [searchTerm, setSearchTerm] = useState<string>("");
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
+  const [authExpired, setAuthExpired] = useState<boolean>(false);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
   // Route builder state
@@ -149,6 +151,8 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
     setNearestCouriers([]);
     setReassignRoute(null);
     setHubDisabledNotice(null);
+    setAuthExpired(false);
+    setError(null);
   }, [tenant.id]);
 
   useEffect(() => {
@@ -156,19 +160,19 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
     return () => clearInterval(t);
   }, []);
 
-  const authHeaders = useMemo(
-    () => ({
-      "Content-Type": "application/json",
-      "x-tenant-id": tenant.id,
-      ...(session?.access_token ? { Authorization: `Bearer ${session.access_token}` } : {}),
-    }),
+  const hubFetch = useCallback(
+    (input: RequestInfo | URL, init?: RequestInit) =>
+      deliveryHubFetch(input, init, {
+        tenantId: tenant.id,
+        fallbackToken: session?.access_token,
+      }),
     [tenant.id, session?.access_token]
   );
 
   const loadAll = useCallback(async () => {
     setError(null);
     try {
-      const bootRes = await fetch("/api/v1/delivery-hub/bootstrap", { headers: authHeaders });
+      const bootRes = await hubFetch("/api/v1/delivery-hub/bootstrap");
       const bootData = await bootRes.json();
       if (!bootRes.ok || bootData?.success === false) {
         if (bootRes.status === 403 && bootData?.code === "DELIVERY_HUB_DISABLED") {
@@ -176,9 +180,14 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
           setLoading(false);
           return;
         }
+        if (bootRes.status === 401) {
+          setAuthExpired(true);
+          throw new Error(bootData?.error || "Sua sessão expirou. Faça login novamente.");
+        }
         throw new Error(bootData?.error || "Erro ao carregar Gestor de Entregas.");
       }
 
+      setAuthExpired(false);
       setHubDisabledNotice(null);
       const loadedBranches: DeliveryHubBranch[] = bootData.branches || [];
       const loadedCouriers: DeliveryHubCourier[] = bootData.couriers || [];
@@ -198,17 +207,21 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
       }
 
       const [ordersRes, routesRes, liveMapRes] = await Promise.all([
-        fetch(
-          `/api/v1/delivery-hub/orders?branchId=${encodeURIComponent(selectedBranchId)}&status=all`,
-          { headers: authHeaders }
+        hubFetch(
+          `/api/v1/delivery-hub/orders?branchId=${encodeURIComponent(selectedBranchId)}&status=all`
         ),
-        fetch("/api/v1/delivery-hub/routes", { headers: authHeaders }),
-        fetch("/api/v1/delivery-hub/live-map", { headers: authHeaders }),
+        hubFetch("/api/v1/delivery-hub/routes"),
+        hubFetch("/api/v1/delivery-hub/live-map"),
       ]);
 
       const ordersJson = await ordersRes.json();
       const routesJson = await routesRes.json();
       const liveMapJson = await liveMapRes.json();
+
+      if (ordersRes.status === 401 || routesRes.status === 401 || liveMapRes.status === 401) {
+        setAuthExpired(true);
+        throw new Error("Sua sessão expirou. Faça login novamente.");
+      }
 
       if (ordersRes.ok && ordersJson?.success) {
         setOrders(ordersJson.orders || []);
@@ -224,34 +237,45 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
     } finally {
       setLoading(false);
     }
-  }, [authHeaders, selectedBranchId, originTenantId, courierUserId]);
+  }, [hubFetch, selectedBranchId, originTenantId, courierUserId]);
 
   const refreshLiveMapOnly = useCallback(async () => {
     if (hubDisabledNotice) return;
     setLiveMapLoading(true);
     try {
-      const res = await fetch("/api/v1/delivery-hub/live-map", { headers: authHeaders });
+      const res = await hubFetch("/api/v1/delivery-hub/live-map");
       const data = await res.json();
+      if (res.status === 401) {
+        setAuthExpired(true);
+        setError(data?.error || "Sua sessão expirou. Faça login novamente.");
+        return;
+      }
       if (res.ok && data?.success) {
+        setAuthExpired(false);
         setLiveMap(data);
       }
     } catch (_) {
     } finally {
       setLiveMapLoading(false);
     }
-  }, [authHeaders, hubDisabledNotice]);
+  }, [hubFetch, hubDisabledNotice]);
 
   const loadNearestCouriers = useCallback(
     async (targetOriginId: string) => {
       if (!targetOriginId || hubDisabledNotice) return;
       setNearestLoading(true);
       try {
-        const res = await fetch(
-          `/api/v1/delivery-hub/nearest-couriers?originTenantId=${encodeURIComponent(targetOriginId)}`,
-          { headers: authHeaders }
+        const res = await hubFetch(
+          `/api/v1/delivery-hub/nearest-couriers?originTenantId=${encodeURIComponent(targetOriginId)}`
         );
         const data = await res.json();
+        if (res.status === 401) {
+          setAuthExpired(true);
+          setError(data?.error || "Sua sessão expirou. Faça login novamente.");
+          return;
+        }
         if (res.ok && data?.success) {
+          setAuthExpired(false);
           setNearestCouriers(data.couriers || []);
           setNearestOriginName(data.originBranchName || "Filial");
         }
@@ -260,7 +284,7 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
         setNearestLoading(false);
       }
     },
-    [authHeaders, hubDisabledNotice]
+    [hubFetch, hubDisabledNotice]
   );
 
   useEffect(() => {
@@ -429,15 +453,19 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
 
   const handleMarkReady = async (order: DeliveryHubOrder) => {
     try {
-      const res = await fetch(`/api/v1/delivery-hub/orders/${encodeURIComponent(order.id)}/ready-for-pickup`, {
+      const res = await hubFetch(`/api/v1/delivery-hub/orders/${encodeURIComponent(order.id)}/ready-for-pickup`, {
         method: "POST",
-        headers: authHeaders,
         body: JSON.stringify({ tenantId: order.branchId }),
       });
       const data = await res.json();
+      if (res.status === 401) {
+        setAuthExpired(true);
+        throw new Error(data?.error || "Sua sessão expirou. Faça login novamente.");
+      }
       if (!res.ok || data?.success === false) {
         throw new Error(data?.error || "Erro ao marcar pedido como pronto.");
       }
+      setAuthExpired(false);
       setSuccessMsg(`Pedido #${String(order.id).slice(-6)} marcado como Pronto para Coleta.`);
       setTimeout(() => setSuccessMsg(null), 3500);
       await loadAll();
@@ -451,9 +479,8 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
     setOptimizing(true);
     setError(null);
     try {
-      const res = await fetch("/api/v1/delivery-hub/optimize-route", {
+      const res = await hubFetch("/api/v1/delivery-hub/optimize-route", {
         method: "POST",
-        headers: authHeaders,
         body: JSON.stringify({
           originTenantId,
           stops: draftStops.map((s) => ({
@@ -464,9 +491,14 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
         }),
       });
       const data = await res.json();
+      if (res.status === 401) {
+        setAuthExpired(true);
+        throw new Error(data?.error || "Sua sessão expirou. Faça login novamente.");
+      }
       if (!res.ok || data?.success === false) {
         throw new Error(data?.error || "Falha ao otimizar rota.");
       }
+      setAuthExpired(false);
 
       const ordered = Array.isArray(data.orderedStops) ? data.orderedStops : [];
       setDraftStops((prev) => {
@@ -506,9 +538,8 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
       const selectedCourier = couriers.find(
         (c) => (c.supabaseUserId || c.id) === courierUserId || c.id === courierUserId
       );
-      const res = await fetch("/api/v1/delivery-hub/routes", {
+      const res = await hubFetch("/api/v1/delivery-hub/routes", {
         method: "POST",
-        headers: authHeaders,
         body: JSON.stringify({
           originTenantId,
           courierUserId: selectedCourier?.supabaseUserId || courierUserId,
@@ -526,9 +557,14 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
         }),
       });
       const data = await res.json();
+      if (res.status === 401) {
+        setAuthExpired(true);
+        throw new Error(data?.error || "Sua sessão expirou. Faça login novamente.");
+      }
       if (!res.ok || data?.success === false) {
         throw new Error(data?.error || "Erro ao criar rota.");
       }
+      setAuthExpired(false);
 
       setDraftStops([]);
       setRouteNotes("");
@@ -545,14 +581,18 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
 
   const handleCancelRoute = async (routeId: string) => {
     try {
-      const res = await fetch(`/api/v1/delivery-hub/routes/${encodeURIComponent(routeId)}`, {
+      const res = await hubFetch(`/api/v1/delivery-hub/routes/${encodeURIComponent(routeId)}`, {
         method: "DELETE",
-        headers: authHeaders,
       });
       const data = await res.json();
+      if (res.status === 401) {
+        setAuthExpired(true);
+        throw new Error(data?.error || "Sua sessão expirou. Faça login novamente.");
+      }
       if (!res.ok || data?.success === false) {
         throw new Error(data?.error || "Não foi possível cancelar a rota.");
       }
+      setAuthExpired(false);
       await loadAll();
     } catch (err: any) {
       setError(err?.message || "Erro ao cancelar rota.");
@@ -564,18 +604,22 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
     setReassignBusy(true);
     setError(null);
     try {
-      const res = await fetch(
+      const res = await hubFetch(
         `/api/v1/delivery-hub/routes/${encodeURIComponent(reassignRoute.id)}/reassign`,
         {
           method: "POST",
-          headers: authHeaders,
           body: JSON.stringify({ newCourierUserId: reassignCourierId }),
         }
       );
       const data = await res.json();
+      if (res.status === 401) {
+        setAuthExpired(true);
+        throw new Error(data?.error || "Sua sessão expirou. Faça login novamente.");
+      }
       if (!res.ok || data?.success === false) {
         throw new Error(data?.error || "Não foi possível reatribuir a rota.");
       }
+      setAuthExpired(false);
       setReassignRoute(null);
       setReassignCourierId("");
       setSuccessMsg("Rota reatribuída para o novo motoboy com sucesso!");
@@ -594,12 +638,16 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
     setError(null);
     try {
       for (const id of branchIds) {
-        await fetch(`/api/v1/delivery-hub/branches/${encodeURIComponent(id)}/geocode`, {
+        const res = await hubFetch(`/api/v1/delivery-hub/branches/${encodeURIComponent(id)}/geocode`, {
           method: "POST",
-          headers: authHeaders,
           body: JSON.stringify({ persist: true }),
         });
+        if (res.status === 401) {
+          setAuthExpired(true);
+          throw new Error("Sua sessão expirou. Faça login novamente.");
+        }
       }
+      setAuthExpired(false);
       await loadAll();
       setSuccessMsg("Coordenadas das filiais atualizadas no mapa!");
       setTimeout(() => setSuccessMsg(null), 3500);
@@ -762,11 +810,28 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
       </div>
 
       {error && (
-        <div className="bg-red-50 border border-red-200 text-red-700 px-4 py-3 rounded-2xl text-sm font-bold flex items-center justify-between">
+        <div className="bg-red-50 border border-red-200 text-red-700 px-4 py-3 rounded-2xl text-sm font-bold flex flex-wrap items-center justify-between gap-3">
           <span>{error}</span>
-          <button type="button" onClick={() => setError(null)} className="p-1 hover:bg-red-100 rounded-lg">
-            <X size={16} />
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            {(authExpired ||
+              error.toLowerCase().includes("expir") ||
+              error.toLowerCase().includes("token de sessão")) && (
+              <button
+                type="button"
+                onClick={() => void forceDeliveryHubRelogin()}
+                className="px-3.5 py-1.5 bg-red-600 hover:bg-red-700 text-white rounded-xl text-xs font-black uppercase tracking-wider transition-colors cursor-pointer"
+              >
+                Fazer login novamente
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setError(null)}
+              className="p-1 hover:bg-red-100 rounded-lg cursor-pointer"
+            >
+              <X size={16} />
+            </button>
+          </div>
         </div>
       )}
 
