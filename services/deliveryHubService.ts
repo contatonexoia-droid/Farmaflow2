@@ -2886,6 +2886,9 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
 
   // 15. Mapa ao Vivo consolidado da Rede (Filiais + Motoboys + Pedidos ativos + KPIs)
   app.get("/api/v1/delivery-hub/live-map", async (req: Request, res: Response) => {
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+    res.setHeader("Pragma", "no-cache");
+    res.setHeader("Expires", "0");
     try {
       const auth = await authenticateDeliveryHubRequest(supabaseAdmin, req);
       if ("error" in auth) {

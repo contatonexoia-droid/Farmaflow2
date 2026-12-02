@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useCallback, useMemo } from "react";
+import React, { useEffect, useState, useCallback, useMemo, useRef } from "react";
 import {
   Truck,
   Compass,
@@ -101,6 +101,7 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
   const [routes, setRoutes] = useState<DeliveryRoute[]>([]);
   const [liveMap, setLiveMap] = useState<DeliveryLiveMapData | null>(null);
   const [liveMapLoading, setLiveMapLoading] = useState<boolean>(false);
+  const [liveMapLastUpdatedAt, setLiveMapLastUpdatedAt] = useState<number | null>(null);
   const [geocodingBranches, setGeocodingBranches] = useState<boolean>(false);
   const [nearestCouriers, setNearestCouriers] = useState<NearestCourierItem[]>([]);
   const [nearestOriginName, setNearestOriginName] = useState<string>("");
@@ -148,12 +149,19 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
     setOrders([]);
     setRoutes([]);
     setLiveMap(null);
+    setLiveMapLastUpdatedAt(null);
     setNearestCouriers([]);
     setReassignRoute(null);
     setHubDisabledNotice(null);
     setAuthExpired(false);
     setError(null);
   }, [tenant.id]);
+
+  const liveMapInFlightRef = useRef<boolean>(false);
+  const branchesRef = useRef<DeliveryHubBranch[]>([]);
+  useEffect(() => {
+    branchesRef.current = branches;
+  }, [branches]);
 
   useEffect(() => {
     const t = setInterval(() => setTickNow(Date.now()), 30000);
@@ -211,7 +219,7 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
           `/api/v1/delivery-hub/orders?branchId=${encodeURIComponent(selectedBranchId)}&status=all`
         ),
         hubFetch("/api/v1/delivery-hub/routes"),
-        hubFetch("/api/v1/delivery-hub/live-map"),
+        hubFetch(`/api/v1/delivery-hub/live-map?_t=${Date.now()}`, { cache: "no-store" }),
       ]);
 
       const ordersJson = await ordersRes.json();
@@ -231,6 +239,7 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
       }
       if (liveMapRes.ok && liveMapJson?.success) {
         setLiveMap(liveMapJson);
+        setLiveMapLastUpdatedAt(Date.now());
       }
     } catch (err: any) {
       setError(err?.message || "Erro ao atualizar dados do Gestor de Entregas.");
@@ -240,10 +249,13 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
   }, [hubFetch, selectedBranchId, originTenantId, courierUserId]);
 
   const refreshLiveMapOnly = useCallback(async () => {
-    if (hubDisabledNotice) return;
+    if (hubDisabledNotice || liveMapInFlightRef.current) return;
+    liveMapInFlightRef.current = true;
     setLiveMapLoading(true);
     try {
-      const res = await hubFetch("/api/v1/delivery-hub/live-map");
+      const res = await hubFetch(`/api/v1/delivery-hub/live-map?_t=${Date.now()}`, {
+        cache: "no-store",
+      });
       const data = await res.json();
       if (res.status === 401) {
         setAuthExpired(true);
@@ -253,9 +265,11 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
       if (res.ok && data?.success) {
         setAuthExpired(false);
         setLiveMap(data);
+        setLiveMapLastUpdatedAt(Date.now());
       }
     } catch (_) {
     } finally {
+      liveMapInFlightRef.current = false;
       setLiveMapLoading(false);
     }
   }, [hubFetch, hubDisabledNotice]);
@@ -297,37 +311,199 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
     }
   }, [originTenantId, branches.length, draftStops.length, hubDisabledNotice, loadNearestCouriers]);
 
-  // Realtime + 15s polling fallback (somente quando hub ativo)
+  const loadAllRef = useRef(loadAll);
+  const refreshLiveMapOnlyRef = useRef(refreshLiveMapOnly);
+  const loadNearestCouriersRef = useRef(loadNearestCouriers);
+  const originTenantIdRef = useRef(originTenantId);
+  useEffect(() => {
+    loadAllRef.current = loadAll;
+  }, [loadAll]);
+  useEffect(() => {
+    refreshLiveMapOnlyRef.current = refreshLiveMapOnly;
+  }, [refreshLiveMapOnly]);
+  useEffect(() => {
+    loadNearestCouriersRef.current = loadNearestCouriers;
+  }, [loadNearestCouriers]);
+  useEffect(() => {
+    originTenantIdRef.current = originTenantId;
+  }, [originTenantId]);
+
+  // Loop dedicado de 5s (encadeado com anti-empilhamento) + foco/visibilidade enquanto Mapa ao Vivo estiver montado
+  useEffect(() => {
+    if (hubDisabledNotice || subTab !== "tower" || towerMode !== "map") return;
+
+    let cancelled = false;
+    let timerId: ReturnType<typeof setTimeout> | null = null;
+
+    const scheduleNext = () => {
+      if (cancelled) return;
+      if (timerId) clearTimeout(timerId);
+      timerId = setTimeout(async () => {
+        if (cancelled) return;
+        if (typeof document === "undefined" || document.visibilityState === "visible") {
+          await refreshLiveMapOnlyRef.current();
+        }
+        scheduleNext();
+      }, 5000);
+    };
+
+    // Dispara imediatamente ao abrir a aba Mapa ao Vivo
+    void refreshLiveMapOnlyRef.current().finally(() => {
+      scheduleNext();
+    });
+
+    const handleWakeUp = () => {
+      if (cancelled) return;
+      if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+      if (timerId) clearTimeout(timerId);
+      void refreshLiveMapOnlyRef.current().finally(() => {
+        scheduleNext();
+      });
+    };
+
+    document.addEventListener("visibilitychange", handleWakeUp);
+    window.addEventListener("focus", handleWakeUp);
+
+    return () => {
+      cancelled = true;
+      if (timerId) clearTimeout(timerId);
+      document.removeEventListener("visibilitychange", handleWakeUp);
+      window.removeEventListener("focus", handleWakeUp);
+    };
+  }, [tenant.id, hubDisabledNotice, subTab, towerMode]);
+
+  // Realtime (acelerador instantâneo com patch direto) + 15s polling da torre (somente quando hub ativo)
   useEffect(() => {
     if (hubDisabledNotice) return;
     const poll = setInterval(() => {
-      void loadAll();
-      if (originTenantId) void loadNearestCouriers(originTenantId);
+      void loadAllRef.current();
+      if (originTenantIdRef.current) void loadNearestCouriersRef.current(originTenantIdRef.current);
     }, 15000);
 
     const channel = supabase
       .channel(`delivery-hub-tower-${tenant.id}`)
       .on("postgres_changes", { event: "*", schema: "public", table: "orders" }, () => {
-        void loadAll();
+        void loadAllRef.current();
       })
       .on("postgres_changes", { event: "*", schema: "public", table: "delivery_routes" }, () => {
-        void loadAll();
-        if (originTenantId) void loadNearestCouriers(originTenantId);
+        void loadAllRef.current();
+        if (originTenantIdRef.current) void loadNearestCouriersRef.current(originTenantIdRef.current);
       })
       .on("postgres_changes", { event: "*", schema: "public", table: "delivery_route_stops" }, () => {
-        void loadAll();
+        void loadAllRef.current();
       })
-      .on("postgres_changes", { event: "*", schema: "public", table: "courier_locations" }, () => {
-        void refreshLiveMapOnly();
-        if (originTenantId) void loadNearestCouriers(originTenantId);
-      })
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "courier_locations" },
+        (payload: any) => {
+          const row = payload?.new;
+          if (row && row.courier_user_id) {
+            const allowedTenantIds = new Set(branchesRef.current.map((b) => String(b.id)));
+            if (row.tenant_id && allowedTenantIds.has(String(row.tenant_id))) {
+              const rowCid = String(row.courier_user_id);
+              const nextLat =
+                row.lat !== undefined && row.lat !== null && Number.isFinite(Number(row.lat))
+                  ? Number(row.lat)
+                  : null;
+              const nextLng =
+                row.lng !== undefined && row.lng !== null && Number.isFinite(Number(row.lng))
+                  ? Number(row.lng)
+                  : null;
+              const nextOnline = Boolean(row.is_online);
+
+              setLiveMap((prev) => {
+                if (!prev) return prev;
+                let matchedAny = false;
+                const updatedCouriers = prev.couriers.map((c) => {
+                  const isMatch =
+                    c.id === rowCid ||
+                    c.supabaseUserId === rowCid ||
+                    c.courierUserId === rowCid;
+                  if (!isMatch) return c;
+                  matchedAny = true;
+                  const nextAvail = !nextOnline
+                    ? "OFFLINE"
+                    : row.availability_status === "IN_ROUTE" ||
+                      row.availability_status === "PLANNED_ROUTE" ||
+                      row.availability_status === "AVAILABLE"
+                    ? row.availability_status
+                    : c.availabilityStatus !== "OFFLINE"
+                    ? c.availabilityStatus
+                    : "AVAILABLE";
+                  return {
+                    ...c,
+                    isOnline: nextOnline,
+                    availabilityStatus: nextAvail,
+                    isSignalStale: false,
+                    lat: nextLat ?? c.lat,
+                    lng: nextLng ?? c.lng,
+                    speedKmh:
+                      row.speed_kmh !== undefined && row.speed_kmh !== null
+                        ? Number(row.speed_kmh)
+                        : c.speedKmh,
+                    heading:
+                      row.heading !== undefined && row.heading !== null
+                        ? Number(row.heading)
+                        : c.heading,
+                    accuracyMeters:
+                      row.accuracy_meters !== undefined && row.accuracy_meters !== null
+                        ? Number(row.accuracy_meters)
+                        : c.accuracyMeters,
+                    batteryLevel:
+                      row.battery_level !== undefined && row.battery_level !== null
+                        ? Number(row.battery_level)
+                        : c.batteryLevel,
+                    lastPingAt: row.last_ping_at || new Date().toISOString(),
+                    lastPingSecondsAgo: 0,
+                  };
+                });
+
+                if (!matchedAny) return prev;
+
+                let couriersOnline = 0;
+                let couriersAvailable = 0;
+                for (const c of updatedCouriers) {
+                  const freshOnline = Boolean(c.isOnline && !c.isSignalStale);
+                  if (freshOnline) couriersOnline += 1;
+                  if (
+                    freshOnline &&
+                    c.availabilityStatus === "AVAILABLE" &&
+                    c.lat !== null &&
+                    c.lng !== null &&
+                    Number.isFinite(c.lat) &&
+                    Number.isFinite(c.lng)
+                  ) {
+                    couriersAvailable += 1;
+                  }
+                }
+
+                return {
+                  ...prev,
+                  couriers: updatedCouriers,
+                  kpis: {
+                    ...prev.kpis,
+                    couriersOnline,
+                    couriersAvailable,
+                  },
+                };
+              });
+              setLiveMapLastUpdatedAt(Date.now());
+            }
+          }
+
+          void refreshLiveMapOnlyRef.current();
+          if (originTenantIdRef.current) {
+            void loadNearestCouriersRef.current(originTenantIdRef.current);
+          }
+        }
+      )
       .subscribe();
 
     return () => {
       clearInterval(poll);
       supabase.removeChannel(channel);
     };
-  }, [tenant.id, hubDisabledNotice, originTenantId, loadAll, refreshLiveMapOnly, loadNearestCouriers]);
+  }, [tenant.id, hubDisabledNotice]);
 
   const branchScopedOrders = useMemo(() => {
     if (selectedBranchId === "all") return orders;
@@ -999,6 +1175,7 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
               <DeliveryLiveMap
                 liveMap={liveMap}
                 loading={liveMapLoading}
+                lastUpdatedAt={liveMapLastUpdatedAt}
                 selectedOrderIds={draftStops.map((s) => s.orderId)}
                 onRefresh={() => void refreshLiveMapOnly()}
                 onFilterBranch={(branchId) => {

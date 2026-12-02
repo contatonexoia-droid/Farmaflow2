@@ -24,9 +24,9 @@ interface UseCourierGpsOptions {
   hasActiveInProgressRoute: boolean;
 }
 
-const MIN_PING_INTERVAL_MS = 15000;
+const MIN_PING_INTERVAL_MS = 6000;
 const HEARTBEAT_INTERVAL_MS = 45000;
-const MIN_DISPLACEMENT_METERS = 40;
+const MIN_DISPLACEMENT_METERS = 15;
 const TOKEN_EXPIRY_BUFFER_MS = 60000;
 
 let refreshInFlightPromise: Promise<string | null> | null = null;
@@ -472,13 +472,13 @@ export function useCourierGps({
     navigator.geolocation.getCurrentPosition(
       (pos) => handlePosition(pos, true),
       () => {},
-      { enableHighAccuracy: true, maximumAge: 10000, timeout: 12000 }
+      { enableHighAccuracy: true, maximumAge: 3000, timeout: 12000 }
     );
 
     watchIdRef.current = navigator.geolocation.watchPosition(
       (pos) => handlePosition(pos, false),
       handleGeoError,
-      { enableHighAccuracy: true, maximumAge: 10000, timeout: 15000 }
+      { enableHighAccuracy: true, maximumAge: 3000, timeout: 15000 }
     );
   }, [postLocation, stopWatch]);
 

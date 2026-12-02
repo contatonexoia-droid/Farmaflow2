@@ -800,6 +800,13 @@ app.get("/api/v1/tenants/admin", async (req, res) => {
   }
 });
 
+app.use("/api/v1/delivery-hub/live-map", (_req, res, next) => {
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+  res.setHeader("Pragma", "no-cache");
+  res.setHeader("Expires", "0");
+  next();
+});
+
 registerDeliveryHubRoutes(app, supabaseAdmin);
 
 app.get("/api/v1/version", (req, res) => {

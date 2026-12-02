@@ -24,6 +24,7 @@ import {
 interface DeliveryLiveMapProps {
   liveMap: DeliveryLiveMapData | null;
   loading: boolean;
+  lastUpdatedAt?: number | null;
   selectedOrderIds: string[];
   onRefresh: () => void;
   onFilterBranch: (branchId: string) => void;
@@ -67,6 +68,7 @@ function formatWaHref(phone?: string): string | null {
 export const DeliveryLiveMap: React.FC<DeliveryLiveMapProps> = ({
   liveMap,
   loading,
+  lastUpdatedAt = null,
   selectedOrderIds,
   onRefresh,
   onFilterBranch,
@@ -84,7 +86,9 @@ export const DeliveryLiveMap: React.FC<DeliveryLiveMapProps> = ({
   const routeLineLayerRef = useRef<L.LayerGroup | null>(null);
 
   const courierMarkersMapRef = useRef<Map<string, L.Marker>>(new Map());
-  const hasAutoFittedRef = useRef<boolean>(false);
+  const courierMarkerMetaRef = useRef<Map<string, string>>(new Map());
+  const activeRoutePolylineRef = useRef<L.Polyline | null>(null);
+  const hasInitialFitRef = useRef<boolean>(false);
 
   const [showBranches, setShowBranches] = useState<boolean>(true);
   const [showCouriers, setShowCouriers] = useState<boolean>(true);
@@ -149,6 +153,8 @@ export const DeliveryLiveMap: React.FC<DeliveryLiveMapProps> = ({
       clearTimeout(resizeTimer);
       if (resizeObserver) resizeObserver.disconnect();
       courierMarkersMapRef.current.clear();
+      courierMarkerMetaRef.current.clear();
+      activeRoutePolylineRef.current = null;
       map.remove();
       mapInstanceRef.current = null;
       tileLayerRef.current = null;
@@ -156,7 +162,7 @@ export const DeliveryLiveMap: React.FC<DeliveryLiveMapProps> = ({
       couriersLayerRef.current = null;
       ordersLayerRef.current = null;
       routeLineLayerRef.current = null;
-      hasAutoFittedRef.current = false;
+      hasInitialFitRef.current = false;
     };
   }, []);
 
@@ -214,14 +220,14 @@ export const DeliveryLiveMap: React.FC<DeliveryLiveMapProps> = ({
 
   // Auto-centraliza apenas na primeira carga com coordenadas válidas (nunca reseta zoom do usuário depois)
   useEffect(() => {
-    if (hasAutoFittedRef.current) return;
+    if (hasInitialFitRef.current) return;
     const hasAnyCoord =
       branches.some((b) => b.lat !== null && b.lng !== null) ||
       couriers.some((c) => c.lat !== null && c.lng !== null) ||
       orders.some((o) => o.lat !== null && o.lng !== null);
     if (hasAnyCoord) {
       fitNetworkBounds();
-      hasAutoFittedRef.current = true;
+      hasInitialFitRef.current = true;
     }
   }, [branches, couriers, orders, fitNetworkBounds]);
 
@@ -532,7 +538,7 @@ export const DeliveryLiveMap: React.FC<DeliveryLiveMapProps> = ({
     });
   }, [orders, showOrders, selectedOrderIds, buildOrderPopupNode]);
 
-  // Atualiza / move suavemente os pinos dos Motoboys sem recriar o mapa
+  // Atualiza / move suavemente os pinos dos Motoboys in-place sem recriar o mapa
   useEffect(() => {
     const layer = couriersLayerRef.current;
     if (!layer) return;
@@ -540,14 +546,18 @@ export const DeliveryLiveMap: React.FC<DeliveryLiveMapProps> = ({
     if (!showCouriers) {
       layer.clearLayers();
       courierMarkersMapRef.current.clear();
+      courierMarkerMetaRef.current.clear();
       return;
     }
 
     const activeIds = new Set<string>();
 
     couriers.forEach((c) => {
-      if (c.lat === null || c.lng === null) return;
-      const key = c.courierUserId || c.id;
+      const latNum = c.lat !== null && c.lat !== undefined ? Number(c.lat) : NaN;
+      const lngNum = c.lng !== null && c.lng !== undefined ? Number(c.lng) : NaN;
+      if (!Number.isFinite(latNum) || !Number.isFinite(lngNum)) return;
+
+      const key = String(c.courierUserId || c.id);
       activeIds.add(key);
 
       const bgColor = !c.isOnline || c.isSignalStale
@@ -563,29 +573,40 @@ export const DeliveryLiveMap: React.FC<DeliveryLiveMapProps> = ({
           ? `${c.activeStopsRemaining}/${c.activeStopsTotal}`
           : "";
 
-      const badgeHtml = badgeText
-        ? `<span style="position:absolute;top:-8px;right:-10px;background:#111827;color:#fff;font-size:9px;font-weight:900;padding:1px 5px;border-radius:9999px;border:1.5px solid #fff;white-space:nowrap;">${escapeHtml(
-            badgeText
-          )}</span>`
-        : "";
+      const iconSignature = `${bgColor}|${badgeText}`;
 
-      const icon = L.divIcon({
-        className: "",
-        iconSize: [38, 38],
-        iconAnchor: [19, 19],
-        html: `<div style="position:relative;width:36px;height:36px;border-radius:9999px;background:${bgColor};color:#fff;border:2.5px solid #fff;box-shadow:0 4px 12px rgba(0,0,0,0.3);display:flex;align-items:center;justify-content:center;">
-          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="18.5" cy="17.5" r="3.5"/><circle cx="5.5" cy="17.5" r="3.5"/><circle cx="15" cy="5" r="1"/><path d="M12 17.5V14l-3-3 4-3 2 3h2"/></svg>
-          ${badgeHtml}
-        </div>`,
-      });
+      const createCourierIcon = () => {
+        const badgeHtml = badgeText
+          ? `<span style="position:absolute;top:-8px;right:-10px;background:#111827;color:#fff;font-size:9px;font-weight:900;padding:1px 5px;border-radius:9999px;border:1.5px solid #fff;white-space:nowrap;">${escapeHtml(
+              badgeText
+            )}</span>`
+          : "";
+
+        return L.divIcon({
+          className: "",
+          iconSize: [38, 38],
+          iconAnchor: [19, 19],
+          html: `<div style="position:relative;width:36px;height:36px;border-radius:9999px;background:${bgColor};color:#fff;border:2.5px solid #fff;box-shadow:0 4px 12px rgba(0,0,0,0.3);display:flex;align-items:center;justify-content:center;">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="18.5" cy="17.5" r="3.5"/><circle cx="5.5" cy="17.5" r="3.5"/><circle cx="15" cy="5" r="1"/><path d="M12 17.5V14l-3-3 4-3 2 3h2"/></svg>
+            ${badgeHtml}
+          </div>`,
+        });
+      };
 
       const existingMarker = courierMarkersMapRef.current.get(key);
       if (existingMarker) {
-        existingMarker.setLatLng([c.lat, c.lng]);
-        existingMarker.setIcon(icon);
+        existingMarker.setLatLng([latNum, lngNum]);
+        if (courierMarkerMetaRef.current.get(key) !== iconSignature) {
+          existingMarker.setIcon(createCourierIcon());
+          courierMarkerMetaRef.current.set(key, iconSignature);
+        }
+        const wasPopupOpen = existingMarker.isPopupOpen();
         existingMarker.setPopupContent(buildCourierPopupNode(c));
+        if (wasPopupOpen && !existingMarker.isPopupOpen()) {
+          existingMarker.openPopup();
+        }
       } else {
-        const marker = L.marker([c.lat, c.lng], { icon, zIndexOffset: 500 });
+        const marker = L.marker([latNum, lngNum], { icon: createCourierIcon(), zIndexOffset: 500 });
         marker.bindTooltip(`${escapeHtml(c.name)}`, { direction: "top", offset: [0, -18] });
         marker.bindPopup(buildCourierPopupNode(c));
         marker.on("click", () => {
@@ -593,6 +614,7 @@ export const DeliveryLiveMap: React.FC<DeliveryLiveMapProps> = ({
         });
         marker.addTo(layer);
         courierMarkersMapRef.current.set(key, marker);
+        courierMarkerMetaRef.current.set(key, iconSignature);
       }
     });
 
@@ -600,35 +622,61 @@ export const DeliveryLiveMap: React.FC<DeliveryLiveMapProps> = ({
       if (!activeIds.has(key)) {
         layer.removeLayer(marker);
         courierMarkersMapRef.current.delete(key);
+        courierMarkerMetaRef.current.delete(key);
       }
     }
   }, [couriers, showCouriers, buildCourierPopupNode]);
 
-  // Linha tracejada da rota do motoboy selecionado
+  // Linha tracejada da rota do motoboy selecionado atualizada in-place com o novo GPS
   useEffect(() => {
     const lineLayer = routeLineLayerRef.current;
     if (!lineLayer) return;
-    lineLayer.clearLayers();
-    if (!focusedCourierId) return;
+
+    const removePolyline = () => {
+      if (activeRoutePolylineRef.current) {
+        lineLayer.removeLayer(activeRoutePolylineRef.current);
+        activeRoutePolylineRef.current = null;
+      }
+    };
+
+    if (!focusedCourierId) {
+      removePolyline();
+      return;
+    }
 
     const courier = couriers.find(
-      (c) => (c.courierUserId || c.id) === focusedCourierId || c.id === focusedCourierId
+      (c) => String(c.courierUserId || c.id) === focusedCourierId || String(c.id) === focusedCourierId
     );
-    if (!courier || courier.lat === null || courier.lng === null) return;
+    const latNum = courier?.lat !== null && courier?.lat !== undefined ? Number(courier.lat) : NaN;
+    const lngNum = courier?.lng !== null && courier?.lng !== undefined ? Number(courier.lng) : NaN;
+    if (!courier || !Number.isFinite(latNum) || !Number.isFinite(lngNum)) {
+      removePolyline();
+      return;
+    }
 
     const stopPoints = (courier.pendingRouteStops || [])
       .filter((s) => s.lat !== null && s.lng !== null)
       .map((s) => [Number(s.lat), Number(s.lng)] as [number, number]);
 
-    if (stopPoints.length === 0) return;
+    if (stopPoints.length === 0) {
+      removePolyline();
+      return;
+    }
 
-    const polyPoints: [number, number][] = [[courier.lat, courier.lng], ...stopPoints];
-    L.polyline(polyPoints, {
-      color: courier.availabilityStatus === "IN_ROUTE" ? "#f97316" : "#2563eb",
-      weight: 4,
-      opacity: 0.85,
-      dashArray: "8, 8",
-    }).addTo(lineLayer);
+    const polyPoints: [number, number][] = [[latNum, lngNum], ...stopPoints];
+    const lineColor = courier.availabilityStatus === "IN_ROUTE" ? "#f97316" : "#2563eb";
+
+    if (activeRoutePolylineRef.current) {
+      activeRoutePolylineRef.current.setLatLngs(polyPoints);
+      activeRoutePolylineRef.current.setStyle({ color: lineColor });
+    } else {
+      activeRoutePolylineRef.current = L.polyline(polyPoints, {
+        color: lineColor,
+        weight: 4,
+        opacity: 0.85,
+        dashArray: "8, 8",
+      }).addTo(lineLayer);
+    }
   }, [focusedCourierId, couriers]);
 
   const onlineCouriersWithoutGps = useMemo(
@@ -832,20 +880,32 @@ export const DeliveryLiveMap: React.FC<DeliveryLiveMapProps> = ({
           </span>
         </div>
 
-        {(onlineCouriersWithoutGps.length > 0 || offlineCouriers.length > 0) && (
-          <div className="flex flex-wrap items-center gap-3 text-gray-500">
-            {onlineCouriersWithoutGps.length > 0 && (
-              <span className="text-emerald-700 font-bold">
-                Online (sem GPS): {onlineCouriersWithoutGps.map((c) => c.name).join(", ")}
-              </span>
-            )}
-            {offlineCouriers.length > 0 && (
-              <span>
-                Offline / Sem sinal: {offlineCouriers.map((c) => c.name).join(", ")}
-              </span>
-            )}
-          </div>
-        )}
+        <div className="flex flex-wrap items-center gap-3">
+          {(lastUpdatedAt || liveMap?.serverTime) && (
+            <span className="inline-flex items-center gap-1.5 text-emerald-700 font-black tabular-nums">
+              🟢 Ao vivo • atualizado às{" "}
+              {new Date(lastUpdatedAt || liveMap?.serverTime || Date.now()).toLocaleTimeString(
+                "pt-BR",
+                { hour12: false }
+              )}
+            </span>
+          )}
+
+          {(onlineCouriersWithoutGps.length > 0 || offlineCouriers.length > 0) && (
+            <div className="flex flex-wrap items-center gap-3 text-gray-500">
+              {onlineCouriersWithoutGps.length > 0 && (
+                <span className="text-emerald-700 font-bold">
+                  Online (sem GPS): {onlineCouriersWithoutGps.map((c) => c.name).join(", ")}
+                </span>
+              )}
+              {offlineCouriers.length > 0 && (
+                <span>
+                  Offline / Sem sinal: {offlineCouriers.map((c) => c.name).join(", ")}
+                </span>
+              )}
+            </div>
+          )}
+        </div>
       </div>
     </div>
   );
