@@ -3,7 +3,9 @@ import React, { useState } from 'react';
 import { AuthSession, PharmacyConfig } from '../types';
 import { supabase } from '../services/supabase';
 import { mapDbTenantToApp } from '../services/storage';
-import { ShieldCheck, Lock, User, ArrowRight, Eye, EyeOff, Store, Globe, Loader2 } from 'lucide-react';
+import { ShieldCheck, Lock, User, ArrowRight, Eye, EyeOff, Store, Globe, Loader2, Bike, Smartphone, CheckCircle2, Download } from 'lucide-react';
+import { usePwaInstall } from '../hooks/usePwaInstall';
+import { DeliveryPwaInstallModal } from './DeliveryPwaInstall';
 
 interface LoginProps {
   onLogin: (session: AuthSession, tenant?: PharmacyConfig) => void;
@@ -15,6 +17,23 @@ export const Login: React.FC<LoginProps> = ({ onLogin }) => {
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
+  const [showDeliveryInstallCard, setShowDeliveryInstallCard] = useState<boolean>(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const perfil = (params.get('perfil') || params.get('role') || params.get('app') || '').toLowerCase();
+      return ['entregas', 'motoboy', 'courier', 'delivery', 'delivery_manager', 'gestor'].includes(perfil);
+    } catch {
+      return false;
+    }
+  });
+  const {
+    isInstalled,
+    isIOS,
+    installing,
+    showGuideModal,
+    closeGuideModal,
+    triggerInstall,
+  } = usePwaInstall();
 
   // Credenciais Super Admin atualizadas
   const SUPER_ADMIN_EMAIL = 'admin@drogaria.com';
@@ -239,10 +258,75 @@ export const Login: React.FC<LoginProps> = ({ onLogin }) => {
             </button>
           </form>
         </div>
+
+        {/* Acesso / Instalação PWA para Motoboy e Gestor de Entregas */}
+        <div className="mt-5">
+          {!showDeliveryInstallCard ? (
+            <div className="flex justify-center">
+              <button
+                type="button"
+                onClick={() => setShowDeliveryInstallCard(true)}
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-2xl bg-white border border-gray-200 hover:border-emerald-300 text-gray-600 hover:text-emerald-700 text-xs font-bold shadow-xs transition-all cursor-pointer"
+              >
+                <Bike size={15} className="text-emerald-600" />
+                <span>Sou Motoboy ou Gestor de Entregas</span>
+              </button>
+            </div>
+          ) : (
+            <div className="bg-white border-2 border-emerald-100 rounded-3xl p-4 shadow-md space-y-3 animate-in fade-in duration-300">
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-center gap-3">
+                  <div className="w-11 h-11 rounded-2xl bg-emerald-50 text-emerald-600 border border-emerald-100 flex items-center justify-center shrink-0">
+                    <Smartphone size={22} />
+                  </div>
+                  <div>
+                    <p className="text-sm font-black text-gray-900 leading-tight">
+                      📲 Baixar App de Entregas
+                    </p>
+                    <p className="text-xs text-gray-500 font-medium mt-0.5 leading-snug">
+                      Acesse mais rápido na tela inicial do celular, sem abrir navegador
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowDeliveryInstallCard(false)}
+                  className="text-[11px] font-bold text-gray-400 hover:text-gray-600 px-1.5 py-0.5 cursor-pointer shrink-0"
+                >
+                  Ocultar
+                </button>
+              </div>
+
+              {isInstalled ? (
+                <div className="flex items-center justify-center gap-1.5 py-2 px-3 rounded-2xl bg-emerald-50 border border-emerald-200 text-emerald-700 text-xs font-black">
+                  <CheckCircle2 size={15} />
+                  <span>📱 App Instalado</span>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  disabled={installing}
+                  onClick={() => void triggerInstall()}
+                  className="w-full py-3 px-4 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white rounded-2xl font-black text-xs uppercase tracking-wider flex items-center justify-center gap-2 transition-colors shadow-sm cursor-pointer"
+                >
+                  <Download size={15} />
+                  <span>📲 Baixar App de Entregas</span>
+                </button>
+              )}
+            </div>
+          )}
+        </div>
         
-        <p className="text-center text-gray-400 text-xs mt-10 font-bold uppercase tracking-widest flex items-center justify-center gap-2">
+        <p className="text-center text-gray-400 text-xs mt-8 font-bold uppercase tracking-widest flex items-center justify-center gap-2">
           <Globe size={12} /> Acesso Restrito
         </p>
+
+        <DeliveryPwaInstallModal
+          isOpen={showGuideModal}
+          onClose={closeGuideModal}
+          isIOS={isIOS}
+          profileLabel="App de Entregas"
+        />
       </div>
     </div>
   );

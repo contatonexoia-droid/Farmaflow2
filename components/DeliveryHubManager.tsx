@@ -38,6 +38,7 @@ import {
 import { supabase } from "../services/supabase";
 import { deliveryHubFetch, forceDeliveryHubRelogin } from "../hooks/useCourierGps";
 import { DeliveryReconciliationTab } from "./DeliveryReconciliationTab";
+import { DeliveryPwaInstallControl } from "./DeliveryPwaInstall";
 
 const DeliveryLiveMap = React.lazy(() =>
   import("./DeliveryLiveMap").then((m) => ({ default: m.DeliveryLiveMap }))
@@ -982,6 +983,12 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
               <RefreshCw size={14} className={loading ? "animate-spin" : ""} /> Atualizar
             </button>
           )}
+
+          <DeliveryPwaInstallControl
+            variant="button"
+            tenantId={tenant.id}
+            profileLabel="Torre de Entregas"
+          />
         </div>
       </div>
 

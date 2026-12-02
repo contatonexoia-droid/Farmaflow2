@@ -28,6 +28,7 @@ import {
   forceDeliveryHubRelogin,
   useCourierGps,
 } from "../hooks/useCourierGps";
+import { DeliveryPwaInstallControl } from "./DeliveryPwaInstall";
 
 interface CourierMobilePanelProps {
   tenant: PharmacyConfig;
@@ -306,6 +307,12 @@ export const CourierMobilePanel: React.FC<CourierMobilePanelProps> = ({ tenant, 
 
   return (
     <div className="max-w-xl mx-auto pb-20 space-y-4">
+      <DeliveryPwaInstallControl
+        variant="banner"
+        tenantId={tenant.id}
+        profileLabel="App do Motoboy"
+      />
+
       {/* Barra de Turno & GPS em Tempo Real */}
       <div className="bg-white rounded-3xl border border-gray-100 p-3.5 shadow-xs space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2.5">
