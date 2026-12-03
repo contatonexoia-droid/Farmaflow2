@@ -5636,6 +5636,9 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
                 departments={tenant.departments}
                 products={products}
                 selectedProductIds={selectedProducts}
+                onDepartmentsUpdated={(updatedDepts) => {
+                    void onTenantUpdate({ ...tenant, departments: updatedDepts });
+                }}
                 onProductsMerged={(updatedBatch) => {
                     const latestProducts = productsRef.current;
                     const mergedBatch = updatedBatch.map((updated) => {

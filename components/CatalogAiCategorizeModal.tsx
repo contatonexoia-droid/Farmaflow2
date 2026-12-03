@@ -15,6 +15,10 @@ import {
   RotateCcw,
   FolderTree,
   Zap,
+  Copy,
+  Building2,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
 import { DepartmentConfig, Product } from '../types';
 import {
@@ -40,6 +44,26 @@ interface CatalogAiCategorizeModalProps {
   products: Product[];
   selectedProductIds: Set<string>;
   onProductsMerged: (updatedProducts: Product[]) => void;
+  onDepartmentsUpdated?: (updatedDepartments: DepartmentConfig[]) => void;
+}
+
+interface TemplateStoreOption {
+  id: string;
+  name: string;
+  slug: string;
+  isMatrix: boolean;
+  isSameNetwork: boolean;
+  categorizedCount: number;
+  totalProductsCount: number;
+  departmentsCount: number;
+}
+
+interface TemplateCopySummary {
+  sourceTenantId: string;
+  sourceTenantName: string;
+  matchedCount: number;
+  updatedCount: number;
+  createdDepartmentsCount: number;
 }
 
 type CategorizeScope = 'suspects' | 'uncategorized' | 'selected' | 'department' | 'all';
@@ -107,6 +131,7 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
   products,
   selectedProductIds,
   onProductsMerged,
+  onDepartmentsUpdated,
 }) => {
   const [stage, setStage] = useState<ModalStage>('config');
   const [scope, setScope] = useState<CategorizeScope>('suspects');
@@ -130,6 +155,18 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
   const [isCheckingHealth, setIsCheckingHealth] = useState<boolean>(false);
   const [healthReport, setHealthReport] = useState<AiProvidersHealthResponse | null>(null);
   const [healthError, setHealthError] = useState<string | null>(null);
+
+  // Copiar Organização de Outra Loja (por EAN • 0 Tokens)
+  const [isTemplateCopyOpen, setIsTemplateCopyOpen] = useState<boolean>(false);
+  const [templateStores, setTemplateStores] = useState<TemplateStoreOption[]>([]);
+  const [isSuperAdminTemplateViewer, setIsSuperAdminTemplateViewer] = useState<boolean>(false);
+  const [isLoadingTemplateStores, setIsLoadingTemplateStores] = useState<boolean>(false);
+  const [templateStoresLoaded, setTemplateStoresLoaded] = useState<boolean>(false);
+  const [selectedSourceTenantId, setSelectedSourceTenantId] = useState<string>('');
+  const [overwriteTargetCategories, setOverwriteTargetCategories] = useState<boolean>(false);
+  const [isApplyingTemplateCopy, setIsApplyingTemplateCopy] = useState<boolean>(false);
+  const [templateCopyError, setTemplateCopyError] = useState<string | null>(null);
+  const [templateCopySummary, setTemplateCopySummary] = useState<TemplateCopySummary | null>(null);
 
   const [knownAnvisaEans, setKnownAnvisaEans] = useState<Set<string>>(() => new Set());
   const [isAnvisaLoading, setIsAnvisaLoading] = useState<boolean>(false);
@@ -621,6 +658,140 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
     }
   };
 
+  const getAuthHeadersForTemplateCopy = async (): Promise<Record<string, string>> => {
+    let token = '';
+    try {
+      const { data } = await supabase.auth.getSession();
+      token = data?.session?.access_token || '';
+    } catch (_) {}
+    if (!token && typeof window !== 'undefined') {
+      try {
+        const saved = localStorage.getItem('ff_session');
+        if (saved) {
+          const parsed = JSON.parse(saved);
+          if (parsed?.access_token) token = String(parsed.access_token);
+        }
+      } catch (_) {}
+    }
+    return {
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...(tenantId ? { 'x-tenant-id': tenantId } : {}),
+    };
+  };
+
+  const loadAvailableTemplateStores = async () => {
+    if (isLoadingTemplateStores || !tenantId) return;
+    setIsLoadingTemplateStores(true);
+    setTemplateCopyError(null);
+    try {
+      const headers = await getAuthHeadersForTemplateCopy();
+      const res = await fetch(
+        `/api/v1/products/category-template-stores?targetTenantId=${encodeURIComponent(tenantId)}`,
+        {
+          method: 'GET',
+          headers,
+        }
+      );
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        throw new Error(data?.error || 'Não foi possível carregar as lojas-modelo disponíveis.');
+      }
+      const list: TemplateStoreOption[] = Array.isArray(data?.stores) ? data.stores : [];
+      setTemplateStores(list);
+      setIsSuperAdminTemplateViewer(Boolean(data?.isSuperAdmin));
+      setTemplateStoresLoaded(true);
+      if (list.length > 0 && !selectedSourceTenantId) {
+        const bestStore = list.find((s) => s.categorizedCount > 0) || list[0];
+        setSelectedSourceTenantId(bestStore.id);
+      }
+    } catch (err: any) {
+      setTemplateCopyError(err?.message || 'Erro ao buscar lojas-modelo.');
+    } finally {
+      setIsLoadingTemplateStores(false);
+    }
+  };
+
+  const handleToggleTemplateCopyPanel = () => {
+    const nextOpen = !isTemplateCopyOpen;
+    setIsTemplateCopyOpen(nextOpen);
+    if (nextOpen && !templateStoresLoaded && !isLoadingTemplateStores) {
+      void loadAvailableTemplateStores();
+    }
+  };
+
+  const handleApplyTemplateCopyByEan = async () => {
+    if (!selectedSourceTenantId || !tenantId || isApplyingTemplateCopy) return;
+    setIsApplyingTemplateCopy(true);
+    setTemplateCopyError(null);
+    setTemplateCopySummary(null);
+
+    try {
+      const headers = await getAuthHeadersForTemplateCopy();
+      const res = await fetch('/api/v1/products/copy-categories-by-ean', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          sourceTenantId: selectedSourceTenantId,
+          targetTenantId: tenantId,
+          overwriteExisting: overwriteTargetCategories,
+        }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        throw new Error(data?.error || 'Falha ao aplicar organização por EAN da loja-modelo.');
+      }
+
+      if (Array.isArray(data?.updatedDepartments) && onDepartmentsUpdated) {
+        onDepartmentsUpdated(data.updatedDepartments);
+      }
+
+      const rawUpdatedItems: Array<{ id: string; department: string; category: string }> =
+        Array.isArray(data?.updatedItems) ? data.updatedItems : [];
+
+      if (rawUpdatedItems.length > 0) {
+        const productsById = new Map<string, Product>(products.map((p) => [p.id, p]));
+        const mergedProducts: Product[] = [];
+        const newConfirmed = new Set<string>(confirmedCorrectIds);
+
+        for (const item of rawUpdatedItems) {
+          const orig = productsById.get(item.id);
+          if (orig) {
+            mergedProducts.push({
+              ...orig,
+              category: item.category || orig.category,
+            });
+            newConfirmed.add(item.id);
+          }
+        }
+
+        if (mergedProducts.length > 0) {
+          onProductsMerged(mergedProducts);
+          await patchCachedProductsForTenant(tenantId, mergedProducts);
+          setConfirmedCorrectIds(newConfirmed);
+        }
+      }
+
+      setTemplateCopySummary({
+        sourceTenantId: String(data?.sourceTenantId || selectedSourceTenantId),
+        sourceTenantName: String(
+          data?.sourceTenantName ||
+            templateStores.find((s) => s.id === selectedSourceTenantId)?.name ||
+            'Loja Modelo'
+        ),
+        matchedCount: Number(data?.matchedCount || 0),
+        updatedCount: Number(data?.updatedCount || 0),
+        createdDepartmentsCount: Number(data?.createdDepartmentsCount || 0),
+      });
+    } catch (err: any) {
+      setTemplateCopyError(
+        err?.message || 'Erro ao copiar categorização por EAN da loja-modelo.'
+      );
+    } finally {
+      setIsApplyingTemplateCopy(false);
+    }
+  };
+
   const handleCancel = () => {
     cancelledFlagRef.current = true;
     setWaitCountdownSec(null);
@@ -711,6 +882,154 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
 
           {stage === 'config' && (
             <div className="space-y-6">
+              {/* Reaproveitar de Loja Modelo (por EAN • 0 Tokens) */}
+              <div className="rounded-2xl border border-indigo-200/80 bg-gradient-to-r from-indigo-50/70 via-white to-teal-50/60 overflow-hidden">
+                <button
+                  type="button"
+                  onClick={handleToggleTemplateCopyPanel}
+                  className="w-full px-4 py-3.5 flex items-center justify-between gap-3 text-left hover:bg-indigo-50/60 transition-all cursor-pointer"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="w-9 h-9 rounded-xl bg-indigo-600 text-white flex items-center justify-center shrink-0 shadow-sm">
+                      <Copy size={16} />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-xs font-black text-gray-900">
+                          Reaproveitar de Loja Modelo (por EAN)
+                        </span>
+                        <span className="px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-800 text-[10px] font-black uppercase">
+                          0 Tokens • Instantâneo
+                        </span>
+                      </div>
+                      <p className="text-[11px] font-medium text-gray-500 truncate">
+                        Copia departamentos e categorias por código de barras (EAN) sem alterar preços, estoques ou promoções
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5 text-xs font-black text-indigo-700 shrink-0">
+                    <span>{isTemplateCopyOpen ? 'Ocultar' : 'Abrir'}</span>
+                    {isTemplateCopyOpen ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+                  </div>
+                </button>
+
+                {isTemplateCopyOpen && (
+                  <div className="px-4 pb-4 pt-2 border-t border-indigo-100 space-y-3 bg-white/90">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11px] font-bold text-gray-600 flex items-center gap-1.5">
+                        <Building2 size={13} className="text-indigo-600" />
+                        {isSuperAdminTemplateViewer
+                          ? 'Modo Super Admin: selecione qualquer loja da plataforma como modelo'
+                          : 'Modo Rede: selecione a Matriz ou uma Filial da mesma rede como modelo'}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={loadAvailableTemplateStores}
+                        disabled={isLoadingTemplateStores || isApplyingTemplateCopy}
+                        className="text-[11px] font-black text-indigo-700 hover:text-indigo-900 underline cursor-pointer disabled:opacity-50"
+                      >
+                        {isLoadingTemplateStores ? 'Atualizando lista...' : 'Atualizar lojas'}
+                      </button>
+                    </div>
+
+                    {isLoadingTemplateStores ? (
+                      <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 flex items-center gap-2.5 text-xs font-bold text-slate-600">
+                        <Loader2 size={16} className="animate-spin text-indigo-600" />
+                        Carregando lojas-modelo e contagem de produtos categorizados por EAN...
+                      </div>
+                    ) : templateStores.length === 0 ? (
+                      <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs font-medium text-amber-900">
+                        Nenhuma outra loja disponível na sua rede para servir de modelo. Use a Limpeza Rápida CMED ou a Auditoria IA abaixo.
+                      </div>
+                    ) : (
+                      <div className="space-y-3">
+                        <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
+                          <div className="md:col-span-8 space-y-1">
+                            <label className="block text-[10px] font-black uppercase tracking-wider text-gray-500">
+                              Loja-Modelo de Origem
+                            </label>
+                            <select
+                              value={selectedSourceTenantId}
+                              onChange={(e) => setSelectedSourceTenantId(e.target.value)}
+                              disabled={isApplyingTemplateCopy}
+                              className="w-full p-2.5 rounded-xl bg-white border border-gray-300 font-bold text-xs text-gray-900 outline-none focus:border-indigo-600 cursor-pointer"
+                            >
+                              {templateStores.map((st) => (
+                                <option key={st.id} value={st.id}>
+                                  {st.name}
+                                  {st.isMatrix ? ' (Matriz)' : st.isSameNetwork ? ' (Mesma Rede)' : ''} —{' '}
+                                  {st.categorizedCount.toLocaleString('pt-BR')} produtos categorizados com EAN
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+
+                          <div className="md:col-span-4">
+                            <button
+                              type="button"
+                              onClick={handleApplyTemplateCopyByEan}
+                              disabled={!selectedSourceTenantId || isApplyingTemplateCopy}
+                              className="w-full py-2.5 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-black text-xs uppercase tracking-wide shadow-sm transition-all flex items-center justify-center gap-2 cursor-pointer"
+                            >
+                              {isApplyingTemplateCopy ? (
+                                <>
+                                  <Loader2 size={14} className="animate-spin" />
+                                  Copiando por EAN...
+                                </>
+                              ) : (
+                                <>
+                                  <Copy size={14} />
+                                  Aplicar Organização por EAN
+                                </>
+                              )}
+                            </button>
+                          </div>
+                        </div>
+
+                        <label className="flex items-center gap-2.5 p-2.5 rounded-xl border border-gray-200 bg-gray-50/80 cursor-pointer hover:bg-gray-100/70 transition-all">
+                          <input
+                            type="checkbox"
+                            checked={overwriteTargetCategories}
+                            onChange={(e) => setOverwriteTargetCategories(e.target.checked)}
+                            disabled={isApplyingTemplateCopy}
+                            className="w-4 h-4 accent-indigo-600 rounded"
+                          />
+                          <div className="text-xs">
+                            <span className="font-black text-gray-900">
+                              Sobrescrever categorias já preenchidas na loja destino
+                            </span>
+                            <span className="block text-[11px] text-gray-500 font-medium">
+                              Quando desmarcado (padrão), organiza primeiro apenas itens sem categoria, em Geral ou em Outros.
+                            </span>
+                          </div>
+                        </label>
+                      </div>
+                    )}
+
+                    {templateCopyError && (
+                      <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs font-bold text-red-700 flex items-center gap-2">
+                        <AlertCircle size={15} className="shrink-0 text-red-600" />
+                        <span>{templateCopyError}</span>
+                      </div>
+                    )}
+
+                    {templateCopySummary && (
+                      <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-300 text-xs text-emerald-950 space-y-1">
+                        <div className="font-black flex items-center gap-1.5 text-emerald-900">
+                          <CheckCircle2 size={16} className="text-emerald-600 shrink-0" />
+                          <span>
+                            {templateCopySummary.updatedCount.toLocaleString('pt-BR')} produtos organizados automaticamente a partir da loja modelo ({templateCopySummary.sourceTenantName}) sem gasto de tokens!
+                          </span>
+                        </div>
+                        <p className="text-[11px] font-medium text-emerald-800 pl-5">
+                          EANs coincidentes encontrados: <strong>{templateCopySummary.matchedCount.toLocaleString('pt-BR')}</strong> •Produtos atualizados: <strong>{templateCopySummary.updatedCount.toLocaleString('pt-BR')}</strong> • Novos departamentos criados na loja: <strong>{templateCopySummary.createdDepartmentsCount}</strong>. Preços, estoques e promoções permaneceram 100% intactos.
+                        </p>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
               {/* Escopo */}
               <div className="space-y-3">
                 <label className="text-xs font-black uppercase tracking-widest text-gray-500 flex items-center gap-2">

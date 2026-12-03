@@ -24281,6 +24281,620 @@ app.post(
   }
 );
 
+// Helper para verificar se duas lojas pertencem à mesma rede (Matriz/Filial ou deliveryNetworkId)
+function areTenantsInSameCategoryNetwork(a: any, b: any, allTenants: any[]): boolean {
+  if (!a || !b) return false;
+  const aId = String(a.id || "").trim();
+  const bId = String(b.id || "").trim();
+  if (!aId || !bId) return false;
+  if (aId === bId) return true;
+
+  const getDelivNet = (t: any) =>
+    String(
+      t?.delivery_network_id ??
+        t?.deliveryNetworkId ??
+        t?.smart_banners?._deliveryHub?.deliveryNetworkId ??
+        t?.smart_banners?._deliveryHub?.networkId ??
+        ""
+    )
+      .trim()
+      .toLowerCase();
+
+  const aDelivNet = getDelivNet(a);
+  const bDelivNet = getDelivNet(b);
+  if (aDelivNet && bDelivNet && aDelivNet === bDelivNet) {
+    return true;
+  }
+
+  const getRootKey = (t: any) => {
+    const tId = String(t.id || "").trim();
+    const rawParent = String(t.parent_tenant_id ?? t.parentId ?? "").trim();
+    const rawNet = String(t.network_id ?? "").trim();
+    const isMatrix = Boolean(t.is_network_master === true || t.is_matrix === true);
+    if (rawParent) return rawParent;
+    if (!isMatrix && rawNet) return rawNet;
+    const hasChild = allTenants.some((other: any) => {
+      if (!other || String(other.id || "").trim() === tId) return false;
+      const oParent = String(other.parent_tenant_id ?? other.parentId ?? other.network_id ?? "").trim();
+      return oParent === tId;
+    });
+    if (isMatrix || hasChild) return tId;
+    return rawNet || "";
+  };
+
+  const aRoot = getRootKey(a);
+  const bRoot = getRootKey(b);
+  if (aRoot && bRoot && aRoot === bRoot) return true;
+  if (aRoot && aRoot === bId) return true;
+  if (bRoot && bRoot === aId) return true;
+
+  return false;
+}
+
+function normalizeEanForCategoryCopy(rawBarcode: any): string {
+  const digits = String(rawBarcode ?? "")
+    .trim()
+    .replace(/\s+/g, "")
+    .replace(/\D/g, "");
+  if (digits.length < 8 || digits.length > 14) return "";
+  if (/^0+$/.test(digits)) return "";
+  if (/^(\d)\1+$/.test(digits)) return "";
+  return digits;
+}
+
+function isEmptyOrGenericCategoryOrDept(val: any): boolean {
+  const norm = String(val ?? "")
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return (
+    !norm ||
+    norm === "outros" ||
+    norm === "geral" ||
+    norm === "sem categoria" ||
+    norm === "sem departamento" ||
+    norm === "outros medicamentos" ||
+    norm === "produtos para o dia a dia" ||
+    norm === "snacks"
+  );
+}
+
+// Listar Lojas-Modelo elegíveis para cópia de categorização por EAN (0 Tokens)
+app.get(
+  ["/api/products/category-template-stores", "/api/v1/products/category-template-stores"],
+  requireProductAiAuth,
+  async (req: any, res) => {
+    try {
+      const targetTenantId = String(
+        req.query?.targetTenantId || req.query?.tenantId || req.resolvedTenantId || ""
+      ).trim();
+
+      if (!targetTenantId) {
+        return res.status(400).json({ error: "O 'targetTenantId' da loja destino é obrigatório." });
+      }
+
+      const superAdmins = ["contato.nexoia@gmail.com", "admin@drogaria.com"];
+      const userEmail = String(req.user?.email || "").toLowerCase().trim();
+      const resolvedRole = String(req.resolvedRole || "").toLowerCase().trim();
+      const isSuperAdmin = Boolean(
+        (userEmail && superAdmins.includes(userEmail)) || resolvedRole === "super_admin"
+      );
+
+      const allowedRoles = [
+        "super_admin",
+        "admin",
+        "owner",
+        "pharmacy_admin",
+        "manager",
+        "gerente",
+        "matriz",
+        "admin_matriz",
+        "network_admin",
+        "master",
+      ];
+      if (!isSuperAdmin && !req.isAdminOrSuperAdmin && !allowedRoles.includes(resolvedRole)) {
+        return res.status(403).json({
+          error: "Acesso restrito a Super Admin, Administradores ou Gestores de Rede.",
+        });
+      }
+
+      const { data: allTenantsData, error: tenantsErr } = await supabaseAdmin
+        .from("tenants")
+        .select("*");
+      if (tenantsErr) {
+        throw tenantsErr;
+      }
+
+      const allTenants = Array.isArray(allTenantsData) ? allTenantsData : [];
+      const targetTenant = allTenants.find((t: any) => String(t.id) === targetTenantId);
+      if (!targetTenant) {
+        return res.status(404).json({ error: "Loja destino não encontrada." });
+      }
+
+      const candidateTenants = allTenants.filter((t: any) => {
+        if (!t || String(t.id) === targetTenantId) return false;
+        if (isSuperAdmin) return true;
+        return areTenantsInSameCategoryNetwork(targetTenant, t, allTenants);
+      });
+
+      if (candidateTenants.length === 0) {
+        return res.json({
+          success: true,
+          isSuperAdmin,
+          stores: [],
+        });
+      }
+
+      const storesWithCounts = await Promise.all(
+        candidateTenants.map(async (t: any) => {
+          const tId = String(t.id);
+          const tDepts = Array.isArray(t.departments) ? t.departments : [];
+          let categorizedEanCount = 0;
+          let totalProductsCount = 0;
+
+          try {
+            let from = 0;
+            const pageSize = 1000;
+            const seenEans = new Set<string>();
+            while (true) {
+              const { data: rows, error: pErr } = await supabaseAdmin
+                .from("products")
+                .select("barcode, category, department")
+                .eq("tenant_id", tId)
+                .range(from, from + pageSize - 1);
+              if (pErr || !Array.isArray(rows) || rows.length === 0) break;
+              totalProductsCount += rows.length;
+              for (const row of rows) {
+                const ean = normalizeEanForCategoryCopy(row.barcode);
+                if (!ean || seenEans.has(ean)) continue;
+                const rawCat = String(row.category || "").trim();
+                const rawDept =
+                  String(row.department || "").trim() ||
+                  (rawCat ? getDepartmentForCategory(rawCat, tDepts) : "");
+                if (!isEmptyOrGenericCategoryOrDept(rawDept) && !isEmptyOrGenericCategoryOrDept(rawCat)) {
+                  seenEans.add(ean);
+                  categorizedEanCount++;
+                }
+              }
+              if (rows.length < pageSize) break;
+              from += pageSize;
+            }
+          } catch (_) {}
+
+          const isSameNetwork = areTenantsInSameCategoryNetwork(targetTenant, t, allTenants);
+          const isMatrix = Boolean(t.is_network_master === true || t.is_matrix === true);
+
+          return {
+            id: tId,
+            name: String(t.name || t.pharmacy_name || t.slug || tId).trim(),
+            slug: String(t.slug || "").trim(),
+            isMatrix,
+            isSameNetwork,
+            categorizedCount: categorizedEanCount,
+            totalProductsCount,
+            departmentsCount: tDepts.length,
+          };
+        })
+      );
+
+      storesWithCounts.sort((a, b) => {
+        if (a.isSameNetwork !== b.isSameNetwork) return a.isSameNetwork ? -1 : 1;
+        if (b.categorizedCount !== a.categorizedCount) return b.categorizedCount - a.categorizedCount;
+        return a.name.localeCompare(b.name, "pt-BR");
+      });
+
+      return res.json({
+        success: true,
+        isSuperAdmin,
+        stores: storesWithCounts,
+      });
+    } catch (err: any) {
+      console.error("[API /api/v1/products/category-template-stores Error]:", err?.message || err);
+      return res.status(500).json({
+        error: err?.message || "Erro ao carregar lojas-modelo disponíveis.",
+      });
+    }
+  }
+);
+
+// Copiar organização de categorias por EAN de uma Loja-Modelo para a Loja Destino (0 Tokens)
+app.post(
+  ["/api/products/copy-categories-by-ean", "/api/v1/products/copy-categories-by-ean"],
+  requireProductAiAuth,
+  async (req: any, res) => {
+    try {
+      const sourceTenantId = String(req.body?.sourceTenantId || "").trim();
+      const targetTenantId = String(
+        req.body?.targetTenantId || req.body?.tenantId || req.resolvedTenantId || ""
+      ).trim();
+      const overwriteExisting = Boolean(req.body?.overwriteExisting === true);
+
+      if (!sourceTenantId || !targetTenantId) {
+        return res.status(400).json({
+          error: "Informe 'sourceTenantId' (loja-modelo) e 'targetTenantId' (loja destino).",
+        });
+      }
+
+      if (sourceTenantId === targetTenantId) {
+        return res.status(400).json({
+          error: "A loja-modelo deve ser diferente da loja destino.",
+        });
+      }
+
+      const superAdmins = ["contato.nexoia@gmail.com", "admin@drogaria.com"];
+      const userEmail = String(req.user?.email || "").toLowerCase().trim();
+      const resolvedRole = String(req.resolvedRole || "").toLowerCase().trim();
+      const isSuperAdmin = Boolean(
+        (userEmail && superAdmins.includes(userEmail)) || resolvedRole === "super_admin"
+      );
+
+      const allowedRoles = [
+        "super_admin",
+        "admin",
+        "owner",
+        "pharmacy_admin",
+        "manager",
+        "gerente",
+        "matriz",
+        "admin_matriz",
+        "network_admin",
+        "master",
+      ];
+      if (!isSuperAdmin && !req.isAdminOrSuperAdmin && !allowedRoles.includes(resolvedRole)) {
+        return res.status(403).json({
+          error: "Você não tem permissão para copiar categorias entre lojas.",
+        });
+      }
+
+      const { data: allTenantsData, error: tenantsErr } = await supabaseAdmin
+        .from("tenants")
+        .select("*");
+      if (tenantsErr) throw tenantsErr;
+
+      const allTenants = Array.isArray(allTenantsData) ? allTenantsData : [];
+      const sourceTenant = allTenants.find((t: any) => String(t.id) === sourceTenantId);
+      const targetTenant = allTenants.find((t: any) => String(t.id) === targetTenantId);
+
+      if (!sourceTenant) {
+        return res.status(404).json({ error: "Loja-modelo não encontrada." });
+      }
+      if (!targetTenant) {
+        return res.status(404).json({ error: "Loja destino não encontrada." });
+      }
+
+      // Validação de rede para ADMIN / MANAGER (SUPER_ADMIN pode usar qualquer loja-modelo)
+      if (!isSuperAdmin) {
+        const sameNetwork = areTenantsInSameCategoryNetwork(targetTenant, sourceTenant, allTenants);
+        if (!sameNetwork) {
+          return res.status(403).json({
+            error: "Permissão negada: gestores e administradores só podem copiar a organização entre Matriz e Filiais da mesma rede.",
+          });
+        }
+      }
+
+      const sourceDepts: any[] = Array.isArray(sourceTenant.departments)
+        ? sourceTenant.departments
+        : [];
+      const targetDepts: any[] = Array.isArray(targetTenant.departments)
+        ? targetTenant.departments
+        : [];
+
+      // 1. Ler todos os produtos da sourceTenantId com EAN válido (8 a 14 dígitos) e department/category preenchidos
+      const sourceByEan = new Map<string, { department: string; category: string }>();
+      let sourceFrom = 0;
+      const pageSize = 1000;
+      while (true) {
+        const { data: sourceRows, error: srcErr } = await supabaseAdmin
+          .from("products")
+          .select("barcode, category, department")
+          .eq("tenant_id", sourceTenantId)
+          .range(sourceFrom, sourceFrom + pageSize - 1);
+        if (srcErr) throw srcErr;
+        if (!Array.isArray(sourceRows) || sourceRows.length === 0) break;
+
+        for (const row of sourceRows) {
+          const cleanEan = normalizeEanForCategoryCopy(row.barcode);
+          if (!cleanEan) continue;
+
+          const rawCategory = String(row.category || "").trim();
+          const rawDepartment =
+            String(row.department || "").trim() ||
+            (rawCategory ? getDepartmentForCategory(rawCategory, sourceDepts) : "");
+
+          if (
+            isEmptyOrGenericCategoryOrDept(rawDepartment) ||
+            isEmptyOrGenericCategoryOrDept(rawCategory)
+          ) {
+            continue;
+          }
+
+          if (!sourceByEan.has(cleanEan)) {
+            sourceByEan.set(cleanEan, {
+              department: rawDepartment,
+              category: rawCategory || rawDepartment,
+            });
+          }
+        }
+
+        if (sourceRows.length < pageSize) break;
+        sourceFrom += pageSize;
+      }
+
+      // 2. Criar na loja destino os departamentos da loja-modelo que ainda não existirem (e mesclar subcategorias)
+      const mergedDepts = targetDepts.map((d: any) => ({
+        ...d,
+        categories: Array.isArray(d?.categories) ? [...d.categories] : [],
+      }));
+      let nextPriority =
+        mergedDepts.length > 0
+          ? Math.max(...mergedDepts.map((d: any, idx: number) => Number(d?.priority ?? idx) || 0)) + 1
+          : 0;
+
+      let createdDepartmentsCount = 0;
+      let departmentsModified = false;
+
+      const ensureDeptAndCategoryInTarget = (
+        deptName: string,
+        catName: string,
+        templateDept?: any
+      ) => {
+        const cleanDeptName = String(deptName || "").trim();
+        const cleanCatName = String(catName || "").trim();
+        if (!cleanDeptName || isEmptyOrGenericCategoryOrDept(cleanDeptName)) return;
+
+        const existingDept = mergedDepts.find(
+          (d: any) =>
+            String(d?.name || "")
+              .trim()
+              .toLowerCase() === cleanDeptName.toLowerCase()
+        );
+
+        if (existingDept) {
+          if (cleanCatName && !isEmptyOrGenericCategoryOrDept(cleanCatName)) {
+            const hasCat = (existingDept.categories || []).some(
+              (c: any) =>
+                String(c || "")
+                  .trim()
+                  .toLowerCase() === cleanCatName.toLowerCase()
+            );
+            if (!hasCat) {
+              existingDept.categories = [...(existingDept.categories || []), cleanCatName];
+              departmentsModified = true;
+            }
+          }
+        } else {
+          const templateCategories = Array.isArray(templateDept?.categories)
+            ? templateDept.categories.map((c: any) => String(c || "").trim()).filter(Boolean)
+            : [];
+          if (
+            cleanCatName &&
+            !isEmptyOrGenericCategoryOrDept(cleanCatName) &&
+            !templateCategories.some((c: string) => c.toLowerCase() === cleanCatName.toLowerCase())
+          ) {
+            templateCategories.push(cleanCatName);
+          }
+
+          mergedDepts.push({
+            id: `dept_${Math.random().toString(36).substring(2, 9)}_${nextPriority}`,
+            name: cleanDeptName,
+            iconName: String(templateDept?.iconName || "Package"),
+            priority: nextPriority++,
+            categories:
+              templateCategories.length > 0
+                ? templateCategories
+                : OFFICIAL_TAXONOMY[cleanDeptName] || [cleanCatName || cleanDeptName],
+          });
+          createdDepartmentsCount++;
+          departmentsModified = true;
+        }
+      };
+
+      for (const srcDept of sourceDepts) {
+        const srcDeptName = String(srcDept?.name || "").trim();
+        if (!srcDeptName || isEmptyOrGenericCategoryOrDept(srcDeptName)) continue;
+        ensureDeptAndCategoryInTarget(srcDeptName, "", srcDept);
+        if (Array.isArray(srcDept?.categories)) {
+          for (const cat of srcDept.categories) {
+            ensureDeptAndCategoryInTarget(srcDeptName, String(cat || ""), srcDept);
+          }
+        }
+      }
+
+      // 3. Ler produtos da loja destino e identificar matches por EAN
+      const targetProducts: any[] = [];
+      let targetFrom = 0;
+      while (true) {
+        const { data: targetRows, error: tgtErr } = await supabaseAdmin
+          .from("products")
+          .select("id, barcode, category, department")
+          .eq("tenant_id", targetTenantId)
+          .range(targetFrom, targetFrom + pageSize - 1);
+        if (tgtErr) throw tgtErr;
+        if (!Array.isArray(targetRows) || targetRows.length === 0) break;
+        targetProducts.push(...targetRows);
+        if (targetRows.length < pageSize) break;
+        targetFrom += pageSize;
+      }
+
+      let matchedCount = 0;
+      const updatesToApply: Array<{ id: string; department: string; category: string }> = [];
+
+      for (const tgtProd of targetProducts) {
+        const cleanEan = normalizeEanForCategoryCopy(tgtProd.barcode);
+        if (!cleanEan) continue;
+
+        const sourceMatch = sourceByEan.get(cleanEan);
+        if (!sourceMatch) continue;
+
+        matchedCount++;
+
+        const currentCat = String(tgtProd.category || "").trim();
+        const currentDept =
+          String(tgtProd.department || "").trim() ||
+          (currentCat ? getDepartmentForCategory(currentCat, mergedDepts) : "");
+
+        const targetAlreadyCategorized =
+          !isEmptyOrGenericCategoryOrDept(currentCat) &&
+          !isEmptyOrGenericCategoryOrDept(currentDept);
+
+        if (targetAlreadyCategorized && !overwriteExisting) {
+          continue;
+        }
+
+        // Garante que o departamento e a categoria do item copiado existam na árvore da loja destino
+        const srcDeptTemplate = sourceDepts.find(
+          (d: any) =>
+            String(d?.name || "")
+              .trim()
+              .toLowerCase() === sourceMatch.department.toLowerCase()
+        );
+        ensureDeptAndCategoryInTarget(
+          sourceMatch.department,
+          sourceMatch.category,
+          srcDeptTemplate
+        );
+
+        const sameCat = currentCat.toLowerCase() === sourceMatch.category.toLowerCase();
+        const sameDept =
+          String(tgtProd.department || "")
+            .trim()
+            .toLowerCase() === sourceMatch.department.toLowerCase();
+
+        if (sameCat && sameDept) {
+          continue;
+        }
+
+        updatesToApply.push({
+          id: String(tgtProd.id),
+          department: sourceMatch.department,
+          category: sourceMatch.category,
+        });
+      }
+
+      // Persiste novos departamentos na loja destino se houve criação/mesclagem
+      if (departmentsModified) {
+        const existingCustomCats = Array.isArray(targetTenant.custom_categories)
+          ? targetTenant.custom_categories
+          : [];
+        const allSubcats = mergedDepts.flatMap((d: any) =>
+          Array.isArray(d?.categories) ? d.categories : []
+        );
+        const mergedCustomCategories = Array.from(
+          new Set([...existingCustomCats, ...allSubcats].filter(Boolean))
+        );
+
+        const { error: deptUpdErr } = await supabaseAdmin
+          .from("tenants")
+          .update({
+            departments: mergedDepts,
+            custom_categories: mergedCustomCategories,
+          })
+          .eq("id", targetTenantId);
+
+        if (deptUpdErr) {
+          console.warn(
+            "[copy-categories-by-ean] Aviso ao salvar departamentos na loja destino:",
+            deptUpdErr.message
+          );
+        }
+      }
+
+      // 4. Atualizar em lotes na loja destino EXCLUSIVAMENTE department e category
+      // (agrupando por par department+category para fazer updates em lote rápidos e cirúrgicos)
+      let updatedCount = 0;
+      const groupedByTaxonomy = new Map<
+        string,
+        { department: string; category: string; ids: string[] }
+      >();
+
+      for (const item of updatesToApply) {
+        const key = `${item.department}|||${item.category}`;
+        const group = groupedByTaxonomy.get(key);
+        if (group) {
+          group.ids.push(item.id);
+        } else {
+          groupedByTaxonomy.set(key, {
+            department: item.department,
+            category: item.category,
+            ids: [item.id],
+          });
+        }
+      }
+
+      const BATCH_ID_CHUNK = 200;
+      let hasDepartmentColumn = true;
+
+      for (const group of groupedByTaxonomy.values()) {
+        for (let i = 0; i < group.ids.length; i += BATCH_ID_CHUNK) {
+          const idChunk = group.ids.slice(i, i + BATCH_ID_CHUNK);
+          const updatePayload: Record<string, any> = hasDepartmentColumn
+            ? { category: group.category, department: group.department }
+            : { category: group.category };
+
+          let { error: updErr } = await supabaseAdmin
+            .from("products")
+            .update(updatePayload)
+            .eq("tenant_id", targetTenantId)
+            .in("id", idChunk);
+
+          if (
+            updErr &&
+            hasDepartmentColumn &&
+            String(updErr.message || "").toLowerCase().includes("department")
+          ) {
+            hasDepartmentColumn = false;
+            const retryRes = await supabaseAdmin
+              .from("products")
+              .update({ category: group.category })
+              .eq("tenant_id", targetTenantId)
+              .in("id", idChunk);
+            updErr = retryRes.error;
+          }
+
+          if (!updErr) {
+            updatedCount += idChunk.length;
+          } else {
+            console.warn(
+              "[copy-categories-by-ean] Erro ao atualizar lote de categorias:",
+              updErr.message
+            );
+          }
+        }
+      }
+
+      const updatedIdsSet = new Set(updatesToApply.map((u) => u.id));
+      const updatedItems = updatesToApply
+        .filter((u) => updatedIdsSet.has(u.id))
+        .map((u) => ({
+          id: u.id,
+          department: u.department,
+          category: u.category,
+        }));
+
+      return res.json({
+        success: true,
+        sourceTenantId,
+        sourceTenantName: String(
+          sourceTenant.name || sourceTenant.pharmacy_name || sourceTenant.slug || sourceTenantId
+        ).trim(),
+        targetTenantId,
+        matchedCount,
+        updatedCount,
+        createdDepartmentsCount,
+        updatedDepartments: departmentsModified ? mergedDepts : undefined,
+        updatedItems,
+      });
+    } catch (err: any) {
+      console.error("[API /api/v1/products/copy-categories-by-ean Error]:", err?.message || err);
+      return res.status(500).json({
+        error: err?.message || "Erro ao copiar organização de categorias por EAN.",
+      });
+    }
+  }
+);
+
 // Geração de imagem de produto com IA (Server-Side)
 app.post(["/api/ai/generate-product-image", "/api/v1/ai/generate-product-image"], requireProductAiAuth, async (req: any, res) => {
   try {
