@@ -32,6 +32,7 @@ import {
   CatalogCategorizeOutcome,
   categorizeCatalogMiniBatch,
   checkCatalogAiHealth,
+  revertCatalogCategoriesBatch,
 } from '../services/gemini';
 import { patchCachedProductsForTenant } from '../services/storage';
 import { supabase } from '../services/supabase';
@@ -107,14 +108,25 @@ function normalizeText(val?: string | null): string {
 
 function isGenericCategory(cat?: string | null): boolean {
   const norm = normalizeText(cat);
-  return (
-    !norm ||
+  if (!norm) return true;
+  if (
     norm === 'geral' ||
     norm === 'outros' ||
     norm === 'outros medicamentos' ||
     norm === 'sem categoria' ||
+    norm === 'diversos' ||
+    norm === 'nao classificado' ||
     norm === 'snacks' ||
     norm === 'produtos para o dia a dia'
+  ) {
+    return true;
+  }
+  return (
+    norm.includes('outros') ||
+    norm.includes('geral') ||
+    norm.includes('sem categoria') ||
+    norm.includes('diversos') ||
+    norm.includes('nao classificado')
   );
 }
 
@@ -246,17 +258,59 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
   const cancelledFlagRef = useRef<boolean>(false);
   const activeQueueSnapshotRef = useRef<Product[]>([]);
 
+  // Estado para reversão de alterações deste lote (Relatório De -> Para)
+  const [revertedIds, setRevertedIds] = useState<Set<string>>(() => new Set());
+  const [revertingIds, setRevertingIds] = useState<Set<string>>(() => new Set());
+  const [isRevertingAll, setIsRevertingAll] = useState<boolean>(false);
+  const [revertError, setRevertError] = useState<string | null>(null);
+
   const effectiveStoreDepartments = useMemo<DepartmentConfig[]>(() => {
-    if (Array.isArray(departments) && departments.length > 0) {
-      return departments;
+    const baseDepts: DepartmentConfig[] =
+      Array.isArray(departments) && departments.length > 0
+        ? departments.map((d) => ({
+            ...d,
+            categories: Array.isArray(d.categories) ? [...d.categories] : [],
+          }))
+        : OFFICIAL_DEPARTMENTS.map((name, idx) => ({
+            id: `default_${idx}`,
+            name,
+            iconName: 'Package',
+            priority: idx,
+            categories: [...(OFFICIAL_TAXONOMY[name] || [])],
+          }));
+
+    const seenSubcats = new Set<string>();
+    for (const d of baseDepts) {
+      for (const c of d.categories || []) {
+        const norm = normalizeTaxonomyText(c);
+        if (norm) seenSubcats.add(norm);
+      }
     }
-    return OFFICIAL_DEPARTMENTS.map((name, idx) => ({
-      id: `default_${idx}`,
-      name,
-      iconName: 'Package',
-      priority: idx,
-      categories: OFFICIAL_TAXONOMY[name] || [],
-    }));
+
+    for (const [officialDeptName, officialCats] of Object.entries(OFFICIAL_TAXONOMY)) {
+      const normOfficialDept = normalizeTaxonomyText(officialDeptName);
+      let targetDept = baseDepts.find(
+        (d) => normalizeTaxonomyText(d.name) === normOfficialDept
+      );
+      if (!targetDept) {
+        targetDept = {
+          id: `official_${normOfficialDept.replace(/\s+/g, '_')}`,
+          name: officialDeptName,
+          iconName: 'Package',
+          priority: baseDepts.length,
+          categories: [],
+        };
+        baseDepts.push(targetDept);
+      }
+      for (const officialCat of officialCats) {
+        const normCat = normalizeTaxonomyText(officialCat);
+        if (!normCat || seenSubcats.has(normCat)) continue;
+        targetDept.categories.push(officialCat);
+        seenSubcats.add(normCat);
+      }
+    }
+
+    return baseDepts;
   }, [departments]);
 
   const knownSubcategoriesSet = useMemo(() => {
@@ -267,7 +321,7 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
     return set;
   }, [effectiveStoreDepartments]);
 
-  // Critérios rigorosos de suspeição (a, b, c) com checagem em anvisa_medicamentos
+  // Critérios rigorosos de suspeição com checagem em anvisa_medicamentos e respeito a subcategorias específicas
   const isSuspectProduct = (p: Product): boolean => {
     const dept = getDepartmentForCategory(p.category || '', effectiveStoreDepartments);
     const deptNorm = normalizeText(dept);
@@ -278,36 +332,46 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
       .replace(/[\u0300-\u036f]/g, '');
     const cleanBarcode = String(p.barcode || '').replace(/\D/g, '');
     const hasAnvisaMatch = cleanBarcode ? knownAnvisaEans.has(cleanBarcode) : false;
+    const isKnownSubcat = knownSubcategoriesSet.has(normalizeTaxonomyText(p.category || ''));
+    const isGenericOrOutros = isGenericCategory(p.category) || catNorm === 'outros medicamentos';
 
-    // Se é Medicamentos, EAN existe na CMED e está em subcategoria válida (não Geral/Outros/Outros Medicamentos) -> NÃO É SUSPEITO
+    // Se é Medicamentos, está em subcategoria específica válida (ex: Diabetes, Pressão e Coração) e não tem termos de perfumaria -> NÃO É SUSPEITO
     if (deptNorm.includes('medicamento')) {
-      const isGenericOrOutros = isGenericCategory(p.category) || catNorm === 'outros medicamentos';
-      if (hasAnvisaMatch && !isGenericOrOutros && knownSubcategoriesSet.has(normalizeTaxonomyText(p.category || ''))) {
-        return false;
-      }
-      const hasPerfumeryTerms = PERFUMERY_SUSPECT_REGEX.test(nameClean) && !NASAL_OR_INHALER_EXCEPTION_REGEX.test(nameClean);
-      if (hasPerfumeryTerms || isGenericOrOutros) {
+      const hasPerfumeryTerms =
+        PERFUMERY_SUSPECT_REGEX.test(nameClean) && !NASAL_OR_INHALER_EXCEPTION_REGEX.test(nameClean);
+      if (hasPerfumeryTerms || isGenericOrOutros || !isKnownSubcat) {
         return true;
       }
+      return false;
     }
 
-    // Se está fora de Medicamentos, EAN não existe na CMED, sem receita e sem drugType medicamentoso -> NÃO É SUSPEITO
+    // Se está em Vitaminas e Suplementos (Saúde e Bem-Estar), mesmo com registro ANVISA (ex: Neo Fólico B3X, Vitamina C/D A11), não é suspeito se não exigir receita controlada
+    if (
+      !isGenericOrOutros &&
+      isKnownSubcat &&
+      (catNorm.includes('vitamina') || catNorm.includes('suplemento')) &&
+      !p.requires_prescription
+    ) {
+      return false;
+    }
+
+    // Se está fora de Medicamentos, sem match ANVISA, sem receita e sem drugType medicamentoso -> NÃO É SUSPEITO se já tem subcategoria específica
     if (!deptNorm.includes('medicamento')) {
       if (!hasAnvisaMatch && !p.requires_prescription && !MED_DRUG_TYPES.has(drugNorm)) {
-        if (!isGenericCategory(p.category) && knownSubcategoriesSet.has(normalizeTaxonomyText(p.category || ''))) {
+        if (!isGenericOrOutros && isKnownSubcat) {
           return false;
         }
       }
       if (
         p.requires_prescription ||
         MED_DRUG_TYPES.has(drugNorm) ||
-        hasValidNumericBarcode(p.barcode)
+        hasAnvisaMatch
       ) {
         return true;
       }
     }
 
-    if (isGenericCategory(p.category) || !knownSubcategoriesSet.has(normalizeTaxonomyText(p.category || ''))) {
+    if (isGenericOrOutros || !isKnownSubcat) {
       return true;
     }
 
@@ -437,6 +501,99 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
     setWaitCountdownSec(null);
   };
 
+  // Garante sessão JWT válida antes de cada mini-lote (refresh preventivo se faltar < 60s para expirar)
+  const ensureFreshAuthSession = async (forceRefresh = false) => {
+    try {
+      const { data } = await supabase.auth.getSession();
+      const session = data?.session || null;
+      const expiresAtMs = session?.expires_at ? Number(session.expires_at) * 1000 : 0;
+      const isNearExpiry = expiresAtMs > 0 && expiresAtMs - Date.now() < 60000;
+      if (forceRefresh || !session?.access_token || isNearExpiry) {
+        await supabase.auth.refreshSession();
+      }
+    } catch (_) {}
+  };
+
+  // Reverte uma lista de outcomes movidos para suas categorias anteriores (oldCategory)
+  const handleRevertOutcomes = async (itemsToRevert: CatalogCategorizeOutcome[], isAll = false) => {
+    const pendingItems = itemsToRevert.filter((o) => o?.id && !revertedIds.has(o.id));
+    if (pendingItems.length === 0) return;
+
+    setRevertError(null);
+    if (isAll) {
+      setIsRevertingAll(true);
+    } else {
+      setRevertingIds((prev) => {
+        const next = new Set(prev);
+        pendingItems.forEach((o) => next.add(o.id));
+        return next;
+      });
+    }
+
+    try {
+      await ensureFreshAuthSession(false);
+
+      const revertPayload = pendingItems.map((o) => ({
+        id: o.id,
+        oldCategory:
+          !o.oldCategory || o.oldCategory.toLowerCase() === 'sem categoria'
+            ? 'Geral'
+            : o.oldCategory,
+      }));
+
+      try {
+        await revertCatalogCategoriesBatch({
+          tenantId,
+          items: revertPayload,
+        });
+      } catch (apiErr) {
+        // Fallback direto via Supabase caso o endpoint falhe
+        for (const item of revertPayload) {
+          await supabase
+            .from('products')
+            .update({ category: item.oldCategory })
+            .eq('id', item.id)
+            .eq('tenant_id', tenantId);
+        }
+      }
+
+      const productsById = new Map<string, Product>(products.map((p) => [p.id, p]));
+      const restoredProducts: Product[] = [];
+      for (const item of revertPayload) {
+        const orig = productsById.get(item.id);
+        if (orig) {
+          restoredProducts.push({
+            ...orig,
+            category: item.oldCategory,
+          });
+        }
+      }
+
+      if (restoredProducts.length > 0) {
+        onProductsMerged(restoredProducts);
+        await patchCachedProductsForTenant(tenantId, restoredProducts);
+      }
+
+      const revertedSet = new Set(revertedIds);
+      const nextConfirmed = new Set(confirmedCorrectIds);
+      for (const item of revertPayload) {
+        revertedSet.add(item.id);
+        nextConfirmed.delete(item.id);
+      }
+      setRevertedIds(revertedSet);
+      setConfirmedCorrectIds(nextConfirmed);
+    } catch (err: any) {
+      setRevertError(err?.message || 'Não foi possível restaurar a categoria anterior.');
+    } finally {
+      setIsRevertingAll(false);
+      setRevertingIds((prev) => {
+        const next = new Set(prev);
+        pendingItems.forEach((o) => next.delete(o.id));
+        return next;
+      });
+    }
+  };
+
   const runCategorizationExecution = async (isQuickCleanOnly = false, startIndex = 0) => {
     const activeQueue =
       startIndex === 0 || activeQueueSnapshotRef.current.length === 0
@@ -454,6 +611,7 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
     setFatalError(null);
     setErrorDiagnostics([]);
     setWasCancelled(false);
+    setRevertError(null);
 
     if (startIndex === 0) {
       setTotalQueued(activeQueue.length);
@@ -461,6 +619,8 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
       setResolvedWithoutAiCount(0);
       setCurrentBatchNames([]);
       setOutcomes([]);
+      setRevertedIds(new Set());
+      setRevertingIds(new Set());
       setActiveProviderLabel('');
       setFallbackNotice(null);
     }
@@ -478,6 +638,9 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
           setWasCancelled(true);
           break;
         }
+
+        // Antes de cada mini-lote, verifica se o token JWT está a menos de 60s de expirar e renova silenciosamente
+        await ensureFreshAuthSession(false);
 
         const chunk = activeQueue.slice(i, i + MINI_BATCH_SIZE);
         setCurrentBatchNames(chunk.map((p) => p.name));
@@ -498,6 +661,7 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
 
         let res: Awaited<ReturnType<typeof categorizeCatalogMiniBatch>> | null = null;
         let rpmAttempt = 0;
+        let authRefreshAttempt = 0;
         const MAX_RPM_RETRIES = 3;
 
         while (!res) {
@@ -518,6 +682,20 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
             if (batchErr?.name === 'AbortError' || cancelledFlagRef.current) {
               throw batchErr;
             }
+            const errMsgNorm = String(batchErr?.message || '').toLowerCase();
+            const isUnauthorized =
+              Number(batchErr?.statusCode) === 401 ||
+              errMsgNorm.includes('sessão inválida') ||
+              errMsgNorm.includes('sessao invalida') ||
+              errMsgNorm.includes('sessão expirada') ||
+              errMsgNorm.includes('jwt expired');
+
+            if (isUnauthorized && authRefreshAttempt < 1) {
+              authRefreshAttempt++;
+              await ensureFreshAuthSession(true);
+              continue;
+            }
+
             const isTransientRpm =
               Number(batchErr?.statusCode) === 429 &&
               !batchErr?.isQuotaExhausted &&
@@ -1633,9 +1811,37 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
 
               {movedOutcomes.length > 0 && (
                 <div className="space-y-2">
-                  <h4 className="text-xs font-black uppercase tracking-widest text-emerald-700">
-                    Relatório De → Para ({movedOutcomes.length} produtos movidos / corrigidos)
-                  </h4>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h4 className="text-xs font-black uppercase tracking-widest text-emerald-700">
+                      Relatório De → Para ({movedOutcomes.length} produtos movidos / corrigidos)
+                    </h4>
+                    <button
+                      type="button"
+                      disabled={
+                        isRevertingAll ||
+                        movedOutcomes.every((o) => revertedIds.has(o.id))
+                      }
+                      onClick={() => handleRevertOutcomes(movedOutcomes, true)}
+                      className="px-3 py-1.5 rounded-xl text-[11px] font-black uppercase tracking-wide bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100 disabled:opacity-50 disabled:cursor-not-allowed transition-all inline-flex items-center gap-1.5 cursor-pointer"
+                      title="Restaurar a categoria anterior de todos os produtos movidos neste lote"
+                    >
+                      {isRevertingAll ? (
+                        <Loader2 size={12} className="animate-spin" />
+                      ) : (
+                        <RotateCcw size={12} />
+                      )}
+                      {movedOutcomes.every((o) => revertedIds.has(o.id))
+                        ? 'Alterações deste lote desfeitas ✓'
+                        : 'Desfazer alterações deste lote'}
+                    </button>
+                  </div>
+
+                  {revertError && (
+                    <div className="p-2.5 rounded-xl bg-red-50 border border-red-200 text-xs font-bold text-red-800">
+                      {revertError}
+                    </div>
+                  )}
+
                   <div className="max-h-64 overflow-y-auto border border-emerald-200 rounded-2xl">
                     <table className="w-full text-left text-xs">
                       <thead className="bg-emerald-50 text-[10px] font-black uppercase text-emerald-800 sticky top-0">
@@ -1644,39 +1850,73 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
                           <th className="p-3">De (Atual)</th>
                           <th className="p-3">Para (Novo)</th>
                           <th className="p-3">Motivo / Base</th>
+                          <th className="p-3 text-right">Ação</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-gray-100">
-                        {movedOutcomes.map((o, idx) => (
-                          <tr key={`${o.id}_${idx}`} className="bg-white">
-                            <td className="p-3 font-bold text-gray-900">
-                              <div>{o.name}</div>
-                              {o.anvisaMatched && (
-                                <span className="inline-flex items-center gap-1 mt-1 px-2 py-0.5 rounded-md bg-teal-50 border border-teal-200 text-teal-800 text-[9px] font-black uppercase">
-                                  <ShieldCheck size={10} /> ANVISA/CMED
+                        {movedOutcomes.map((o, idx) => {
+                          const isRowReverted = revertedIds.has(o.id);
+                          const isRowReverting = revertingIds.has(o.id) || isRevertingAll;
+                          return (
+                            <tr
+                              key={`${o.id}_${idx}`}
+                              className={isRowReverted ? 'bg-amber-50/40' : 'bg-white'}
+                            >
+                              <td className="p-3 font-bold text-gray-900">
+                                <div>{o.name}</div>
+                                {o.anvisaMatched && (
+                                  <span className="inline-flex items-center gap-1 mt-1 px-2 py-0.5 rounded-md bg-teal-50 border border-teal-200 text-teal-800 text-[9px] font-black uppercase">
+                                    <ShieldCheck size={10} /> ANVISA/CMED
+                                  </span>
+                                )}
+                              </td>
+                              <td className="p-3 text-gray-500">
+                                <span className={isRowReverted ? 'font-black text-amber-900' : 'line-through'}>
+                                  {o.oldCategory}
                                 </span>
-                              )}
-                            </td>
-                            <td className="p-3 text-gray-500">
-                              <span className="line-through">
-                                {o.oldCategory}
-                              </span>
-                              <span className="block text-[10px] text-gray-400">
-                                {o.oldDepartment}
-                              </span>
-                            </td>
-                            <td className="p-3 font-black text-emerald-800">
-                              <span className="inline-flex items-center gap-1">
-                                <ArrowRight size={12} className="text-emerald-600 shrink-0" />
-                                {o.newCategory}
-                              </span>
-                              <span className="block text-[10px] font-bold text-emerald-600">
-                                {o.newDepartment}
-                              </span>
-                            </td>
-                            <td className="p-3 text-gray-600">{o.reason}</td>
-                          </tr>
-                        ))}
+                                <span className="block text-[10px] text-gray-400">
+                                  {o.oldDepartment}
+                                </span>
+                              </td>
+                              <td className="p-3 font-black text-emerald-800">
+                                <span
+                                  className={`inline-flex items-center gap-1 ${
+                                    isRowReverted ? 'line-through opacity-50' : ''
+                                  }`}
+                                >
+                                  <ArrowRight size={12} className="text-emerald-600 shrink-0" />
+                                  {o.newCategory}
+                                </span>
+                                <span className="block text-[10px] font-bold text-emerald-600">
+                                  {o.newDepartment}
+                                </span>
+                              </td>
+                              <td className="p-3 text-gray-600">{o.reason}</td>
+                              <td className="p-3 text-right whitespace-nowrap">
+                                {isRowReverted ? (
+                                  <span className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-amber-100 text-amber-900 text-[10px] font-black uppercase">
+                                    Revertido ✓
+                                  </span>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    disabled={isRowReverting}
+                                    onClick={() => handleRevertOutcomes([o], false)}
+                                    className="px-2.5 py-1 rounded-lg text-[10px] font-black uppercase bg-gray-100 text-gray-700 hover:bg-amber-100 hover:text-amber-900 disabled:opacity-50 transition-all inline-flex items-center gap-1 cursor-pointer"
+                                    title={`Restaurar categoria anterior (${o.oldCategory})`}
+                                  >
+                                    {isRowReverting ? (
+                                      <Loader2 size={10} className="animate-spin" />
+                                    ) : (
+                                      <RotateCcw size={10} />
+                                    )}
+                                    Desfazer
+                                  </button>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>

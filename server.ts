@@ -24281,6 +24281,64 @@ app.post(
   }
 );
 
+// Endpoint seguro para desfazer alterações de categoria de um lote ou item individual (Relatório De -> Para)
+// Atualiza EXCLUSIVAMENTE o campo `category` do produto na loja autenticada.
+app.post(
+  ["/api/ai/revert-categories", "/api/v1/products/revert-categories"],
+  requireProductAiAuth,
+  async (req: any, res) => {
+    try {
+      const { tenantId: bodyTenantId, items } = req.body || {};
+      const resolvedTenantId = req.aiTenantId || bodyTenantId;
+
+      if (!resolvedTenantId) {
+        return res.status(400).json({
+          error: "Loja (tenantId) não identificada para desfazer alterações de categorias.",
+        });
+      }
+
+      if (!Array.isArray(items) || items.length === 0) {
+        return res.status(400).json({
+          error: "Informe ao menos um produto para restaurar a categoria anterior.",
+        });
+      }
+
+      const revertedItems: Array<{ id: string; category: string }> = [];
+
+      for (const rawItem of items.slice(0, 500)) {
+        const id = String(rawItem?.id || "").trim();
+        if (!id) continue;
+        const rawOldCat = String(rawItem?.oldCategory ?? "").trim();
+        const restoredCategory =
+          !rawOldCat || rawOldCat.toLowerCase() === "sem categoria"
+            ? "Geral"
+            : rawOldCat;
+
+        const { error: updErr } = await supabaseAdmin
+          .from("products")
+          .update({ category: restoredCategory })
+          .eq("id", id)
+          .eq("tenant_id", resolvedTenantId);
+
+        if (!updErr) {
+          revertedItems.push({ id, category: restoredCategory });
+        }
+      }
+
+      return res.json({
+        success: true,
+        revertedCount: revertedItems.length,
+        revertedItems,
+      });
+    } catch (err: any) {
+      console.error("[API /api/v1/products/revert-categories Error]:", err?.message || err);
+      return res.status(500).json({
+        error: err?.message || "Erro ao restaurar categoria anterior dos produtos.",
+      });
+    }
+  }
+);
+
 // Helper para verificar se duas lojas pertencem à mesma rede (Matriz/Filial ou deliveryNetworkId)
 function areTenantsInSameCategoryNetwork(a: any, b: any, allTenants: any[]): boolean {
   if (!a || !b) return false;

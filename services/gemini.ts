@@ -113,12 +113,42 @@ export interface TenantEanHydrationResponse {
   tokensUsed: 0;
 }
 
-async function getAiRequestHeaders(tenantId?: string): Promise<Record<string, string>> {
+async function getAiRequestHeaders(
+  tenantId?: string,
+  forceRefresh = false
+): Promise<Record<string, string>> {
   let token = "";
 
   try {
     const { data } = await supabase.auth.getSession();
-    token = data?.session?.access_token || "";
+    let session = data?.session || null;
+
+    const expiresAtMs = session?.expires_at ? Number(session.expires_at) * 1000 : 0;
+    const isNearExpiry = expiresAtMs > 0 && expiresAtMs - Date.now() < 60000;
+
+    if (forceRefresh || !session?.access_token || isNearExpiry) {
+      const refreshed = await supabase.auth.refreshSession();
+      if (refreshed?.data?.session?.access_token) {
+        session = refreshed.data.session;
+        if (typeof window !== "undefined") {
+          try {
+            const saved = localStorage.getItem("ff_session");
+            const parsed = saved ? JSON.parse(saved) : {};
+            localStorage.setItem(
+              "ff_session",
+              JSON.stringify({
+                ...parsed,
+                access_token: session.access_token,
+                refresh_token: session.refresh_token || parsed?.refresh_token,
+                expires_at: session.expires_at,
+              })
+            );
+          } catch (_) {}
+        }
+      }
+    }
+
+    token = session?.access_token || "";
   } catch (_) {}
 
   if (!token && typeof window !== "undefined") {
@@ -368,19 +398,32 @@ export const categorizeCatalogMiniBatch = async (params: {
     return { outcomes: [], resolvedWithoutAi: 0 };
   }
 
-  const headers = await getAiRequestHeaders(tenantId);
-  const response = await fetch("/api/ai/categorize-batch", {
+  const bodyPayload = JSON.stringify({
+    tenantId,
+    products,
+    departments,
+    persist,
+    aiEnginePreference,
+  });
+
+  let headers = await getAiRequestHeaders(tenantId, false);
+  let response = await fetch("/api/ai/categorize-batch", {
     method: "POST",
     headers,
     signal,
-    body: JSON.stringify({
-      tenantId,
-      products,
-      departments,
-      persist,
-      aiEnginePreference,
-    }),
+    body: bodyPayload,
   });
+
+  // Se o servidor retornar 401 (token expirado durante lote longo), força refreshSession() e reenvia 1x
+  if (response.status === 401) {
+    headers = await getAiRequestHeaders(tenantId, true);
+    response = await fetch("/api/ai/categorize-batch", {
+      method: "POST",
+      headers,
+      signal,
+      body: bodyPayload,
+    });
+  }
 
   const data = await parseJsonSafe(response);
 
@@ -404,6 +447,46 @@ export const categorizeCatalogMiniBatch = async (params: {
     providerDiagnostics: Array.isArray(data?.providerDiagnostics)
       ? data.providerDiagnostics
       : undefined,
+  };
+};
+
+export const revertCatalogCategoriesBatch = async (params: {
+  tenantId: string;
+  items: Array<{ id: string; oldCategory: string }>;
+}): Promise<{
+  revertedCount: number;
+  revertedItems: Array<{ id: string; category: string }>;
+}> => {
+  const { tenantId, items } = params;
+  if (!Array.isArray(items) || items.length === 0) {
+    return { revertedCount: 0, revertedItems: [] };
+  }
+
+  const bodyPayload = JSON.stringify({ tenantId, items });
+  let headers = await getAiRequestHeaders(tenantId, false);
+  let response = await fetch("/api/v1/products/revert-categories", {
+    method: "POST",
+    headers,
+    body: bodyPayload,
+  });
+
+  if (response.status === 401) {
+    headers = await getAiRequestHeaders(tenantId, true);
+    response = await fetch("/api/v1/products/revert-categories", {
+      method: "POST",
+      headers,
+      body: bodyPayload,
+    });
+  }
+
+  const data = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw new Error(data?.error || "Falha ao desfazer alterações de categoria no servidor.");
+  }
+
+  return {
+    revertedCount: Number(data?.revertedCount || 0),
+    revertedItems: Array.isArray(data?.revertedItems) ? data.revertedItems : [],
   };
 };
 
