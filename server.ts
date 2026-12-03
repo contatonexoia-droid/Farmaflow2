@@ -7243,11 +7243,13 @@ app.post("/api/v1/tenants/admin", async (req, res) => {
       );
 
     if (isUpdate) {
+      let usedColumnFallback = false;
       let { data, error } = await supabase
         .from("tenants")
         .upsert(enrichedPayload)
         .select();
       if (isMissingTenantColErr(error)) {
+        usedColumnFallback = true;
         console.warn("[TENANTS ADMIN] Coluna estruturada não encontrada em tenants, tentando mantendo campos regulatórios:", error?.message);
         const firstFallbackPayload = stripStructuredHoursFields(enrichedPayload);
         const firstRetry = await supabase.from("tenants").upsert(firstFallbackPayload).select();
@@ -7263,6 +7265,14 @@ app.post("/api/v1/tenants/admin", async (req, res) => {
         }
       } else if (error) {
         throw error;
+      }
+      if (usedColumnFallback && finalLatitude !== null && finalLongitude !== null && enrichedPayload.id) {
+        try {
+          await supabaseAdmin
+            .from("tenants")
+            .update({ latitude: finalLatitude, longitude: finalLongitude })
+            .eq("id", enrichedPayload.id);
+        } catch (_) {}
       }
       tenantData = data;
     } else {

@@ -1,7 +1,8 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
+import 'leaflet/dist/leaflet.css';
 import { PharmacyConfig, AuthSession } from '../types';
 import { UpsellCard } from './UpsellCard';
-import { Tags, Zap, Upload, Palette, Phone, Building, Save, CheckCircle, Loader2, Type, MessageSquare, MessageCircle, AlertTriangle, FileText, MapPin, Mail, DollarSign, BellRing, PlayCircle, Volume2, Store, CreditCard, Truck, Bot, Sparkles, Building2, ShieldCheck, UserCheck, Scale, Clock, RefreshCw, Key, Copy, Check, History, ExternalLink, QrCode } from 'lucide-react';
+import { Tags, Zap, Upload, Palette, Phone, Building, Save, CheckCircle, Loader2, Type, MessageSquare, MessageCircle, AlertTriangle, FileText, MapPin, Mail, DollarSign, BellRing, PlayCircle, Volume2, Store, CreditCard, Truck, Bot, Sparkles, Building2, ShieldCheck, UserCheck, Scale, Clock, RefreshCw, Key, Copy, Check, History, ExternalLink, QrCode, Crosshair } from 'lucide-react';
 import { ImageMigrationTool } from './ImageMigrationTool';
 import { ControlledProductsMigrationTool } from './ControlledProductsMigrationTool';
 import { SmartNumberInput } from './SmartNumberInput';
@@ -153,6 +154,202 @@ const parseFullAddress = (fullAddress?: string) => {
   return { cep, street, number, complement, neighborhood, city, state };
 };
 
+const isValidGeoCoordinatePair = (lat?: number | null, lng?: number | null): boolean => {
+  return (
+    typeof lat === 'number' &&
+    typeof lng === 'number' &&
+    Number.isFinite(lat) &&
+    Number.isFinite(lng) &&
+    Math.abs(lat) <= 90 &&
+    Math.abs(lng) <= 180 &&
+    (lat !== 0 || lng !== 0)
+  );
+};
+
+const extractCoordsFromTextOrMapUrl = (raw: string): { lat: number; lng: number } | null => {
+  const text = String(raw || '').trim();
+  if (!text) return null;
+
+  const urlMatch =
+    text.match(/[?&](?:q|query|ll|center)=(-?\d{1,2}(?:\.\d+)?)\s*,\s*(-?\d{1,3}(?:\.\d+)?)/i) ||
+    text.match(/@(-?\d{1,2}(?:\.\d+)?)\s*,\s*(-?\d{1,3}(?:\.\d+)?)/) ||
+    text.match(/!3d(-?\d{1,2}(?:\.\d+)?)!4d(-?\d{1,3}(?:\.\d+)?)/);
+  if (urlMatch) {
+    const lat = Number(urlMatch[1]);
+    const lng = Number(urlMatch[2]);
+    if (isValidGeoCoordinatePair(lat, lng)) return { lat, lng };
+  }
+
+  const pairMatch = text.match(/^\s*\(?(-?\d{1,2}(?:\.\d+)?)\s*[,;\s]\s*(-?\d{1,3}(?:\.\d+)?)\)?\s*$/);
+  if (pairMatch) {
+    const lat = Number(pairMatch[1]);
+    const lng = Number(pairMatch[2]);
+    if (isValidGeoCoordinatePair(lat, lng)) return { lat, lng };
+  }
+
+  return null;
+};
+
+interface StoreLocationMiniMapProps {
+  latitude?: number;
+  longitude?: number;
+  recenterNonce: number;
+  onSelectCoords: (lat: number, lng: number) => void;
+}
+
+const StoreLocationMiniMap: React.FC<StoreLocationMiniMapProps> = ({
+  latitude,
+  longitude,
+  recenterNonce,
+  onSelectCoords,
+}) => {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const mapRef = useRef<any>(null);
+  const markerRef = useRef<any>(null);
+  const leafletRef = useRef<any>(null);
+  const onSelectRef = useRef(onSelectCoords);
+  onSelectRef.current = onSelectCoords;
+  const lastDragCoordsRef = useRef<string>('');
+  const [mapReady, setMapReady] = useState(false);
+
+  const hasValidPin = isValidGeoCoordinatePair(latitude, longitude);
+
+  const buildPinIcon = useCallback((L: any) => {
+    return L.divIcon({
+      className: 'store-pin-draggable-icon',
+      html: `<div style="width:32px;height:32px;border-radius:9999px 9999px 9999px 0;transform:rotate(-45deg);background:#059669;border:3px solid #ffffff;box-shadow:0 6px 14px rgba(0,0,0,0.28);display:flex;align-items:center;justify-content:center;"><div style="width:10px;height:10px;border-radius:9999px;background:#ffffff;transform:rotate(45deg);"></div></div>`,
+      iconSize: [32, 32],
+      iconAnchor: [16, 32],
+    });
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    const initMap = async () => {
+      if (!containerRef.current || mapRef.current) return;
+      const leafletModule = await import('leaflet');
+      if (cancelled || !containerRef.current) return;
+      const L = leafletModule.default || leafletModule;
+      leafletRef.current = L;
+
+      const initialCenter: [number, number] = hasValidPin
+        ? [latitude as number, longitude as number]
+        : [-15.793889, -47.882778];
+      const initialZoom = hasValidPin ? 17 : 4;
+
+      const map = L.map(containerRef.current, {
+        center: initialCenter,
+        zoom: initialZoom,
+        zoomControl: true,
+        scrollWheelZoom: true,
+      });
+
+      L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+        attribution: '&copy; OpenStreetMap',
+        maxZoom: 19,
+      }).addTo(map);
+
+      map.on('click', (evt: any) => {
+        const clickedLat = Number(evt.latlng.lat.toFixed(6));
+        const clickedLng = Number(evt.latlng.lng.toFixed(6));
+        lastDragCoordsRef.current = `${clickedLat},${clickedLng}`;
+        if (!markerRef.current) {
+          const m = L.marker([clickedLat, clickedLng], {
+            draggable: true,
+            icon: buildPinIcon(L),
+          }).addTo(map);
+          m.on('dragend', () => {
+            const p = m.getLatLng();
+            const dLat = Number(p.lat.toFixed(6));
+            const dLng = Number(p.lng.toFixed(6));
+            lastDragCoordsRef.current = `${dLat},${dLng}`;
+            onSelectRef.current(dLat, dLng);
+          });
+          markerRef.current = m;
+        } else {
+          markerRef.current.setLatLng([clickedLat, clickedLng]);
+        }
+        onSelectRef.current(clickedLat, clickedLng);
+      });
+
+      mapRef.current = map;
+      setMapReady(true);
+      setTimeout(() => {
+        try {
+          map.invalidateSize();
+        } catch (_) {}
+      }, 180);
+    };
+
+    void initMap();
+
+    return () => {
+      cancelled = true;
+      if (mapRef.current) {
+        try {
+          mapRef.current.remove();
+        } catch (_) {}
+        mapRef.current = null;
+        markerRef.current = null;
+      }
+    };
+  }, [buildPinIcon]);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    const L = leafletRef.current;
+    if (!mapReady || !map || !L) return;
+
+    if (!hasValidPin) {
+      if (markerRef.current) {
+        try {
+          markerRef.current.remove();
+        } catch (_) {}
+        markerRef.current = null;
+      }
+      return;
+    }
+
+    const lat = latitude as number;
+    const lng = longitude as number;
+
+    if (!markerRef.current) {
+      const m = L.marker([lat, lng], {
+        draggable: true,
+        icon: buildPinIcon(L),
+      }).addTo(map);
+      m.on('dragend', () => {
+        const p = m.getLatLng();
+        const dLat = Number(p.lat.toFixed(6));
+        const dLng = Number(p.lng.toFixed(6));
+        lastDragCoordsRef.current = `${dLat},${dLng}`;
+        onSelectRef.current(dLat, dLng);
+      });
+      markerRef.current = m;
+    } else {
+      markerRef.current.setLatLng([lat, lng]);
+    }
+
+    const key = `${lat},${lng}`;
+    if (lastDragCoordsRef.current !== key) {
+      map.setView([lat, lng], Math.max(map.getZoom(), 17), { animate: true });
+    } else {
+      lastDragCoordsRef.current = '';
+    }
+  }, [mapReady, hasValidPin, latitude, longitude, recenterNonce, buildPinIcon]);
+
+  return (
+    <div className="relative rounded-2xl overflow-hidden border border-gray-200 bg-slate-100">
+      <div ref={containerRef} className="w-full h-[240px] z-0" />
+      {!hasValidPin && (
+        <div className="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 z-[400] bg-white/95 backdrop-blur-xs border border-amber-200 text-amber-900 px-3.5 py-1.5 rounded-full text-[11px] font-bold shadow-sm whitespace-nowrap">
+          Busque pelo endereço acima ou clique no mapa para marcar a drogaria
+        </div>
+      )}
+    </div>
+  );
+};
+
 interface AdminSettingsProps {
   config: PharmacyConfig;
   onConfigUpdate: (config: PharmacyConfig) => void;
@@ -270,6 +467,18 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
   });
   const [isFetchingCep, setIsFetchingCep] = useState(false);
   const [cepError, setCepError] = useState("");
+  const [latInput, setLatInput] = useState<string>(() =>
+    isValidGeoCoordinatePair(config.latitude, config.longitude) ? String(config.latitude) : ""
+  );
+  const [lngInput, setLngInput] = useState<string>(() =>
+    isValidGeoCoordinatePair(config.latitude, config.longitude) ? String(config.longitude) : ""
+  );
+  const [isGeocodingStorePin, setIsGeocodingStorePin] = useState(false);
+  const [storePinFeedback, setStorePinFeedback] = useState<{
+    type: 'success' | 'warning' | 'error';
+    message: string;
+  } | null>(null);
+  const [pinRecenterNonce, setPinRecenterNonce] = useState(0);
 
   const [isUploadingAudio, setIsUploadingAudio] = useState(false);
   const [isUploadingLogo, setIsUploadingLogo] = useState(false);
@@ -811,7 +1020,18 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
       whatsapp_auto_send_order: Boolean(config.whatsappAutoSendOrder ?? config.whatsapp_auto_send_order ?? true),
       orderNotificationWhatsapp: config.orderNotificationWhatsapp ?? config.order_notification_whatsapp ?? "",
       order_notification_whatsapp: config.orderNotificationWhatsapp ?? config.order_notification_whatsapp ?? "",
+      latitude: isValidGeoCoordinatePair(config.latitude, config.longitude) ? config.latitude : undefined,
+      longitude: isValidGeoCoordinatePair(config.latitude, config.longitude) ? config.longitude : undefined,
     });
+
+    if (isValidGeoCoordinatePair(config.latitude, config.longitude)) {
+      setLatInput(String(config.latitude));
+      setLngInput(String(config.longitude));
+    } else {
+      setLatInput("");
+      setLngInput("");
+    }
+    setStorePinFeedback(null);
 
     if (config.street || config.neighborhood || config.city || config.cep) {
       setAddressData({
@@ -854,7 +1074,167 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
     config.whatsapp_auto_send_order,
     config.orderNotificationWhatsapp,
     config.order_notification_whatsapp,
+    config.latitude,
+    config.longitude,
   ]);
+
+  const applyStoreCoordinates = useCallback((lat: number, lng: number, recenter = false, feedbackMsg?: string) => {
+    const roundedLat = Number(lat.toFixed(6));
+    const roundedLng = Number(lng.toFixed(6));
+    setLatInput(String(roundedLat));
+    setLngInput(String(roundedLng));
+    setFormData((prev) => ({
+      ...prev,
+      latitude: roundedLat,
+      longitude: roundedLng,
+    }));
+    if (recenter) {
+      setPinRecenterNonce((n) => n + 1);
+    }
+    if (feedbackMsg) {
+      setStorePinFeedback({ type: 'success', message: feedbackMsg });
+    }
+  }, []);
+
+  const handleCoordinateInputChange = (field: 'lat' | 'lng', rawVal: string) => {
+    const extracted = extractCoordsFromTextOrMapUrl(rawVal);
+    if (extracted) {
+      applyStoreCoordinates(
+        extracted.lat,
+        extracted.lng,
+        true,
+        `Coordenadas detectadas (${extracted.lat.toFixed(6)}, ${extracted.lng.toFixed(6)}). Clique em Salvar Configurações para confirmar.`
+      );
+      return;
+    }
+
+    const sanitized = rawVal.replace(',', '.');
+    if (field === 'lat') {
+      setLatInput(rawVal);
+      const nextLat = Number(sanitized);
+      const currentLng = Number(lngInput.replace(',', '.'));
+      if (rawVal.trim() !== '' && isValidGeoCoordinatePair(nextLat, currentLng)) {
+        setFormData((prev) => ({ ...prev, latitude: nextLat, longitude: currentLng }));
+        setPinRecenterNonce((n) => n + 1);
+      }
+    } else {
+      setLngInput(rawVal);
+      const currentLat = Number(latInput.replace(',', '.'));
+      const nextLng = Number(sanitized);
+      if (rawVal.trim() !== '' && isValidGeoCoordinatePair(currentLat, nextLng)) {
+        setFormData((prev) => ({ ...prev, latitude: currentLat, longitude: nextLng }));
+        setPinRecenterNonce((n) => n + 1);
+      }
+    }
+  };
+
+  const handleGeocodeStorePin = async () => {
+    const cleanStreet = addressData.street.trim();
+    const cleanNumber = addressData.number.trim();
+    const cleanNeighborhood = addressData.neighborhood.trim();
+    const cleanCity = addressData.city.trim();
+    const cleanState = addressData.state.trim();
+    const cleanCepDigits = addressData.cep.replace(/\D/g, '');
+    const cleanCep = addressData.cep.trim();
+
+    if (!cleanCity && !cleanNeighborhood && cleanCepDigits.length < 8) {
+      setStorePinFeedback({
+        type: 'warning',
+        message: 'Preencha pelo menos Cidade, Bairro ou CEP nos campos de endereço acima para localizar o pino automaticamente.',
+      });
+      return;
+    }
+
+    const composedAddress = [
+      cleanStreet ? `${cleanStreet}${cleanNumber ? `, ${cleanNumber}` : ''}` : '',
+      cleanNeighborhood,
+      cleanCity ? `${cleanCity}${cleanState ? ` - ${cleanState}` : ''}` : '',
+      cleanCep,
+    ]
+      .filter(Boolean)
+      .join(', ');
+
+    if (!composedAddress) {
+      setStorePinFeedback({
+        type: 'warning',
+        message: 'Preencha o endereço da drogaria acima antes de buscar o pino no mapa.',
+      });
+      return;
+    }
+
+    setIsGeocodingStorePin(true);
+    setStorePinFeedback(null);
+
+    try {
+      const resolveBearer = async (forceRefresh = false): Promise<string> => {
+        try {
+          if (forceRefresh) {
+            const { data } = await supabase.auth.refreshSession();
+            if (data?.session?.access_token) return data.session.access_token;
+          } else {
+            const { data } = await supabase.auth.getSession();
+            if (data?.session?.access_token) return data.session.access_token;
+          }
+        } catch (_) {}
+        return session?.access_token || '';
+      };
+
+      const doGeocodeRequest = async (bearer: string) =>
+        fetch(`/api/v1/delivery-hub/branches/${encodeURIComponent(config.id)}/geocode`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}),
+          },
+          body: JSON.stringify({
+            address: composedAddress,
+            save: true,
+            persist: true,
+          }),
+        });
+
+      let token = await resolveBearer(false);
+      let res = await doGeocodeRequest(token);
+      if (res.status === 401) {
+        const refreshed = await resolveBearer(true);
+        if (refreshed && refreshed !== token) {
+          res = await doGeocodeRequest(refreshed);
+        }
+      }
+
+      const json = await res.json().catch(() => ({} as any));
+      if (!res.ok || (json?.ok !== true && json?.success === false)) {
+        throw new Error(
+          json?.error || 'Não foi possível localizar o endereço. Confira Rua, Bairro, Cidade e CEP ou clique diretamente no mapa.'
+        );
+      }
+
+      const foundLat = Number(json.lat ?? json.latitude);
+      const foundLng = Number(json.lng ?? json.longitude);
+      if (!isValidGeoCoordinatePair(foundLat, foundLng)) {
+        throw new Error('O serviço não retornou coordenadas válidas. Clique diretamente no mapa para posicionar o pino.');
+      }
+
+      const sourceLabel = json?.source ? ` (${json.source})` : '';
+      const approxNotice = json?.approximate
+        ? ' Posição aproximada pelo bairro/cidade — arraste o pino até a porta exata da drogaria e clique em Salvar Configurações.'
+        : ' Arraste o pino se quiser ajustar na porta exata da drogaria.';
+
+      applyStoreCoordinates(
+        foundLat,
+        foundLng,
+        true,
+        `Pino localizado com sucesso${sourceLabel}: ${foundLat.toFixed(6)}, ${foundLng.toFixed(6)}.${approxNotice}`
+      );
+    } catch (err: any) {
+      setStorePinFeedback({
+        type: 'error',
+        message: err?.message || 'Erro ao buscar localização pelo endereço cadastrado.',
+      });
+    } finally {
+      setIsGeocodingStorePin(false);
+    }
+  };
 
   const formatPhone = (value: string) => {
     const numbers = value.replace(/\D/g, '').slice(0, 11);
@@ -983,6 +1363,10 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
       if (addr.cep) finalAddress += (finalAddress ? " | CEP: " : "") + addr.cep;
     }
 
+    const parsedLat = latInput.trim() !== '' ? Number(latInput.trim().replace(',', '.')) : formData.latitude;
+    const parsedLng = lngInput.trim() !== '' ? Number(lngInput.trim().replace(',', '.')) : formData.longitude;
+    const hasCoordsToSave = isValidGeoCoordinatePair(parsedLat, parsedLng);
+
     const updatedFormData: PharmacyConfig = {
       ...formData,
       fullAddress: finalAddress || formData.fullAddress,
@@ -999,6 +1383,7 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
       bairro: addr.neighborhood || "",
       cidade: addr.city || "",
       uf: addr.state || "",
+      ...(hasCoordsToSave ? { latitude: parsedLat, longitude: parsedLng } : {}),
       razao_social: formData.razao_social || formData.razaoSocial || "",
       razaoSocial: formData.razao_social || formData.razaoSocial || "",
       farmaceutico_responsavel: formData.farmaceutico_responsavel || formData.farmaceuticoResponsavel || "",
@@ -1485,6 +1870,114 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
                           <option value="SP">SP</option><option value="SE">SE</option><option value="TO">TO</option>
                         </select>
                       </div>
+                    </div>
+
+                    {/* Localização da Farmácia no Mapa (Pino de Saída) */}
+                    <div className="pt-6 border-t border-gray-200/80 space-y-4">
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <div className="space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <h5 className="text-xs font-black uppercase text-gray-800 tracking-wider flex items-center gap-1.5">
+                              <Crosshair size={14} className="text-emerald-600" />
+                              Localização da Farmácia no Mapa (Pino de Saída)
+                            </h5>
+                            {isValidGeoCoordinatePair(formData.latitude, formData.longitude) ? (
+                              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-black uppercase">
+                                <CheckCircle size={11} /> Pino configurado
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-800 text-[10px] font-black uppercase">
+                                Pino não definido
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-xs text-gray-500 font-medium">
+                            Define o ponto de saída da loja no Mapa ao Vivo e no Roteirizador. Busque pelo endereço acima ou arraste o pino até a porta da drogaria.
+                          </p>
+                        </div>
+
+                        <button
+                          type="button"
+                          disabled={isGeocodingStorePin}
+                          onClick={() => void handleGeocodeStorePin()}
+                          className="shrink-0 px-4 py-3 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white rounded-2xl text-xs font-black uppercase tracking-wider flex items-center justify-center gap-2 shadow-sm transition-colors cursor-pointer"
+                        >
+                          {isGeocodingStorePin ? (
+                            <Loader2 size={15} className="animate-spin" />
+                          ) : (
+                            <MapPin size={15} />
+                          )}
+                          {isGeocodingStorePin ? 'Localizando...' : 'Buscar pino pelo endereço cadastrado'}
+                        </button>
+                      </div>
+
+                      {storePinFeedback && (
+                        <div
+                          className={`px-4 py-3 rounded-2xl text-xs font-bold flex items-start gap-2.5 ${
+                            storePinFeedback.type === 'success'
+                              ? 'bg-emerald-50 border border-emerald-200 text-emerald-800'
+                              : storePinFeedback.type === 'warning'
+                              ? 'bg-amber-50 border border-amber-200 text-amber-900'
+                              : 'bg-red-50 border border-red-200 text-red-700'
+                          }`}
+                        >
+                          {storePinFeedback.type === 'success' ? (
+                            <CheckCircle size={16} className="text-emerald-600 shrink-0 mt-0.5" />
+                          ) : (
+                            <AlertTriangle
+                              size={16}
+                              className={`shrink-0 mt-0.5 ${
+                                storePinFeedback.type === 'warning' ? 'text-amber-600' : 'text-red-600'
+                              }`}
+                            />
+                          )}
+                          <span>{storePinFeedback.message}</span>
+                        </div>
+                      )}
+
+                      <StoreLocationMiniMap
+                        latitude={formData.latitude}
+                        longitude={formData.longitude}
+                        recenterNonce={pinRecenterNonce}
+                        onSelectCoords={(newLat, newLng) =>
+                          applyStoreCoordinates(
+                            newLat,
+                            newLng,
+                            false,
+                            `Pino posicionado em ${newLat.toFixed(6)}, ${newLng.toFixed(6)}. Clique em Salvar Configurações para confirmar.`
+                          )
+                        }
+                      />
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                        <div className="space-y-1.5">
+                          <label className="text-[11px] font-black text-gray-400 uppercase tracking-widest">
+                            Latitude (ou cole link do Google Maps)
+                          </label>
+                          <input
+                            type="text"
+                            className="w-full bg-white border-2 border-transparent focus:border-brand rounded-2xl py-3.5 px-5 outline-none transition-all font-bold text-black text-sm tabular-nums"
+                            value={latInput}
+                            onChange={(e) => handleCoordinateInputChange('lat', e.target.value)}
+                            placeholder="-22.906800"
+                          />
+                        </div>
+                        <div className="space-y-1.5">
+                          <label className="text-[11px] font-black text-gray-400 uppercase tracking-widest">
+                            Longitude
+                          </label>
+                          <input
+                            type="text"
+                            className="w-full bg-white border-2 border-transparent focus:border-brand rounded-2xl py-3.5 px-5 outline-none transition-all font-bold text-black text-sm tabular-nums"
+                            value={lngInput}
+                            onChange={(e) => handleCoordinateInputChange('lng', e.target.value)}
+                            placeholder="-43.172900"
+                          />
+                        </div>
+                      </div>
+                      <p className="text-[11px] text-gray-500 font-medium">
+                        Dica: você pode arrastar o pino verde no mapa, clicar em qualquer ponto do mapa ou colar um link do Google Maps / par de coordenadas no campo Latitude.
+                      </p>
                     </div>
                 </div>
              </div>

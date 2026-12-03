@@ -11,6 +11,7 @@ const MANAGER_ADMIN_ROLES = new Set([
   "owner",
   "admin",
   "pharmacy_admin",
+  "manager",
   "gerente",
   "matriz",
   "admin_matriz",
@@ -3624,28 +3625,121 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
 
       let targetBranch: any = null;
       if (branchId && branchId !== "new") {
-        if (isSuperAdmin) {
-          const { data: byId } = await supabaseAdmin.from("tenants").select("*").eq("id", branchId).maybeSingle();
-          targetBranch = byId || null;
-          if (!targetBranch) {
-            const { data: bySlug } = await supabaseAdmin.from("tenants").select("*").eq("slug", branchId).maybeSingle();
-            targetBranch = bySlug || null;
+        const cleanBranchId = branchId.replace(/^store_/, "");
+        const { data: byId } = await supabaseAdmin.from("tenants").select("*").eq("id", cleanBranchId).maybeSingle();
+        targetBranch = byId || null;
+        if (!targetBranch) {
+          const { data: bySlug } = await supabaseAdmin.from("tenants").select("*").eq("slug", cleanBranchId).maybeSingle();
+          targetBranch = bySlug || null;
+        }
+        if (!targetBranch) {
+          return res.status(404).json({ success: false, error: "Loja não encontrada no cadastro." });
+        }
+
+        if (!isSuperAdmin) {
+          let userTenantRows: any[] = [];
+          try {
+            const orFilters: string[] = [`supabase_user_id.eq.${user.id}`, `id.eq.${user.id}`];
+            if (userEmail) orFilters.push(`email.ilike.${userEmail}`);
+            const { data: tuRows } = await supabaseAdmin
+              .from("tenant_users")
+              .select("*")
+              .or(orFilters.join(","));
+            if (Array.isArray(tuRows)) {
+              userTenantRows = tuRows.filter((r: any) => r.is_active !== false);
+            }
+          } catch (_) {}
+
+          const matchedTu =
+            userTenantRows.find(
+              (r: any) =>
+                String(r.tenant_id || "").trim() === String(targetBranch.id) ||
+                (targetBranch.slug && String(r.tenant_id || "").trim() === String(targetBranch.slug))
+            ) || userTenantRows[0];
+
+          let resolvedRole = String(matchedTu?.role || metaRole || "").toLowerCase().trim();
+          const isDirectOwnerOrAdminEmail =
+            (targetBranch.admin_email && String(targetBranch.admin_email).toLowerCase().trim() === userEmail) ||
+            (targetBranch.owner_id && String(targetBranch.owner_id) === String(user.id)) ||
+            String(targetBranch.id) === String(user.id);
+
+          if (!resolvedRole && isDirectOwnerOrAdminEmail) {
+            resolvedRole = "owner";
           }
-          if (!targetBranch) {
-            return res.status(404).json({ success: false, error: "Loja não encontrada no cadastro." });
+
+          if (
+            COURIER_ROLES.has(resolvedRole) ||
+            (!MANAGER_ADMIN_ROLES.has(resolvedRole) && !DELIVERY_MANAGER_ROLES.has(resolvedRole))
+          ) {
+            return res.status(403).json({
+              success: false,
+              error: "Sem permissão para atualizar coordenadas da loja.",
+            });
           }
-        } else {
-          const hubAuth = await authenticateDeliveryHubRequest(supabaseAdmin, req, branchId);
-          if ("error" in hubAuth) {
-            return res.status(hubAuth.status).json({ success: false, error: hubAuth.error });
+
+          const metaTenantId = String(user.user_metadata?.tenant_id || user.user_metadata?.store_id || "")
+            .trim()
+            .replace(/^store_/, "");
+
+          const directStoreMatch =
+            isDirectOwnerOrAdminEmail ||
+            (metaTenantId &&
+              (metaTenantId === String(targetBranch.id) ||
+                (targetBranch.slug && metaTenantId === String(targetBranch.slug)))) ||
+            userTenantRows.some((r: any) => {
+              const tid = String(r.tenant_id || "").trim().replace(/^store_/, "");
+              return tid === String(targetBranch.id) || (targetBranch.slug && tid === String(targetBranch.slug));
+            });
+
+          let networkMatch = false;
+          if (!directStoreMatch) {
+            if (isTenantDeliveryHubEnabled(targetBranch)) {
+              const hubAuth = await authenticateDeliveryHubRequest(supabaseAdmin, req, String(targetBranch.id));
+              if (
+                hubAuth.ok &&
+                !hubAuth.ctx.isCourier &&
+                hubAuth.ctx.authorizedBranches.some((b: any) => String(b.id) === String(targetBranch.id))
+              ) {
+                networkMatch = true;
+              }
+            }
+
+            if (!networkMatch && MANAGER_ADMIN_ROLES.has(resolvedRole)) {
+              const targetNetId = String(
+                targetBranch.network_id || (targetBranch.is_network_master ? targetBranch.id : "")
+              ).trim();
+              if (targetNetId) {
+                const candidateTenantIds = Array.from(
+                  new Set(
+                    [
+                      metaTenantId,
+                      String(user.id),
+                      ...userTenantRows.map((r: any) => String(r.tenant_id || "").trim().replace(/^store_/, "")),
+                    ].filter(Boolean)
+                  )
+                );
+                if (candidateTenantIds.includes(targetNetId)) {
+                  networkMatch = true;
+                } else if (candidateTenantIds.length > 0) {
+                  const { data: userTenants } = await supabaseAdmin
+                    .from("tenants")
+                    .select("id, is_network_master, network_id")
+                    .in("id", candidateTenantIds);
+                  networkMatch = (userTenants || []).some(
+                    (ut: any) =>
+                      (ut.is_network_master && String(ut.id) === targetNetId) ||
+                      (ut.network_id && String(ut.network_id).trim() === targetNetId)
+                  );
+                }
+              }
+            }
           }
-          if (hubAuth.ctx.isCourier) {
-            return res.status(403).json({ success: false, error: "Sem permissão para atualizar coordenadas da loja." });
-          }
-          targetBranch =
-            hubAuth.ctx.authorizedBranches.find((b: any) => String(b.id) === branchId) || null;
-          if (!targetBranch) {
-            return res.status(403).json({ success: false, error: "Filial não pertence à rede autorizada." });
+
+          if (!directStoreMatch && !networkMatch) {
+            return res.status(403).json({
+              success: false,
+              error: "Filial não pertence à loja ou rede autorizada.",
+            });
           }
         }
       } else if (!isSuperAdmin) {

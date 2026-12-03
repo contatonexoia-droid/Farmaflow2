@@ -63,12 +63,6 @@ export const SuperAdminManager: React.FC<SuperAdminManagerProps> = ({ session, o
   const [selectedTenantForIntegration, setSelectedTenantForIntegration] = useState<PharmacyConfig | null>(null);
   const [integrationLogs, setIntegrationLogs] = useState<any[]>([]);
   const [isSyncingInovafarma, setIsSyncingInovafarma] = useState(false);
-  const [geocodingBranch, setGeocodingBranch] = useState(false);
-  const [geocodeQueryInput, setGeocodeQueryInput] = useState('');
-  const [geocodeFeedback, setGeocodeFeedback] = useState<{
-    type: 'success' | 'error';
-    message: string;
-  } | null>(null);
   const [inovafarmaSyncFeedback, setInovafarmaSyncFeedback] = useState<{
     type: 'success' | 'error';
     message: string;
@@ -773,8 +767,6 @@ const [editData, setEditData] = useState<Partial<PharmacyConfig>>({
     setIsEditing(true);
     setAttemptedSave(false);
     setSaveError(null);
-    setGeocodeQueryInput('');
-    setGeocodeFeedback(null);
   };
 
   const calculateNewExpiration = (currentExpiration: string | undefined, period: RenewalPeriod) => {
@@ -1471,8 +1463,6 @@ const [editData, setEditData] = useState<Partial<PharmacyConfig>>({
               setIsEditing(true);
               setAttemptedSave(false);
               setSaveError(null);
-              setGeocodeQueryInput('');
-              setGeocodeFeedback(null);
             }}
             className="bg-gray-900 text-white px-8 py-4 rounded-3xl font-black shadow-xl hover:bg-gray-800 transition-all flex items-center justify-center gap-2 w-full xl:w-auto shrink-0"
         >
@@ -2159,7 +2149,7 @@ const [editData, setEditData] = useState<Partial<PharmacyConfig>>({
 
                         {editData.deliveryHubEnabled && (
                           <div className="pt-3 border-t border-emerald-200/70 space-y-4 animate-in fade-in slide-in-from-top-2">
-                            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-end">
                               <div className="space-y-1">
                                 <label className="text-[11px] font-black uppercase text-gray-800 ml-1">
                                   SLA Alvo de Entrega (min)
@@ -2173,157 +2163,33 @@ const [editData, setEditData] = useState<Partial<PharmacyConfig>>({
                                   onChange={e => setEditData({ ...editData, deliverySlaMinutes: Number(e.target.value) || 45 })}
                                 />
                               </div>
-                              <div className="space-y-1">
-                                <label className="text-[11px] font-black uppercase text-gray-800 ml-1">
-                                  Latitude da Filial (Opcional)
-                                </label>
-                                <input
-                                  type="number"
-                                  step="any"
-                                  className="w-full bg-white p-3.5 rounded-xl border-2 border-emerald-200 focus:border-emerald-500 outline-none font-bold text-black text-sm"
-                                  placeholder="-22.9068"
-                                  value={editData.latitude ?? ''}
-                                  onChange={e => setEditData({ ...editData, latitude: e.target.value === '' ? undefined : Number(e.target.value) })}
-                                />
-                              </div>
-                              <div className="space-y-1">
-                                <label className="text-[11px] font-black uppercase text-gray-800 ml-1">
-                                  Longitude da Filial (Opcional)
-                                </label>
-                                <input
-                                  type="number"
-                                  step="any"
-                                  className="w-full bg-white p-3.5 rounded-xl border-2 border-emerald-200 focus:border-emerald-500 outline-none font-bold text-black text-sm"
-                                  placeholder="-43.1729"
-                                  value={editData.longitude ?? ''}
-                                  onChange={e => setEditData({ ...editData, longitude: e.target.value === '' ? undefined : Number(e.target.value) })}
-                                />
-                              </div>
-                            </div>
 
-                            <div className="space-y-2.5 bg-white p-4 rounded-xl border border-emerald-200/80">
-                              <div className="space-y-1">
-                                <label className="text-[11px] font-black uppercase text-gray-700 block">
-                                  Endereço, CEP ou link do Google Maps para busca (opcional)
-                                </label>
-                                <input
-                                  type="text"
-                                  className="w-full bg-gray-50 focus:bg-white p-3 rounded-xl border border-emerald-200 focus:border-emerald-500 outline-none font-bold text-black text-xs"
-                                  placeholder="Ex: Av. Paulista, 1000, São Paulo - SP ou cole o link do Google Maps"
-                                  value={geocodeQueryInput}
-                                  onChange={e => setGeocodeQueryInput(e.target.value)}
-                                />
-                              </div>
-
-                              <div className="flex flex-wrap items-center justify-between gap-2">
-                                <button
-                                  type="button"
-                                  disabled={geocodingBranch}
-                                  onClick={async () => {
-                                    const composedAddress = [
-                                      addressData.street ? `${addressData.street}${addressData.number ? `, ${addressData.number}` : ''}` : '',
-                                      addressData.neighborhood,
-                                      addressData.city ? `${addressData.city}${addressData.state ? ` - ${addressData.state}` : ''}` : '',
-                                      addressData.cep,
-                                    ].filter(Boolean).join(', ') || editData.fullAddress || '';
-
-                                    const addressToSend = geocodeQueryInput.trim() || composedAddress.trim();
-                                    if (!addressToSend && !editData.id) {
-                                      setGeocodeFeedback({
-                                        type: 'error',
-                                        message: 'Preencha o endereço em Dados da Loja ou digite o endereço/CEP acima para buscar.',
-                                      });
-                                      return;
-                                    }
-
-                                    setGeocodingBranch(true);
-                                    setGeocodeFeedback(null);
-                                    try {
-                                      const headers = await getSuperAdminAuthHeaders();
-                                      const res = await fetch(
-                                        `/api/v1/delivery-hub/branches/${encodeURIComponent(editData.id || 'new')}/geocode`,
-                                        {
-                                          method: 'POST',
-                                          headers: {
-                                            'Content-Type': 'application/json',
-                                            ...headers,
-                                          },
-                                          body: JSON.stringify({
-                                            ...(addressToSend ? { address: addressToSend } : {}),
-                                            save: Boolean(editData.id),
-                                            persist: Boolean(editData.id),
-                                          }),
-                                        }
-                                      );
-                                      const json = await res.json().catch(() => ({} as any));
-                                      if (!res.ok || (json?.ok !== true && json?.success === false)) {
-                                        throw new Error(json?.error || 'Não foi possível localizar as coordenadas pelo endereço.');
-                                      }
-                                      const foundLat = Number(json.lat ?? json.latitude);
-                                      const foundLng = Number(json.lng ?? json.longitude);
-                                      if (!Number.isFinite(foundLat) || !Number.isFinite(foundLng)) {
-                                        throw new Error('Resposta sem coordenadas válidas.');
-                                      }
-
-                                      setEditData((prev) => ({
-                                        ...prev,
-                                        latitude: foundLat,
-                                        longitude: foundLng,
-                                      }));
-
-                                      if (editData.id) {
-                                        setTenants((prev) =>
-                                          prev.map((t) =>
-                                            t.id === editData.id
-                                              ? { ...t, latitude: foundLat, longitude: foundLng }
-                                              : t
-                                          )
-                                        );
-                                      }
-
-                                      const sourceLabel = json?.source ? ` via ${json.source}` : '';
-                                      const approxLabel = json?.approximate ? ' (aproximada pelo bairro/cidade)' : '';
-                                      setGeocodeFeedback({
-                                        type: 'success',
-                                        message: `Coordenadas encontradas (${foundLat.toFixed(6)}, ${foundLng.toFixed(6)})${sourceLabel}${approxLabel}.`,
-                                      });
-                                    } catch (err: any) {
-                                      setGeocodeFeedback({
-                                        type: 'error',
-                                        message: err?.message || 'Erro ao buscar coordenadas pelo endereço.',
-                                      });
-                                    } finally {
-                                      setGeocodingBranch(false);
-                                    }
-                                  }}
-                                  className="px-4 py-2.5 bg-emerald-700 hover:bg-emerald-800 text-white rounded-xl text-xs font-black flex items-center gap-2 transition-colors disabled:opacity-50 cursor-pointer"
-                                >
-                                  {geocodingBranch ? <Loader2 size={14} className="animate-spin" /> : <MapPin size={14} />}
-                                  {geocodingBranch ? 'Buscando coordenadas...' : 'Buscar coordenadas pelo endereço da loja'}
-                                </button>
-                                {editData.latitude !== undefined && editData.longitude !== undefined && (
-                                  <span className="text-[11px] font-bold text-emerald-800 tabular-nums">
-                                    Coordenadas prontas: {Number(editData.latitude).toFixed(5)}, {Number(editData.longitude).toFixed(5)}
-                                  </span>
+                              <div className="bg-white px-4 py-3 rounded-xl border border-emerald-200/80 flex items-center gap-2.5">
+                                {editData.latitude !== undefined &&
+                                editData.longitude !== undefined &&
+                                Number.isFinite(Number(editData.latitude)) &&
+                                Number.isFinite(Number(editData.longitude)) &&
+                                (Number(editData.latitude) !== 0 || Number(editData.longitude) !== 0) ? (
+                                  <>
+                                    <CheckCircle2 size={16} className="text-emerald-600 shrink-0" />
+                                    <div className="min-w-0">
+                                      <p className="text-xs font-black text-emerald-800">
+                                        Pino da loja configurado ✓
+                                      </p>
+                                      <p className="text-[11px] text-gray-500 font-medium tabular-nums truncate">
+                                        {Number(editData.latitude).toFixed(5)}, {Number(editData.longitude).toFixed(5)}
+                                      </p>
+                                    </div>
+                                  </>
+                                ) : (
+                                  <>
+                                    <MapPin size={16} className="text-amber-600 shrink-0" />
+                                    <p className="text-xs font-bold text-amber-800 leading-snug">
+                                      Pino ainda não definido — configure em Configurações da Loja
+                                    </p>
+                                  </>
                                 )}
                               </div>
-
-                              {geocodeFeedback && (
-                                <div
-                                  className={`px-3 py-2.5 rounded-xl text-xs font-bold flex items-start gap-2 ${
-                                    geocodeFeedback.type === 'success'
-                                      ? 'bg-emerald-50 border border-emerald-200 text-emerald-800'
-                                      : 'bg-red-50 border border-red-200 text-red-700'
-                                  }`}
-                                >
-                                  {geocodeFeedback.type === 'success' ? (
-                                    <CheckCircle2 size={15} className="text-emerald-600 shrink-0 mt-0.5" />
-                                  ) : (
-                                    <AlertCircle size={15} className="text-red-600 shrink-0 mt-0.5" />
-                                  )}
-                                  <span>{geocodeFeedback.message}</span>
-                                </div>
-                              )}
                             </div>
 
                             <div className="bg-white p-4 rounded-xl border border-emerald-200/80 space-y-2">
