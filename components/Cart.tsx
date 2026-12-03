@@ -51,6 +51,7 @@ import {
   isValidCpf,
   sanitizeCpf,
 } from "../utils/cpf";
+import { calculateDeliveryFee } from "../utils/deliveryFee";
 
 const GENERIC_PLACEHOLDER = "https://i.imgur.com/fLz8F3X.png";
 
@@ -908,87 +909,39 @@ export const Cart: React.FC<CartProps> = ({
   const discount = calculateCouponDiscount();
   
   useEffect(() => {
-    if (!tenant?.deliverySettings?.enabled || deliveryMode === "pickup") {
-      setDeliveryFee(0);
-      setDeliveryError("");
-      return;
-    }
+    const syncResult = calculateDeliveryFee({
+      deliverySettings: tenant?.deliverySettings,
+      deliveryMode,
+      subtotal,
+      neighborhood: customer.neighborhood,
+      address: customer.address,
+      addressNumber: customer.addressNumber,
+      city: customer.city,
+      cep: customer.cep,
+    });
 
-    const minFree = tenant?.deliverySettings?.minOrderForFreeDelivery || 0;
-    if (minFree > 0 && subtotal >= minFree) {
-      setDeliveryFee(0);
-      setDeliveryError("");
-      return;
-    }
-
-    const dType = tenant?.deliverySettings?.delivery_fee_type || tenant?.deliverySettings?.type || "fixed";
-    const isNeighborhoodType = dType === "neighborhood";
-    const isDistanceType = dType === "dynamic" || dType === "distance";
-
-    // 1. Modalidade Taxa por Bairro
-    if (isNeighborhoodType) {
-      const cleanNeighborhood = (customer.neighborhood || "").trim().toLowerCase();
-      if (!cleanNeighborhood) {
-        setDeliveryFee(0);
-        setDeliveryError("");
-        return;
-      }
-
-      const activeNeighborhoods = (tenant?.deliverySettings?.neighborhoods || []).filter(
-        (n: any) => n.active !== false
-      );
-
-      const matched = activeNeighborhoods.find(
-        (n: any) => n.name.trim().toLowerCase() === cleanNeighborhood
-      );
-
-      if (matched) {
-        setDeliveryFee(Number(matched.fee) || 0);
-        setDeliveryError("");
-        return;
-      }
-
-      // Fallback para taxa padrão caso bairro não conste na lista
-      const defaultFee = tenant?.deliverySettings?.defaultNeighborhoodFee;
-      if (defaultFee !== undefined && Number(defaultFee) > 0) {
-        setDeliveryFee(Number(defaultFee));
-        setDeliveryError("");
-        return;
-      }
-
-      if (activeNeighborhoods.length > 0) {
-        setDeliveryFee(0);
-        setDeliveryError("Bairro fora da área de entrega atendida.");
-      } else {
-        setDeliveryFee(tenant?.deliverySettings?.fee || 0);
-        setDeliveryError("");
-      }
-      return;
-    }
-
-    // 2. Modalidade Taxa Fixa
-    if (!isDistanceType) {
-      setDeliveryFee(tenant?.deliverySettings?.fee || 0);
-      setDeliveryError("");
+    if (!syncResult.requiresRemoteDistance) {
+      setDeliveryFee(syncResult.fee);
+      setDeliveryError(syncResult.error || "");
       return;
     }
 
     // 3. Modalidade Taxa Dinâmica / Distância por KM
-    if (isDistanceType) {
-      const cleanAddress = customer.address || "";
-      const cleanNeighborhood = customer.neighborhood || "";
-      const cleanCity = customer.city || "";
-      const cleanNumber = customer.addressNumber || "";
-      const cleanCep = customer.cep || "";
+    if (syncResult.isAddressIncomplete) {
+      setDeliveryFee(0);
+      setDeliveryError(""); // Don't show error until they type
+      return;
+    }
 
-      const isAddressIncomplete = !cleanAddress || !cleanNeighborhood || !cleanCity;
-      if (isAddressIncomplete) {
-        setDeliveryFee(0);
-        setDeliveryError(""); // Don't show error until they type
-        return;
-      }
+    const cleanAddress = customer.address || "";
+    const cleanNeighborhood = customer.neighborhood || "";
+    const cleanCity = customer.city || "";
+    const cleanNumber = customer.addressNumber || "";
+    const cleanCep = customer.cep || "";
 
-      const fullAddress = `${cleanAddress}, ${cleanNumber || "S/N"} - ${cleanNeighborhood}, ${cleanCity} ${cleanCep ? `- CEP: ${cleanCep}` : ""}`;
+    const fullAddress =
+      syncResult.fullAddress ||
+      `${cleanAddress}, ${cleanNumber || "S/N"} - ${cleanNeighborhood}, ${cleanCity} ${cleanCep ? `- CEP: ${cleanCep}` : ""}`;
       
       const fetchDynamicFee = async () => {
         setIsCalculatingFee(true);
@@ -1034,7 +987,6 @@ export const Cart: React.FC<CartProps> = ({
 
       const debounceTimeout = setTimeout(fetchDynamicFee, 1000);
       return () => clearTimeout(debounceTimeout);
-    }
   }, [
     tenant?.deliverySettings,
     tenant?.id,

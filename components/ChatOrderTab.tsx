@@ -24,6 +24,10 @@ import {
   isValidCpf,
   sanitizeCpf,
 } from '../utils/cpf';
+import {
+  calculateDeliveryFee,
+  fetchRemoteDeliveryFee,
+} from '../utils/deliveryFee';
 import { ChatCartItem } from './ChatCatalogTab';
 
 export interface ChatOrderDraft {
@@ -167,10 +171,17 @@ export const ChatOrderTab: React.FC<ChatOrderTabProps> = ({
   const [isLookingUpCep, setIsLookingUpCep] = useState(false);
   const [isCalculatingFee, setIsCalculatingFee] = useState(false);
   const [feeNote, setFeeNote] = useState<string | null>(null);
+  const [feeNoteIsError, setFeeNoteIsError] = useState(false);
   const [isValidatingCoupon, setIsValidatingCoupon] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   const lastCepFetchedRef = useRef<string>('');
+  const autoCalcTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const calcRequestSeqRef = useRef<number>(0);
+  const latestDraftRef = useRef<ChatOrderDraft>(draft);
+  latestDraftRef.current = draft;
+  const latestSubtotalRef = useRef<number>(0);
+  const latestDeliverySettingsRef = useRef<any>(null);
   const contextCacheRef = useRef<
     Map<string, { lastAddress: any; storeConfig: ChatCheckoutStoreConfig | null }>
   >(new Map());
@@ -233,6 +244,31 @@ export const ChatOrderTab: React.FC<ChatOrderTabProps> = ({
       draft.items.reduce((sum, item) => sum + computePreviewLineTotal(item), 0).toFixed(2)
     );
   }, [draft.items]);
+  latestSubtotalRef.current = itemsSubtotal;
+
+  const effectiveDeliverySettings = useMemo(
+    () => storeConfig?.deliverySettings || tenant?.deliverySettings || null,
+    [storeConfig?.deliverySettings, tenant?.deliverySettings]
+  );
+  latestDeliverySettingsRef.current = effectiveDeliverySettings;
+
+  const activeNeighborhoodSuggestions = useMemo(() => {
+    const dType =
+      effectiveDeliverySettings?.delivery_fee_type ||
+      effectiveDeliverySettings?.type ||
+      'fixed';
+    if (!effectiveDeliverySettings?.enabled || dType !== 'neighborhood') {
+      return [] as Array<{ name: string; fee?: number }>;
+    }
+    return (effectiveDeliverySettings?.neighborhoods || []).filter(
+      (n: any) => n && n.active !== false && String(n.name || '').trim().length > 0
+    );
+  }, [effectiveDeliverySettings]);
+
+  const neighborhoodDatalistId = useMemo(
+    () => `chat-order-neighborhoods-${conversationId || 'default'}`,
+    [conversationId]
+  );
 
   const hasPrescriptionItem = useMemo(
     () => draft.items.some((i) => Boolean(i.product.requires_prescription)),
@@ -291,54 +327,142 @@ export const ChatOrderTab: React.FC<ChatOrderTabProps> = ({
     return Math.max(0, Number((itemsSubtotal - discountAmount + numericDeliveryFee).toFixed(2)));
   }, [itemsSubtotal, discountAmount, numericDeliveryFee]);
 
-  const calculateDeliveryFeeAuto = async (opts: { force?: boolean } = {}) => {
-    if (draft.deliveryMode !== 'delivery') return;
-    if (!opts.force && draft.deliveryFeeManualOverride) return;
+  const calculateDeliveryFeeAuto = async (
+    opts: { force?: boolean; draftOverride?: Partial<ChatOrderDraft> } = {}
+  ) => {
+    if (autoCalcTimerRef.current) {
+      clearTimeout(autoCalcTimerRef.current);
+      autoCalcTimerRef.current = null;
+    }
+
+    const currentDraft: ChatOrderDraft = {
+      ...latestDraftRef.current,
+      ...(opts.draftOverride || {}),
+    };
+    const currentSubtotal = latestSubtotalRef.current;
+    const dSettings = latestDeliverySettingsRef.current;
+
+    if (currentDraft.deliveryMode !== 'delivery') return;
+    if (currentDraft.items.length === 0) return;
+    if (!opts.force && currentDraft.deliveryFeeManualOverride) return;
     if (!tenantId || tenantId === 'tenant-id') return;
 
-    const dSettings = storeConfig?.deliverySettings || tenant?.deliverySettings;
-    if (dSettings && dSettings.enabled === false) {
-      onUpdateDraft((p) => ({ ...p, deliveryFee: '0.00' }));
-      setFeeNote('Entrega grátis (taxa desabilitada na loja)');
+    if (!dSettings && !opts.force) return;
+
+    const syncResult = dSettings
+      ? calculateDeliveryFee({
+          deliverySettings: dSettings,
+          deliveryMode: currentDraft.deliveryMode,
+          subtotal: currentSubtotal,
+          neighborhood: currentDraft.neighborhood,
+          address: currentDraft.address,
+          addressNumber: currentDraft.addressNumber,
+          city: currentDraft.city,
+          cep: currentDraft.cep,
+        })
+      : {
+          fee: 0,
+          isFreeDelivery: false,
+          requiresRemoteDistance: true,
+          isAddressIncomplete:
+            !currentDraft.address.trim() ||
+            !currentDraft.neighborhood.trim() ||
+            !currentDraft.city.trim(),
+          fullAddress: `${currentDraft.address.trim()}, ${
+            currentDraft.addressNumber.trim() || 'S/N'
+          } - ${currentDraft.neighborhood.trim()}, ${currentDraft.city.trim()} ${
+            currentDraft.cep.trim() ? `- CEP: ${currentDraft.cep.trim()}` : ''
+          }`,
+        };
+
+    if (!syncResult.requiresRemoteDistance) {
+      if (syncResult.isAddressIncomplete) {
+        if (opts.force) {
+          const msg = syncResult.note || 'Informe o bairro para calcular a taxa da loja.';
+          setFeeNote(msg);
+          setFeeNoteIsError(true);
+          toast.info(msg);
+        } else {
+          setFeeNote(syncResult.note || null);
+          setFeeNoteIsError(false);
+        }
+        return;
+      }
+
+      if (syncResult.error) {
+        onUpdateDraft((p) => ({
+          ...p,
+          deliveryFee: '0.00',
+          deliveryFeeManualOverride: false,
+        }));
+        setFeeNote(syncResult.error);
+        setFeeNoteIsError(true);
+        if (opts.force) {
+          toast.warning(syncResult.error);
+        }
+        return;
+      }
+
+      onUpdateDraft((p) => ({
+        ...p,
+        deliveryFee: syncResult.fee.toFixed(2),
+        deliveryFeeManualOverride: false,
+      }));
+      setFeeNote(syncResult.note || 'Taxa calculada pelas regras da loja');
+      setFeeNoteIsError(false);
       return;
     }
 
-    const fullCustomerAddr = [
-      draft.address,
-      draft.addressNumber || 'S/N',
-      draft.neighborhood,
-      draft.city,
-    ]
-      .filter((x) => String(x || '').trim().length > 0)
-      .join(', ');
-
-    if (!draft.neighborhood && !fullCustomerAddr && dSettings?.type !== 'fixed') {
+    if (syncResult.isAddressIncomplete) {
+      if (opts.force) {
+        const msg = 'Preencha Rua, Bairro e Cidade para calcular a taxa por distância.';
+        setFeeNote(msg);
+        setFeeNoteIsError(true);
+        toast.info(msg);
+      } else {
+        setFeeNote(syncResult.note || null);
+        setFeeNoteIsError(false);
+      }
       return;
     }
 
+    const reqId = ++calcRequestSeqRef.current;
     setIsCalculatingFee(true);
     setFeeNote(null);
+    setFeeNoteIsError(false);
+
     try {
-      const res = await fetch('/api/delivery-fee', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          tenantId,
-          customerAddress: fullCustomerAddr,
-          neighborhood: draft.neighborhood,
-          orderTotal: itemsSubtotal,
-          addressParts: {
-            street: draft.address,
-            number: draft.addressNumber,
-            neighborhood: draft.neighborhood,
-            city: draft.city,
-            cep: draft.cep,
-          },
-        }),
+      const json = await fetchRemoteDeliveryFee({
+        tenantId,
+        fullAddress: syncResult.fullAddress || '',
+        subtotal: currentSubtotal,
+        addressParts: {
+          street: currentDraft.address.trim(),
+          number: currentDraft.addressNumber.trim(),
+          neighborhood: currentDraft.neighborhood.trim(),
+          city: currentDraft.city.trim(),
+          cep: currentDraft.cep.trim(),
+        },
       });
-      const json = await res.json().catch(() => null);
-      if (res.ok && json?.success) {
-        const feeVal = Number(json.fee) || 0;
+
+      if (reqId !== calcRequestSeqRef.current) return;
+
+      if (json.success || json.fallback) {
+        if (Number(json.fee) === -1) {
+          onUpdateDraft((p) => ({
+            ...p,
+            deliveryFee: '0.00',
+            deliveryFeeManualOverride: false,
+          }));
+          setFeeNote('Frete a combinar — informe o valor manualmente se necessário');
+          setFeeNoteIsError(true);
+          if (opts.force) {
+            toast.info('Frete a combinar para este endereço.');
+          }
+          return;
+        }
+
+        const feeVal = Math.max(0, Number(json.fee) || 0);
         onUpdateDraft((p) => ({
           ...p,
           deliveryFee: feeVal.toFixed(2),
@@ -348,40 +472,85 @@ export const ChatOrderTab: React.FC<ChatOrderTabProps> = ({
           setFeeNote('Frete grátis pelas regras da loja');
         } else if (json.neighborhood) {
           setFeeNote(`Taxa automática (${json.neighborhood})`);
+        } else if (typeof json.distanceKm === 'number' && json.distanceKm > 0) {
+          setFeeNote(`Taxa automática (${json.distanceKm.toFixed(1)} km)`);
         } else {
           setFeeNote('Taxa calculada pelas regras da loja');
         }
-      } else if (json?.message) {
-        setFeeNote(json.message);
+        setFeeNoteIsError(false);
+      } else {
+        const errMsg = json.message || 'Não foi possível calcular a taxa para este endereço.';
+        setFeeNote(errMsg);
+        setFeeNoteIsError(true);
+        if (opts.force) {
+          toast.warning(errMsg);
+        }
       }
-    } catch (_) {
+    } catch (err: any) {
+      if (reqId !== calcRequestSeqRef.current) return;
+      const errMsg = err?.message || 'Erro ao calcular taxa de entrega.';
+      setFeeNote(errMsg);
+      setFeeNoteIsError(true);
+      if (opts.force) {
+        toast.error(errMsg);
+      }
     } finally {
-      setIsCalculatingFee(false);
+      if (reqId === calcRequestSeqRef.current) {
+        setIsCalculatingFee(false);
+      }
     }
   };
 
-  // Auto-calcula taxa de entrega quando bairro/subtotal/modalidade mudam (se não houver override manual)
+  // Auto-calcula taxa de entrega quando endereço/CEP/bairro/subtotal/modalidade mudam (preservando ajuste manual)
   useEffect(() => {
-    if (draft.deliveryMode !== 'delivery' || draft.deliveryFeeManualOverride) return;
-    const timer = setTimeout(() => {
-      calculateDeliveryFeeAuto();
-    }, 450);
-    return () => clearTimeout(timer);
+    if (
+      draft.deliveryMode !== 'delivery' ||
+      draft.items.length === 0 ||
+      draft.deliveryFeeManualOverride
+    ) {
+      return;
+    }
+
+    if (autoCalcTimerRef.current) {
+      clearTimeout(autoCalcTimerRef.current);
+    }
+
+    autoCalcTimerRef.current = setTimeout(() => {
+      autoCalcTimerRef.current = null;
+      void calculateDeliveryFeeAuto({ force: false });
+    }, 350);
+
+    return () => {
+      if (autoCalcTimerRef.current) {
+        clearTimeout(autoCalcTimerRef.current);
+        autoCalcTimerRef.current = null;
+      }
+    };
   }, [
+    tenantId,
     draft.deliveryMode,
+    draft.cep,
+    draft.address,
+    draft.addressNumber,
     draft.neighborhood,
     draft.city,
+    draft.items.length,
+    draft.deliveryFeeManualOverride,
     itemsSubtotal,
-    storeConfig?.deliverySettings,
+    effectiveDeliverySettings,
   ]);
+
+  const handleAddressFieldBlur = () => {
+    if (latestDraftRef.current.deliveryMode !== 'delivery') return;
+    if (latestDraftRef.current.deliveryFeeManualOverride) return;
+    void calculateDeliveryFeeAuto({ force: false });
+  };
 
   const handleUseLastAddress = async () => {
     const cleanPhone = String(contactPhone || '').replace(/\D/g, '');
     if (savedAddress) {
-      onUpdateDraft((prev) => ({
-        ...prev,
+      const nextPatch: Partial<ChatOrderDraft> = {
         deliveryMode: 'delivery',
-        customerName: prev.customerName || savedAddress.customer_name || '',
         cep: formatCepInput(savedAddress.cep || ''),
         address: savedAddress.street || '',
         addressNumber: savedAddress.number || '',
@@ -389,8 +558,14 @@ export const ChatOrderTab: React.FC<ChatOrderTabProps> = ({
         neighborhood: savedAddress.neighborhood || '',
         city: savedAddress.city || '',
         deliveryFeeManualOverride: false,
+      };
+      onUpdateDraft((prev) => ({
+        ...prev,
+        ...nextPatch,
+        customerName: prev.customerName || savedAddress.customer_name || '',
       }));
       toast.success('Último endereço cadastrado preenchido!');
+      void calculateDeliveryFeeAuto({ force: false, draftOverride: nextPatch });
       return;
     }
 
@@ -410,10 +585,8 @@ export const ChatOrderTab: React.FC<ChatOrderTabProps> = ({
       if (res.ok && json?.lastAddress) {
         const addr = json.lastAddress;
         setSavedAddress(addr);
-        onUpdateDraft((prev) => ({
-          ...prev,
+        const nextPatch: Partial<ChatOrderDraft> = {
           deliveryMode: 'delivery',
-          customerName: prev.customerName || addr.customer_name || '',
           cep: formatCepInput(addr.cep || ''),
           address: addr.street || '',
           addressNumber: addr.number || '',
@@ -421,8 +594,14 @@ export const ChatOrderTab: React.FC<ChatOrderTabProps> = ({
           neighborhood: addr.neighborhood || '',
           city: addr.city || '',
           deliveryFeeManualOverride: false,
+        };
+        onUpdateDraft((prev) => ({
+          ...prev,
+          ...nextPatch,
+          customerName: prev.customerName || addr.customer_name || '',
         }));
         toast.success('Último endereço cadastrado preenchido!');
+        void calculateDeliveryFeeAuto({ force: false, draftOverride: nextPatch });
       } else {
         toast.info('Nenhum endereço anterior encontrado para este WhatsApp.');
       }
@@ -435,7 +614,11 @@ export const ChatOrderTab: React.FC<ChatOrderTabProps> = ({
 
   const handleCepChange = async (rawVal: string) => {
     const formatted = formatCepInput(rawVal);
-    onUpdateDraft((prev) => ({ ...prev, cep: formatted }));
+    onUpdateDraft((prev) => ({
+      ...prev,
+      cep: formatted,
+      deliveryFeeManualOverride: false,
+    }));
 
     const digits = formatted.replace(/\D/g, '');
     if (digits.length === 8 && lastCepFetchedRef.current !== digits) {
@@ -445,8 +628,17 @@ export const ChatOrderTab: React.FC<ChatOrderTabProps> = ({
         const res = await fetch(`https://viacep.com.br/ws/${digits}/json/`);
         const data = await res.json().catch(() => null);
         if (data && !data.erro) {
+          const cur = latestDraftRef.current;
+          const nextAddress = data.logradouro || cur.address;
+          const nextNeighborhood = data.bairro || cur.neighborhood;
+          const nextCity = data.localidade
+            ? data.uf
+              ? `${data.localidade} - ${data.uf}`
+              : data.localidade
+            : cur.city;
           onUpdateDraft((prev) => ({
             ...prev,
+            cep: formatted,
             address: data.logradouro || prev.address,
             neighborhood: data.bairro || prev.neighborhood,
             city: data.localidade
@@ -456,8 +648,19 @@ export const ChatOrderTab: React.FC<ChatOrderTabProps> = ({
               : prev.city,
             deliveryFeeManualOverride: false,
           }));
+          void calculateDeliveryFeeAuto({
+            force: false,
+            draftOverride: {
+              cep: formatted,
+              address: nextAddress,
+              neighborhood: nextNeighborhood,
+              city: nextCity,
+              deliveryFeeManualOverride: false,
+            },
+          });
         }
       } catch (_) {
+        lastCepFetchedRef.current = '';
       } finally {
         setIsLookingUpCep(false);
       }
@@ -518,7 +721,7 @@ export const ChatOrderTab: React.FC<ChatOrderTabProps> = ({
           return { ...it, quantity: nextQty };
         })
         .filter(Boolean) as ChatCartItem[];
-      return { ...prev, items: updated };
+      return { ...prev, items: updated, deliveryFeeManualOverride: false };
     });
   };
 
@@ -526,6 +729,7 @@ export const ChatOrderTab: React.FC<ChatOrderTabProps> = ({
     onUpdateDraft((prev) => ({
       ...prev,
       items: prev.items.filter((it) => it.product.id !== productId),
+      deliveryFeeManualOverride: false,
     }));
   };
 
@@ -762,13 +966,15 @@ export const ChatOrderTab: React.FC<ChatOrderTabProps> = ({
           </button>
           <button
             type="button"
-            onClick={() =>
+            onClick={() => {
+              setFeeNote(null);
+              setFeeNoteIsError(false);
               onUpdateDraft((p) => ({
                 ...p,
                 deliveryMode: 'pickup',
                 deliveryFee: '0.00',
-              }))
-            }
+              }));
+            }}
             className={`py-2 px-2.5 rounded-xl text-xs font-bold border flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
               draft.deliveryMode === 'pickup'
                 ? 'bg-emerald-600 text-white border-emerald-600 shadow-xs'
@@ -843,6 +1049,7 @@ export const ChatOrderTab: React.FC<ChatOrderTabProps> = ({
                   type="text"
                   value={draft.cep}
                   onChange={(e) => handleCepChange(e.target.value)}
+                  onBlur={handleAddressFieldBlur}
                   placeholder="00000-000"
                   className="w-full px-2.5 py-1.5 text-xs bg-white border border-gray-200 rounded-lg font-mono focus:outline-none focus:ring-2 focus:ring-emerald-500"
                 />
@@ -855,8 +1062,13 @@ export const ChatOrderTab: React.FC<ChatOrderTabProps> = ({
                   type="text"
                   value={draft.addressNumber}
                   onChange={(e) =>
-                    onUpdateDraft((p) => ({ ...p, addressNumber: e.target.value }))
+                    onUpdateDraft((p) => ({
+                      ...p,
+                      addressNumber: e.target.value,
+                      deliveryFeeManualOverride: false,
+                    }))
                   }
+                  onBlur={handleAddressFieldBlur}
                   placeholder="Ex: 120"
                   className="w-full px-2.5 py-1.5 text-xs bg-white border border-gray-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500"
                 />
@@ -872,8 +1084,13 @@ export const ChatOrderTab: React.FC<ChatOrderTabProps> = ({
                 required
                 value={draft.address}
                 onChange={(e) =>
-                  onUpdateDraft((p) => ({ ...p, address: e.target.value }))
+                  onUpdateDraft((p) => ({
+                    ...p,
+                    address: e.target.value,
+                    deliveryFeeManualOverride: false,
+                  }))
                 }
+                onBlur={handleAddressFieldBlur}
                 placeholder="Logradouro"
                 className="w-full px-2.5 py-1.5 text-xs bg-white border border-gray-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500"
               />
@@ -902,6 +1119,7 @@ export const ChatOrderTab: React.FC<ChatOrderTabProps> = ({
                 <input
                   type="text"
                   required
+                  list={activeNeighborhoodSuggestions.length > 0 ? neighborhoodDatalistId : undefined}
                   value={draft.neighborhood}
                   onChange={(e) =>
                     onUpdateDraft((p) => ({
@@ -910,9 +1128,17 @@ export const ChatOrderTab: React.FC<ChatOrderTabProps> = ({
                       deliveryFeeManualOverride: false,
                     }))
                   }
+                  onBlur={handleAddressFieldBlur}
                   placeholder="Bairro"
                   className="w-full px-2.5 py-1.5 text-xs bg-white border border-gray-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500"
                 />
+                {activeNeighborhoodSuggestions.length > 0 && (
+                  <datalist id={neighborhoodDatalistId}>
+                    {activeNeighborhoodSuggestions.map((n: any, idx: number) => (
+                      <option key={n.id || `${n.name}-${idx}`} value={n.name} />
+                    ))}
+                  </datalist>
+                )}
               </div>
               <div>
                 <label className="block text-[10px] font-bold text-gray-500 uppercase mb-0.5">
@@ -923,8 +1149,13 @@ export const ChatOrderTab: React.FC<ChatOrderTabProps> = ({
                   required
                   value={draft.city}
                   onChange={(e) =>
-                    onUpdateDraft((p) => ({ ...p, city: e.target.value }))
+                    onUpdateDraft((p) => ({
+                      ...p,
+                      city: e.target.value,
+                      deliveryFeeManualOverride: false,
+                    }))
                   }
+                  onBlur={handleAddressFieldBlur}
                   placeholder="Cidade"
                   className="w-full px-2.5 py-1.5 text-xs bg-white border border-gray-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500"
                 />
@@ -940,11 +1171,11 @@ export const ChatOrderTab: React.FC<ChatOrderTabProps> = ({
                 <button
                   type="button"
                   disabled={isCalculatingFee}
-                  onClick={() => calculateDeliveryFeeAuto({ force: true })}
-                  className="text-[10px] font-bold text-emerald-700 hover:underline flex items-center gap-1 cursor-pointer"
+                  onClick={() => void calculateDeliveryFeeAuto({ force: true })}
+                  className="text-[10px] font-bold text-emerald-700 hover:underline flex items-center gap-1 cursor-pointer disabled:opacity-60"
                 >
                   <RefreshCw className={`w-2.5 h-2.5 ${isCalculatingFee ? 'animate-spin' : ''}`} />
-                  Recalcular
+                  {isCalculatingFee ? 'Recalculando...' : 'Recalcular'}
                 </button>
               </div>
               <input
@@ -952,16 +1183,26 @@ export const ChatOrderTab: React.FC<ChatOrderTabProps> = ({
                 min="0"
                 step="0.01"
                 value={draft.deliveryFee}
-                onChange={(e) =>
+                onChange={(e) => {
+                  setFeeNote('Valor ajustado manualmente pelo atendente');
+                  setFeeNoteIsError(false);
                   onUpdateDraft((p) => ({
                     ...p,
                     deliveryFee: e.target.value,
                     deliveryFeeManualOverride: true,
-                  }))
-                }
+                  }));
+                }}
                 className="w-full px-2.5 py-1.5 text-xs bg-white border border-gray-200 rounded-lg font-bold focus:outline-none focus:ring-2 focus:ring-emerald-500"
               />
-              {feeNote && <p className="text-[10px] text-gray-500 mt-0.5">{feeNote}</p>}
+              {feeNote && (
+                <p
+                  className={`text-[10px] mt-0.5 font-medium ${
+                    feeNoteIsError ? 'text-amber-700' : 'text-gray-500'
+                  }`}
+                >
+                  {feeNote}
+                </p>
+              )}
             </div>
           </div>
         ) : (
