@@ -94,6 +94,7 @@ import {
   silentSyncPushSubscription,
   notifyServiceWorkerPushContext,
 } from "../lib/webPushClient";
+import { PushOptInPrompt } from "./PushOptInPrompt";
 
 const GENERIC_PLACEHOLDER = "https://i.imgur.com/fLz8F3X.png";
 
@@ -3631,6 +3632,47 @@ export const Storefront: React.FC<StorefrontProps> = ({
   const [isPushBannerDismissed, setIsPushBannerDismissed] = useState<boolean>(true);
   const [showPushBanner, setShowPushBanner] = useState<boolean>(false);
 
+  const [chatPushInviteParams] = useState<{
+    enabled: boolean;
+    phone: string;
+    name: string;
+  }>(() => {
+    if (typeof window === "undefined") {
+      return { enabled: false, phone: "", name: "" };
+    }
+    try {
+      const sp = new URLSearchParams(window.location.search);
+      const rawFlag = (sp.get("ativar_ofertas") || "").trim().toLowerCase();
+      const enabled = rawFlag === "1" || rawFlag === "true";
+      const phone = String(sp.get("tel") || sp.get("phone") || "")
+        .replace(/\D/g, "")
+        .slice(0, 20);
+      const name = String(sp.get("nome") || sp.get("name") || "")
+        .trim()
+        .slice(0, 120);
+      return { enabled, phone, name };
+    } catch {
+      return { enabled: false, phone: "", name: "" };
+    }
+  });
+  const [showChatPushInvitePrompt, setShowChatPushInvitePrompt] = useState<boolean>(
+    () => chatPushInviteParams.enabled
+  );
+
+  const handleCloseChatPushInvitePrompt = useCallback(() => {
+    setShowChatPushInvitePrompt(false);
+    if (typeof window !== "undefined") {
+      try {
+        const url = new URL(window.location.href);
+        url.searchParams.delete("ativar_ofertas");
+        url.searchParams.delete("tel");
+        url.searchParams.delete("nome");
+        const nextUrl = `${url.pathname}${url.search}${url.hash}`;
+        window.history.replaceState(window.history.state, "", nextUrl);
+      } catch (_) {}
+    }
+  }, []);
+
   useEffect(() => {
     if (typeof window === "undefined" || !tenant?.id) return;
 
@@ -5381,6 +5423,19 @@ export const Storefront: React.FC<StorefrontProps> = ({
           </span>
         )}
       </button>
+
+      {showChatPushInvitePrompt && tenant?.id && (
+        <PushOptInPrompt
+          tenant={tenant}
+          customerPhone={chatPushInviteParams.phone}
+          customerName={chatPushInviteParams.name}
+          onClose={handleCloseChatPushInvitePrompt}
+          onSubscribed={() => {
+            setIsPushSubscribed(true);
+            setShowPushBanner(false);
+          }}
+        />
+      )}
 
       {toastMessage && (
         <div className="fixed bottom-24 left-1/2 transform -translate-x-1/2 z-[110] bg-gray-900 text-white px-6 py-3 rounded-full shadow-2xl flex items-center gap-3 animate-in slide-in-from-bottom-5 fade-in duration-300">

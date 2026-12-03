@@ -25003,6 +25003,52 @@ app.get(["/api/v1/push/stats", "/api/push/stats"], async (req, res) => {
   }
 });
 
+app.get(
+  ["/api/v1/push/subscriber-status", "/api/push/subscriber-status"],
+  async (req, res) => {
+    res.setHeader("Content-Type", "application/json; charset=utf-8");
+    try {
+      const tenantId = String(
+        req.query.tenantId || req.query.tenant_id || req.headers["x-tenant-id"] || ""
+      ).trim();
+      const rawPhone = String(req.query.phone || req.query.customerPhone || "")
+        .replace(/\D/g, "")
+        .slice(0, 20);
+
+      if (!tenantId || !rawPhone || rawPhone.length < 8) {
+        return res.status(200).json({
+          success: true,
+          subscribed: false,
+          deviceCount: 0,
+        });
+      }
+
+      const targetLast8 = rawPhone.slice(-8);
+      const subs = await getTenantPushSubscriptions(supabaseAdmin, tenantId);
+      const matches = subs.filter((sub: any) => {
+        const subDigits = String(sub?.customer_phone || "").replace(/\D/g, "");
+        if (!subDigits || subDigits.length < 8) return false;
+        return subDigits === rawPhone || subDigits.slice(-8) === targetLast8;
+      });
+
+      return res.status(200).json({
+        success: true,
+        tenantId,
+        subscribed: matches.length > 0,
+        deviceCount: matches.length,
+        totalStoreSubscribers: subs.length,
+      });
+    } catch (err: any) {
+      console.warn("[WebPush Subscriber Status Warning]:", err?.message || err);
+      return res.status(200).json({
+        success: false,
+        subscribed: false,
+        deviceCount: 0,
+      });
+    }
+  }
+);
+
 const handleVerifyPushSubscription = async (
   req: express.Request,
   res: express.Response
@@ -25083,6 +25129,11 @@ app.post(
         .replace(/[\r\n\t]+/g, " ")
         .trim()
         .slice(0, 120);
+      const rawSource = String(body.source || body.origem || "storefront")
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]/g, "")
+        .slice(0, 40);
+      const pushSource = rawSource || "storefront";
 
       let targetTenantIds: string[] = [];
       if (tenantId) {
@@ -25122,7 +25173,24 @@ app.post(
           customerPhone: customerPhone || undefined,
           customerName: customerName || undefined,
         });
-        if (!primarySaved) primarySaved = saved;
+
+        // Persiste metadado opcional 'source' sem quebrar bancos ainda sem a coluna
+        if (supabaseAdmin && pushSource) {
+          try {
+            await supabaseAdmin
+              .from("push_subscriptions")
+              .update({
+                source: pushSource,
+                updated_at: new Date().toISOString(),
+              })
+              .eq("tenant_id", tid)
+              .eq("endpoint", endpoint);
+          } catch (_) {}
+        }
+
+        if (!primarySaved) {
+          primarySaved = saved ? { ...saved, source: pushSource } : saved;
+        }
 
         // Ao substituir um oldEndpoint durante auto-renovação, filtra sempre por tenant_id + oldEndpoint
         // garantindo que a loja B nunca apague nem sobrescreva a inscrição da loja A.
