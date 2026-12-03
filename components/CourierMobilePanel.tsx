@@ -330,7 +330,7 @@ export const CourierMobilePanel: React.FC<CourierMobilePanelProps> = ({ tenant, 
                 gpsOnline ? "bg-white animate-pulse" : "bg-gray-400"
               }`}
             />
-            {gpsOnline ? "ONLINE (GPS Ativo)" : "OFFLINE — Ficar Online"}
+            {gpsOnline ? "ONLINE (GPS Ativo) — Toque para Ficar Offline" : "OFFLINE — Ficar Online"}
           </button>
 
           {gpsOnline && (
@@ -348,10 +348,14 @@ export const CourierMobilePanel: React.FC<CourierMobilePanelProps> = ({ tenant, 
           )}
         </div>
 
+        <p className="text-[11px] font-semibold text-gray-600 px-1 leading-snug">
+          Mantenha o app aberto ou em segundo plano na tela durante o turno para envio contínuo do GPS.
+        </p>
+
         {gpsOnline && wakeLockActive && (
           <div className="text-[11px] font-bold text-emerald-700 flex items-center gap-1.5 px-1">
             <ShieldCheck size={13} className="shrink-0" />
-            <span>Tela mantida ativa durante sua rota em andamento.</span>
+            <span>Tela mantida ativa durante seu turno online.</span>
           </div>
         )}
 
@@ -362,7 +366,12 @@ export const CourierMobilePanel: React.FC<CourierMobilePanelProps> = ({ tenant, 
               {gpsAuthExpired ? (
                 <button
                   type="button"
-                  onClick={() => void forceDeliveryHubRelogin()}
+                  onClick={() =>
+                    void forceDeliveryHubRelogin({
+                      tenantId: tenant.id,
+                      fallbackToken: session?.access_token,
+                    })
+                  }
                   className="px-3 py-1.5 bg-red-600 hover:bg-red-700 text-white rounded-xl text-[11px] font-black uppercase cursor-pointer"
                 >
                   Fazer login novamente
@@ -444,7 +453,12 @@ export const CourierMobilePanel: React.FC<CourierMobilePanelProps> = ({ tenant, 
               error.toLowerCase().includes("token de sessão")) && (
               <button
                 type="button"
-                onClick={() => void forceDeliveryHubRelogin()}
+                onClick={() =>
+                  void forceDeliveryHubRelogin({
+                    tenantId: tenant.id,
+                    fallbackToken: session?.access_token,
+                  })
+                }
                 className="px-3 py-1.5 bg-red-600 hover:bg-red-700 text-white rounded-xl text-xs font-black uppercase cursor-pointer"
               >
                 Fazer login novamente

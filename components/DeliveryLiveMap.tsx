@@ -418,17 +418,25 @@ export const DeliveryLiveMap: React.FC<DeliveryLiveMapProps> = ({
       const meta = document.createElement("div");
       meta.className = "text-[11px] text-gray-700 space-y-0.5";
       const speedText = c.speedKmh !== null && c.speedKmh !== undefined ? `${c.speedKmh} km/h` : "0 km/h";
-      const statusText = c.isSignalStale
-        ? "Sinal antigo (> 5 min)"
-        : c.availabilityStatus === "IN_ROUTE"
-        ? `Em rota (${c.activeStopsRemaining}/${c.activeStopsTotal} restante)`
-        : c.availabilityStatus === "PLANNED_ROUTE"
-        ? `Rota planejada (${c.activeStopsRemaining} parada${c.activeStopsRemaining === 1 ? "" : "s"})`
-        : c.isOnline
-        ? "Online e Livre"
-        : "Offline";
+      const staleMinutes =
+        c.lastPingSecondsAgo !== null && c.lastPingSecondsAgo !== undefined
+          ? Math.max(3, Math.floor(c.lastPingSecondsAgo / 60))
+          : 3;
+      const statusText =
+        c.isOnline && c.isSignalStale
+          ? `Último sinal há ${staleMinutes} min (app minimizado/sem sinal)`
+          : c.availabilityStatus === "IN_ROUTE"
+          ? `Em rota (${c.activeStopsRemaining}/${c.activeStopsTotal} restante)`
+          : c.availabilityStatus === "PLANNED_ROUTE"
+          ? `Rota planejada (${c.activeStopsRemaining} parada${c.activeStopsRemaining === 1 ? "" : "s"})`
+          : c.isOnline
+          ? "Online e Livre"
+          : "Offline";
 
       const line1 = document.createElement("div");
+      if (c.isOnline && c.isSignalStale) {
+        line1.className = "font-bold text-amber-700";
+      }
       line1.textContent = `Status: ${statusText}`;
       const line2 = document.createElement("div");
       line2.textContent = `Velocidade: ${speedText} · GPS ${formatPingAgo(c.lastPingSecondsAgo)}`;
@@ -560,8 +568,10 @@ export const DeliveryLiveMap: React.FC<DeliveryLiveMapProps> = ({
       const key = String(c.courierUserId || c.id);
       activeIds.add(key);
 
-      const bgColor = !c.isOnline || c.isSignalStale
+      const bgColor = !c.isOnline
         ? "#64748b"
+        : c.isSignalStale
+        ? "#d97706"
         : c.availabilityStatus === "IN_ROUTE"
         ? "#f97316"
         : c.availabilityStatus === "PLANNED_ROUTE"
@@ -680,12 +690,12 @@ export const DeliveryLiveMap: React.FC<DeliveryLiveMapProps> = ({
   }, [focusedCourierId, couriers]);
 
   const onlineCouriersWithoutGps = useMemo(
-    () => couriers.filter((c) => c.isOnline && !c.isSignalStale && (c.lat === null || c.lng === null)),
+    () => couriers.filter((c) => c.isOnline && (c.lat === null || c.lng === null)),
     [couriers]
   );
 
   const offlineCouriers = useMemo(
-    () => couriers.filter((c) => (!c.isOnline || c.isSignalStale) && (c.lat === null || c.lng === null)),
+    () => couriers.filter((c) => !c.isOnline && (c.lat === null || c.lng === null)),
     [couriers]
   );
 
@@ -873,7 +883,10 @@ export const DeliveryLiveMap: React.FC<DeliveryLiveMapProps> = ({
             <span className="w-3 h-3 rounded-full bg-blue-600 inline-block" /> Rota Planejada
           </span>
           <span className="inline-flex items-center gap-1.5">
-            <span className="w-3 h-3 rounded-full bg-slate-500 inline-block" /> Sinal antigo / Offline
+            <span className="w-3 h-3 rounded-full bg-amber-600 inline-block" /> Online (app minimizado / &gt;3 min)
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="w-3 h-3 rounded-full bg-slate-500 inline-block" /> Offline
           </span>
           <span className="inline-flex items-center gap-1.5">
             <span className="w-3 h-3 rounded-full bg-red-600 inline-block" /> SLA estourado

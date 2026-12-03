@@ -1078,23 +1078,90 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
     config.longitude,
   ]);
 
-  const applyStoreCoordinates = useCallback((lat: number, lng: number, recenter = false, feedbackMsg?: string) => {
-    const roundedLat = Number(lat.toFixed(6));
-    const roundedLng = Number(lng.toFixed(6));
-    setLatInput(String(roundedLat));
-    setLngInput(String(roundedLng));
-    setFormData((prev) => ({
-      ...prev,
-      latitude: roundedLat,
-      longitude: roundedLng,
-    }));
-    if (recenter) {
-      setPinRecenterNonce((n) => n + 1);
-    }
-    if (feedbackMsg) {
-      setStorePinFeedback({ type: 'success', message: feedbackMsg });
-    }
-  }, []);
+  const persistStoreCoordinatesImmediately = useCallback(
+    async (lat: number, lng: number, customSuffix?: string): Promise<boolean> => {
+      if (!config?.id || !isValidGeoCoordinatePair(lat, lng)) return false;
+      try {
+        let token = "";
+        try {
+          const { data } = await supabase.auth.getSession();
+          token = data?.session?.access_token || "";
+        } catch (_) {}
+        if (!token) token = session?.access_token || "";
+
+        const doSave = async (bearer: string) =>
+          fetch(`/api/v1/delivery-hub/branches/${encodeURIComponent(config.id)}/geocode`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}),
+            },
+            body: JSON.stringify({
+              lat,
+              lng,
+              latitude: lat,
+              longitude: lng,
+              save: true,
+              persist: true,
+            }),
+          });
+
+        let res = await doSave(token);
+        if (res.status === 401) {
+          try {
+            const { data } = await supabase.auth.refreshSession();
+            const refreshed = data?.session?.access_token || "";
+            if (refreshed && refreshed !== token) {
+              res = await doSave(refreshed);
+            }
+          } catch (_) {}
+        }
+
+        const json = await res.json().catch(() => ({} as any));
+        if (res.ok && (json?.ok === true || json?.success === true)) {
+          setStorePinFeedback({
+            type: "success",
+            message: `Localização da loja salva no mapa (${lat.toFixed(6)}, ${lng.toFixed(6)}).${
+              customSuffix ? ` ${customSuffix}` : ""
+            }`,
+          });
+          return true;
+        }
+      } catch (_) {}
+      return false;
+    },
+    [config?.id, session?.access_token]
+  );
+
+  const applyStoreCoordinates = useCallback(
+    (
+      lat: number,
+      lng: number,
+      recenter = false,
+      feedbackMsg?: string,
+      options?: { persistNow?: boolean; suffix?: string }
+    ) => {
+      const roundedLat = Number(lat.toFixed(6));
+      const roundedLng = Number(lng.toFixed(6));
+      setLatInput(String(roundedLat));
+      setLngInput(String(roundedLng));
+      setFormData((prev) => ({
+        ...prev,
+        latitude: roundedLat,
+        longitude: roundedLng,
+      }));
+      if (recenter) {
+        setPinRecenterNonce((n) => n + 1);
+      }
+      if (feedbackMsg) {
+        setStorePinFeedback({ type: "success", message: feedbackMsg });
+      }
+      if (options?.persistNow) {
+        void persistStoreCoordinatesImmediately(roundedLat, roundedLng, options.suffix);
+      }
+    },
+    [persistStoreCoordinatesImmediately]
+  );
 
   const handleCoordinateInputChange = (field: 'lat' | 'lng', rawVal: string) => {
     const extracted = extractCoordsFromTextOrMapUrl(rawVal);
@@ -1103,7 +1170,8 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
         extracted.lat,
         extracted.lng,
         true,
-        `Coordenadas detectadas (${extracted.lat.toFixed(6)}, ${extracted.lng.toFixed(6)}). Clique em Salvar Configurações para confirmar.`
+        `Localização da loja salva no mapa (${extracted.lat.toFixed(6)}, ${extracted.lng.toFixed(6)}).`,
+        { persistNow: true }
       );
       return;
     }
@@ -1116,6 +1184,7 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
       if (rawVal.trim() !== '' && isValidGeoCoordinatePair(nextLat, currentLng)) {
         setFormData((prev) => ({ ...prev, latitude: nextLat, longitude: currentLng }));
         setPinRecenterNonce((n) => n + 1);
+        void persistStoreCoordinatesImmediately(Number(nextLat.toFixed(6)), Number(currentLng.toFixed(6)));
       }
     } else {
       setLngInput(rawVal);
@@ -1124,6 +1193,7 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
       if (rawVal.trim() !== '' && isValidGeoCoordinatePair(currentLat, nextLng)) {
         setFormData((prev) => ({ ...prev, latitude: currentLat, longitude: nextLng }));
         setPinRecenterNonce((n) => n + 1);
+        void persistStoreCoordinatesImmediately(Number(currentLat.toFixed(6)), Number(nextLng.toFixed(6)));
       }
     }
   };
@@ -1215,16 +1285,16 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
         throw new Error('O serviço não retornou coordenadas válidas. Clique diretamente no mapa para posicionar o pino.');
       }
 
-      const sourceLabel = json?.source ? ` (${json.source})` : '';
+      const sourceLabel = json?.source ? ` [${json.source}]` : '';
       const approxNotice = json?.approximate
-        ? ' Posição aproximada pelo bairro/cidade — arraste o pino até a porta exata da drogaria e clique em Salvar Configurações.'
+        ? ' Posição aproximada pelo bairro/cidade — se necessário, arraste o pino até a porta exata da drogaria.'
         : ' Arraste o pino se quiser ajustar na porta exata da drogaria.';
 
       applyStoreCoordinates(
         foundLat,
         foundLng,
         true,
-        `Pino localizado com sucesso${sourceLabel}: ${foundLat.toFixed(6)}, ${foundLng.toFixed(6)}.${approxNotice}`
+        `Localização da loja salva no mapa${sourceLabel} (${foundLat.toFixed(6)}, ${foundLng.toFixed(6)}).${approxNotice}`
       );
     } catch (err: any) {
       setStorePinFeedback({
@@ -1468,6 +1538,12 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
     };
 
     try {
+        if (hasCoordsToSave && parsedLat !== undefined && parsedLng !== undefined) {
+          await persistStoreCoordinatesImmediately(
+            Number(Number(parsedLat).toFixed(6)),
+            Number(Number(parsedLng).toFixed(6))
+          );
+        }
         await onConfigUpdate(updatedFormData);
         const hasPassNow = Boolean(
           updatedFormData.erpApiPassword ||
@@ -1483,6 +1559,12 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
           hasErpApiPassword: hasPassNow,
           has_erp_api_password: hasPassNow,
         });
+        if (hasCoordsToSave && parsedLat !== undefined && parsedLng !== undefined) {
+          setStorePinFeedback({
+            type: "success",
+            message: `Localização da loja salva no mapa (${Number(parsedLat).toFixed(6)}, ${Number(parsedLng).toFixed(6)}).`,
+          });
+        }
         setShowSaved(true);
         setTimeout(() => setShowSaved(false), 3000);
     } catch (e: any) {
@@ -1944,7 +2026,8 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
                             newLat,
                             newLng,
                             false,
-                            `Pino posicionado em ${newLat.toFixed(6)}, ${newLng.toFixed(6)}. Clique em Salvar Configurações para confirmar.`
+                            `Localização da loja salva no mapa (${newLat.toFixed(6)}, ${newLng.toFixed(6)}).`,
+                            { persistNow: true }
                           )
                         }
                       />

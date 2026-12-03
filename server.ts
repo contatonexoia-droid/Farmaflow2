@@ -7019,18 +7019,28 @@ app.post("/api/v1/tenants/admin", async (req, res) => {
     // Trava de segurança: apenas Super Admin autenticado pode ativar/alterar Gestor de Entregas Multi-Filial e SLA
     const existingDeliveryHubEnabled = isTenantDeliveryHubEnabled(existingTenantRow);
     const existingDeliverySlaMinutes = getTenantDeliverySlaMinutes(existingTenantRow);
-    const existingLatitude =
-      existingTenantRow?.latitude !== undefined && existingTenantRow?.latitude !== null
-        ? Number(existingTenantRow.latitude)
-        : existingTenantRow?.smart_banners?._deliveryHub?.latitude !== undefined
-          ? Number(existingTenantRow.smart_banners._deliveryHub.latitude)
-          : null;
-    const existingLongitude =
-      existingTenantRow?.longitude !== undefined && existingTenantRow?.longitude !== null
-        ? Number(existingTenantRow.longitude)
-        : existingTenantRow?.smart_banners?._deliveryHub?.longitude !== undefined
-          ? Number(existingTenantRow.smart_banners._deliveryHub.longitude)
-          : null;
+    const hasValidNonZeroPair = (latVal: unknown, lngVal: unknown): boolean => {
+      if (latVal === null || latVal === undefined || lngVal === null || lngVal === undefined) return false;
+      if (String(latVal).trim() === "" || String(lngVal).trim() === "") return false;
+      const nLat = Number(latVal);
+      const nLng = Number(lngVal);
+      return Number.isFinite(nLat) && Number.isFinite(nLng) && nLat !== 0 && nLng !== 0 && Math.abs(nLat) <= 90 && Math.abs(nLng) <= 180;
+    };
+
+    const existingCoordsPair = hasValidNonZeroPair(existingTenantRow?.latitude, existingTenantRow?.longitude)
+      ? { lat: Number(existingTenantRow.latitude), lng: Number(existingTenantRow.longitude) }
+      : hasValidNonZeroPair(
+          existingTenantRow?.smart_banners?._deliveryHub?.latitude,
+          existingTenantRow?.smart_banners?._deliveryHub?.longitude
+        )
+      ? {
+          lat: Number(existingTenantRow.smart_banners._deliveryHub.latitude),
+          lng: Number(existingTenantRow.smart_banners._deliveryHub.longitude),
+        }
+      : null;
+
+    const existingLatitude = existingCoordsPair ? existingCoordsPair.lat : null;
+    const existingLongitude = existingCoordsPair ? existingCoordsPair.lng : null;
 
     const requestedDeliveryHubEnabledRaw =
       enrichedPayload.delivery_hub_enabled !== undefined
@@ -7063,17 +7073,21 @@ app.post("/api/v1/tenants/admin", async (req, res) => {
         : existingDeliverySlaMinutes
       : existingDeliverySlaMinutes;
 
-    const rawLat =
-      enrichedPayload.latitude ?? enrichedPayload.smart_banners?._deliveryHub?.latitude;
-    const rawLng =
-      enrichedPayload.longitude ?? enrichedPayload.smart_banners?._deliveryHub?.longitude;
-    const finalLatitude =
-      rawLat !== undefined && rawLat !== null && rawLat !== "" && Number.isFinite(Number(rawLat))
-        ? Number(rawLat)
+    const incomingDirectCoordsValid = hasValidNonZeroPair(enrichedPayload.latitude, enrichedPayload.longitude);
+    const incomingBannerCoordsValid = hasValidNonZeroPair(
+      enrichedPayload.smart_banners?._deliveryHub?.latitude,
+      enrichedPayload.smart_banners?._deliveryHub?.longitude
+    );
+
+    const finalLatitude = incomingDirectCoordsValid
+      ? Number(enrichedPayload.latitude)
+      : incomingBannerCoordsValid
+        ? Number(enrichedPayload.smart_banners._deliveryHub.latitude)
         : existingLatitude;
-    const finalLongitude =
-      rawLng !== undefined && rawLng !== null && rawLng !== "" && Number.isFinite(Number(rawLng))
-        ? Number(rawLng)
+    const finalLongitude = incomingDirectCoordsValid
+      ? Number(enrichedPayload.longitude)
+      : incomingBannerCoordsValid
+        ? Number(enrichedPayload.smart_banners._deliveryHub.longitude)
         : existingLongitude;
 
     const existingDeliveryNetworkId = getTenantDeliveryNetworkId(existingTenantRow);

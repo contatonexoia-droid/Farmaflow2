@@ -30,7 +30,7 @@ const ORDER_READY_ALLOWED_ROLES = new Set([
 
 const GEOCODE_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const geocodeCache = new Map<string, { lat: number; lng: number; expiresAt: number }>();
-const COURIER_STALE_MS = 5 * 60 * 1000;
+const COURIER_STALE_MS = 3 * 60 * 1000;
 const courierLocationsFallbackMap = new Map<string, any>();
 
 export function isTenantDeliveryHubEnabled(tenantRow: any): boolean {
@@ -151,11 +151,35 @@ export async function resolveDeliveryNetworkTenants(
   };
 }
 
+function isValidNonZeroLatLng(lat: unknown, lng: unknown): boolean {
+  if (lat === null || lat === undefined || lng === null || lng === undefined) return false;
+  if (String(lat).trim() === "" || String(lng).trim() === "") return false;
+  const nLat = Number(lat);
+  const nLng = Number(lng);
+  return (
+    Number.isFinite(nLat) &&
+    Number.isFinite(nLng) &&
+    nLat !== 0 &&
+    nLng !== 0 &&
+    Math.abs(nLat) <= 90 &&
+    Math.abs(nLng) <= 180
+  );
+}
+
 function getTenantCoords(tenantRow: any): { lat: number; lng: number } | null {
-  const lat = Number(tenantRow?.latitude ?? tenantRow?.smart_banners?._deliveryHub?.latitude);
-  const lng = Number(tenantRow?.longitude ?? tenantRow?.smart_banners?._deliveryHub?.longitude);
-  if (Number.isFinite(lat) && Number.isFinite(lng) && (lat !== 0 || lng !== 0)) {
-    return { lat, lng };
+  if (isValidNonZeroLatLng(tenantRow?.latitude, tenantRow?.longitude)) {
+    return {
+      lat: Number(tenantRow.latitude),
+      lng: Number(tenantRow.longitude),
+    };
+  }
+  const legacyLat = tenantRow?.smart_banners?._deliveryHub?.latitude;
+  const legacyLng = tenantRow?.smart_banners?._deliveryHub?.longitude;
+  if (isValidNonZeroLatLng(legacyLat, legacyLng)) {
+    return {
+      lat: Number(legacyLat),
+      lng: Number(legacyLng),
+    };
   }
   return null;
 }
@@ -3167,7 +3191,7 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
           : "AVAILABLE";
 
         const isFreshOnline = isOnline && !isSignalStale;
-        if (isFreshOnline) couriersOnline += 1;
+        if (isOnline) couriersOnline += 1;
         if (isFreshOnline && availabilityStatus === "AVAILABLE" && hasValidCoords) {
           couriersAvailable += 1;
         }
@@ -3383,7 +3407,8 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
 
         let statusHint = "Offline / Sem GPS";
         if (isOnline && isSignalStale) {
-          statusHint = "Sinal GPS antigo (> 5 min)";
+          const staleMins = lastPingSecondsAgo !== null ? Math.max(3, Math.floor(lastPingSecondsAgo / 60)) : 3;
+          statusHint = `Último sinal há ${staleMins} min (app minimizado/sem sinal)`;
         } else if (availabilityStatus === "AVAILABLE") {
           statusHint = hasGpsCoords ? "Online e Livre" : "Online (sem GPS)";
         } else if (availabilityStatus === "IN_ROUTE") {
@@ -3744,6 +3769,32 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
         }
       } else if (!isSuperAdmin) {
         return res.status(403).json({ success: false, error: "Sem permissão." });
+      }
+
+      const directLatRaw = req.body?.lat ?? req.body?.latitude;
+      const directLngRaw = req.body?.lng ?? req.body?.longitude;
+      if (isValidNonZeroLatLng(directLatRaw, directLngRaw)) {
+        const savedLat = Number(Number(directLatRaw).toFixed(6));
+        const savedLng = Number(Number(directLngRaw).toFixed(6));
+        if (targetBranch && shouldSave) {
+          await persistBranchCoordsSafe(supabaseAdmin, targetBranch, {
+            lat: savedLat,
+            lng: savedLng,
+          });
+          geocodeCache.clear();
+        }
+        return res.json({
+          ok: true,
+          success: true,
+          branchId: targetBranch?.id || branchId,
+          lat: savedLat,
+          lng: savedLng,
+          latitude: savedLat,
+          longitude: savedLng,
+          formattedAddress: rawAddressInput || (targetBranch ? formatTenantFullAddress(targetBranch) : ""),
+          source: "Pino salvo no mapa",
+          approximate: false,
+        });
       }
 
       const addressToGeocode = rawAddressInput || (targetBranch ? formatTenantFullAddress(targetBranch) : "");

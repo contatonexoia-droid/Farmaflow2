@@ -26,8 +26,32 @@ interface UseCourierGpsOptions {
 
 const MIN_PING_INTERVAL_MS = 6000;
 const HEARTBEAT_INTERVAL_MS = 45000;
+const MOBILE_GPS_POLL_INTERVAL_MS = 15000;
 const MIN_DISPLACEMENT_METERS = 15;
 const TOKEN_EXPIRY_BUFFER_MS = 60000;
+export const COURIER_GPS_ACTIVE_STORAGE_KEY = "ff_courier_gps_active";
+
+function readPersistedGpsActive(): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    return window.localStorage.getItem(COURIER_GPS_ACTIVE_STORAGE_KEY) === "true";
+  } catch {
+    return false;
+  }
+}
+
+function writePersistedGpsActive(active: boolean): void {
+  if (typeof window === "undefined") return;
+  try {
+    if (active) {
+      window.localStorage.setItem(COURIER_GPS_ACTIVE_STORAGE_KEY, "true");
+    } else {
+      window.localStorage.removeItem(COURIER_GPS_ACTIVE_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore localStorage quota/privacy errors
+  }
+}
 
 let refreshInFlightPromise: Promise<string | null> | null = null;
 
@@ -128,7 +152,29 @@ export async function deliveryHubFetch(
   return res;
 }
 
-export async function forceDeliveryHubRelogin(): Promise<void> {
+export async function forceDeliveryHubRelogin(options?: {
+  tenantId?: string;
+  fallbackToken?: string;
+}): Promise<void> {
+  writePersistedGpsActive(false);
+  if (options?.tenantId) {
+    try {
+      await deliveryHubFetch(
+        "/api/v1/delivery-hub/courier/location",
+        {
+          method: "POST",
+          body: JSON.stringify({ isOnline: false }),
+          keepalive: true,
+        },
+        {
+          tenantId: options.tenantId,
+          fallbackToken: options.fallbackToken,
+        }
+      );
+    } catch {
+      // Ignore network error during logout cleanup
+    }
+  }
   try {
     await supabase.auth.signOut();
   } catch {
@@ -136,6 +182,7 @@ export async function forceDeliveryHubRelogin(): Promise<void> {
   }
   if (typeof window !== "undefined") {
     try {
+      window.localStorage.removeItem(COURIER_GPS_ACTIVE_STORAGE_KEY);
       window.localStorage.removeItem("ff_session");
       window.localStorage.removeItem("ff_tenant");
       window.localStorage.removeItem("ff_admin_tab");
@@ -180,9 +227,9 @@ export function useCourierGps({
   enabled,
   tenantId,
   accessToken,
-  hasActiveInProgressRoute,
+  hasActiveInProgressRoute: _hasActiveInProgressRoute,
 }: UseCourierGpsOptions) {
-  const [isOnline, setIsOnline] = useState<boolean>(false);
+  const [isOnline, setIsOnline] = useState<boolean>(() => readPersistedGpsActive());
   const [gpsStatus, setGpsStatus] = useState<CourierGpsStatus>("idle");
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [syncErrorMessage, setSyncErrorMessage] = useState<string | null>(null);
@@ -193,8 +240,9 @@ export function useCourierGps({
   const [wakeLockActive, setWakeLockActive] = useState<boolean>(false);
 
   const watchIdRef = useRef<number | null>(null);
+  const pollIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const wakeLockRef = useRef<any>(null);
-  const isOnlineRef = useRef<boolean>(false);
+  const isOnlineRef = useRef<boolean>(readPersistedGpsActive());
   const coordsRef = useRef<CourierGpsCoords | null>(null);
   const lastSentAtRef = useRef<number>(0);
   const lastSentCoordsRef = useRef<{ lat: number; lng: number } | null>(null);
@@ -325,7 +373,7 @@ export function useCourierGps({
     []
   );
 
-  // Heartbeat automático para manter sinal < 5 minutos mesmo com motoboy aguardando parado na loja
+  // Heartbeat automático para manter sinal ativo mesmo com motoboy aguardando parado na loja
   useEffect(() => {
     if (!enabled || !isOnline) return;
     const timer = setInterval(() => {
@@ -350,8 +398,9 @@ export function useCourierGps({
     }
   }, []);
 
+  // Mantém o Screen Wake Lock ativo durante todo o período em que isOnline === true
   const acquireWakeLock = useCallback(async () => {
-    if (!enabled || !isOnlineRef.current || !hasActiveInProgressRoute) return;
+    if (!enabledRef.current || !isOnlineRef.current) return;
     try {
       const nav: any = navigator;
       if (nav?.wakeLock?.request && !wakeLockRef.current) {
@@ -366,32 +415,25 @@ export function useCourierGps({
     } catch {
       setWakeLockActive(false);
     }
-  }, [enabled, hasActiveInProgressRoute]);
+  }, []);
 
   useEffect(() => {
     if (!enabled) return;
-    if (isOnline && hasActiveInProgressRoute) {
+    if (isOnline) {
       void acquireWakeLock();
     } else {
       void releaseWakeLock();
     }
-  }, [enabled, isOnline, hasActiveInProgressRoute, acquireWakeLock, releaseWakeLock]);
-
-  useEffect(() => {
-    if (!enabled) return;
-    const onVisChange = () => {
-      if (document.visibilityState === "visible" && isOnlineRef.current && hasActiveInProgressRoute) {
-        void acquireWakeLock();
-      }
-    };
-    document.addEventListener("visibilitychange", onVisChange);
-    return () => document.removeEventListener("visibilitychange", onVisChange);
-  }, [enabled, hasActiveInProgressRoute, acquireWakeLock]);
+  }, [enabled, isOnline, acquireWakeLock, releaseWakeLock]);
 
   const stopWatch = useCallback(() => {
     if (watchIdRef.current !== null && typeof navigator !== "undefined" && navigator.geolocation) {
       navigator.geolocation.clearWatch(watchIdRef.current);
       watchIdRef.current = null;
+    }
+    if (pollIntervalRef.current !== null) {
+      clearInterval(pollIntervalRef.current);
+      pollIntervalRef.current = null;
     }
   }, []);
 
@@ -407,8 +449,8 @@ export function useCourierGps({
       return;
     }
 
-    setGpsStatus("starting");
-    // Registra presença ONLINE imediata enquanto o GPS adquire a primeira coordenada
+    setGpsStatus((prev) => (prev === "active" && coordsRef.current ? "active" : "starting"));
+    // Registra presença ONLINE imediata enquanto o GPS adquire/atualiza a coordenada
     void postLocation(true, coordsRef.current);
 
     const handlePosition = (pos: GeolocationPosition, forceImmediate = false) => {
@@ -480,18 +522,37 @@ export function useCourierGps({
       handleGeoError,
       { enableHighAccuracy: true, maximumAge: 3000, timeout: 15000 }
     );
+
+    // Reforço a cada 15s para celulares que pausam watchPosition em segundo plano ou parados
+    pollIntervalRef.current = setInterval(() => {
+      if (!isOnlineRef.current || !enabledRef.current) return;
+      if (typeof navigator !== "undefined" && navigator.geolocation) {
+        navigator.geolocation.getCurrentPosition(
+          (pos) => handlePosition(pos, true),
+          () => {
+            if (Date.now() - lastSentAtRef.current >= MOBILE_GPS_POLL_INTERVAL_MS) {
+              void postLocation(true, coordsRef.current);
+            }
+          },
+          { enableHighAccuracy: true, maximumAge: 5000, timeout: 10000 }
+        );
+      }
+    }, MOBILE_GPS_POLL_INTERVAL_MS);
   }, [postLocation, stopWatch]);
 
   const goOnline = useCallback(() => {
     if (!enabledRef.current) return;
+    writePersistedGpsActive(true);
     isOnlineRef.current = true;
     setIsOnline(true);
     setSyncErrorMessage(null);
     lastSentAtRef.current = 0;
     startWatch();
-  }, [startWatch]);
+    void acquireWakeLock();
+  }, [acquireWakeLock, startWatch]);
 
   const goOffline = useCallback(async () => {
+    writePersistedGpsActive(false);
     isOnlineRef.current = false;
     setIsOnline(false);
     setGpsStatus("idle");
@@ -518,42 +579,114 @@ export function useCourierGps({
     }
     lastSentAtRef.current = 0;
     startWatch();
-  }, [goOnline, startWatch]);
+    void acquireWakeLock();
+  }, [acquireWakeLock, goOnline, startWatch]);
 
   const pingOnCriticalAction = useCallback(
     async (forceActivateOnline = false) => {
       if (!enabledRef.current) return;
       if (forceActivateOnline && !isOnlineRef.current) {
+        writePersistedGpsActive(true);
         isOnlineRef.current = true;
         setIsOnline(true);
         lastSentAtRef.current = 0;
         startWatch();
+        void acquireWakeLock();
       }
       if (isOnlineRef.current || forceActivateOnline) {
         await postLocation(true, coordsRef.current);
       }
     },
-    [postLocation, startWatch]
+    [acquireWakeLock, postLocation, startWatch]
   );
 
-  // Encerramento limpo apenas ao desmontar de verdade ou desativar o módulo
+  // Religamento automático ao montar o painel e ao voltar ao foco (visibilitychange / pageshow / focus)
   useEffect(() => {
     if (!enabled) return;
-    const handlePageHide = () => {
-      if (isOnlineRef.current) {
-        void postLocation(false, coordsRef.current, { keepalive: true });
+
+    const resumeIfPersistedActive = () => {
+      if (!enabledRef.current) return;
+      const shouldBeActive = readPersistedGpsActive() || isOnlineRef.current;
+      if (!shouldBeActive) return;
+
+      if (!isOnlineRef.current) {
+        isOnlineRef.current = true;
+        setIsOnline(true);
+      }
+      writePersistedGpsActive(true);
+      if (watchIdRef.current === null || pollIntervalRef.current === null) {
+        startWatch();
+      } else if (typeof navigator !== "undefined" && navigator.geolocation) {
+        navigator.geolocation.getCurrentPosition(
+          (pos) => {
+            const lat = Number(pos.coords.latitude);
+            const lng = Number(pos.coords.longitude);
+            if (Number.isFinite(lat) && Number.isFinite(lng) && (lat !== 0 || lng !== 0)) {
+              const nextCoords: CourierGpsCoords = {
+                lat,
+                lng,
+                accuracyMeters: Number.isFinite(pos.coords.accuracy)
+                  ? Math.round(pos.coords.accuracy)
+                  : null,
+                speedKmh:
+                  pos.coords.speed !== null &&
+                  Number.isFinite(pos.coords.speed) &&
+                  pos.coords.speed >= 0
+                    ? Number((pos.coords.speed * 3.6).toFixed(1))
+                    : null,
+                heading:
+                  pos.coords.heading !== null &&
+                  Number.isFinite(pos.coords.heading) &&
+                  pos.coords.heading >= 0
+                    ? Number(pos.coords.heading.toFixed(1))
+                    : null,
+              };
+              coordsRef.current = nextCoords;
+              setCoords(nextCoords);
+              setGpsStatus("active");
+              void postLocation(true, nextCoords);
+            }
+          },
+          () => {
+            void postLocation(true, coordsRef.current);
+          },
+          { enableHighAccuracy: true, maximumAge: 3000, timeout: 10000 }
+        );
+      } else {
+        void postLocation(true, coordsRef.current);
+      }
+      void acquireWakeLock();
+    };
+
+    // Inicia imediatamente na montagem se ff_courier_gps_active === "true"
+    resumeIfPersistedActive();
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        resumeIfPersistedActive();
       }
     };
-    window.addEventListener("pagehide", handlePageHide);
+    const onPageShow = () => {
+      resumeIfPersistedActive();
+    };
+    const onWindowFocus = () => {
+      resumeIfPersistedActive();
+    };
+
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("pageshow", onPageShow);
+    window.addEventListener("focus", onWindowFocus);
+
+    // IMPORTANTE: Nunca envia { isOnline: false } no unmount / pagehide / beforeunload.
+    // Apenas limpa timers locais da aba encerrada; no servidor o motoboy permanece ONLINE até desligar explicitamente.
     return () => {
-      window.removeEventListener("pagehide", handlePageHide);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("pageshow", onPageShow);
+      window.removeEventListener("focus", onWindowFocus);
       stopWatch();
       void releaseWakeLock();
-      if (isOnlineRef.current) {
-        void postLocation(false, coordsRef.current, { keepalive: true });
-      }
     };
-  }, [enabled, postLocation, releaseWakeLock, stopWatch]);
+  }, [enabled, tenantId, acquireWakeLock, postLocation, releaseWakeLock, startWatch, stopWatch]);
 
   return {
     isOnline,
@@ -572,4 +705,3 @@ export function useCourierGps({
     pingOnCriticalAction,
   };
 }
-
