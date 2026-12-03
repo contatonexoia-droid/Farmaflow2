@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
-import { Search, Send, FileText, Image as ImageIcon, Paperclip, User, Users, Clock, ShoppingBag, ShoppingCart, CreditCard, MessageSquare, Lock, AlertCircle, RefreshCw, RotateCcw, Smartphone, ChevronLeft, ChevronDown, ChevronUp, Info, BarChart2, CheckCircle2, UserPlus, Inbox, MoreVertical, Kanban, LayoutList, Columns, QrCode, Pill, Sparkles, Calendar, X, Download, Smile, Trash2, BellRing, Copy } from 'lucide-react';
+import { Search, Send, FileText, Image as ImageIcon, Paperclip, User, Users, Clock, ShoppingBag, ShoppingCart, CreditCard, MessageSquare, Lock, AlertCircle, RefreshCw, RotateCcw, Smartphone, ChevronLeft, ChevronDown, ChevronUp, Info, BarChart2, CheckCircle2, UserPlus, Inbox, MoreVertical, Kanban, LayoutList, Columns, QrCode, Pill, Sparkles, Calendar, X, Download, Smile, Trash2, BellRing, Copy, SlidersHorizontal, Sun, Moon, CheckCheck } from 'lucide-react';
 import { toast } from 'sonner';
 import { ChatTransferModal } from './ChatTransferModal';
 import { AiChatCopilot } from './AiChatCopilot';
@@ -17,9 +17,12 @@ const DEMO_TENANT_ID = 'tenant-id'; // Assume this for now if not passed
 const FILTER_TABS = [
   { id: 'todas', label: 'Todas' },
   { id: 'minhas', label: 'Minhas' },
-  { id: 'nao_atribuidas', label: 'Não Atribuídas' },
+  { id: 'nao_atribuidas', label: 'Fila' },
   { id: 'finalizadas', label: 'Finalizadas' }
 ];
+
+const WA_BG_PATTERN_LIGHT = `url("data:image/svg+xml,%3Csvg width='52' height='52' viewBox='0 0 52 52' xmlns='http://www.w3.org/2000/svg'%3E%3Cg fill='none' fill-rule='evenodd'%3E%3Cg fill='%238696a0' fill-opacity='0.08'%3E%3Cpath d='M10 10h4v4h-4zM36 12a3 3 0 1 1 0 6 3 3 0 0 1 0-6zm-18 22h6v2h-6zm20 6a2 2 0 1 1 0 4 2 2 0 0 1 0-4zM8 36a2 2 0 1 1 0 4 2 2 0 0 1 0-4zm16-20a2 2 0 1 1 0 4 2 2 0 0 1 0-4z'/%3E%3C/g%3E%3C/g%3E%3C/svg%3E")`;
+const WA_BG_PATTERN_DARK = `url("data:image/svg+xml,%3Csvg width='52' height='52' viewBox='0 0 52 52' xmlns='http://www.w3.org/2000/svg'%3E%3Cg fill='none' fill-rule='evenodd'%3E%3Cg fill='%238696a0' fill-opacity='0.05'%3E%3Cpath d='M10 10h4v4h-4zM36 12a3 3 0 1 1 0 6 3 3 0 0 1 0-6zm-18 22h6v2h-6zm20 6a2 2 0 1 1 0 4 2 2 0 0 1 0-4zM8 36a2 2 0 1 1 0 4 2 2 0 0 1 0-4zm16-20a2 2 0 1 1 0 4 2 2 0 0 1 0-4z'/%3E%3C/g%3E%3C/g%3E%3C/svg%3E")`;
 
 const getExternalMsgId = (msg: any): string | null => {
   const raw = msg?.remote_id ?? msg?.whatsapp_message_id ?? msg?.external_id ?? null;
@@ -166,6 +169,26 @@ export const ChatCentral = ({
   const [isMenuOpen, setIsMenuOpen] = useState(false);
   const [activeView, setActiveView] = useState<'LIST' | 'CHAT' | 'SIDEBAR'>('LIST');
   const [sidebarTab, setSidebarTab] = useState<'cliente' | 'catalogo' | 'pedido'>('cliente');
+  const [isRightPanelOpen, setIsRightPanelOpen] = useState<boolean>(false);
+  const [isFiltersOpen, setIsFiltersOpen] = useState<boolean>(false);
+  const [chatTheme, setChatTheme] = useState<'light' | 'dark'>(() => {
+    if (typeof window !== 'undefined') {
+      try {
+        return localStorage.getItem('ff_chat_theme') === 'dark' ? 'dark' : 'light';
+      } catch (_) {}
+    }
+    return 'light';
+  });
+  const isDarkTheme = chatTheme === 'dark';
+  const toggleChatTheme = () => {
+    setChatTheme((prev) => {
+      const next = prev === 'dark' ? 'light' : 'dark';
+      try {
+        localStorage.setItem('ff_chat_theme', next);
+      } catch (_) {}
+      return next;
+    });
+  };
   const [orderDraftsByConv, setOrderDraftsByConv] = useState<Record<string, ChatOrderDraft>>({});
   const [chatDisplayMode, setChatDisplayMode] = useState<'SPLIT' | 'KANBAN'>('KANBAN');
   const [isLoadingMessages, setIsLoadingMessages] = useState(false);
@@ -2516,44 +2539,99 @@ export const ChatCentral = ({
     } catch (_) {}
   };
 
+  const activeFilterCount =
+    ((!isOperador && selectedInboxId !== 'all') || (isOperador && inboxes.length > 1 && selectedInboxId !== inboxes[0]?.id) ? 1 : 0) +
+    (selectedTeamId !== 'all' ? 1 : 0) +
+    (selectedTagId !== 'all' ? 1 : 0);
+
+  const handleToggleRightPanelTab = (tab: 'cliente' | 'catalogo' | 'pedido') => {
+    if (isRightPanelOpen && sidebarTab === tab) {
+      setIsRightPanelOpen(false);
+    } else {
+      setSidebarTab(tab);
+      setIsRightPanelOpen(true);
+    }
+  };
+
   return (
-    <div className="flex flex-col flex-1 min-h-0 h-full max-h-[calc(100vh-80px)] bg-white md:rounded-2xl md:shadow-xl overflow-hidden border-0 md:border md:border-gray-100 relative">
-      {/* GLOBAL TOP BAR: Mode switcher (Kanban vs Split Chat) */}
-      <div className="bg-white border-b border-gray-200 px-4 py-2.5 flex items-center justify-between z-30 flex-shrink-0">
-        <div className="flex items-center gap-3">
-          <div className="flex items-center gap-2">
-            <MessageSquare className="w-5 h-5 text-emerald-600" />
-            <h1 className="font-black text-gray-900 text-sm md:text-base tracking-tight">Central de Atendimento FarmaFlow</h1>
+    <div
+      className={`flex flex-col flex-1 min-h-0 h-full max-h-[calc(100vh-56px)] md:rounded-xl md:shadow-lg overflow-hidden border-0 md:border relative ${
+        isDarkTheme ? 'bg-[#111b21] md:border-[#222d34]' : 'bg-white md:border-gray-200'
+      }`}
+    >
+      {/* GLOBAL TOP BAR: Barra única compacta (h-11 / ~44px) com Kanban / Chat em Lista + Tema Claro/Escuro */}
+      <div
+        className={`h-11 px-3 border-b flex items-center justify-between z-30 flex-shrink-0 ${
+          isDarkTheme
+            ? 'bg-[#202c33] border-[#2a3942] text-[#e9edef]'
+            : 'bg-[#f0f2f5] border-gray-200 text-gray-900'
+        }`}
+      >
+        <div className="flex items-center gap-2 min-w-0">
+          <div className="w-7 h-7 rounded-lg bg-[#00a884]/15 flex items-center justify-center shrink-0">
+            <MessageSquare className="w-4 h-4 text-[#00a884]" />
           </div>
+          <h1 className="font-black text-xs md:text-sm tracking-tight truncate">
+            Central de Atendimento FarmaFlow
+          </h1>
         </div>
 
-        <div className="flex items-center bg-gray-100 p-1 rounded-xl border border-gray-200 shadow-2xs">
-          <button
-            type="button"
-            onClick={() => setChatDisplayMode('KANBAN')}
-            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
-              chatDisplayMode === 'KANBAN'
-                ? 'bg-white text-purple-700 shadow-xs'
-                : 'text-gray-600 hover:text-gray-900'
+        <div className="flex items-center gap-2 shrink-0">
+          <div
+            className={`flex items-center p-0.5 rounded-lg border ${
+              isDarkTheme
+                ? 'bg-[#111b21] border-[#2a3942]'
+                : 'bg-white border-gray-200 shadow-2xs'
             }`}
           >
-            <Kanban size={14} />
-            <span className="hidden sm:inline">Painel Kanban</span>
-            <span className="sm:hidden">Kanban</span>
-          </button>
+            <button
+              type="button"
+              onClick={() => setChatDisplayMode('KANBAN')}
+              className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-bold transition-all cursor-pointer ${
+                chatDisplayMode === 'KANBAN'
+                  ? isDarkTheme
+                    ? 'bg-[#202c33] text-purple-300 shadow-xs'
+                    : 'bg-purple-50 text-purple-700 shadow-xs'
+                  : isDarkTheme
+                    ? 'text-[#8696a0] hover:text-[#e9edef]'
+                    : 'text-gray-600 hover:text-gray-900'
+              }`}
+            >
+              <Kanban size={13} />
+              <span className="hidden sm:inline">Painel Kanban</span>
+              <span className="sm:hidden">Kanban</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setChatDisplayMode('SPLIT')}
+              className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-bold transition-all cursor-pointer ${
+                chatDisplayMode === 'SPLIT'
+                  ? isDarkTheme
+                    ? 'bg-[#00a884] text-white shadow-xs'
+                    : 'bg-emerald-600 text-white shadow-xs'
+                  : isDarkTheme
+                    ? 'text-[#8696a0] hover:text-[#e9edef]'
+                    : 'text-gray-600 hover:text-gray-900'
+              }`}
+            >
+              <LayoutList size={13} />
+              <span className="hidden sm:inline">Chat em Lista</span>
+              <span className="sm:hidden">Lista</span>
+            </button>
+          </div>
 
           <button
             type="button"
-            onClick={() => setChatDisplayMode('SPLIT')}
-            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
-              chatDisplayMode === 'SPLIT'
-                ? 'bg-white text-emerald-700 shadow-xs'
-                : 'text-gray-600 hover:text-gray-900'
+            onClick={toggleChatTheme}
+            title={isDarkTheme ? 'Alternar para Modo Claro (WhatsApp Web)' : 'Alternar para Modo Escuro (WhatsApp Web Dark)'}
+            className={`p-1.5 rounded-lg border transition-colors cursor-pointer ${
+              isDarkTheme
+                ? 'bg-[#111b21] border-[#2a3942] text-amber-400 hover:bg-[#2a3942]'
+                : 'bg-white border-gray-200 text-gray-600 hover:bg-gray-100 hover:text-gray-900'
             }`}
           >
-            <LayoutList size={14} />
-            <span className="hidden sm:inline">Chat em Lista</span>
-            <span className="sm:hidden">Lista</span>
+            {isDarkTheme ? <Sun size={14} /> : <Moon size={14} />}
           </button>
         </div>
       </div>
@@ -2585,293 +2663,639 @@ export const ChatCentral = ({
         </div>
       ) : (
         <div className="flex flex-1 min-h-0 overflow-hidden relative">
-          {/* COLUMN 1: Lista de Conversas */}
-          <div className={`${activeView === 'LIST' ? 'flex' : 'hidden'} md:flex w-full md:w-64 lg:w-72 xl:w-[300px] shrink-0 h-full min-h-0 border-r border-gray-200 bg-gray-50 flex-col absolute inset-0 md:relative z-20`}>
-            <div className="p-4 border-b border-gray-200 bg-white flex-shrink-0">
-              <div className="flex items-center justify-between mb-4">
-                <h2 className="text-xl font-bold text-gray-800 flex items-center gap-2">
-                  <MessageSquare className="w-5 h-5 text-emerald-600" /> Conversas
-                </h2>
-                {!isOperador && (
-                  <button
-                    onClick={() => setIsConnectModalOpen(true)}
-                    title="Conectar WhatsApp Evolution"
-                    className="flex items-center gap-1.5 text-xs font-bold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 px-2.5 py-1.5 rounded-xl transition-all shadow-2xs"
+          {/* COLUMN 1: Lista de Conversas Estilo WhatsApp Web */}
+          <div
+            className={`${
+              activeView === 'LIST' ? 'flex' : 'hidden'
+            } md:flex w-full md:w-[290px] lg:w-[320px] xl:w-[340px] shrink-0 h-full min-h-0 border-r flex-col absolute inset-0 md:relative z-20 ${
+              isDarkTheme
+                ? 'bg-[#111b21] border-[#222d34]'
+                : 'bg-white border-gray-200'
+            }`}
+          >
+            {/* Topo Compacto da Coluna Esquerda */}
+            <div
+              className={`px-3 py-2 border-b flex-shrink-0 space-y-2 relative ${
+                isDarkTheme
+                  ? 'bg-[#111b21] border-[#222d34]'
+                  : 'bg-white border-gray-100'
+              }`}
+            >
+              {/* Linha 1: Título Conversas + Contador em linha + Botão WhatsApp + Botão Filtros */}
+              <div className="flex items-center justify-between gap-1.5">
+                <div className="flex items-center gap-2 min-w-0">
+                  <h2
+                    className={`text-sm font-black tracking-tight truncate ${
+                      isDarkTheme ? 'text-[#e9edef]' : 'text-gray-900'
+                    }`}
                   >
-                    <Smartphone className="w-3.5 h-3.5 text-emerald-600" />
-                    <span className="hidden sm:inline">WhatsApp</span>
+                    Conversas
+                  </h2>
+                  <span
+                    className={`text-[11px] font-bold px-2 py-0.5 rounded-full whitespace-nowrap ${
+                      isDarkTheme
+                        ? 'bg-[#202c33] text-[#8696a0]'
+                        : 'bg-gray-100 text-gray-600'
+                    }`}
+                    title={`${atendimentosHoje} atendimentos hoje • ${aguardandoFila} aguardando na fila`}
+                  >
+                    {atendimentosHoje} hoje •{' '}
+                    <span className={aguardandoFila > 0 ? 'text-orange-500 font-black' : ''}>
+                      {aguardandoFila} fila
+                    </span>
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-1 shrink-0">
+                  {!isOperador && (
+                    <button
+                      type="button"
+                      onClick={() => setIsConnectModalOpen(true)}
+                      title="Conectar WhatsApp Evolution"
+                      className={`flex items-center gap-1 text-[11px] font-bold px-2 py-1 rounded-lg border transition-all cursor-pointer ${
+                        isDarkTheme
+                          ? 'bg-[#00a884]/15 text-[#00a884] border-[#00a884]/30 hover:bg-[#00a884]/25'
+                          : 'text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border-emerald-200'
+                      }`}
+                    >
+                      <Smartphone className="w-3.5 h-3.5" />
+                      <span>WhatsApp</span>
+                    </button>
+                  )}
+
+                  <div className="relative">
+                    <button
+                      type="button"
+                      onClick={() => setIsFiltersOpen((prev) => !prev)}
+                      title="Filtrar por Setor, Time ou Etiqueta"
+                      className={`relative p-1.5 rounded-lg border transition-colors flex items-center gap-1 text-[11px] font-bold cursor-pointer ${
+                        isFiltersOpen || activeFilterCount > 0
+                          ? isDarkTheme
+                            ? 'bg-[#00a884]/20 text-[#00a884] border-[#00a884]/40'
+                            : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                          : isDarkTheme
+                            ? 'bg-[#202c33] text-[#aebac1] border-[#2a3942] hover:bg-[#2a3942]'
+                            : 'bg-gray-50 text-gray-600 border-gray-200 hover:bg-gray-100'
+                      }`}
+                    >
+                      <SlidersHorizontal className="w-3.5 h-3.5" />
+                      <span className="hidden xl:inline">Filtros</span>
+                      {activeFilterCount > 0 && (
+                        <span className="min-w-[16px] h-4 px-1 rounded-full bg-[#00a884] text-white text-[10px] font-black flex items-center justify-center">
+                          {activeFilterCount}
+                        </span>
+                      )}
+                    </button>
+
+                    {/* Popover Limpo de Filtros (Setor, Time/Atendente e Tags) */}
+                    {isFiltersOpen && (
+                      <>
+                        <div
+                          className="fixed inset-0 z-40"
+                          onClick={() => setIsFiltersOpen(false)}
+                        />
+                        <div
+                          className={`absolute right-0 top-full mt-1.5 w-64 rounded-xl shadow-2xl border p-3 z-50 space-y-2.5 animate-in fade-in zoom-in-95 duration-150 ${
+                            isDarkTheme
+                              ? 'bg-[#202c33] border-[#2a3942] text-[#e9edef]'
+                              : 'bg-white border-gray-200 text-gray-800'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between">
+                            <span className="text-xs font-black">Filtros de Atendimento</span>
+                            {activeFilterCount > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (!isOperador) setSelectedInboxId('all');
+                                  setSelectedTeamId('all');
+                                  setSelectedTagId('all');
+                                }}
+                                className="text-[11px] font-bold text-[#00a884] hover:underline cursor-pointer"
+                              >
+                                Limpar
+                              </button>
+                            )}
+                          </div>
+
+                          {/* Setor / Inbox */}
+                          {(!isOperador || inboxes.length > 1) ? (
+                            <div className="space-y-1">
+                              <label className="text-[10px] font-bold uppercase tracking-wider opacity-70 block">
+                                Setor / Caixa
+                              </label>
+                              <div className="relative">
+                                <Inbox className="w-3.5 h-3.5 absolute left-2.5 top-2.5 opacity-50" />
+                                <select
+                                  value={selectedInboxId}
+                                  onChange={(e) => setSelectedInboxId(e.target.value)}
+                                  className={`w-full text-xs rounded-lg pl-8 pr-2.5 py-1.5 outline-none font-bold border ${
+                                    isDarkTheme
+                                      ? 'bg-[#111b21] border-[#2a3942] text-[#e9edef]'
+                                      : 'bg-gray-50 border-gray-200 text-gray-700'
+                                  }`}
+                                >
+                                  {!isOperador && (
+                                    <option value="all">Todas as Caixas (Inboxes)</option>
+                                  )}
+                                  {inboxes.map((inbox) => (
+                                    <option key={inbox.id} value={inbox.id}>
+                                      {inbox.name}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                            </div>
+                          ) : inboxes.length === 1 ? (
+                            <div className="text-xs font-bold px-2.5 py-1.5 rounded-lg bg-[#00a884]/10 text-[#00a884] flex items-center gap-1.5">
+                              <Inbox className="w-3.5 h-3.5" />
+                              <span>Setor: {inboxes[0].name}</span>
+                            </div>
+                          ) : null}
+
+                          {/* Time / Atendente */}
+                          <div className="space-y-1">
+                            <label className="text-[10px] font-bold uppercase tracking-wider opacity-70 block">
+                              Time / Atendentes
+                            </label>
+                            <div className="relative">
+                              <Users className="w-3.5 h-3.5 absolute left-2.5 top-2.5 opacity-50" />
+                              <select
+                                value={selectedTeamId}
+                                onChange={(e) => setSelectedTeamId(e.target.value)}
+                                className={`w-full text-xs rounded-lg pl-8 pr-2.5 py-1.5 outline-none font-bold border ${
+                                  isDarkTheme
+                                    ? 'bg-[#111b21] border-[#2a3942] text-[#e9edef]'
+                                    : 'bg-gray-50 border-gray-200 text-gray-700'
+                                }`}
+                              >
+                                <option value="all">Todos os Times</option>
+                                {teams.map((t) => (
+                                  <option key={t.id} value={t.id}>
+                                    {t.name}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                          </div>
+
+                          {/* Tags */}
+                          <div className="space-y-1">
+                            <label className="text-[10px] font-bold uppercase tracking-wider opacity-70 block">
+                              Etiqueta (Tag)
+                            </label>
+                            <div className="relative">
+                              <span className="w-3.5 h-3.5 absolute left-2.5 top-2 text-xs">🏷️</span>
+                              <select
+                                value={selectedTagId}
+                                onChange={(e) => setSelectedTagId(e.target.value)}
+                                className={`w-full text-xs rounded-lg pl-8 pr-2.5 py-1.5 outline-none font-bold border ${
+                                  isDarkTheme
+                                    ? 'bg-[#111b21] border-[#2a3942] text-[#e9edef]'
+                                    : 'bg-gray-50 border-gray-200 text-gray-700'
+                                }`}
+                              >
+                                <option value="all">Todas as Tags</option>
+                                {availableLabels.map((l) => (
+                                  <option key={l.id} value={l.id}>
+                                    {l.name}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                          </div>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {/* Linha 2: Campo de busca estilo WhatsApp Web */}
+              <div className="relative">
+                <Search
+                  className={`w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 ${
+                    isDarkTheme ? 'text-[#8696a0]' : 'text-gray-400'
+                  }`}
+                />
+                <input
+                  type="text"
+                  placeholder="Pesquisar ou começar uma nova conversa"
+                  className={`w-full pl-8 pr-7 py-1.5 rounded-lg text-xs outline-none transition-colors ${
+                    isDarkTheme
+                      ? 'bg-[#202c33] text-[#e9edef] placeholder-[#8696a0] focus:bg-[#2a3942]'
+                      : 'bg-[#f0f2f5] text-gray-800 placeholder-gray-500 focus:bg-white focus:ring-1 focus:ring-[#00a884]'
+                  }`}
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setSearchQuery('')}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600"
+                  >
+                    <X className="w-3.5 h-3.5" />
                   </button>
                 )}
               </div>
 
-          {/* Manager Dashboard Widget */}
-          <div className="mb-4 bg-gray-50 rounded-xl p-3 border border-gray-100 flex items-center justify-between">
-            <div>
-              <p className="text-[10px] uppercase font-bold text-gray-500 flex items-center gap-1"><BarChart2 className="w-3 h-3"/> Hoje</p>
-              <p className="text-sm font-black text-gray-800">{atendimentosHoje} {atendimentosHoje === 1 ? 'Atendimento' : 'Atendimentos'}</p>
-            </div>
-            <div className="text-right">
-              <p className="text-[10px] uppercase font-bold text-orange-500">Na Fila</p>
-              <p className="text-sm font-black text-gray-800">{aguardandoFila} Aguardando</p>
-            </div>
-          </div>
-          
-          {(!isOperador || inboxes.length > 1) ? (
-            <div className="flex gap-2 mb-3">
-              <div className="relative flex-1">
-                <Inbox className="w-4 h-4 absolute left-3 top-3 text-gray-400" />
-                <select 
-                  value={selectedInboxId}
-                  onChange={(e) => setSelectedInboxId(e.target.value)}
-                  className="w-full bg-gray-50 border border-gray-200 text-gray-700 text-xs rounded-xl pl-9 pr-3 py-2 outline-none focus:ring-2 focus:ring-emerald-500 font-bold appearance-none truncate"
-                >
-                  {!isOperador ? (
-                    <option value="all">Todas as Caixas (Inboxes)</option>
-                  ) : null}
-                  {inboxes.map(inbox => (
-                    <option key={inbox.id} value={inbox.id}>{inbox.name}</option>
-                  ))}
-                </select>
-              </div>
-            </div>
-          ) : inboxes.length === 1 ? (
-            <div className="flex gap-2 mb-3">
-              <div className="w-full bg-emerald-50 border border-emerald-100 text-emerald-800 text-xs rounded-xl px-3 py-2 font-bold flex items-center gap-2">
-                <Inbox className="w-4 h-4 text-emerald-600" />
-                <span>Setor: {inboxes[0].name}</span>
-              </div>
-            </div>
-          ) : null}
-
-          <div className="flex gap-2 mb-3">
-            <div className="relative flex-1">
-              <Users className="w-4 h-4 absolute left-3 top-3 text-gray-400" />
-              <select 
-                value={selectedTeamId}
-                onChange={(e) => setSelectedTeamId(e.target.value)}
-                className="w-full bg-gray-50 border border-gray-200 text-gray-700 text-xs rounded-xl pl-9 pr-3 py-2 outline-none focus:ring-2 focus:ring-emerald-500 font-bold appearance-none truncate"
-              >
-                <option value="all">Todos os Times</option>
-                {teams.map(t => (
-                  <option key={t.id} value={t.id}>{t.name}</option>
-                ))}
-              </select>
-            </div>
-            
-            <div className="relative flex-1">
-              <span className="w-4 h-4 absolute left-3 top-2.5 text-gray-400">🏷️</span>
-              <select 
-                value={selectedTagId}
-                onChange={(e) => setSelectedTagId(e.target.value)}
-                className="w-full bg-gray-50 border border-gray-200 text-gray-700 text-xs rounded-xl pl-9 pr-3 py-2 outline-none focus:ring-2 focus:ring-emerald-500 font-bold appearance-none truncate"
-              >
-                <option value="all">Todas as Tags</option>
-                {availableLabels.map(l => (
-                  <option key={l.id} value={l.id}>{l.name}</option>
-                ))}
-              </select>
-            </div>
-          </div>
-
-          <div className="relative">
-            <Search className="w-4 h-4 absolute left-3 top-3 text-gray-400" />
-            <input 
-              type="text" 
-              placeholder="Buscar cliente ou telefone..." 
-              className="w-full pl-9 pr-3 py-2 rounded-xl border border-gray-200 bg-gray-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500 text-sm transition-colors"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-            />
-          </div>
-
-          <div className="flex gap-2 mt-4 overflow-x-auto pb-2 scrollbar-hide">
-            {FILTER_TABS.map(tab => {
-              const isActive = filter.toLowerCase().trim() === tab.id;
-              const count = tab.id === 'todas' ? tabCounters.todas
-                          : tab.id === 'minhas' ? tabCounters.minhas
-                          : tab.id === 'nao_atribuidas' ? tabCounters.naoAtribuidas
+              {/* Linha 3: Pílulas compactas sem barra de rolagem horizontal */}
+              <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                {FILTER_TABS.map((tab) => {
+                  const isActive = filter.toLowerCase().trim() === tab.id;
+                  const count =
+                    tab.id === 'todas'
+                      ? tabCounters.todas
+                      : tab.id === 'minhas'
+                        ? tabCounters.minhas
+                        : tab.id === 'nao_atribuidas'
+                          ? tabCounters.naoAtribuidas
                           : tabCounters.finalizadas;
-              return (
-                <button 
-                  key={tab.id}
-                  onClick={() => setFilter(tab.id)}
-                  className={`px-3 py-1.5 rounded-full text-xs font-bold whitespace-nowrap transition-all flex items-center gap-1.5 shadow-2xs ${
-                    isActive 
-                      ? 'bg-emerald-600 text-white shadow-xs' 
-                      : 'bg-gray-50 text-gray-600 border border-gray-200 hover:bg-gray-100 hover:text-gray-900'
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => setFilter(tab.id)}
+                      className={`px-2.5 py-1 rounded-full text-[11px] font-bold transition-all flex items-center gap-1 cursor-pointer ${
+                        isActive
+                          ? isDarkTheme
+                            ? 'bg-[#00a884]/25 text-[#00a884]'
+                            : 'bg-[#e7fce3] text-[#008069]'
+                          : isDarkTheme
+                            ? 'bg-[#202c33] text-[#8696a0] hover:bg-[#2a3942] hover:text-[#e9edef]'
+                            : 'bg-[#f0f2f5] text-gray-600 hover:bg-gray-200/70 hover:text-gray-900'
+                      }`}
+                    >
+                      <span>{tab.label}</span>
+                      <span
+                        className={`text-[10px] px-1 rounded-full font-black ${
+                          isActive
+                            ? isDarkTheme
+                              ? 'text-[#00a884]'
+                              : 'text-[#008069]'
+                            : isDarkTheme
+                              ? 'text-[#8696a0]'
+                              : 'text-gray-500'
+                        }`}
+                      >
+                        {count}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Lista de Contatos Estilo WhatsApp Web (~64px por item, sem rolagem horizontal) */}
+            <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden divide-y divide-transparent">
+              {displayedConversations.length === 0 && (
+                <div className="flex flex-col items-center justify-center h-full text-gray-400 p-6 text-center space-y-2">
+                  <MessageSquare size={36} className="opacity-30" />
+                  <p className={`font-bold text-xs ${isDarkTheme ? 'text-[#e9edef]' : 'text-gray-700'}`}>
+                    Nenhuma conversa encontrada
+                  </p>
+                  <p className={`text-[11px] max-w-xs ${isDarkTheme ? 'text-[#8696a0]' : 'text-gray-500'}`}>
+                    {searchQuery
+                      ? `Nenhum resultado para "${searchQuery}".`
+                      : filter === 'minhas'
+                        ? 'Você não possui conversas atribuídas no momento.'
+                        : filter === 'nao_atribuidas'
+                          ? 'Não há conversas pendentes na fila.'
+                          : filter === 'finalizadas'
+                            ? 'Nenhum atendimento finalizado neste filtro.'
+                            : 'Nenhuma conversa ativa no momento.'}
+                  </p>
+                  {(searchQuery || selectedTagId !== 'all' || selectedTeamId !== 'all') && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSearchQuery('');
+                        setSelectedTagId('all');
+                        setSelectedTeamId('all');
+                      }}
+                      className="mt-1 text-xs font-bold text-[#00a884] hover:underline cursor-pointer"
+                    >
+                      Limpar todos os filtros
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {displayedConversations.map((conv) => {
+                const inboxName = inboxes.find((i) => i.id === conv.inbox_id)?.name || 'Geral';
+                const contactDisplayName =
+                  conv.contact?.name || conv.contact?.phone_number || 'Cliente';
+                const isSelected = selectedConversation?.id === conv.id;
+                const isClosed =
+                  conv.status === 'CLOSED' || conv.kanban_stage === 'CLOSED';
+                const isWaiting =
+                  conv.status === 'waiting_routing' || conv.kanban_stage === 'waiting_routing';
+                const initialLetter = String(contactDisplayName || 'C')
+                  .trim()
+                  .charAt(0)
+                  .toUpperCase();
+
+                return (
+                  <div
+                    key={conv.id}
+                    onClick={() => handleSelectConversation(conv)}
+                    className={`px-3 py-2.5 min-h-[64px] cursor-pointer transition-colors flex items-center gap-3 border-b ${
+                      isSelected
+                        ? isDarkTheme
+                          ? 'bg-[#2a3942] border-[#222d34]'
+                          : 'bg-[#f0f2f5] border-gray-100'
+                        : isDarkTheme
+                          ? 'bg-[#111b21] hover:bg-[#202c33] border-[#222d34]/70'
+                          : 'bg-white hover:bg-[#f5f6f6] border-gray-100'
+                    }`}
+                  >
+                    {/* Avatar Circular à Esquerda */}
+                    <div
+                      className={`w-11 h-11 rounded-full flex items-center justify-center shrink-0 font-bold text-sm select-none ${
+                        isDarkTheme
+                          ? 'bg-[#202c33] text-[#aebac1]'
+                          : 'bg-[#dfe5e7] text-gray-600'
+                      }`}
+                    >
+                      {initialLetter || <User className="w-5 h-5" />}
+                    </div>
+
+                    {/* Conteúdo em 2 linhas estilo WhatsApp Web */}
+                    <div className="flex-1 min-w-0">
+                      {/* Linha 1: Nome em destaque + Horário à direita */}
+                      <div className="flex items-center justify-between gap-2">
+                        <span
+                          className={`font-semibold text-[14px] truncate ${
+                            isDarkTheme ? 'text-[#e9edef]' : 'text-[#111b21]'
+                          }`}
+                        >
+                          {contactDisplayName}
+                        </span>
+                        <span
+                          className={`text-[11px] shrink-0 ${
+                            conv.unread_count > 0
+                              ? 'text-[#00a884] font-bold'
+                              : isDarkTheme
+                                ? 'text-[#8696a0]'
+                                : 'text-[#667781]'
+                          }`}
+                        >
+                          {conv.last_message_at
+                            ? new Date(conv.last_message_at).toLocaleTimeString('pt-BR', {
+                                hour: '2-digit',
+                                minute: '2-digit',
+                                timeZone: 'America/Sao_Paulo',
+                              })
+                            : ''}
+                        </span>
+                      </div>
+
+                      {/* Linha 2: Prévia da última mensagem truncada + Tags/Setor + Badge verde de não lidas */}
+                      <div className="flex items-center justify-between gap-2 mt-0.5">
+                        <p
+                          className={`text-xs truncate flex-1 ${
+                            isDarkTheme ? 'text-[#8696a0]' : 'text-[#667781]'
+                          }`}
+                        >
+                          {conv.last_message_content || 'Nova conversa iniciada'}
+                        </p>
+
+                        <div className="flex items-center gap-1 shrink-0">
+                          <span
+                            className={`text-[9px] font-bold px-1.5 py-0.5 rounded max-w-[76px] truncate ${
+                              isDarkTheme
+                                ? 'bg-[#202c33] text-[#8696a0]'
+                                : 'bg-gray-100 text-gray-600'
+                            }`}
+                            title={`Setor: ${inboxName}`}
+                          >
+                            {inboxName}
+                          </span>
+
+                          {isClosed ? (
+                            <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-slate-200/80 text-slate-700">
+                              Fim
+                            </span>
+                          ) : isWaiting || !conv.assigned_user_id ? (
+                            <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-orange-100 text-orange-700">
+                              Fila
+                            </span>
+                          ) : null}
+
+                          {Array.isArray(conv.labels) &&
+                            conv.labels.slice(0, 2).map((lbl: any) => (
+                              <span
+                                key={lbl.id}
+                                className="w-2 h-2 rounded-full shrink-0"
+                                style={{ backgroundColor: lbl.color || '#10b981' }}
+                                title={lbl.name}
+                              />
+                            ))}
+
+                          {conv.unread_count > 0 && (
+                            <span className="bg-[#25d366] text-white text-[10px] font-black min-w-[18px] h-[18px] px-1 rounded-full flex items-center justify-center">
+                              {conv.unread_count}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* COLUMN 2: Área Central de Mensagens Ampla e Familiar (Estilo WhatsApp Web) */}
+          <div
+            className={`${
+              activeView === 'CHAT' ? 'flex' : 'hidden'
+            } md:flex w-full md:flex-1 md:min-w-0 h-full min-h-0 flex-col absolute inset-0 md:relative z-10 ${
+              isDarkTheme ? 'bg-[#0b141a]' : 'bg-[#efeae2]'
+            }`}
+          >
+            {selectedConversation ? (
+              <>
+                {/* Cabeçalho da conversa em 1 única linha compacta (h-14 / ~56px) */}
+                <div
+                  className={`h-14 px-3 border-b flex items-center justify-between gap-2 z-20 relative flex-shrink-0 ${
+                    isDarkTheme
+                      ? 'bg-[#202c33] border-[#2a3942] text-[#e9edef]'
+                      : 'bg-[#f0f2f5] border-gray-200 text-gray-800'
                   }`}
                 >
-                  <span>{tab.label}</span>
-                  <span className={`text-[10px] px-1.5 py-0.2 rounded-full font-black ${
-                    isActive ? 'bg-emerald-700 text-white' : 'bg-gray-200 text-gray-700'
-                  }`}>
-                    {count}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-
-        <div className="flex-1 min-h-0 overflow-y-auto p-2 space-y-1">
-          {displayedConversations.length === 0 && (
-            <div className="flex flex-col items-center justify-center h-full text-gray-400 p-6 text-center space-y-3">
-              <MessageSquare size={48} className="text-gray-300" />
-              <p className="font-bold text-sm text-gray-700">Nenhuma conversa encontrada</p>
-              <p className="text-xs text-gray-500 max-w-xs">
-                {searchQuery 
-                  ? `Nenhum resultado para "${searchQuery}". Tente outro termo ou limpe a busca.` 
-                  : filter === 'minhas' 
-                  ? 'Você não possui conversas atribuídas no momento.' 
-                  : filter === 'nao_atribuidas' 
-                  ? 'Não há conversas pendentes na fila de espera.' 
-                  : filter === 'finalizadas' 
-                  ? 'Nenhum atendimento finalizado registrado neste filtro.' 
-                  : 'Nenhuma conversa ativa no momento.'}
-              </p>
-              {(searchQuery || selectedTagId !== 'all' || selectedTeamId !== 'all') && (
-                <button
-                  onClick={() => {
-                    setSearchQuery('');
-                    setSelectedTagId('all');
-                    setSelectedTeamId('all');
-                  }}
-                  className="mt-2 text-xs font-bold text-emerald-600 hover:underline"
-                >
-                  Limpar todos os filtros
-                </button>
-              )}
-            </div>
-          )}
-          {displayedConversations.map(conv => {
-            const inboxName = inboxes.find(i => i.id === conv.inbox_id)?.name || 'Geral';
-            const contactDisplayName = conv.contact?.name || conv.contact?.phone_number || 'Cliente';
-            
-            return (
-              <div 
-                key={conv.id}
-                onClick={() => handleSelectConversation(conv)}
-                className={`p-3 rounded-xl cursor-pointer transition-all border ${
-                  selectedConversation?.id === conv.id 
-                    ? 'bg-emerald-50 border-emerald-300 shadow-2xs' 
-                    : 'bg-white hover:bg-gray-100 border-gray-100 shadow-2xs'
-                }`}
-              >
-                <div className="flex justify-between items-start mb-1">
-                  <span className="font-bold text-gray-900 text-sm truncate max-w-[70%]">{contactDisplayName}</span>
-                  <span className="text-[10px] font-medium text-gray-400">
-                    {conv.last_message_at 
-                      ? new Date(conv.last_message_at).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit', timeZone: 'America/Sao_Paulo' }) 
-                      : ''}
-                  </span>
-                </div>
-                <div className="flex justify-between items-center mb-1">
-                  <span className="text-xs text-gray-500 truncate w-3/4">{conv.last_message_content || 'Nova conversa iniciada'}</span>
-                  {conv.unread_count > 0 && (
-                    <span className="bg-emerald-500 text-white text-[10px] font-bold px-1.5 py-0.5 rounded-full">
-                      {conv.unread_count}
-                    </span>
-                  )}
-                </div>
-                <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
-                  <span className="text-[9px] font-black uppercase tracking-wider text-indigo-700 bg-indigo-50 border border-indigo-100 px-1.5 py-0.5 rounded flex items-center gap-1">
-                    <Inbox className="w-2 h-2"/> {inboxName}
-                  </span>
-                  {conv.status === 'CLOSED' || conv.kanban_stage === 'CLOSED' ? (
-                    <span className="text-[9px] font-black uppercase tracking-wider text-slate-700 bg-slate-100 px-1.5 py-0.5 rounded">
-                      Finalizado
-                    </span>
-                  ) : conv.status === 'waiting_routing' || conv.kanban_stage === 'waiting_routing' ? (
-                    <span className="text-[9px] font-black uppercase tracking-wider text-amber-800 bg-amber-100 px-1.5 py-0.5 rounded">
-                      Aguardando Atendente Livre
-                    </span>
-                  ) : !conv.assigned_user_id ? (
-                    <span className="text-[9px] font-black uppercase tracking-wider text-orange-700 bg-orange-100 px-1.5 py-0.5 rounded">
-                      Fila
-                    </span>
-                  ) : (
-                    <span className="text-[9px] font-black uppercase tracking-wider text-emerald-700 bg-emerald-100 px-1.5 py-0.5 rounded">
-                      Atribuído
-                    </span>
-                  )}
-                  {conv.labels && conv.labels.map((lbl: any) => (
-                    <span
-                      key={lbl.id}
-                      className="text-[9px] font-bold px-1.5 py-0.5 rounded text-white shadow-2xs"
-                      style={{ backgroundColor: lbl.color || '#10b981' }}
+                  {/* Esquerda: Avatar + Nome + Linha secundária compacta (Telefone • Setor • Bot/Humano • Tags) */}
+                  <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                    <button
+                      type="button"
+                      onClick={handleBackToList}
+                      title="Voltar para a lista de conversas"
+                      className={`p-1.5 -ml-1 rounded-full shrink-0 transition-colors cursor-pointer ${
+                        isDarkTheme
+                          ? 'text-[#aebac1] hover:bg-[#2a3942]'
+                          : 'text-gray-500 hover:text-gray-800 hover:bg-gray-200/70'
+                      }`}
                     >
-                      {lbl.name}
-                    </span>
-                  ))}
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      </div>
+                      <ChevronLeft className="w-5 h-5" />
+                    </button>
 
-      {/* COLUMN 2: Janela de Chat Principal */}
-      <div className={`${activeView === 'CHAT' ? 'flex' : 'hidden'} md:flex w-full md:flex-1 md:min-w-0 h-full min-h-0 flex-col bg-[#f0f2f5] absolute inset-0 md:relative z-10`}>
-        {selectedConversation ? (
-          <>
-            {/* Header */}
-            <div className="min-h-16 py-2 px-3 md:px-4 bg-white border-b border-gray-200 flex items-center justify-between gap-2 shadow-sm z-20 relative flex-shrink-0">
-              <div className="flex items-center gap-2 md:gap-3 min-w-0 flex-1">
-                <button 
-                  type="button"
-                  onClick={handleBackToList}
-                  title="Voltar para a lista de conversas"
-                  className="p-1.5 -ml-1 text-gray-500 hover:text-gray-800 hover:bg-gray-100 rounded-full shrink-0 transition-colors"
-                >
-                  <ChevronLeft className="w-6 h-6" />
-                </button>
-                <div className="w-8 h-8 md:w-10 md:h-10 bg-gray-200 rounded-full flex items-center justify-center shrink-0">
-                  <User className="w-4 h-4 md:w-5 md:h-5 text-gray-500" />
-                </div>
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-2">
-                    <h3 className="font-bold text-gray-800 text-sm md:text-base leading-tight truncate">{selectedConversation.contact.name}</h3>
-                    
+                    <div
+                      className={`w-9 h-9 rounded-full flex items-center justify-center shrink-0 font-bold text-sm ${
+                        isDarkTheme
+                          ? 'bg-[#2a3942] text-[#e9edef]'
+                          : 'bg-[#dfe5e7] text-gray-700'
+                      }`}
+                    >
+                      {String(selectedConversation.contact?.name || 'C')
+                        .trim()
+                        .charAt(0)
+                        .toUpperCase() || <User className="w-4 h-4" />}
+                    </div>
+
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        <h3
+                          className={`font-bold text-sm leading-tight truncate ${
+                            isDarkTheme ? 'text-[#e9edef]' : 'text-[#111b21]'
+                          }`}
+                        >
+                          {selectedConversation.contact?.name}
+                        </h3>
+                        {selectedConversation.labels &&
+                          selectedConversation.labels.map((lbl: any) => (
+                            <span
+                              key={lbl.id}
+                              className="text-[9px] font-bold px-1.5 py-0.2 rounded text-white shrink-0"
+                              style={{ backgroundColor: lbl.color }}
+                            >
+                              {lbl.name}
+                            </span>
+                          ))}
+                      </div>
+
+                      <div className="flex items-center gap-1.5 mt-0.5 overflow-hidden">
+                        <span
+                          className={`text-[11px] font-mono truncate ${
+                            isDarkTheme ? 'text-[#8696a0]' : 'text-[#667781]'
+                          }`}
+                        >
+                          {selectedConversation.contact?.phone_number}
+                        </span>
+                        <span className="text-[10px] opacity-40">•</span>
+                        <span
+                          className={`text-[10px] font-bold px-1.5 py-0.2 rounded shrink-0 ${
+                            isDarkTheme
+                              ? 'bg-[#111b21] text-[#00a884]'
+                              : 'bg-indigo-100/80 text-indigo-700'
+                          }`}
+                        >
+                          {inboxes.find((i) => i.id === selectedConversation.inbox_id)?.name ||
+                            'Geral'}
+                        </span>
+
+                        {/* Bot IA Status Indicator & Toggle */}
+                        <button
+                          type="button"
+                          onClick={handleToggleBot}
+                          className={`text-[10px] font-bold px-1.5 py-0.2 rounded-full flex items-center gap-1 transition-all border shrink-0 cursor-pointer ${
+                            selectedConversation.is_bot_active !== false
+                              ? isDarkTheme
+                                ? 'bg-purple-950/70 text-purple-300 border-purple-700/60'
+                                : 'bg-purple-100 text-purple-800 border-purple-200 hover:bg-purple-200'
+                              : isDarkTheme
+                                ? 'bg-[#111b21] text-[#8696a0] border-[#2a3942]'
+                                : 'bg-white text-gray-600 border-gray-200 hover:bg-gray-100'
+                          }`}
+                          title={
+                            selectedConversation.is_bot_active !== false
+                              ? 'Clique para pausar o robô de IA nesta conversa'
+                              : 'Clique para reativar o robô de IA'
+                          }
+                        >
+                          <span>
+                            {selectedConversation.is_bot_active !== false
+                              ? '🤖 IA'
+                              : '👤 HUMANO'}
+                          </span>
+                          {selectedConversation.is_bot_active !== false && (
+                            <span className="opacity-75 font-mono">
+                              (
+                              {selectedConversation.bot_interaction_count ??
+                                (selectedConversation as any).bot_turns ??
+                                (selectedConversation as any).turn_count ??
+                                0}
+                              /4)
+                            </span>
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Direita (Desktop): Etiquetas + Transferir + Finalizar/Assumir + Abas Retráteis (Cliente / Catálogo / Pedido) */}
+                  <div className="hidden md:flex items-center gap-1.5 shrink-0">
                     {/* Label Manager Popover Trigger */}
-                    <div className="relative shrink-0">
+                    <div className="relative">
                       <button
+                        type="button"
                         onClick={() => setIsLabelPopoverOpen(!isLabelPopoverOpen)}
-                        className="p-1 text-gray-400 hover:text-emerald-600 hover:bg-gray-100 rounded-lg transition-colors flex items-center justify-center"
+                        className={`px-2 py-1 rounded-lg text-[11px] font-bold border transition-colors flex items-center gap-1 cursor-pointer ${
+                          isDarkTheme
+                            ? 'bg-[#111b21] border-[#2a3942] text-[#aebac1] hover:bg-[#2a3942]'
+                            : 'bg-white border-gray-200 text-gray-600 hover:bg-gray-100'
+                        }`}
                         title="Gerenciar Etiquetas"
                       >
-                        <span className="text-[10px] font-bold text-gray-500 bg-gray-100 hover:bg-gray-200 px-1.5 py-0.5 rounded transition-all flex items-center gap-1 border border-gray-200">
-                          Etiquetas +
-                        </span>
+                        <span>Etiquetas +</span>
                       </button>
 
                       {isLabelPopoverOpen && (
                         <>
-                          <div 
-                            className="fixed inset-0 z-40" 
+                          <div
+                            className="fixed inset-0 z-40"
                             onClick={() => setIsLabelPopoverOpen(false)}
                           />
-                          <div className="absolute left-0 mt-2 w-56 max-w-[calc(100vw-2rem)] bg-white border border-gray-200 rounded-xl shadow-xl z-50 p-2 text-xs">
-                            <p className="font-semibold text-gray-700 mb-2 px-1">Gerenciar Etiquetas</p>
+                          <div
+                            className={`absolute right-0 mt-2 w-56 max-w-[calc(100vw-2rem)] border rounded-xl shadow-xl z-50 p-2 text-xs ${
+                              isDarkTheme
+                                ? 'bg-[#202c33] border-[#2a3942] text-[#e9edef]'
+                                : 'bg-white border-gray-200 text-gray-700'
+                            }`}
+                          >
+                            <p className="font-semibold mb-2 px-1">Gerenciar Etiquetas</p>
                             <div className="space-y-1 max-h-40 overflow-y-auto">
                               {availableLabels.length === 0 ? (
-                                <p className="text-gray-400 text-[10px] p-2 text-center">Nenhuma etiqueta cadastrada</p>
+                                <p className="text-gray-400 text-[10px] p-2 text-center">
+                                  Nenhuma etiqueta cadastrada
+                                </p>
                               ) : (
                                 availableLabels.map((lbl) => {
-                                  const isChecked = (selectedConversation.labels || []).some((l: any) => l.id === lbl.id);
+                                  const isChecked = (
+                                    selectedConversation.labels || []
+                                  ).some((l: any) => l.id === lbl.id);
                                   return (
                                     <button
                                       key={lbl.id}
+                                      type="button"
                                       onClick={() => toggleLabelOnConversation(lbl.id)}
-                                      className="w-full flex items-center justify-between p-1.5 hover:bg-gray-50 rounded-lg transition-colors text-left"
+                                      className={`w-full flex items-center justify-between p-1.5 rounded-lg transition-colors text-left cursor-pointer ${
+                                        isDarkTheme
+                                          ? 'hover:bg-[#2a3942]'
+                                          : 'hover:bg-gray-50'
+                                      }`}
                                     >
                                       <div className="flex items-center gap-2">
-                                        <span className="w-3 h-3 rounded-full" style={{ backgroundColor: lbl.color }} />
-                                        <span className="text-gray-700 font-medium">{lbl.name}</span>
+                                        <span
+                                          className="w-3 h-3 rounded-full"
+                                          style={{ backgroundColor: lbl.color }}
+                                        />
+                                        <span className="font-medium">{lbl.name}</span>
                                       </div>
                                       <input
                                         type="checkbox"
                                         checked={isChecked}
-                                        onChange={() => {}} // handled by click
+                                        onChange={() => {}}
                                         className="rounded text-emerald-600 focus:ring-emerald-500 h-3.5 w-3.5"
                                       />
                                     </button>
@@ -2883,985 +3307,1307 @@ export const ChatCentral = ({
                         </>
                       )}
                     </div>
+
+                    {selectedConversation.assigned_user_id ? (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => setIsTransferModalOpen(true)}
+                          className={`px-2.5 py-1 text-[11px] font-bold rounded-lg border transition-colors cursor-pointer ${
+                            isDarkTheme
+                              ? 'bg-[#111b21] border-[#2a3942] text-[#e9edef] hover:bg-[#2a3942]'
+                              : 'bg-white border-gray-200 text-gray-700 hover:bg-gray-100'
+                          }`}
+                        >
+                          Transferir
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleCloseConversation}
+                          className={`flex items-center gap-1 px-2.5 py-1 text-[11px] font-bold rounded-lg border transition-colors cursor-pointer ${
+                            isDarkTheme
+                              ? 'bg-red-950/50 border-red-800/50 text-red-300 hover:bg-red-900/60'
+                              : 'bg-red-50 hover:bg-red-100 text-red-600 border-red-200'
+                          }`}
+                        >
+                          <CheckCircle2 className="w-3 h-3" /> Finalizar
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={handleAssumeConversation}
+                        className="flex items-center gap-1 px-3 py-1 bg-[#00a884] hover:bg-[#008f6f] text-white text-[11px] font-bold rounded-lg transition-colors shadow-2xs cursor-pointer"
+                      >
+                        <UserPlus className="w-3 h-3" /> Assumir
+                      </button>
+                    )}
+
+                    {/* Separador sutil + Botões de alternância do Painel Direito Retrátil */}
+                    <div
+                      className={`h-5 w-px mx-0.5 ${
+                        isDarkTheme ? 'bg-[#2a3942]' : 'bg-gray-300'
+                      }`}
+                    />
+
+                    <div
+                      className={`flex items-center p-0.5 rounded-lg border ${
+                        isDarkTheme
+                          ? 'bg-[#111b21] border-[#2a3942]'
+                          : 'bg-white border-gray-200'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => handleToggleRightPanelTab('cliente')}
+                        title="Abrir / recolher ficha do cliente"
+                        className={`px-2 py-1 rounded-md text-[11px] font-bold flex items-center gap-1 transition-all cursor-pointer ${
+                          isRightPanelOpen && sidebarTab === 'cliente'
+                            ? 'bg-[#00a884] text-white shadow-2xs'
+                            : isDarkTheme
+                              ? 'text-[#aebac1] hover:text-white'
+                              : 'text-gray-600 hover:text-gray-900'
+                        }`}
+                      >
+                        <User className="w-3 h-3" />
+                        <span>Cliente</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => handleToggleRightPanelTab('catalogo')}
+                        title="Abrir / recolher catálogo da farmácia"
+                        className={`px-2 py-1 rounded-md text-[11px] font-bold flex items-center gap-1 transition-all cursor-pointer ${
+                          isRightPanelOpen && sidebarTab === 'catalogo'
+                            ? 'bg-[#00a884] text-white shadow-2xs'
+                            : isDarkTheme
+                              ? 'text-[#aebac1] hover:text-white'
+                              : 'text-gray-600 hover:text-gray-900'
+                        }`}
+                      >
+                        <Pill className="w-3 h-3" />
+                        <span>Catálogo</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => handleToggleRightPanelTab('pedido')}
+                        title="Abrir / recolher montagem de pedido"
+                        className={`px-2 py-1 rounded-md text-[11px] font-bold flex items-center gap-1 transition-all cursor-pointer ${
+                          isRightPanelOpen && sidebarTab === 'pedido'
+                            ? 'bg-[#00a884] text-white shadow-2xs'
+                            : isDarkTheme
+                              ? 'text-[#aebac1] hover:text-white'
+                              : 'text-gray-600 hover:text-gray-900'
+                        }`}
+                      >
+                        <ShoppingCart className="w-3 h-3" />
+                        <span>Pedido</span>
+                        {activeCartCount > 0 && (
+                          <span
+                            className={`px-1.5 rounded-full text-[9px] font-black ${
+                              isRightPanelOpen && sidebarTab === 'pedido'
+                                ? 'bg-white text-[#008069]'
+                                : 'bg-[#00a884] text-white'
+                            }`}
+                          >
+                            {activeCartCount}
+                          </span>
+                        )}
+                      </button>
+                    </div>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-1.5 mt-1">
-                    <p className="text-[10px] md:text-[11px] text-gray-500 font-mono truncate">{selectedConversation.contact?.phone_number}</p>
-                    <span className="text-[9px] font-black uppercase tracking-wider text-indigo-700 bg-indigo-100 px-1.5 py-0.5 rounded shrink-0">
-                      {inboxes.find(i => i.id === selectedConversation.inbox_id)?.name || 'Sem Caixa'}
-                    </span>
-                    
-                    {/* Bot IA Status Indicator & Toggle */}
+                  {/* Mobile Actions */}
+                  <div className="flex md:hidden items-center gap-1.5 shrink-0 relative">
                     <button
-                      onClick={handleToggleBot}
-                      className={`text-[9px] font-black uppercase tracking-wider px-2 py-0.5 rounded-full flex items-center gap-1 transition-all border shrink-0 ${
-                        selectedConversation.is_bot_active !== false
-                          ? 'bg-purple-100 text-purple-800 border-purple-200 hover:bg-purple-200'
-                          : 'bg-gray-100 text-gray-600 border-gray-200 hover:bg-gray-200'
-                      }`}
-                      title={selectedConversation.is_bot_active !== false ? 'Clique para pausar o robô de IA nesta conversa' : 'Clique para reativar o robô de IA'}
+                      type="button"
+                      onClick={() => setActiveView('SIDEBAR')}
+                      className="relative p-2 text-indigo-600 bg-indigo-50 hover:bg-indigo-100 rounded-xl transition-colors"
+                      title="Cliente, Catálogo e Pedido"
                     >
-                      <span>{selectedConversation.is_bot_active !== false ? '🤖 Bot Ativo' : '👤 Humano'}</span>
-                      {selectedConversation.is_bot_active !== false && (
-                        <span className="opacity-75 font-mono">({selectedConversation.bot_interaction_count ?? (selectedConversation as any).bot_turns ?? (selectedConversation as any).turn_count ?? 0}/4)</span>
+                      <Info className="w-5 h-5" />
+                      {activeCartCount > 0 && (
+                        <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-emerald-600 text-white text-[10px] font-black flex items-center justify-center shadow">
+                          {activeCartCount}
+                        </span>
                       )}
                     </button>
 
-                    {/* Visual labels in active chat header */}
-                    {selectedConversation.labels && selectedConversation.labels.map((lbl: any) => (
-                      <span
-                        key={lbl.id}
-                        className="text-[9px] font-bold px-1.5 py-0.5 rounded text-white shadow-xs shrink-0"
-                        style={{ backgroundColor: lbl.color }}
+                    {!selectedConversation.assigned_user_id ? (
+                      <button
+                        type="button"
+                        onClick={handleAssumeConversation}
+                        className="flex items-center gap-1 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl transition-colors shadow-sm"
                       >
-                        {lbl.name}
-                      </span>
-                    ))}
+                        <UserPlus className="w-3.5 h-3.5" /> <span>Assumir</span>
+                      </button>
+                    ) : (
+                      <div className="relative">
+                        <button
+                          type="button"
+                          onClick={() => setIsMenuOpen(!isMenuOpen)}
+                          className="p-2 text-gray-600 bg-gray-100 hover:bg-gray-200 rounded-xl transition-colors"
+                          title="Mais Ações"
+                        >
+                          <MoreVertical className="w-5 h-5" />
+                        </button>
+
+                        {isMenuOpen && (
+                          <>
+                            <div
+                              className="fixed inset-0 z-40"
+                              onClick={() => setIsMenuOpen(false)}
+                            />
+                            <div className="absolute right-0 top-full mt-2 w-52 max-w-[calc(100vw-2rem)] bg-white rounded-xl shadow-2xl border border-gray-100 py-1.5 z-[100] origin-top-right animate-in fade-in zoom-in-95">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setIsTransferModalOpen(true);
+                                  setIsMenuOpen(false);
+                                }}
+                                className="w-full text-left px-4 py-2.5 text-xs font-bold text-gray-700 hover:bg-gray-50 flex items-center gap-2"
+                              >
+                                <UserPlus className="w-4 h-4 text-gray-500" />
+                                Transferir Atendimento
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  handleCloseConversation();
+                                  setIsMenuOpen(false);
+                                }}
+                                className="w-full text-left px-4 py-2.5 text-xs font-bold text-red-600 hover:bg-red-50 flex items-center gap-2"
+                              >
+                                <CheckCircle2 className="w-4 h-4 text-red-500" />
+                                Finalizar Conversa
+                              </button>
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    )}
                   </div>
                 </div>
-              </div>
 
-              {/* Desktop Actions */}
-              <div className="hidden md:flex items-center gap-2 shrink-0">
-                <button 
-                  onClick={() => setActiveView('SIDEBAR')}
-                  className="p-2 text-indigo-600 bg-indigo-50 hover:bg-indigo-100 rounded-xl transition-colors"
-                  title="Contexto Farmacêutico"
-                >
-                  <Info className="w-5 h-5" />
-                </button>
-                
-                {selectedConversation.assigned_user_id ? (
-                  <>
-                    <button 
-                      onClick={() => setIsTransferModalOpen(true)}
-                      className="px-3 py-1.5 bg-gray-100 hover:bg-gray-200 text-gray-700 text-xs font-bold rounded-lg transition-colors"
-                    >
-                      Transferir
-                    </button>
-                    <button 
-                      onClick={handleCloseConversation}
-                      className="flex items-center gap-1 px-3 py-1.5 bg-red-50 hover:bg-red-100 text-red-600 text-xs font-bold rounded-lg transition-colors"
-                    >
-                      <CheckCircle2 className="w-3 h-3" /> Finalizar
-                    </button>
-                  </>
-                ) : (
-                  <button 
-                    onClick={handleAssumeConversation}
-                    className="flex items-center gap-1 px-4 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-lg transition-colors shadow-sm"
-                  >
-                    <UserPlus className="w-3 h-3" /> Assumir
-                  </button>
+                {/* Anti-collision Banner */}
+                {otherUserViewing && (
+                  <div className="bg-orange-50 border-b border-orange-100 px-4 py-1.5 flex items-center gap-2 text-orange-700 text-xs font-bold shadow-2xs z-10 flex-shrink-0 animate-in slide-in-from-top-2">
+                    <AlertCircle className="w-4 h-4 animate-pulse" />
+                    ⚠️ {otherUserViewing} está visualizando/digitando nesta conversa
+                  </div>
                 )}
-              </div>
 
-              {/* Mobile Actions */}
-              <div className="flex md:hidden items-center gap-1.5 shrink-0 relative">
-                <button 
-                  onClick={() => setActiveView('SIDEBAR')}
-                  className="relative p-2 text-indigo-600 bg-indigo-50 hover:bg-indigo-100 rounded-xl transition-colors"
-                  title="Cliente, Catálogo e Pedido"
+                {/* Messages Container: Sem rolagem horizontal, fundo com padrão sutil do WhatsApp Web */}
+                <div
+                  ref={messagesContainerRef}
+                  style={{
+                    backgroundImage: isDarkTheme
+                      ? WA_BG_PATTERN_DARK
+                      : WA_BG_PATTERN_LIGHT,
+                  }}
+                  className={`flex-1 min-h-0 overflow-y-auto overflow-x-hidden px-3 md:px-6 py-3 space-y-2 ${
+                    isDarkTheme ? 'bg-[#0b141a]' : 'bg-[#efeae2]'
+                  }`}
                 >
-                  <Info className="w-5 h-5" />
+                  {isLoadingMessages && messages.length === 0 ? (
+                    <div className="flex flex-col justify-end h-full space-y-3 py-2 animate-pulse">
+                      <div className="flex justify-start">
+                        <div
+                          className={`w-56 h-11 rounded-lg rounded-tl-none shadow-2xs ${
+                            isDarkTheme ? 'bg-[#202c33]' : 'bg-white/90'
+                          }`}
+                        />
+                      </div>
+                      <div className="flex justify-end">
+                        <div
+                          className={`w-64 h-12 rounded-lg rounded-tr-none shadow-2xs ${
+                            isDarkTheme ? 'bg-[#005c4b]' : 'bg-[#d9fdd3]'
+                          }`}
+                        />
+                      </div>
+                      <div className="flex justify-start">
+                        <div
+                          className={`w-44 h-10 rounded-lg rounded-tl-none shadow-2xs ${
+                            isDarkTheme ? 'bg-[#202c33]' : 'bg-white/90'
+                          }`}
+                        />
+                      </div>
+                      <div className="flex items-center justify-center gap-2 pt-2 text-xs text-gray-400 font-medium">
+                        <RefreshCw className="w-3.5 h-3.5 animate-spin text-[#00a884]" />
+                        <span>Carregando histórico da conversa...</span>
+                      </div>
+                    </div>
+                  ) : messages.length === 0 ? (
+                    <div className="flex flex-col items-center justify-center h-full text-gray-400 text-center py-8">
+                      <MessageSquare className="w-10 h-10 mb-2 opacity-25" />
+                      <p className="text-xs font-medium">
+                        Nenhuma mensagem registrada nesta conversa ainda.
+                      </p>
+                    </div>
+                  ) : null}
+
+                  {messages.map((msg, index) => {
+                    const deleted = isMsgDeleted(msg);
+                    const allowDelete = canDeleteMessage(msg);
+                    const rawUrl = deleted
+                      ? undefined
+                      : msg.mediaUrl || msg.media_url || msg.url || msg.file_url;
+                    const isInternalWhatsApp =
+                      typeof rawUrl === 'string' &&
+                      (rawUrl.includes('whatsapp.net') || rawUrl.includes('whatsapp.com'));
+                    const mediaUrl = isInternalWhatsApp ? undefined : rawUrl;
+                    const msgType = (
+                      msg.type ||
+                      msg.mediaType ||
+                      msg.media_type ||
+                      ''
+                    ).toLowerCase();
+
+                    const isImage =
+                      !deleted &&
+                      (msgType === 'image' ||
+                        (rawUrl &&
+                          (rawUrl.startsWith('data:image') ||
+                            /\.(jpg|jpeg|png|webp|gif|bmp|svg)($|\?)/i.test(rawUrl))) ||
+                        (!msgType && msg.content === '[Imagem]'));
+
+                    const isAudio =
+                      !deleted &&
+                      (msgType === 'audio' ||
+                        (rawUrl &&
+                          (rawUrl.startsWith('data:audio') ||
+                            /\.(ogg|oga|opus|mp3|wav|m4a|aac)($|\?)/i.test(rawUrl))) ||
+                        (!msgType && msg.content === '[Áudio]'));
+
+                    const isVideo =
+                      !deleted &&
+                      (msgType === 'video' ||
+                        (rawUrl &&
+                          (rawUrl.startsWith('data:video') ||
+                            /\.(mp4|webm|mov)($|\?)/i.test(rawUrl))));
+                    const isDocument =
+                      !deleted &&
+                      (msgType === 'document' ||
+                        (rawUrl &&
+                          /\.(pdf|doc|docx|xls|xlsx|txt)($|\?)/i.test(rawUrl)));
+
+                    const isCustomer = msg.sender_type === 'CUSTOMER';
+
+                    return (
+                      <div
+                        key={`${msg.id || 'msg'}_${index}`}
+                        className={`flex ${
+                          isCustomer ? 'justify-start' : 'justify-end'
+                        } group relative`}
+                      >
+                        <div
+                          className={`max-w-[85%] md:max-w-[72%] px-3 py-1.5 rounded-lg shadow-xs relative break-words [overflow-wrap:anywhere] ${
+                            msg.localStatus === 'failed'
+                              ? 'bg-red-50 border border-red-300 text-gray-800 rounded-tr-none'
+                              : msg.is_private
+                                ? isDarkTheme
+                                  ? 'bg-[#3b3216] border border-amber-500/60 text-amber-100 rounded-tr-none'
+                                  : 'bg-[#fff9c4] border border-[#fbc02d] text-gray-800 rounded-tr-none'
+                                : isCustomer
+                                  ? isDarkTheme
+                                    ? 'bg-[#202c33] text-[#e9edef] rounded-tl-none'
+                                    : 'bg-white text-[#111b21] rounded-tl-none'
+                                  : isDarkTheme
+                                    ? 'bg-[#005c4b] text-[#e9edef] rounded-tr-none'
+                                    : 'bg-[#d9fdd3] text-[#111b21] rounded-tr-none'
+                          }`}
+                        >
+                          {/* Pontinha sutil estilo WhatsApp no topo do balão */}
+                          {!msg.is_private && msg.localStatus !== 'failed' && (
+                            <span
+                              aria-hidden="true"
+                              className={`pointer-events-none absolute top-0 w-2 h-2 ${
+                                isCustomer
+                                  ? `-left-1 ${
+                                      isDarkTheme ? 'bg-[#202c33]' : 'bg-white'
+                                    } [clip-path:polygon(100%_0,0_0,100%_100%)]`
+                                  : `-right-1 ${
+                                      isDarkTheme ? 'bg-[#005c4b]' : 'bg-[#d9fdd3]'
+                                    } [clip-path:polygon(0_0,100%_0,0_100%)]`
+                              }`}
+                            />
+                          )}
+
+                          {msg.is_private && !deleted && (
+                            <div className="flex items-center gap-1 text-[10px] font-black text-amber-600 dark:text-amber-400 uppercase mb-0.5">
+                              <Lock className="w-3 h-3" /> Nota Interna
+                            </div>
+                          )}
+
+                          {/* Renderização Condicional de Mídia / Texto / Mensagem Apagada */}
+                          {deleted ? (
+                            <p
+                              className={`text-xs italic flex items-center gap-1.5 select-none ${
+                                isDarkTheme ? 'text-[#8696a0]' : 'text-gray-500'
+                              }`}
+                            >
+                              <span>🚫</span>
+                              <span>
+                                {msg.is_private ? 'Nota interna apagada' : 'Mensagem apagada'}
+                              </span>
+                            </p>
+                          ) : isImage ? (
+                            mediaUrl ? (
+                              <div className="my-1">
+                                <img
+                                  src={mediaUrl}
+                                  alt="Imagem da Conversa"
+                                  className="max-w-full sm:max-w-xs max-h-72 rounded-md cursor-pointer object-cover hover:opacity-95 transition-opacity border border-black/10 shadow-xs"
+                                  onClick={() => setSelectedImagePreview(mediaUrl)}
+                                  onError={(e) => {
+                                    e.currentTarget.style.display = 'none';
+                                    const fallback = e.currentTarget
+                                      .nextElementSibling as HTMLElement;
+                                    if (fallback) fallback.style.display = 'flex';
+                                  }}
+                                />
+                                <div
+                                  style={{ display: 'none' }}
+                                  className="items-center gap-1.5 text-sm italic text-gray-600 my-1 bg-black/5 p-2 rounded-lg"
+                                >
+                                  <ImageIcon className="w-4 h-4 text-emerald-600 shrink-0" />
+                                  <span>{msg.content || '[Imagem]'}</span>
+                                </div>
+                                {msg.content && msg.content !== '[Imagem]' && (
+                                  <p className="text-[13.5px] leading-snug mt-1.5 whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
+                                    {renderWhatsAppFormattedText(msg.content)}
+                                  </p>
+                                )}
+                              </div>
+                            ) : (
+                              <div className="flex items-center gap-1.5 text-sm italic opacity-80 my-1 bg-black/5 p-2 rounded-lg">
+                                <ImageIcon className="w-4 h-4 text-[#00a884] shrink-0" />
+                                <span>{msg.content || '[Imagem Recebida]'}</span>
+                              </div>
+                            )
+                          ) : isAudio ? (
+                            mediaUrl ? (
+                              <div className="my-1">
+                                <audio
+                                  controls
+                                  src={mediaUrl}
+                                  className="my-1 max-w-full rounded-lg"
+                                  preload="metadata"
+                                />
+                                {msg.content && msg.content !== '[Áudio]' && (
+                                  <p className="text-xs opacity-75 mt-1 italic break-words">
+                                    {msg.content}
+                                  </p>
+                                )}
+                              </div>
+                            ) : (
+                              <div className="flex items-center gap-1.5 text-sm italic opacity-80 my-1 bg-black/5 p-2 rounded-lg">
+                                <Smartphone className="w-4 h-4 text-[#00a884] shrink-0" />
+                                <span>{msg.content || '[Áudio Recebido]'}</span>
+                              </div>
+                            )
+                          ) : isVideo ? (
+                            mediaUrl ? (
+                              <div className="my-1">
+                                <video
+                                  controls
+                                  src={mediaUrl}
+                                  className="max-w-full sm:max-w-xs max-h-72 rounded-lg my-1 shadow-sm"
+                                />
+                                {msg.content && msg.content !== '[Vídeo]' && (
+                                  <p className="text-[13.5px] leading-snug mt-1.5 whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
+                                    {renderWhatsAppFormattedText(msg.content)}
+                                  </p>
+                                )}
+                              </div>
+                            ) : (
+                              <p className="text-[13.5px] leading-snug whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
+                                {renderWhatsAppFormattedText(msg.content)}
+                              </p>
+                            )
+                          ) : isDocument ? (
+                            mediaUrl ? (
+                              <div className="my-1">
+                                <a
+                                  href={mediaUrl}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="flex items-center gap-2 p-2 bg-emerald-50 text-emerald-800 rounded-lg hover:bg-emerald-100 transition-colors text-xs font-bold border border-emerald-200"
+                                >
+                                  <FileText className="w-4 h-4 text-emerald-600 shrink-0" />
+                                  <span className="truncate">
+                                    {msg.content && msg.content !== '[Documento]'
+                                      ? msg.content
+                                      : 'Visualizar / Baixar Documento'}
+                                  </span>
+                                  <Download className="w-3.5 h-3.5 ml-auto shrink-0" />
+                                </a>
+                              </div>
+                            ) : (
+                              <p className="text-[13.5px] leading-snug whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
+                                {renderWhatsAppFormattedText(msg.content)}
+                              </p>
+                            )
+                          ) : (
+                            <p className="text-[13.5px] leading-snug whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
+                              {renderWhatsAppFormattedText(msg.content)}
+                            </p>
+                          )}
+
+                          {/* Horário + Check de Envio no canto inferior direito do próprio balão */}
+                          <div className="flex items-center justify-end gap-1 mt-0.5 select-none">
+                            {msg.localStatus === 'sending' && (
+                              <span
+                                className={`text-[10px] italic ${
+                                  isDarkTheme ? 'text-[#8696a0]' : 'text-[#667781]'
+                                }`}
+                              >
+                                Enviando...
+                              </span>
+                            )}
+                            <span
+                              className={`text-[10px] leading-none ${
+                                isDarkTheme ? 'text-[#8696a0]' : 'text-[#667781]'
+                              }`}
+                            >
+                              {msg.created_at
+                                ? new Date(msg.created_at).toLocaleTimeString('pt-BR', {
+                                    hour: '2-digit',
+                                    minute: '2-digit',
+                                    timeZone: 'America/Sao_Paulo',
+                                  })
+                                : ''}
+                            </span>
+                            {!isCustomer && !deleted && msg.localStatus !== 'failed' && (
+                              <CheckCheck
+                                className={`w-3.5 h-3.5 ${
+                                  msg.localStatus === 'sending'
+                                    ? 'opacity-40'
+                                    : isDarkTheme
+                                      ? 'text-[#53bdeb]'
+                                      : 'text-[#53bdeb]'
+                                }`}
+                              />
+                            )}
+                          </div>
+
+                          {!deleted && msg.localStatus === 'failed' && (
+                            <div className="mt-2 pt-2 border-t border-red-200/80 flex flex-col gap-1.5">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="inline-flex items-center gap-1 text-[11px] font-bold text-red-600">
+                                  <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                                  Falha ao enviar
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => handleRetryMessage(msg)}
+                                  className="inline-flex items-center gap-1 text-[11px] font-bold text-red-700 hover:text-red-900 bg-red-100 hover:bg-red-200 px-2.5 py-1 rounded-lg transition-colors"
+                                >
+                                  <RotateCcw className="w-3 h-3" />
+                                  Tentar novamente
+                                </button>
+                              </div>
+                              {msg.errorMessage && (
+                                <p className="text-[11px] text-red-600/90 leading-snug break-words">
+                                  {msg.errorMessage}
+                                </p>
+                              )}
+                            </div>
+                          )}
+
+                          {/* WhatsApp-Native Reaction Floating Badge */}
+                          {!deleted &&
+                            ((Array.isArray(msg.reactions) && msg.reactions.length > 0) ||
+                              msg.reaction) && (
+                              <div
+                                className={`absolute -bottom-2.5 ${
+                                  isCustomer ? 'left-3' : 'right-3'
+                                } flex items-center gap-0.5 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 shadow-sm rounded-full px-1.5 py-0.5 z-10 cursor-pointer select-none hover:scale-110 transition-transform`}
+                                title={
+                                  Array.isArray(msg.reactions) && msg.reactions.length > 0
+                                    ? msg.reactions
+                                        .map(
+                                          (r: any) =>
+                                            `${r.emoji} (${r.fromMe ? 'Atendente' : 'Cliente'})`
+                                        )
+                                        .join(', ')
+                                    : `Reação: ${msg.reaction}`
+                                }
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setActiveReactionPickerMsgId(
+                                    activeReactionPickerMsgId === msg.id ? null : msg.id
+                                  );
+                                }}
+                              >
+                                {Array.isArray(msg.reactions) && msg.reactions.length > 0 ? (
+                                  <>
+                                    {Array.from(
+                                      new Set(msg.reactions.map((r: any) => r.emoji))
+                                    )
+                                      .slice(0, 3)
+                                      .map((em: any, emIdx) => (
+                                        <span key={emIdx} className="text-xs leading-none">
+                                          {em}
+                                        </span>
+                                      ))}
+                                    {msg.reactions.length > 1 && (
+                                      <span className="text-[10px] font-semibold text-gray-500 ml-0.5">
+                                        {msg.reactions.length}
+                                      </span>
+                                    )}
+                                  </>
+                                ) : (
+                                  <span className="text-xs leading-none">{msg.reaction}</span>
+                                )}
+                              </div>
+                            )}
+
+                          {/* Quick Bubble Actions (Reagir / Excluir) coladas ao balão sem gerar overflow horizontal */}
+                          {!deleted && (!msg.is_private || allowDelete) && (
+                            <div
+                              className={`absolute top-1 ${
+                                isCustomer ? 'right-1' : 'left-1'
+                              } opacity-0 group-hover:opacity-100 transition-opacity flex items-center gap-1 z-20`}
+                            >
+                              {!msg.is_private && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setActiveReactionPickerMsgId(
+                                      activeReactionPickerMsgId === msg.id ? null : msg.id
+                                    );
+                                  }}
+                                  className={`p-1 rounded-full shadow-xs border transition-all hover:scale-105 cursor-pointer ${
+                                    isDarkTheme
+                                      ? 'bg-[#202c33]/95 text-[#aebac1] hover:text-amber-400 border-[#2a3942]'
+                                      : 'bg-white/95 text-gray-500 hover:text-amber-500 border-gray-200'
+                                  }`}
+                                  title="Reagir com emoji"
+                                >
+                                  <Smile className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                              {allowDelete && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleOpenDeleteConfirm(msg);
+                                  }}
+                                  className={`p-1 rounded-full shadow-xs border transition-all hover:scale-105 cursor-pointer ${
+                                    isDarkTheme
+                                      ? 'bg-[#202c33]/95 text-[#aebac1] hover:text-red-400 border-[#2a3942]'
+                                      : 'bg-white/95 text-gray-500 hover:text-red-600 border-gray-200'
+                                  }`}
+                                  title={
+                                    msg.is_private ? 'Excluir nota interna' : 'Apagar mensagem'
+                                  }
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </div>
+
+                        {/* Popup Emoji Reaction Bar */}
+                        {!deleted && activeReactionPickerMsgId === msg.id && (
+                          <div
+                            className={`absolute z-30 -top-8 ${
+                              isCustomer ? 'left-0' : 'right-0'
+                            } bg-white dark:bg-gray-800 rounded-full shadow-lg border border-gray-200 dark:border-gray-700 px-2 py-1 flex items-center gap-1.5 animate-in zoom-in-95 duration-150`}
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            {['👍', '❤️', '😂', '😮', '😢', '🙏'].map((emoji) => (
+                              <button
+                                key={emoji}
+                                type="button"
+                                onClick={() => handleReactToMessage(msg, emoji)}
+                                className={`text-base p-1 hover:scale-125 transition-transform rounded-full ${
+                                  msg.reaction === emoji
+                                    ? 'bg-amber-100 dark:bg-amber-900/40 ring-1 ring-amber-400'
+                                    : 'hover:bg-gray-100 dark:hover:bg-gray-700'
+                                }`}
+                              >
+                                {emoji}
+                              </button>
+                            ))}
+                            {msg.reaction && (
+                              <button
+                                type="button"
+                                onClick={() => handleReactToMessage(msg, '')}
+                                className="text-[10px] text-gray-400 hover:text-red-500 px-1 py-0.5 font-bold hover:bg-red-50 rounded"
+                                title="Remover reação"
+                              >
+                                ✕
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* Área de envio (rodapé) compacta estilo WhatsApp Web */}
+                {selectedConversation.assigned_user_id ? (
+                  <div
+                    className={`px-3 py-2 border-t pb-safe flex-shrink-0 ${
+                      isDarkTheme
+                        ? 'bg-[#202c33] border-[#2a3942]'
+                        : 'bg-[#f0f2f5] border-gray-200'
+                    }`}
+                  >
+                    {/* Barra superior fininha (~30px) integrada ao rodapé */}
+                    <div className="flex items-center justify-between gap-2 mb-1.5 flex-wrap">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <button
+                          type="button"
+                          onClick={() => setIsPrivateNote(false)}
+                          className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition-all cursor-pointer flex items-center gap-1 ${
+                            !isPrivateNote
+                              ? 'bg-[#00a884] text-white shadow-2xs'
+                              : isDarkTheme
+                                ? 'text-[#8696a0] hover:bg-[#2a3942]'
+                                : 'text-gray-600 hover:bg-gray-200/80'
+                          }`}
+                        >
+                          <MessageSquare className="w-3 h-3" /> Cliente
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setIsPrivateNote(true)}
+                          className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition-all cursor-pointer flex items-center gap-1 ${
+                            isPrivateNote
+                              ? 'bg-amber-500 text-white shadow-2xs'
+                              : isDarkTheme
+                                ? 'text-[#8696a0] hover:bg-[#2a3942]'
+                                : 'text-gray-600 hover:bg-gray-200/80'
+                          }`}
+                        >
+                          <Lock className="w-3 h-3" /> Interna
+                        </button>
+                        {!isPrivateNote && (
+                          <button
+                            type="button"
+                            disabled={!!otherUserViewing}
+                            onClick={() => setIsPushInviteOpen((prev) => !prev)}
+                            title="Enviar link rápido para o cliente ativar notificações de ofertas no celular"
+                            className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition-all flex items-center gap-1 border cursor-pointer ${
+                              isPushInviteOpen
+                                ? 'bg-indigo-600 text-white border-indigo-600 shadow-2xs'
+                                : pushInviteStatus.subscribed
+                                  ? isDarkTheme
+                                    ? 'bg-[#111b21] text-[#00a884] border-[#00a884]/40'
+                                    : 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
+                                  : isDarkTheme
+                                    ? 'bg-[#111b21] text-indigo-300 border-indigo-500/40 hover:bg-[#2a3942]'
+                                    : 'bg-white text-indigo-700 border-indigo-200 hover:bg-indigo-50'
+                            } ${otherUserViewing ? 'opacity-50 cursor-not-allowed' : ''}`}
+                          >
+                            <BellRing className="w-3 h-3" />
+                            <span>
+                              {pushInviteStatus.subscribed
+                                ? 'Ofertas Ativas ✓'
+                                : 'Convidar p/ Ofertas'}
+                            </span>
+                          </button>
+                        )}
+                      </div>
+
+                      {/* Assistente de IA para Atendentes (Copilot) */}
+                      <AiChatCopilot
+                        tenantId={tenantId}
+                        currentMessage={messageInput}
+                        onApplyText={(newText) => setMessageInput(newText)}
+                        disabled={!!otherUserViewing}
+                      />
+                    </div>
+
+                    <div className="flex items-end gap-2">
+                      <div
+                        className={`flex-1 rounded-xl border flex items-end px-1.5 py-1 relative ${
+                          isPrivateNote
+                            ? isDarkTheme
+                              ? 'bg-[#3b3216] border-amber-500/50'
+                              : 'bg-[#fffde7] border-amber-300'
+                            : isDarkTheme
+                              ? 'bg-[#2a3942] border-[#2a3942]'
+                              : 'bg-white border-gray-200'
+                        }`}
+                      >
+                        {/* Popover de Convite Web Push no Chat */}
+                        {isPushInviteOpen && (
+                          <div className="absolute bottom-full left-0 right-0 mb-2 bg-white border border-indigo-200 rounded-2xl shadow-2xl z-50 p-3.5 space-y-2.5 animate-in fade-in slide-in-from-bottom-2 duration-150">
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex items-center gap-2 min-w-0">
+                                <span className="w-7 h-7 rounded-lg bg-indigo-100 text-indigo-700 flex items-center justify-center shrink-0">
+                                  <BellRing className="w-4 h-4" />
+                                </span>
+                                <div className="min-w-0">
+                                  <p className="text-xs font-black text-gray-900 truncate">
+                                    Convite de Ofertas no Celular (Web Push)
+                                  </p>
+                                  <p className="text-[11px] text-gray-500 truncate">
+                                    {pushInviteStatus.checking
+                                      ? 'Verificando inscrição do cliente...'
+                                      : pushInviteStatus.subscribed
+                                        ? `Cliente já possui ${pushInviteStatus.deviceCount || 1} dispositivo(s) inscrito(s)`
+                                        : 'Envia 1 link nesta conversa para o cliente ativar ofertas'}
+                                  </p>
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => setIsPushInviteOpen(false)}
+                                aria-label="Fechar convite push"
+                                className="p-1 text-gray-400 hover:text-gray-700 rounded-lg hover:bg-gray-100"
+                              >
+                                <X className="w-4 h-4" />
+                              </button>
+                            </div>
+
+                            <div className="bg-gray-50 border border-gray-200 rounded-xl p-2.5 text-[11px] text-gray-700 whitespace-pre-wrap max-h-28 overflow-y-auto leading-relaxed">
+                              {buildPushInviteMessage()}
+                            </div>
+
+                            <div className="flex flex-wrap items-center justify-end gap-2">
+                              <button
+                                type="button"
+                                onClick={handleCopyPushInviteLink}
+                                className="px-2.5 py-1.5 rounded-lg text-[11px] font-bold text-gray-600 bg-gray-100 hover:bg-gray-200 flex items-center gap-1 transition-colors"
+                              >
+                                <Copy className="w-3.5 h-3.5" />
+                                Copiar Link
+                              </button>
+                              <button
+                                type="button"
+                                onClick={handleInsertPushInviteInInput}
+                                className="px-3 py-1.5 rounded-lg text-[11px] font-bold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 transition-colors"
+                              >
+                                Editar no Campo
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isSendingPushInvite || !!otherUserViewing}
+                                onClick={() => void handleSendPushInviteNow()}
+                                className="px-3.5 py-1.5 rounded-lg text-[11px] font-black text-white bg-indigo-600 hover:bg-indigo-700 shadow-xs flex items-center gap-1.5 transition-colors disabled:opacity-50"
+                              >
+                                <Send className="w-3.5 h-3.5" />
+                                {isSendingPushInvite ? 'Enviando...' : 'Enviar Agora'}
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Canned Responses Autocomplete Overlay */}
+                        {isCannedDropdownOpen && filteredCanned.length > 0 && (
+                          <div className="absolute bottom-full left-0 right-0 mb-2 bg-white border border-gray-200 rounded-xl shadow-xl z-50 max-h-48 overflow-y-auto divide-y divide-gray-100">
+                            <div className="px-3 py-1.5 bg-gray-50 text-[10px] font-bold text-gray-500 uppercase tracking-wider flex justify-between">
+                              <span>Respostas Rápidas</span>
+                              <span>Navegue com ↑↓ e pressione Enter</span>
+                            </div>
+                            {filteredCanned.map((cr, idx) => (
+                              <div
+                                key={cr.id}
+                                onClick={() => selectCannedResponse(cr)}
+                                className={`px-3 py-2 text-sm cursor-pointer transition-colors flex flex-col ${
+                                  idx === activeCannedIndex
+                                    ? 'bg-emerald-50 text-emerald-900 font-medium'
+                                    : 'hover:bg-gray-50 text-gray-700'
+                                }`}
+                              >
+                                <span className="text-xs font-bold font-mono text-emerald-600">
+                                  /{cr.shortcut}
+                                </span>
+                                <span className="text-xs text-gray-500 truncate">{cr.text}</span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        <input
+                          ref={fileInputRef}
+                          type="file"
+                          accept="image/*,audio/*,video/*,.pdf,.doc,.docx,.xls,.xlsx,.txt"
+                          className="hidden"
+                          onChange={handleFileAttachmentUpload}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => fileInputRef.current?.click()}
+                          title="Anexar imagem, áudio ou documento"
+                          className={`p-1.5 rounded-lg transition-colors cursor-pointer ${
+                            isDarkTheme
+                              ? 'text-[#8696a0] hover:text-[#e9edef]'
+                              : 'text-gray-500 hover:text-[#00a884]'
+                          }`}
+                        >
+                          <Paperclip className="w-5 h-5" />
+                        </button>
+                        <textarea
+                          value={messageInput}
+                          onChange={handleMessageInputChange}
+                          placeholder={
+                            otherUserViewing
+                              ? `Aguarde, ${otherUserViewing} está digitando...`
+                              : isPrivateNote
+                                ? 'Digite uma nota interna...'
+                                : "Digite uma mensagem ou '/' para respostas rápidas"
+                          }
+                          disabled={!!otherUserViewing}
+                          className={`flex-1 max-h-28 px-2 py-1.5 outline-none resize-none text-sm bg-transparent ${
+                            isDarkTheme
+                              ? 'text-[#e9edef] placeholder-[#8696a0]'
+                              : 'text-gray-800 placeholder-gray-500'
+                          } ${otherUserViewing ? 'cursor-not-allowed opacity-50' : ''}`}
+                          rows={1}
+                          onKeyDown={handleCannedKeyDown}
+                        />
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={handleSendMessage}
+                        disabled={!messageInput.trim() || !!otherUserViewing}
+                        className={`w-10 h-10 rounded-full flex items-center justify-center transition-all shadow-sm shrink-0 cursor-pointer ${
+                          messageInput.trim() && !otherUserViewing
+                            ? isPrivateNote
+                              ? 'bg-amber-500 hover:bg-amber-600 text-white'
+                              : 'bg-[#00a884] hover:bg-[#008f6f] text-white'
+                            : isDarkTheme
+                              ? 'bg-[#2a3942] text-[#8696a0] cursor-not-allowed'
+                              : 'bg-gray-200 text-gray-400 cursor-not-allowed'
+                        }`}
+                        title="Enviar mensagem"
+                      >
+                        <Send className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div
+                    className={`p-4 border-t text-center flex flex-col items-center justify-center pb-safe flex-shrink-0 ${
+                      isDarkTheme
+                        ? 'bg-[#202c33] border-[#2a3942] text-[#e9edef]'
+                        : 'bg-[#f0f2f5] border-gray-200 text-gray-600'
+                    }`}
+                  >
+                    <p className="text-xs font-bold mb-2">
+                      Esta conversa está aguardando na fila de atendimento.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={handleAssumeConversation}
+                      className="px-5 py-2 bg-[#00a884] hover:bg-[#008f6f] text-white text-xs font-bold rounded-xl shadow-sm transition-all flex items-center gap-2 cursor-pointer"
+                    >
+                      <UserPlus className="w-4 h-4" /> Assumir Atendimento
+                    </button>
+                  </div>
+                )}
+              </>
+            ) : (
+              <div
+                className={`flex-1 flex-col items-center justify-center p-8 text-center hidden md:flex border-b-[6px] border-[#00a884] ${
+                  isDarkTheme
+                    ? 'bg-[#222e35] text-[#8696a0]'
+                    : 'bg-[#f0f2f5] text-[#667781]'
+                }`}
+              >
+                <div className="w-16 h-16 rounded-full bg-[#00a884]/15 flex items-center justify-center mb-4">
+                  <MessageSquare className="w-8 h-8 text-[#00a884]" />
+                </div>
+                <h3
+                  className={`text-lg font-bold mb-1 ${
+                    isDarkTheme ? 'text-[#e9edef]' : 'text-[#41525d]'
+                  }`}
+                >
+                  Central de Atendimento WhatsApp Web
+                </h3>
+                <p className="text-xs max-w-sm">
+                  Selecione uma conversa à esquerda para visualizar as mensagens, consultar o catálogo ou montar o pedido do cliente.
+                </p>
+              </div>
+            )}
+          </div>
+
+          {/* COLUMN 3: Painel Direito Retrátil no Desktop (Cliente / Catálogo / Pedido) */}
+          <div
+            className={`${activeView === 'SIDEBAR' ? 'flex' : 'hidden'} ${
+              isRightPanelOpen ? 'md:flex' : 'md:hidden'
+            } w-full md:w-[340px] lg:w-[360px] shrink-0 h-full min-h-0 bg-white border-l border-gray-200 flex-col absolute inset-0 md:relative z-30`}
+          >
+            {/* Mobile Header for Sidebar */}
+            <div className="md:hidden h-14 px-4 border-b border-gray-200 flex items-center justify-between bg-gray-50 flex-shrink-0">
+              <div className="flex items-center">
+                <button
+                  type="button"
+                  onClick={() => setActiveView('CHAT')}
+                  className="p-2 -ml-2 text-gray-500 hover:bg-gray-200 rounded-full mr-2"
+                >
+                  <ChevronLeft className="w-6 h-6" />
+                </button>
+                <h2 className="font-bold text-gray-800 text-sm">
+                  {sidebarTab === 'cliente'
+                    ? 'Cliente'
+                    : sidebarTab === 'catalogo'
+                      ? 'Catálogo da Loja'
+                      : 'Fechar Pedido'}
+                </h2>
+              </div>
+              {activeCartCount > 0 && sidebarTab !== 'pedido' && (
+                <button
+                  type="button"
+                  onClick={() => setSidebarTab('pedido')}
+                  className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white text-[11px] font-black flex items-center gap-1"
+                >
+                  <ShoppingCart className="w-3 h-3" /> {activeCartCount}
+                </button>
+              )}
+            </div>
+
+            {/* 3 Abas Compactas da Lateral Direita + Botão X para recolher no Desktop */}
+            <div className="flex items-center gap-1 p-2 border-b border-gray-200 bg-gray-50/80 flex-shrink-0">
+              <div className="grid grid-cols-3 gap-1 flex-1">
+                <button
+                  type="button"
+                  onClick={() => setSidebarTab('cliente')}
+                  className={`py-1.5 px-2 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 transition-all cursor-pointer ${
+                    sidebarTab === 'cliente'
+                      ? 'bg-white text-emerald-700 shadow-xs border border-emerald-200'
+                      : 'text-gray-600 hover:bg-white/70'
+                  }`}
+                >
+                  <User className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">Cliente</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSidebarTab('catalogo')}
+                  className={`py-1.5 px-2 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 transition-all cursor-pointer ${
+                    sidebarTab === 'catalogo'
+                      ? 'bg-white text-emerald-700 shadow-xs border border-emerald-200'
+                      : 'text-gray-600 hover:bg-white/70'
+                  }`}
+                >
+                  <Pill className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">Catálogo</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSidebarTab('pedido')}
+                  className={`py-1.5 px-2 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 transition-all cursor-pointer ${
+                    sidebarTab === 'pedido'
+                      ? 'bg-white text-emerald-700 shadow-xs border border-emerald-200'
+                      : 'text-gray-600 hover:bg-white/70'
+                  }`}
+                >
+                  <ShoppingCart className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">Pedido</span>
                   {activeCartCount > 0 && (
-                    <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-emerald-600 text-white text-[10px] font-black flex items-center justify-center shadow">
+                    <span className="px-1.5 py-0.2 rounded-full bg-emerald-600 text-white text-[9px] font-black leading-tight">
                       {activeCartCount}
                     </span>
                   )}
                 </button>
-
-                {!selectedConversation.assigned_user_id ? (
-                  <button 
-                    onClick={handleAssumeConversation}
-                    className="flex items-center gap-1 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl transition-colors shadow-sm"
-                  >
-                    <UserPlus className="w-3.5 h-3.5" /> <span>Assumir</span>
-                  </button>
-                ) : (
-                  <div className="relative">
-                    <button 
-                      onClick={() => setIsMenuOpen(!isMenuOpen)}
-                      className="p-2 text-gray-600 bg-gray-100 hover:bg-gray-200 rounded-xl transition-colors"
-                      title="Mais Ações"
-                    >
-                      <MoreVertical className="w-5 h-5" />
-                    </button>
-                    
-                    {isMenuOpen && (
-                      <>
-                        <div 
-                          className="fixed inset-0 z-40" 
-                          onClick={() => setIsMenuOpen(false)}
-                        />
-                        <div className="absolute right-0 top-full mt-2 w-52 max-w-[calc(100vw-2rem)] bg-white rounded-xl shadow-2xl border border-gray-100 py-1.5 z-[100] origin-top-right animate-in fade-in zoom-in-95">
-                          <button 
-                            onClick={() => {
-                              setIsTransferModalOpen(true);
-                              setIsMenuOpen(false);
-                            }}
-                            className="w-full text-left px-4 py-2.5 text-xs font-bold text-gray-700 hover:bg-gray-50 flex items-center gap-2"
-                          >
-                            <UserPlus className="w-4 h-4 text-gray-500" />
-                            Transferir Atendimento
-                          </button>
-                          <button 
-                            onClick={() => {
-                              handleCloseConversation();
-                              setIsMenuOpen(false);
-                            }}
-                            className="w-full text-left px-4 py-2.5 text-xs font-bold text-red-600 hover:bg-red-50 flex items-center gap-2"
-                          >
-                            <CheckCircle2 className="w-4 h-4 text-red-500" />
-                            Finalizar Conversa
-                          </button>
-                        </div>
-                      </>
-                    )}
-                  </div>
-                )}
               </div>
+
+              <button
+                type="button"
+                onClick={() => setIsRightPanelOpen(false)}
+                title="Recolher painel lateral para ampliar o chat"
+                className="hidden md:flex p-1.5 rounded-lg text-gray-400 hover:text-gray-700 hover:bg-gray-200/70 transition-colors cursor-pointer shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
             </div>
 
-            {/* Anti-collision Banner */}
-            {otherUserViewing && (
-              <div className="bg-orange-50 border-b border-orange-100 px-4 py-2 flex items-center gap-2 text-orange-700 text-xs font-bold shadow-sm z-10 flex-shrink-0 animate-in slide-in-from-top-2">
-                <AlertCircle className="w-4 h-4 animate-pulse" />
-                ⚠️ {otherUserViewing} está visualizando/digitando nesta conversa
-              </div>
-            )}
-
-            {/* Messages */}
-            <div ref={messagesContainerRef} className="flex-1 min-h-0 overflow-y-auto p-4 space-y-4">
-              {isLoadingMessages && messages.length === 0 ? (
-                <div className="flex flex-col justify-end h-full space-y-4 py-2 animate-pulse">
-                  <div className="flex justify-start">
-                    <div className="w-56 h-12 bg-white/80 rounded-2xl rounded-tl-none shadow-2xs" />
-                  </div>
-                  <div className="flex justify-end">
-                    <div className="w-64 h-14 bg-emerald-100/70 rounded-2xl rounded-tr-none shadow-2xs" />
-                  </div>
-                  <div className="flex justify-start">
-                    <div className="w-44 h-10 bg-white/80 rounded-2xl rounded-tl-none shadow-2xs" />
-                  </div>
-                  <div className="flex justify-end">
-                    <div className="w-52 h-12 bg-emerald-100/70 rounded-2xl rounded-tr-none shadow-2xs" />
-                  </div>
-                  <div className="flex items-center justify-center gap-2 pt-2 text-xs text-gray-400 font-medium">
-                    <RefreshCw className="w-3.5 h-3.5 animate-spin text-emerald-500" />
-                    <span>Carregando histórico da conversa...</span>
-                  </div>
+            <div className="flex-1 min-h-0 overflow-y-auto p-3.5">
+              {sidebarTab === 'catalogo' ? (
+                <ChatCatalogTab
+                  tenantId={tenantId}
+                  conversationId={selectedConversation?.id}
+                  cartItems={activeDraft.items}
+                  getAuthHeaders={getChatAuthHeaders}
+                  onSendPhotoAndPrice={handleSendCatalogPhotoAndPrice}
+                  onSendPriceText={handleSendCatalogPriceText}
+                  onAddToCart={handleAddProductToChatCart}
+                  onUpdateCartQty={handleUpdateChatCartQty}
+                  onImagePreview={(url) => setSelectedImagePreview(url)}
+                  onGoToOrderTab={() => {
+                    setSidebarTab('pedido');
+                    setIsRightPanelOpen(true);
+                  }}
+                />
+              ) : sidebarTab === 'pedido' && selectedConversation ? (
+                <ChatOrderTab
+                  tenantId={tenantId}
+                  tenant={tenant}
+                  conversation={selectedConversation}
+                  draft={activeDraft}
+                  onUpdateDraft={updateActiveDraft}
+                  onClearDraft={clearActiveDraft}
+                  onGoToCatalogTab={() => {
+                    setSidebarTab('catalogo');
+                    setIsRightPanelOpen(true);
+                  }}
+                  getAuthHeaders={getChatAuthHeaders}
+                  onOrderSuccess={(createdOrder, meta) => {
+                    if (typeof onOrderCreatedLocally === 'function' && createdOrder?.id) {
+                      onOrderCreatedLocally(createdOrder);
+                    }
+                    if (meta.whatsappSummarySent) {
+                      toast.success(`Pedido #${createdOrder?.id} registrado e resumo enviado no WhatsApp!`);
+                    } else if (meta.whatsappError) {
+                      toast.warning(`Pedido #${createdOrder?.id} salvo! (${meta.whatsappError})`);
+                    } else {
+                      toast.success(`Pedido #${createdOrder?.id} registrado com sucesso!`);
+                    }
+                    setSidebarTab('cliente');
+                    if (selectedConversation?.id) {
+                      const ctxKey = getContactCacheKey(selectedConversation);
+                      if (ctxKey) customerContextCacheRef.current.delete(ctxKey);
+                      fetchCustomerContext(selectedConversation, { background: false });
+                      fetchMessages(selectedConversation.id, { background: true });
+                    }
+                  }}
+                />
+              ) : sidebarTab === 'pedido' ? (
+                <div className="flex h-full items-center justify-center text-center p-4">
+                  <p className="text-gray-400 text-sm">Selecione uma conversa para montar e fechar um pedido.</p>
                 </div>
-              ) : messages.length === 0 ? (
-                <div className="flex flex-col items-center justify-center h-full text-gray-400 text-center py-8">
-                  <MessageSquare className="w-10 h-10 mb-2 opacity-25" />
-                  <p className="text-xs font-medium">Nenhuma mensagem registrada nesta conversa ainda.</p>
-                </div>
-              ) : null}
-              {messages.map((msg, index) => {
-                const deleted = isMsgDeleted(msg);
-                const allowDelete = canDeleteMessage(msg);
-                const rawUrl = deleted ? undefined : (msg.mediaUrl || msg.media_url || msg.url || msg.file_url);
-                const isInternalWhatsApp = typeof rawUrl === 'string' && (rawUrl.includes('whatsapp.net') || rawUrl.includes('whatsapp.com'));
-                // Mídia utilizável diretamente: Data URI ou URL pública que não seja do mmg.whatsapp.net
-                const mediaUrl = isInternalWhatsApp ? undefined : rawUrl;
-                const msgType = (msg.type || msg.mediaType || msg.media_type || '').toLowerCase();
-                
-                const isImage = !deleted && (msgType === 'image' || 
-                  (rawUrl && (rawUrl.startsWith('data:image') || /\.(jpg|jpeg|png|webp|gif|bmp|svg)($|\?)/i.test(rawUrl))) ||
-                  (!msgType && msg.content === '[Imagem]'));
-                  
-                const isAudio = !deleted && (msgType === 'audio' || 
-                  (rawUrl && (rawUrl.startsWith('data:audio') || /\.(ogg|oga|opus|mp3|wav|m4a|aac)($|\?)/i.test(rawUrl))) ||
-                  (!msgType && msg.content === '[Áudio]'));
+              ) : selectedConversation ? (
+                <div className="space-y-5">
+                  <div className="text-center">
+                    <div className="w-16 h-16 bg-emerald-100 rounded-full mx-auto flex items-center justify-center mb-2">
+                      <User className="w-8 h-8 text-emerald-600" />
+                    </div>
+                    <h2 className="text-base font-bold text-gray-800">{selectedConversation.contact.name}</h2>
+                    <p className="text-xs text-gray-500">{selectedConversation.contact?.phone_number}</p>
+                    {customerOrders.length > 0 && (
+                      <div className="mt-2 inline-block px-2 py-0.5 bg-emerald-50 text-emerald-600 text-[11px] font-bold rounded-lg border border-emerald-100">
+                        Já comprou na loja
+                      </div>
+                    )}
+                  </div>
 
-                const isVideo = !deleted && (msgType === 'video' || (rawUrl && (rawUrl.startsWith('data:video') || /\.(mp4|webm|mov)($|\?)/i.test(rawUrl))));
-                const isDocument = !deleted && (msgType === 'document' || (rawUrl && /\.(pdf|doc|docx|xls|xlsx|txt)($|\?)/i.test(rawUrl)));
-
-                return (
-                  <div key={`${msg.id || 'msg'}_${index}`} className={`flex ${msg.sender_type === 'CUSTOMER' ? 'justify-start' : 'justify-end'} group relative`}>
-                    <div className={`max-w-[85%] md:max-w-[70%] p-3 rounded-2xl shadow-sm relative ${
-                      msg.localStatus === 'failed'
-                        ? 'bg-red-50 border border-red-300 text-gray-800 rounded-tr-none'
-                        : msg.is_private 
-                          ? 'bg-[#fff9c4] border border-[#fbc02d] text-gray-800 rounded-tr-none' 
-                          : msg.sender_type === 'CUSTOMER' 
-                            ? 'bg-white text-gray-800 rounded-tl-none' 
-                            : 'bg-[#dcf8c6] text-gray-800 rounded-tr-none'
-                    }`}>
-                      {msg.is_private && !deleted && (
-                        <div className="flex items-center gap-1 text-[10px] font-black text-[#f57f17] uppercase mb-1">
-                          <Lock className="w-3 h-3" /> Nota Interna
+                  {continuousUseData && (
+                    <div className="space-y-2.5">
+                      <h3 className="font-black text-xs uppercase tracking-widest text-gray-400 flex items-center gap-2">
+                        <AlertCircle className="w-4 h-4 text-amber-500" /> Uso Contínuo (Ficha Cadastral)
+                      </h3>
+                      <div className="bg-amber-50/70 p-3 rounded-xl border border-amber-200/80 shadow-xs">
+                        <div className="flex items-center justify-between">
+                          <p className="font-bold text-gray-800 text-sm">{continuousUseData.medicamento_nome || 'Medicamento de Uso Contínuo'}</p>
+                          <span className="px-2 py-0.5 bg-amber-100 text-amber-700 text-[10px] font-extrabold rounded-md flex items-center gap-1">
+                            <Pill className="w-3 h-3" /> Cadastrado
+                          </span>
                         </div>
-                      )}
-
-                      {/* Renderização Condicional de Mídia / Texto / Mensagem Apagada */}
-                      {deleted ? (
-                        <p className="text-xs italic text-gray-500 flex items-center gap-1.5 select-none">
-                          <span>🚫</span>
-                          <span>{msg.is_private ? 'Nota interna apagada' : 'Mensagem apagada'}</span>
+                        <p className="text-xs text-gray-600 mt-1">
+                          Última compra: {continuousUseData.ultimo_pedido_at ? new Date(continuousUseData.ultimo_pedido_at).toLocaleDateString('pt-BR') : 'N/A'}
                         </p>
-                      ) : isImage ? (
-                        mediaUrl ? (
-                          <div className="my-1">
-                            <img 
-                              src={mediaUrl} 
-                              alt="Imagem da Conversa" 
-                              className="max-w-xs max-h-72 rounded-lg cursor-pointer object-cover hover:opacity-95 transition-opacity border border-black/10 shadow-sm"
-                              onClick={() => setSelectedImagePreview(mediaUrl)}
-                              onError={(e) => {
-                                // Se falhar ao renderizar a imagem, oculta a tag quebrada e mostra o indicador amigável
-                                e.currentTarget.style.display = 'none';
-                                const fallback = e.currentTarget.nextElementSibling as HTMLElement;
-                                if (fallback) fallback.style.display = 'flex';
-                              }}
-                            />
-                            <div style={{ display: 'none' }} className="items-center gap-1.5 text-sm italic text-gray-600 my-1 bg-black/5 p-2 rounded-lg">
-                              <ImageIcon className="w-4 h-4 text-emerald-600 shrink-0" />
-                              <span>{msg.content || '[Imagem]'}</span>
-                            </div>
-                            {msg.content && msg.content !== '[Imagem]' && (
-                              <p className="text-sm mt-1.5 whitespace-pre-wrap">{renderWhatsAppFormattedText(msg.content)}</p>
-                            )}
-                          </div>
-                        ) : (
-                          <div className="flex items-center gap-1.5 text-sm italic text-gray-600 my-1 bg-black/5 p-2 rounded-lg">
-                            <ImageIcon className="w-4 h-4 text-emerald-600 shrink-0" />
-                            <span>{msg.content || '[Imagem Recebida]'}</span>
-                          </div>
-                        )
-                      ) : isAudio ? (
-                        mediaUrl ? (
-                          <div className="my-1">
-                            <audio 
-                              controls 
-                              src={mediaUrl} 
-                              className="my-1 max-w-full rounded-lg"
-                              preload="metadata"
-                            />
-                            {msg.content && msg.content !== '[Áudio]' && (
-                              <p className="text-xs text-gray-500 mt-1 italic">{msg.content}</p>
-                            )}
-                          </div>
-                        ) : (
-                          <div className="flex items-center gap-1.5 text-sm italic text-gray-600 my-1 bg-black/5 p-2 rounded-lg">
-                            <Smartphone className="w-4 h-4 text-emerald-600 shrink-0" />
-                            <span>{msg.content || '[Áudio Recebido]'}</span>
-                          </div>
-                        )
-                      ) : isVideo ? (
-                        mediaUrl ? (
-                          <div className="my-1">
-                            <video controls src={mediaUrl} className="max-w-xs max-h-72 rounded-lg my-1 shadow-sm" />
-                            {msg.content && msg.content !== '[Vídeo]' && (
-                              <p className="text-sm mt-1.5 whitespace-pre-wrap">{renderWhatsAppFormattedText(msg.content)}</p>
-                            )}
-                          </div>
-                        ) : (
-                          <p className="text-sm whitespace-pre-wrap">{renderWhatsAppFormattedText(msg.content)}</p>
-                        )
-                      ) : isDocument ? (
-                        mediaUrl ? (
-                          <div className="my-1">
-                            <a href={mediaUrl} target="_blank" rel="noreferrer" className="flex items-center gap-2 p-2.5 bg-emerald-50 text-emerald-800 rounded-lg hover:bg-emerald-100 transition-colors text-xs font-bold border border-emerald-200">
-                              <FileText className="w-4 h-4 text-emerald-600 shrink-0" />
-                              <span className="truncate">{msg.content && msg.content !== '[Documento]' ? msg.content : 'Visualizar / Baixar Documento'}</span>
-                              <Download className="w-3.5 h-3.5 ml-auto shrink-0" />
-                            </a>
-                          </div>
-                        ) : (
-                          <p className="text-sm whitespace-pre-wrap">{renderWhatsAppFormattedText(msg.content)}</p>
-                        )
-                      ) : (
-                        <p className="text-sm whitespace-pre-wrap">{renderWhatsAppFormattedText(msg.content)}</p>
-                      )}
-
-                      <div className="flex items-center justify-end gap-2 mt-1">
-                        {msg.localStatus === 'sending' && (
-                          <span className="text-[10px] text-gray-500 italic">Enviando...</span>
-                        )}
-                        <span className="text-[10px] text-gray-500">
-                          {msg.created_at ? new Date(msg.created_at).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit', timeZone: 'America/Sao_Paulo' }) : ''}
-                        </span>
-                      </div>
-
-                      {!deleted && msg.localStatus === 'failed' && (
-                        <div className="mt-2 pt-2 border-t border-red-200/80 flex flex-col gap-1.5">
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="inline-flex items-center gap-1 text-[11px] font-bold text-red-600">
-                              <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-                              Falha ao enviar
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => handleRetryMessage(msg)}
-                              className="inline-flex items-center gap-1 text-[11px] font-bold text-red-700 hover:text-red-900 bg-red-100 hover:bg-red-200 px-2.5 py-1 rounded-lg transition-colors"
-                            >
-                              <RotateCcw className="w-3 h-3" />
-                              Tentar novamente
-                            </button>
-                          </div>
-                          {msg.errorMessage && (
-                            <p className="text-[11px] text-red-600/90 leading-snug break-words">
-                              {msg.errorMessage}
-                            </p>
-                          )}
-                        </div>
-                      )}
-
-                      {/* WhatsApp-Native Reaction Floating Badge */}
-                      {!deleted && ((Array.isArray(msg.reactions) && msg.reactions.length > 0) || msg.reaction) && (
-                        <div 
-                          className={`absolute -bottom-2.5 ${
-                            msg.sender_type === 'CUSTOMER' ? 'left-3' : 'right-3'
-                          } flex items-center gap-0.5 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 shadow-sm rounded-full px-1.5 py-0.5 z-10 cursor-pointer select-none hover:scale-110 transition-transform`}
-                          title={
-                            Array.isArray(msg.reactions) && msg.reactions.length > 0
-                              ? msg.reactions.map((r: any) => `${r.emoji} (${r.fromMe ? 'Atendente' : 'Cliente'})`).join(', ')
-                              : `Reação: ${msg.reaction}`
-                          }
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setActiveReactionPickerMsgId(activeReactionPickerMsgId === msg.id ? null : msg.id);
+                        <p className="text-xs font-bold text-amber-700 mt-1">
+                          Ciclo de recompra: {continuousUseData.dias_intervalo || 30} dias
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const med = continuousUseData.medicamento_nome || 'seu medicamento de uso contínuo';
+                            setMessageInput(`Olá, ${selectedConversation?.contact?.name || 'Cliente'}! Notamos que o ciclo do seu tratamento com *${med}* está na época de renovação. Deseja que separemos o seu pedido para entrega hoje?`);
+                            setActiveView('CHAT');
                           }}
+                          className="mt-2 w-full py-1.5 bg-white border border-amber-300 text-amber-800 text-xs font-bold rounded-lg hover:bg-amber-100 transition-colors shadow-xs flex items-center justify-center gap-1.5 cursor-pointer"
                         >
-                          {Array.isArray(msg.reactions) && msg.reactions.length > 0 ? (
-                            <>
-                              {Array.from(new Set(msg.reactions.map((r: any) => r.emoji))).slice(0, 3).map((em: any, emIdx) => (
-                                <span key={emIdx} className="text-xs leading-none">{em}</span>
-                              ))}
-                              {msg.reactions.length > 1 && (
-                                <span className="text-[10px] font-semibold text-gray-500 ml-0.5">{msg.reactions.length}</span>
-                              )}
-                            </>
-                          ) : (
-                            <span className="text-xs leading-none">{msg.reaction}</span>
-                          )}
-                        </div>
-                      )}
-
-                      {/* Quick Bubble Actions (Reagir / Excluir) ancoradas fora do texto */}
-                      {!deleted && (!msg.is_private || allowDelete) && (
-                        <div className={`absolute top-1/2 -translate-y-1/2 ${
-                          msg.sender_type === 'CUSTOMER' ? 'left-full pl-1.5' : 'right-full pr-1.5'
-                        } opacity-75 md:opacity-0 md:group-hover:opacity-100 transition-opacity flex items-center gap-1 z-20`}>
-                          {!msg.is_private && (
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setActiveReactionPickerMsgId(activeReactionPickerMsgId === msg.id ? null : msg.id);
-                              }}
-                              className="p-1 rounded-full bg-white text-gray-400 hover:text-amber-500 shadow-sm border border-gray-200 transition-all hover:scale-110 cursor-pointer"
-                              title="Reagir com emoji"
-                            >
-                              <Smile className="w-3.5 h-3.5" />
-                            </button>
-                          )}
-                          {allowDelete && (
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                handleOpenDeleteConfirm(msg);
-                              }}
-                              className="p-1 rounded-full bg-white text-gray-400 hover:text-red-600 shadow-sm border border-gray-200 transition-all hover:scale-110 cursor-pointer"
-                              title={msg.is_private ? 'Excluir nota interna' : 'Apagar mensagem'}
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          )}
-                        </div>
-                      )}
+                          <Sparkles className="w-3.5 h-3.5 text-amber-600" /> Oferecer Reposição
+                        </button>
+                      </div>
                     </div>
-
-                    {/* Popup Emoji Reaction Bar */}
-                    {!deleted && activeReactionPickerMsgId === msg.id && (
-                      <div 
-                        className={`absolute z-30 -top-8 ${
-                          msg.sender_type === 'CUSTOMER' ? 'left-0' : 'right-0'
-                        } bg-white dark:bg-gray-800 rounded-full shadow-lg border border-gray-200 dark:border-gray-700 px-2 py-1 flex items-center gap-1.5 animate-in zoom-in-95 duration-150`}
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        {['👍', '❤️', '😂', '😮', '😢', '🙏'].map((emoji) => (
-                          <button
-                            key={emoji}
-                            type="button"
-                            onClick={() => handleReactToMessage(msg, emoji)}
-                            className={`text-base p-1 hover:scale-125 transition-transform rounded-full ${
-                              msg.reaction === emoji ? 'bg-amber-100 dark:bg-amber-900/40 ring-1 ring-amber-400' : 'hover:bg-gray-100 dark:hover:bg-gray-700'
-                            }`}
-                          >
-                            {emoji}
-                          </button>
-                        ))}
-                        {msg.reaction && (
-                          <button
-                            type="button"
-                            onClick={() => handleReactToMessage(msg, '')}
-                            className="text-[10px] text-gray-400 hover:text-red-500 px-1 py-0.5 font-bold hover:bg-red-50 rounded"
-                            title="Remover reação"
-                          >
-                            ✕
-                          </button>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-
-            {/* Input Area */}
-            {selectedConversation.assigned_user_id ? (
-              <div className="p-3 md:p-4 bg-gray-50 border-t border-gray-200 pb-safe flex-shrink-0">
-                <div className="flex items-center justify-between gap-2 mb-2 flex-wrap">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <button 
-                      onClick={() => setIsPrivateNote(false)}
-                      className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${!isPrivateNote ? 'bg-emerald-100 text-emerald-700' : 'text-gray-500 hover:bg-gray-200'}`}
-                    >
-                      <MessageSquare className="w-3 h-3 inline mr-1" /> Cliente
-                    </button>
-                    <button 
-                      onClick={() => setIsPrivateNote(true)}
-                      className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${isPrivateNote ? 'bg-yellow-100 text-yellow-700' : 'text-gray-500 hover:bg-gray-200'}`}
-                    >
-                      <Lock className="w-3 h-3 inline mr-1" /> Interna
-                    </button>
-                    {!isPrivateNote && (
-                      <button
-                        type="button"
-                        disabled={!!otherUserViewing}
-                        onClick={() => setIsPushInviteOpen((prev) => !prev)}
-                        title="Enviar link rápido para o cliente ativar notificações de ofertas no celular"
-                        className={`px-2.5 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 border ${
-                          isPushInviteOpen
-                            ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
-                            : pushInviteStatus.subscribed
-                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
-                              : 'bg-indigo-50 text-indigo-700 border-indigo-200 hover:bg-indigo-100'
-                        } ${otherUserViewing ? 'opacity-50 cursor-not-allowed' : ''}`}
-                      >
-                        <BellRing className="w-3.5 h-3.5" />
-                        <span>
-                          {pushInviteStatus.subscribed
-                            ? 'Ofertas Ativas ✓'
-                            : 'Convidar p/ Ofertas'}
-                        </span>
-                      </button>
-                    )}
-                  </div>
-                  
-                  {/* Assistente de IA para Atendentes (Copilot) */}
-                  <AiChatCopilot
-                    tenantId={tenantId}
-                    currentMessage={messageInput}
-                    onApplyText={(newText) => setMessageInput(newText)}
-                    disabled={!!otherUserViewing}
-                  />
-                </div>
-                <div className="flex items-end gap-2">
-                  <div className="flex-1 bg-white rounded-xl border border-gray-300 shadow-sm flex items-end p-1 relative">
-                    {/* Popover de Convite Web Push no Chat */}
-                    {isPushInviteOpen && (
-                      <div className="absolute bottom-full left-0 right-0 mb-2 bg-white border border-indigo-200 rounded-2xl shadow-2xl z-50 p-3.5 space-y-2.5 animate-in fade-in slide-in-from-bottom-2 duration-150">
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="flex items-center gap-2 min-w-0">
-                            <span className="w-7 h-7 rounded-lg bg-indigo-100 text-indigo-700 flex items-center justify-center shrink-0">
-                              <BellRing className="w-4 h-4" />
-                            </span>
-                            <div className="min-w-0">
-                              <p className="text-xs font-black text-gray-900 truncate">
-                                Convite de Ofertas no Celular (Web Push)
-                              </p>
-                              <p className="text-[11px] text-gray-500 truncate">
-                                {pushInviteStatus.checking
-                                  ? 'Verificando inscrição do cliente...'
-                                  : pushInviteStatus.subscribed
-                                    ? `Cliente já possui ${pushInviteStatus.deviceCount || 1} dispositivo(s) inscrito(s)`
-                                    : 'Envia 1 link nesta conversa para o cliente ativar ofertas'}
-                              </p>
-                            </div>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => setIsPushInviteOpen(false)}
-                            aria-label="Fechar convite push"
-                            className="p-1 text-gray-400 hover:text-gray-700 rounded-lg hover:bg-gray-100"
-                          >
-                            <X className="w-4 h-4" />
-                          </button>
-                        </div>
-
-                        <div className="bg-gray-50 border border-gray-200 rounded-xl p-2.5 text-[11px] text-gray-700 whitespace-pre-wrap max-h-28 overflow-y-auto leading-relaxed">
-                          {buildPushInviteMessage()}
-                        </div>
-
-                        <div className="flex flex-wrap items-center justify-end gap-2">
-                          <button
-                            type="button"
-                            onClick={handleCopyPushInviteLink}
-                            className="px-2.5 py-1.5 rounded-lg text-[11px] font-bold text-gray-600 bg-gray-100 hover:bg-gray-200 flex items-center gap-1 transition-colors"
-                          >
-                            <Copy className="w-3.5 h-3.5" />
-                            Copiar Link
-                          </button>
-                          <button
-                            type="button"
-                            onClick={handleInsertPushInviteInInput}
-                            className="px-3 py-1.5 rounded-lg text-[11px] font-bold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 transition-colors"
-                          >
-                            Editar no Campo
-                          </button>
-                          <button
-                            type="button"
-                            disabled={isSendingPushInvite || !!otherUserViewing}
-                            onClick={() => void handleSendPushInviteNow()}
-                            className="px-3.5 py-1.5 rounded-lg text-[11px] font-black text-white bg-indigo-600 hover:bg-indigo-700 shadow-xs flex items-center gap-1.5 transition-colors disabled:opacity-50"
-                          >
-                            <Send className="w-3.5 h-3.5" />
-                            {isSendingPushInvite ? 'Enviando...' : 'Enviar Agora'}
-                          </button>
-                        </div>
-                      </div>
-                    )}
-
-                    {/* Canned Responses Autocomplete Overlay */}
-                    {isCannedDropdownOpen && filteredCanned.length > 0 && (
-                      <div className="absolute bottom-full left-0 right-0 mb-2 bg-white border border-gray-200 rounded-xl shadow-xl z-50 max-h-48 overflow-y-auto divide-y divide-gray-100">
-                        <div className="px-3 py-1.5 bg-gray-50 text-[10px] font-bold text-gray-500 uppercase tracking-wider flex justify-between">
-                          <span>Respostas Rápidas</span>
-                          <span>Navegue com ↑↓ e pressione Enter</span>
-                        </div>
-                        {filteredCanned.map((cr, idx) => (
-                          <div
-                            key={cr.id}
-                            onClick={() => selectCannedResponse(cr)}
-                            className={`px-3 py-2 text-sm cursor-pointer transition-colors flex flex-col ${
-                              idx === activeCannedIndex ? 'bg-emerald-50 text-emerald-900 font-medium' : 'hover:bg-gray-50 text-gray-700'
-                            }`}
-                          >
-                            <span className="text-xs font-bold font-mono text-emerald-600">/{cr.shortcut}</span>
-                            <span className="text-xs text-gray-500 truncate">{cr.text}</span>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-
-                    <input
-                      ref={fileInputRef}
-                      type="file"
-                      accept="image/*,audio/*,video/*,.pdf,.doc,.docx,.xls,.xlsx,.txt"
-                      className="hidden"
-                      onChange={handleFileAttachmentUpload}
-                    />
-                    <button
-                      type="button"
-                      onClick={() => fileInputRef.current?.click()}
-                      title="Anexar imagem, áudio ou documento"
-                      className="p-2 text-gray-400 hover:text-emerald-600 transition-colors"
-                    >
-                      <Paperclip className="w-5 h-5" />
-                    </button>
-                    <textarea 
-                      value={messageInput}
-                      onChange={handleMessageInputChange}
-                      placeholder={
-                        otherUserViewing 
-                        ? `Aguarde, ${otherUserViewing} está digitando...` 
-                        : isPrivateNote ? "Nota interna..." : "Digite '/' para respostas rápidas..."
-                      }
-                      disabled={!!otherUserViewing}
-                      className={`flex-1 max-h-32 p-2 outline-none resize-none text-sm ${isPrivateNote ? 'bg-[#fffde7]' : 'bg-transparent'} ${otherUserViewing ? 'cursor-not-allowed opacity-50' : ''}`}
-                      rows={1}
-                      onKeyDown={handleCannedKeyDown}
-                    />
-                  </div>
-                  <button 
-                    onClick={handleSendMessage}
-                    disabled={!messageInput.trim() || !!otherUserViewing}
-                    className={`p-3 rounded-xl flex items-center justify-center transition-all shadow-md ${
-                      messageInput.trim() && !otherUserViewing
-                        ? isPrivateNote ? 'bg-yellow-500 hover:bg-yellow-600 text-white' : 'bg-emerald-600 hover:bg-emerald-700 text-white'
-                        : 'bg-gray-300 text-gray-500 cursor-not-allowed'
-                    }`}
-                  >
-                    <Send className="w-5 h-5" />
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <div className="p-6 bg-gray-50 border-t border-gray-200 text-center flex flex-col items-center justify-center pb-safe flex-shrink-0">
-                <p className="text-sm font-bold text-gray-600 mb-3">Esta conversa está na fila de atendimento.</p>
-                <button 
-                  onClick={handleAssumeConversation}
-                  className="px-6 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl shadow-md transition-all flex items-center gap-2"
-                >
-                  <UserPlus className="w-4 h-4" /> Assumir Atendimento
-                </button>
-              </div>
-            )}
-          </>
-        ) : (
-          <div className="flex-1 flex flex-col items-center justify-center text-gray-400 p-8 text-center hidden md:flex">
-            <MessageSquare className="w-16 h-16 mb-4 opacity-20" />
-            <p>Selecione uma conversa para iniciar o atendimento</p>
-          </div>
-        )}
-      </div>
-
-      {/* COLUMN 3: Sidebar Contexto / Catálogo / Fechar Pedido */}
-      <div className={`${activeView === 'SIDEBAR' ? 'flex' : 'hidden'} md:flex w-full md:w-72 lg:w-80 xl:w-[370px] shrink-0 h-full min-h-0 bg-white border-l border-gray-200 flex-col absolute inset-0 md:relative z-30`}>
-        
-        {/* Mobile Header for Sidebar */}
-        <div className="md:hidden h-14 px-4 border-b border-gray-200 flex items-center justify-between bg-gray-50 flex-shrink-0">
-          <div className="flex items-center">
-            <button 
-              onClick={() => setActiveView('CHAT')}
-              className="p-2 -ml-2 text-gray-500 hover:bg-gray-200 rounded-full mr-2"
-            >
-              <ChevronLeft className="w-6 h-6" />
-            </button>
-            <h2 className="font-bold text-gray-800 text-sm">
-              {sidebarTab === 'cliente' ? 'Cliente' : sidebarTab === 'catalogo' ? 'Catálogo da Loja' : 'Fechar Pedido'}
-            </h2>
-          </div>
-          {activeCartCount > 0 && sidebarTab !== 'pedido' && (
-            <button
-              type="button"
-              onClick={() => setSidebarTab('pedido')}
-              className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white text-[11px] font-black flex items-center gap-1"
-            >
-              <ShoppingCart className="w-3 h-3" /> {activeCartCount}
-            </button>
-          )}
-        </div>
-
-        {/* 3 Abas Compactas da Lateral Direita */}
-        <div className="grid grid-cols-3 gap-1 p-2 border-b border-gray-200 bg-gray-50/70 flex-shrink-0">
-          <button
-            type="button"
-            onClick={() => setSidebarTab('cliente')}
-            className={`py-1.5 px-2 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 transition-all cursor-pointer ${
-              sidebarTab === 'cliente'
-                ? 'bg-white text-emerald-700 shadow-xs border border-emerald-200'
-                : 'text-gray-600 hover:bg-white/70'
-            }`}
-          >
-            <User className="w-3.5 h-3.5 shrink-0" />
-            <span className="truncate">Cliente</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setSidebarTab('catalogo')}
-            className={`py-1.5 px-2 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 transition-all cursor-pointer ${
-              sidebarTab === 'catalogo'
-                ? 'bg-white text-emerald-700 shadow-xs border border-emerald-200'
-                : 'text-gray-600 hover:bg-white/70'
-            }`}
-          >
-            <Pill className="w-3.5 h-3.5 shrink-0" />
-            <span className="truncate">Catálogo</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setSidebarTab('pedido')}
-            className={`py-1.5 px-2 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 transition-all cursor-pointer ${
-              sidebarTab === 'pedido'
-                ? 'bg-white text-emerald-700 shadow-xs border border-emerald-200'
-                : 'text-gray-600 hover:bg-white/70'
-            }`}
-          >
-            <ShoppingCart className="w-3.5 h-3.5 shrink-0" />
-            <span className="truncate">Pedido</span>
-            {activeCartCount > 0 && (
-              <span className="px-1.5 py-0.2 rounded-full bg-emerald-600 text-white text-[9px] font-black leading-tight">
-                {activeCartCount}
-              </span>
-            )}
-          </button>
-        </div>
-
-        <div className="flex-1 min-h-0 overflow-y-auto p-4">
-          {sidebarTab === 'catalogo' ? (
-            <ChatCatalogTab
-              tenantId={tenantId}
-              conversationId={selectedConversation?.id}
-              cartItems={activeDraft.items}
-              getAuthHeaders={getChatAuthHeaders}
-              onSendPhotoAndPrice={handleSendCatalogPhotoAndPrice}
-              onSendPriceText={handleSendCatalogPriceText}
-              onAddToCart={handleAddProductToChatCart}
-              onUpdateCartQty={handleUpdateChatCartQty}
-              onImagePreview={(url) => setSelectedImagePreview(url)}
-              onGoToOrderTab={() => setSidebarTab('pedido')}
-            />
-          ) : sidebarTab === 'pedido' && selectedConversation ? (
-            <ChatOrderTab
-              tenantId={tenantId}
-              tenant={tenant}
-              conversation={selectedConversation}
-              draft={activeDraft}
-              onUpdateDraft={updateActiveDraft}
-              onClearDraft={clearActiveDraft}
-              onGoToCatalogTab={() => setSidebarTab('catalogo')}
-              getAuthHeaders={getChatAuthHeaders}
-              onOrderSuccess={(createdOrder, meta) => {
-                if (typeof onOrderCreatedLocally === 'function' && createdOrder?.id) {
-                  onOrderCreatedLocally(createdOrder);
-                }
-                if (meta.whatsappSummarySent) {
-                  toast.success(`Pedido #${createdOrder?.id} registrado e resumo enviado no WhatsApp!`);
-                } else if (meta.whatsappError) {
-                  toast.warning(`Pedido #${createdOrder?.id} salvo! (${meta.whatsappError})`);
-                } else {
-                  toast.success(`Pedido #${createdOrder?.id} registrado com sucesso!`);
-                }
-                setSidebarTab('cliente');
-                if (selectedConversation?.id) {
-                  const ctxKey = getContactCacheKey(selectedConversation);
-                  if (ctxKey) customerContextCacheRef.current.delete(ctxKey);
-                  fetchCustomerContext(selectedConversation, { background: false });
-                  fetchMessages(selectedConversation.id, { background: true });
-                }
-              }}
-            />
-          ) : sidebarTab === 'pedido' ? (
-            <div className="flex h-full items-center justify-center text-center p-4">
-              <p className="text-gray-400 text-sm">Selecione uma conversa para montar e fechar um pedido.</p>
-            </div>
-          ) : selectedConversation ? (
-            <div className="space-y-6">
-              <div className="text-center">
-                <div className="w-20 h-20 bg-emerald-100 rounded-full mx-auto flex items-center justify-center mb-3">
-                  <User className="w-10 h-10 text-emerald-600" />
-                </div>
-                <h2 className="text-lg font-bold text-gray-800">{selectedConversation.contact.name}</h2>
-                <p className="text-sm text-gray-500">{selectedConversation.contact?.phone_number}</p>
-                {customerOrders.length > 0 && (
-                  <div className="mt-2 inline-block px-2 py-1 bg-emerald-50 text-emerald-600 text-xs font-bold rounded-lg border border-emerald-100">
-                    Já comprou na loja
-                  </div>
-                )}
-              </div>
-
-              {continuousUseData && (
-                <div className="space-y-3">
-                  <h3 className="font-black text-xs uppercase tracking-widest text-gray-400 flex items-center gap-2">
-                    <AlertCircle className="w-4 h-4 text-amber-500" /> Uso Contínuo (Ficha Cadastral)
-                  </h3>
-                  <div className="bg-amber-50/70 p-3 rounded-xl border border-amber-200/80 shadow-xs">
-                    <div className="flex items-center justify-between">
-                      <p className="font-bold text-gray-800 text-sm">{continuousUseData.medicamento_nome || 'Medicamento de Uso Contínuo'}</p>
-                      <span className="px-2 py-0.5 bg-amber-100 text-amber-700 text-[10px] font-extrabold rounded-md flex items-center gap-1">
-                        <Pill className="w-3 h-3" /> Cadastrado
-                      </span>
-                    </div>
-                    <p className="text-xs text-gray-600 mt-1">
-                      Última compra: {continuousUseData.ultimo_pedido_at ? new Date(continuousUseData.ultimo_pedido_at).toLocaleDateString('pt-BR') : 'N/A'}
-                    </p>
-                    <p className="text-xs font-bold text-amber-700 mt-1">
-                      Ciclo de recompra: {continuousUseData.dias_intervalo || 30} dias
-                    </p>
-                    <button 
-                      onClick={() => {
-                        const med = continuousUseData.medicamento_nome || 'seu medicamento de uso contínuo';
-                        setMessageInput(`Olá, ${selectedConversation?.contact?.name || 'Cliente'}! Notamos que o ciclo do seu tratamento com *${med}* está na época de renovação. Deseja que separemos o seu pedido para entrega hoje?`);
-                        setActiveView('CHAT');
-                      }}
-                      className="mt-2 w-full py-1.5 bg-white border border-amber-300 text-amber-800 text-xs font-bold rounded-lg hover:bg-amber-100 transition-colors shadow-xs flex items-center justify-center gap-1.5 cursor-pointer"
-                    >
-                      <Sparkles className="w-3.5 h-3.5 text-amber-600" /> Oferecer Reposição
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              <div className="space-y-3">
-                <div className="flex items-center justify-between">
-                  <h3 className="font-black text-xs uppercase tracking-widest text-gray-400 flex items-center gap-2">
-                    <ShoppingBag className="w-4 h-4 text-emerald-600" /> Últimos Pedidos ({isFetchingContext ? '...' : customerOrders.length})
-                  </h3>
-                  {!isFetchingContext && customerOrders.length > 0 && (
-                    <span className="text-[10px] text-gray-400 font-medium">Toque para ver itens</span>
                   )}
-                </div>
 
-                {isFetchingContext && customerOrders.length === 0 ? (
-                  <div className="space-y-2.5">
-                    <div className="p-3 bg-gray-50 rounded-xl border border-gray-100 animate-pulse space-y-2">
-                      <div className="h-3.5 w-28 bg-gray-200 rounded" />
-                      <div className="h-3 w-40 bg-gray-200/80 rounded" />
+                  <div className="space-y-3">
+                    <div className="flex items-center justify-between">
+                      <h3 className="font-black text-xs uppercase tracking-widest text-gray-400 flex items-center gap-2">
+                        <ShoppingBag className="w-4 h-4 text-emerald-600" /> Últimos Pedidos ({isFetchingContext ? '...' : customerOrders.length})
+                      </h3>
+                      {!isFetchingContext && customerOrders.length > 0 && (
+                        <span className="text-[10px] text-gray-400 font-medium">Toque para ver itens</span>
+                      )}
                     </div>
-                    <div className="p-3 bg-gray-50 rounded-xl border border-gray-100 animate-pulse space-y-2">
-                      <div className="h-3.5 w-24 bg-gray-200 rounded" />
-                      <div className="h-3 w-36 bg-gray-200/80 rounded" />
-                    </div>
-                    <div className="flex items-center justify-center gap-2 py-2">
-                      <RefreshCw className="w-4 h-4 text-emerald-500 animate-spin" />
-                      <p className="text-xs text-gray-400">Carregando pedidos e receitas...</p>
-                    </div>
-                  </div>
-                ) : customerOrders.length > 0 ? (
-                  <div className="space-y-2.5">
-                    {customerOrders.map((order: any, idx: number) => {
-                      const orderId = String(order.id || idx);
-                      const isExpanded = expandedOrderIds.includes(orderId);
-                      const orderDate = order.created_at || order.date;
-                      const formattedDate = orderDate ? new Date(orderDate).toLocaleDateString('pt-BR') : 'Data recente';
-                      const items: any[] = Array.isArray(order.items) ? order.items : [];
-                      
-                      // Conta se há itens de uso contínuo no pedido
-                      const continuousItemsCount = items.filter(it => isProductContinuousUse(it)).length;
 
-                      return (
-                        <div 
-                          key={orderId} 
-                          className="bg-white rounded-xl border border-gray-200 overflow-hidden shadow-xs transition-all hover:border-gray-300"
-                        >
-                          {/* Order Header / Accordion Trigger */}
-                          <div 
-                            onClick={() => toggleOrderAccordion(orderId)}
-                            className="p-3 bg-gray-50/70 hover:bg-gray-100/70 cursor-pointer flex items-center justify-between transition-colors select-none"
-                          >
-                            <div className="flex-1 min-w-0 pr-2">
-                              <div className="flex items-center gap-1.5 flex-wrap">
-                                <span className="text-xs font-black text-gray-800">
-                                  #{order.id ? String(order.id).substring(0, 6).toUpperCase() : `PED-${idx + 1}`}
-                                </span>
-                                <span className="text-[10px] px-1.5 py-0.2 bg-gray-200 text-gray-700 font-bold rounded">
-                                  {formattedDate}
-                                </span>
-                                {continuousItemsCount > 0 && (
-                                  <span className="text-[10px] px-1.5 py-0.2 bg-emerald-100 text-emerald-800 font-bold rounded flex items-center gap-1">
-                                    <Pill className="w-2.5 h-2.5" /> {continuousItemsCount} Uso Contínuo
+                    {isFetchingContext && customerOrders.length === 0 ? (
+                      <div className="space-y-2.5">
+                        <div className="p-3 bg-gray-50 rounded-xl border border-gray-100 animate-pulse space-y-2">
+                          <div className="h-3.5 w-28 bg-gray-200 rounded" />
+                          <div className="h-3 w-40 bg-gray-200/80 rounded" />
+                        </div>
+                        <div className="p-3 bg-gray-50 rounded-xl border border-gray-100 animate-pulse space-y-2">
+                          <div className="h-3.5 w-24 bg-gray-200 rounded" />
+                          <div className="h-3 w-36 bg-gray-200/80 rounded" />
+                        </div>
+                        <div className="flex items-center justify-center gap-2 py-2">
+                          <RefreshCw className="w-4 h-4 text-emerald-500 animate-spin" />
+                          <p className="text-xs text-gray-400">Carregando pedidos e receitas...</p>
+                        </div>
+                      </div>
+                    ) : customerOrders.length > 0 ? (
+                      <div className="space-y-2.5">
+                        {customerOrders.map((order: any, idx: number) => {
+                          const orderId = String(order.id || idx);
+                          const isExpanded = expandedOrderIds.includes(orderId);
+                          const orderDate = order.created_at || order.date;
+                          const formattedDate = orderDate ? new Date(orderDate).toLocaleDateString('pt-BR') : 'Data recente';
+                          const items: any[] = Array.isArray(order.items) ? order.items : [];
+                          const continuousItemsCount = items.filter((it) => isProductContinuousUse(it)).length;
+
+                          return (
+                            <div
+                              key={orderId}
+                              className="bg-white rounded-xl border border-gray-200 overflow-hidden shadow-xs transition-all hover:border-gray-300"
+                            >
+                              <div
+                                onClick={() => toggleOrderAccordion(orderId)}
+                                className="p-3 bg-gray-50/70 hover:bg-gray-100/70 cursor-pointer flex items-center justify-between transition-colors select-none"
+                              >
+                                <div className="flex-1 min-w-0 pr-2">
+                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                    <span className="text-xs font-black text-gray-800">
+                                      #{order.id ? String(order.id).substring(0, 6).toUpperCase() : `PED-${idx + 1}`}
+                                    </span>
+                                    <span className="text-[10px] px-1.5 py-0.2 bg-gray-200 text-gray-700 font-bold rounded">
+                                      {formattedDate}
+                                    </span>
+                                    {continuousItemsCount > 0 && (
+                                      <span className="text-[10px] px-1.5 py-0.2 bg-emerald-100 text-emerald-800 font-bold rounded flex items-center gap-1">
+                                        <Pill className="w-2.5 h-2.5" /> {continuousItemsCount} Uso Contínuo
+                                      </span>
+                                    )}
+                                  </div>
+                                  <p className="text-[11px] text-gray-500 mt-0.5 truncate">
+                                    {items.length > 0 ? `${items.length} ${items.length === 1 ? 'item' : 'itens'}` : 'Detalhes do pedido'} - <span className="capitalize">{order.status || 'Finalizado'}</span>
+                                  </p>
+                                </div>
+
+                                <div className="flex items-center gap-2">
+                                  <span className="text-sm font-extrabold text-emerald-600 whitespace-nowrap">
+                                    R$ {Number(order.total || 0).toFixed(2).replace('.', ',')}
                                   </span>
-                                )}
+                                  <div className="p-1 rounded-full text-gray-400 hover:text-gray-600">
+                                    {isExpanded ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+                                  </div>
+                                </div>
                               </div>
-                              <p className="text-[11px] text-gray-500 mt-0.5 truncate">
-                                {items.length > 0 ? `${items.length} ${items.length === 1 ? 'item' : 'itens'}` : 'Detalhes do pedido'} - <span className="capitalize">{order.status || 'Finalizado'}</span>
-                              </p>
-                            </div>
 
-                            <div className="flex items-center gap-2">
-                              <span className="text-sm font-extrabold text-emerald-600 whitespace-nowrap">
-                                R$ {Number(order.total || 0).toFixed(2).replace('.', ',')}
-                              </span>
-                              <div className="p-1 rounded-full text-gray-400 hover:text-gray-600">
-                                {isExpanded ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
-                              </div>
-                            </div>
-                          </div>
+                              {isExpanded && (
+                                <div className="p-3 bg-white border-t border-gray-100 space-y-3">
+                                  {items.length > 0 ? (
+                                    <div className="space-y-2.5">
+                                      {items.map((item: any, iIdx: number) => {
+                                        const forecast = calculateItemDepletionForecast(orderDate, item);
+                                        const itemQty = Math.max(1, Number(item.quantity) || 1);
+                                        const itemPrice = Number(item.price || item.unit_price || 0);
 
-                          {/* Accordion Content: Items list with Continuous Use & Forecast */}
-                          {isExpanded && (
-                            <div className="p-3 bg-white border-t border-gray-100 space-y-3">
-                              {items.length > 0 ? (
-                                <div className="space-y-2.5">
-                                  {items.map((item: any, iIdx: number) => {
-                                    const forecast = calculateItemDepletionForecast(orderDate, item);
-                                    const itemQty = Math.max(1, Number(item.quantity) || 1);
-                                    const itemPrice = Number(item.price || item.unit_price || 0);
-
-                                    return (
-                                      <div 
-                                        key={item.id || iIdx}
-                                        className={`p-2.5 rounded-lg border text-xs ${
-                                          forecast.isContinuousUse 
-                                            ? 'bg-emerald-50/40 border-emerald-200/70' 
-                                            : 'bg-gray-50/50 border-gray-100'
-                                        }`}
-                                      >
-                                        {/* Item Title & Price */}
-                                        <div className="flex items-start justify-between gap-2">
-                                          <div className="flex-1">
-                                            <div className="flex items-center gap-1.5 flex-wrap">
-                                              <span className="font-extrabold text-gray-800">
-                                                {itemQty}x {item.name || item.product_name || 'Produto'}
+                                        return (
+                                          <div
+                                            key={item.id || iIdx}
+                                            className={`p-2.5 rounded-lg border text-xs ${
+                                              forecast.isContinuousUse
+                                                ? 'bg-emerald-50/40 border-emerald-200/70'
+                                                : 'bg-gray-50/50 border-gray-100'
+                                            }`}
+                                          >
+                                            <div className="flex items-start justify-between gap-2">
+                                              <div className="flex-1">
+                                                <div className="flex items-center gap-1.5 flex-wrap">
+                                                  <span className="font-extrabold text-gray-800">
+                                                    {itemQty}x {item.name || item.product_name || 'Produto'}
+                                                  </span>
+                                                  {forecast.isContinuousUse && (
+                                                    <span className="px-1.5 py-0.2 bg-emerald-600 text-white text-[9px] font-black uppercase tracking-wider rounded flex items-center gap-0.5 shadow-2xs">
+                                                      <Pill className="w-2.5 h-2.5" /> Uso Contínuo
+                                                    </span>
+                                                  )}
+                                                </div>
+                                                {item.presentation && (
+                                                  <p className="text-[10px] text-gray-500 mt-0.5">{item.presentation}</p>
+                                                )}
+                                              </div>
+                                              <span className="font-bold text-gray-700 whitespace-nowrap">
+                                                R$ {(itemPrice * itemQty).toFixed(2).replace('.', ',')}
                                               </span>
-                                              {forecast.isContinuousUse && (
-                                                <span className="px-1.5 py-0.2 bg-emerald-600 text-white text-[9px] font-black uppercase tracking-wider rounded flex items-center gap-0.5 shadow-2xs">
-                                                  <Pill className="w-2.5 h-2.5" /> Uso Contínuo
-                                                </span>
-                                              )}
                                             </div>
-                                            {item.presentation && (
-                                              <p className="text-[10px] text-gray-500 mt-0.5">{item.presentation}</p>
+
+                                            {forecast.isContinuousUse && (
+                                              <div
+                                                className={`mt-2 p-2 rounded-md border flex flex-col gap-1.5 ${
+                                                  forecast.urgency === 'OVERDUE'
+                                                    ? 'bg-red-50 border-red-200 text-red-800'
+                                                    : forecast.urgency === 'URGENT'
+                                                      ? 'bg-amber-50 border-amber-200 text-amber-800'
+                                                      : forecast.urgency === 'UPCOMING'
+                                                        ? 'bg-blue-50 border-blue-200 text-blue-800'
+                                                        : 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                                                }`}
+                                              >
+                                                <div className="flex items-center justify-between gap-1">
+                                                  <div className="flex items-center gap-1.5 font-bold text-[11px]">
+                                                    <Clock className="w-3.5 h-3.5 shrink-0" />
+                                                    <span>{forecast.statusText}</span>
+                                                  </div>
+                                                  <span className="text-[10px] font-semibold opacity-80 whitespace-nowrap">
+                                                    Término: {forecast.endDateFormatted}
+                                                  </span>
+                                                </div>
+
+                                                <div className="flex items-center justify-between pt-1 border-t border-black/5 gap-2">
+                                                  <span className="text-[10px] opacity-75">
+                                                    Estimativa: {forecast.durationDays} dias ({itemQty > 1 ? `${itemQty} caixas` : '1 caixa'})
+                                                  </span>
+                                                  <button
+                                                    type="button"
+                                                    onClick={(e) => {
+                                                      e.stopPropagation();
+                                                      setMessageInput(forecast.suggestedMessage);
+                                                      setActiveView('CHAT');
+                                                    }}
+                                                    className="px-2 py-0.5 bg-white font-bold text-[10px] rounded shadow-2xs hover:bg-gray-50 transition-colors border border-current shrink-0 cursor-pointer flex items-center gap-1"
+                                                  >
+                                                    <Sparkles className="w-2.5 h-2.5" /> Oferecer Reposição
+                                                  </button>
+                                                </div>
+                                              </div>
                                             )}
                                           </div>
-                                          <span className="font-bold text-gray-700 whitespace-nowrap">
-                                            R$ {(itemPrice * itemQty).toFixed(2).replace('.', ',')}
-                                          </span>
-                                        </div>
-
-                                        {/* Continuous Use Depletion Forecast Card */}
-                                        {forecast.isContinuousUse && (
-                                          <div className={`mt-2 p-2 rounded-md border flex flex-col gap-1.5 ${
-                                            forecast.urgency === 'OVERDUE'
-                                              ? 'bg-red-50 border-red-200 text-red-800'
-                                              : forecast.urgency === 'URGENT'
-                                                ? 'bg-amber-50 border-amber-200 text-amber-800'
-                                                : forecast.urgency === 'UPCOMING'
-                                                  ? 'bg-blue-50 border-blue-200 text-blue-800'
-                                                  : 'bg-emerald-50 border-emerald-200 text-emerald-800'
-                                          }`}>
-                                            <div className="flex items-center justify-between gap-1">
-                                              <div className="flex items-center gap-1.5 font-bold text-[11px]">
-                                                <Clock className="w-3.5 h-3.5 shrink-0" />
-                                                <span>{forecast.statusText}</span>
-                                              </div>
-                                              <span className="text-[10px] font-semibold opacity-80 whitespace-nowrap">
-                                                Término: {forecast.endDateFormatted}
-                                              </span>
-                                            </div>
-
-                                            <div className="flex items-center justify-between pt-1 border-t border-black/5 gap-2">
-                                              <span className="text-[10px] opacity-75">
-                                                Estimativa: {forecast.durationDays} dias ({itemQty > 1 ? `${itemQty} caixas` : '1 caixa'})
-                                              </span>
-                                              <button 
-                                                onClick={(e) => {
-                                                  e.stopPropagation();
-                                                  setMessageInput(forecast.suggestedMessage);
-                                                  setActiveView('CHAT');
-                                                }}
-                                                className="px-2 py-0.5 bg-white font-bold text-[10px] rounded shadow-2xs hover:bg-gray-50 transition-colors border border-current shrink-0 cursor-pointer flex items-center gap-1"
-                                              >
-                                                <Sparkles className="w-2.5 h-2.5" /> Oferecer Reposição
-                                              </button>
-                                            </div>
-                                          </div>
-                                        )}
-                                      </div>
-                                    );
-                                  })}
+                                        );
+                                      })}
+                                    </div>
+                                  ) : (
+                                    <p className="text-xs text-gray-400 text-center py-1">Itens não detalhados neste pedido.</p>
+                                  )}
                                 </div>
-                              ) : (
-                                <p className="text-xs text-gray-400 text-center py-1">Itens não detalhados neste pedido.</p>
                               )}
                             </div>
-                          )}
-                        </div>
-                      );
-                    })}
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <div className="text-center py-6 px-4 bg-gray-50 rounded-xl border border-gray-100">
+                        <ShoppingBag className="w-8 h-8 mx-auto text-gray-300 mb-1" />
+                        <p className="text-xs text-gray-500 font-medium">Nenhum pedido anterior localizado para este telefone.</p>
+                      </div>
+                    )}
                   </div>
-                ) : (
-                  <div className="text-center py-6 px-4 bg-gray-50 rounded-xl border border-gray-100">
-                    <ShoppingBag className="w-8 h-8 mx-auto text-gray-300 mb-1" />
-                    <p className="text-xs text-gray-500 font-medium">Nenhum pedido anterior localizado para este telefone.</p>
-                  </div>
-                )}
-              </div>
+                </div>
+              ) : (
+                <div className="flex h-full items-center justify-center text-center p-4">
+                  <p className="text-gray-400 text-sm">O contexto do cliente aparecerá aqui ao selecionar uma conversa.</p>
+                </div>
+              )}
             </div>
-          ) : (
-            <div className="flex h-full items-center justify-center text-center p-4">
-              <p className="text-gray-400 text-sm">O contexto do cliente aparecerá aqui ao selecionar uma conversa.</p>
-            </div>
-          )}
+          </div>
         </div>
-      </div>
-      </div>
       )}
 
       <ChatTransferModal 

@@ -5009,12 +5009,12 @@ const App: React.FC = () => {
             ? "max-w-full px-0 py-0"
             : view === ViewMode.ADMIN_PHARMACY
             ? isChatWorkspace
-              ? "max-w-[1920px] px-2 sm:px-4 lg:px-6 py-2 md:py-3 flex-1 min-h-0 overflow-hidden"
+              ? "max-w-full px-1 sm:px-2 lg:px-3 py-1 md:py-1.5 flex-1 min-h-0 overflow-hidden"
               : "max-w-[1920px] px-4 sm:px-6 lg:px-8 py-10"
             : "max-w-7xl px-4 sm:px-6 lg:px-8 py-10"
         } mx-auto ${
           view === ViewMode.ADMIN_PHARMACY
-            ? `flex flex-col md:flex-row gap-4 md:gap-8 relative transition-all duration-300 ease-in-out ${isChatWorkspace ? "overflow-hidden" : "overflow-x-hidden"}`
+            ? `flex flex-col md:flex-row ${isChatWorkspace ? "gap-2 md:gap-3 overflow-hidden" : "gap-4 md:gap-8 overflow-x-hidden"} relative transition-all duration-300 ease-in-out`
             : ""
         }`}
       >
