@@ -24260,6 +24260,12 @@ app.post(
         providerUsed: result.providerUsed,
         providerModel: result.providerModel,
         recommendedDelayMs: result.recommendedDelayMs,
+        ...(result.aiFallbackNotice
+          ? {
+              aiFallbackNotice: result.aiFallbackNotice,
+              providerDiagnostics: result.providerDiagnostics || [],
+            }
+          : {}),
       });
     } catch (err: any) {
       console.error("[API /api/ai/categorize-batch Error]:", err?.message || err);

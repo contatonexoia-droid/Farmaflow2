@@ -3783,9 +3783,38 @@ ${taskInstruction}`;
     const candidateModels = await resolveGeminiCandidateModels({
       apiKey,
       preferredModel: modelName,
-      includePro: true,
+      includePro: false,
     });
-    const modelsToTry = candidateModels.slice(0, 4);
+    const modelsToTry =
+      candidateModels.length > 0
+        ? candidateModels
+        : await resolveGeminiCandidateModels({
+            apiKey,
+            preferredModel: modelName,
+            includePro: true,
+          });
+
+    const invokeWith30sTimeout = async (targetModel: string, callContents: any[]) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([
+          ai.models.generateContent({
+            model: targetModel,
+            contents: callContents,
+            config: geminiConfig
+          }),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => {
+              const timeoutErr = new Error(`Timeout após 30s em Gemini (${targetModel}).`) as any;
+              timeoutErr.statusCode = 408;
+              reject(timeoutErr);
+            }, 30000);
+          })
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    };
 
     let lastErr: any = null;
     for (const targetModel of modelsToTry) {
@@ -3795,11 +3824,7 @@ ${taskInstruction}`;
           parts: [...item.parts],
         }));
 
-        let response = await ai.models.generateContent({
-          model: targetModel,
-          contents,
-          config: geminiConfig
-        });
+        let response = await invokeWith30sTimeout(targetModel, contents);
 
         let rounds = 0;
         while (response.functionCalls && response.functionCalls.length > 0 && rounds < 3) {
@@ -3831,11 +3856,7 @@ ${taskInstruction}`;
             parts: responseParts
           });
 
-          response = await ai.models.generateContent({
-            model: targetModel,
-            contents,
-            config: geminiConfig
-          });
+          response = await invokeWith30sTimeout(targetModel, contents);
         }
 
         const rawReply = response.text || "Desculpe, não consegui processar a resposta no momento. Por favor, tente novamente.";
@@ -3856,10 +3877,11 @@ ${taskInstruction}`;
           blacklistUnavailableGeminiModel(targetModel, details.sanitizedDetail, apiKey);
           continue;
         }
-        if (details.kind === "rpm_limit" || details.kind === "quota_exhausted") {
-          continue;
+        if (details.kind === "auth_error") {
+          break;
         }
-        break;
+        // 408/timeout, 429 rate limit, 503 high demand, etc.: avança imediatamente para o próximo modelo Gemini
+        continue;
       }
     }
 

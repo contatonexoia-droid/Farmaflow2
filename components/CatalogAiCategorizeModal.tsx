@@ -46,7 +46,7 @@ type CategorizeScope = 'suspects' | 'uncategorized' | 'selected' | 'department' 
 type ModalStage = 'config' | 'running' | 'report';
 
 const QUANTITY_PRESETS = [20, 50, 100, 250, 500];
-const MINI_BATCH_SIZE = 30;
+const MINI_BATCH_SIZE = 15;
 
 const PERFUMERY_SUSPECT_REGEX =
   /\b(?:SAB|SABONETE|SHAMPOO|SHAMP|CONDICIONADOR|DESOD|DESODORANTE|AEROSSOL|ANTITRANSPIRANTE|PO FACIAL|BATOM|ESMALTE|TINTURA|FRALDA|FRALDAS|LENCO UMED|PROTETOR SOLAR|FILTRO SOLAR|HIDRATANTE|CREME DENTAL|ESCOVA|ABSORVENTE|PRESERVATIVO|PERFUME|COLONIA|SPRAY FIXADOR|GEL CAPILAR|MAQUIAGEM|BARBEADOR|ALGODAO|COTONETE|BODY SPLASH)\b/i;
@@ -126,6 +126,7 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
   const [errorDiagnostics, setErrorDiagnostics] = useState<string[]>([]);
   const [waitCountdownSec, setWaitCountdownSec] = useState<number | null>(null);
   const [activeProviderLabel, setActiveProviderLabel] = useState<string>('');
+  const [fallbackNotice, setFallbackNotice] = useState<string | null>(null);
   const [isCheckingHealth, setIsCheckingHealth] = useState<boolean>(false);
   const [healthReport, setHealthReport] = useState<AiProvidersHealthResponse | null>(null);
   const [healthError, setHealthError] = useState<string | null>(null);
@@ -424,6 +425,7 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
       setCurrentBatchNames([]);
       setOutcomes([]);
       setActiveProviderLabel('');
+      setFallbackNotice(null);
     }
 
     const accumulatedOutcomes: CatalogCategorizeOutcome[] =
@@ -504,6 +506,8 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
           setActiveProviderLabel(
             res.providerUsed === 'deterministic'
               ? 'CMED + Regras (0 Tokens)'
+              : res.providerUsed === 'deterministic_fallback'
+              ? 'CMED + Regras 0 Tokens (Fallback Automático)'
               : res.providerUsed === 'openai'
               ? `OpenAI (${res.providerModel || 'gpt-4o-mini'})`
               : res.providerModel
@@ -512,8 +516,15 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
           );
         }
 
-        if (res.providerUsed === 'deterministic') {
-          adaptiveDelayMs = Math.min(adaptiveDelayMs, 200);
+        if (res.aiFallbackNotice) {
+          setFallbackNotice(res.aiFallbackNotice);
+        }
+
+        if (
+          res.providerUsed === 'deterministic' ||
+          res.providerUsed === 'deterministic_fallback'
+        ) {
+          adaptiveDelayMs = Math.min(adaptiveDelayMs, 250);
         } else if (res.recommendedDelayMs) {
           adaptiveDelayMs = Math.max(adaptiveDelayMs, res.recommendedDelayMs);
         }
@@ -550,7 +561,11 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
         setProcessedCount(currentDone);
 
         if (i + MINI_BATCH_SIZE < activeQueue.length && !cancelledFlagRef.current) {
-          const delayMs = res.providerUsed === 'deterministic' ? 120 : adaptiveDelayMs;
+          const delayMs =
+            res.providerUsed === 'deterministic' ||
+            res.providerUsed === 'deterministic_fallback'
+              ? 120
+              : adaptiveDelayMs;
           await new Promise((r) => setTimeout(r, delayMs));
         }
       }
@@ -620,6 +635,7 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
     setTotalQueued(0);
     setFatalError(null);
     setErrorDiagnostics([]);
+    setFallbackNotice(null);
     setWaitCountdownSec(null);
     setWasCancelled(false);
   };
@@ -968,50 +984,127 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
                   </div>
                 )}
 
-                {healthReport && (
-                  <div className="space-y-2 pt-1">
-                    {Array.isArray(healthReport.availableGeminiFlashModels) &&
-                      healthReport.availableGeminiFlashModels.length > 0 && (
-                        <div className="p-2.5 rounded-xl bg-white border border-slate-200 text-[11px] font-medium text-slate-600 flex flex-wrap items-center gap-1.5">
-                          <span className="font-black text-slate-800">
-                            Modelos Gemini Flash disponíveis na chave:
+                {healthReport && (() => {
+                  const activeGeminiProv = healthReport.providers.find(
+                    (p) => p.ok && p.provider !== 'openai'
+                  );
+                  const activeGeminiModel =
+                    healthReport.activeGeminiModel || activeGeminiProv?.model || null;
+                  const hasActiveGemini = Boolean(
+                    healthReport.anyGeminiHealthy || activeGeminiProv
+                  );
+                  const congestedModels = Array.isArray(healthReport.congestedModels)
+                    ? healthReport.congestedModels
+                    : [];
+                  const congestedSet = new Set(congestedModels.map((c) => c.model));
+
+                  return (
+                    <div className="space-y-2.5 pt-1">
+                      {hasActiveGemini && activeGeminiModel && (
+                        <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-300 text-emerald-900 flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <CheckCircle2 size={16} className="text-emerald-600 shrink-0" />
+                            <div className="text-xs">
+                              <span className="font-black">
+                                Gemini Ativo: {activeGeminiModel} • ONLINE
+                              </span>
+                              {activeGeminiProv?.latencyMs ? (
+                                <span className="ml-1.5 text-[11px] font-bold text-emerald-700">
+                                  ({activeGeminiProv.latencyMs}ms)
+                                </span>
+                              ) : null}
+                              <span className="block text-[11px] font-medium text-emerald-800">
+                                Pronto para iniciar auditoria IA com fallback automático em cascata.
+                              </span>
+                            </div>
+                          </div>
+                          <span className="px-2 py-0.5 rounded-md bg-emerald-600 text-white text-[10px] font-black uppercase tracking-wide">
+                            ONLINE
                           </span>
-                          {healthReport.availableGeminiFlashModels.slice(0, 6).map((mName) => (
-                            <span
-                              key={mName}
-                              className="px-2 py-0.5 rounded-md bg-indigo-50 border border-indigo-200 text-indigo-800 font-mono text-[10px] font-bold"
-                            >
-                              {mName}
-                            </span>
-                          ))}
                         </div>
                       )}
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                      {healthReport.providers.map((prov) => (
-                        <div
-                          key={prov.provider}
-                          className={`p-2.5 rounded-xl border text-xs ${
-                            prov.ok
-                              ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
-                              : prov.status === '429 RPM'
-                              ? 'bg-amber-50 border-amber-200 text-amber-900'
-                              : 'bg-red-50 border-red-200 text-red-800'
-                          }`}
-                        >
-                          <div className="flex items-center justify-between gap-1 font-black">
-                            <span className="truncate">{prov.model}</span>
-                            <span className="px-1.5 py-0.5 rounded-md text-[10px] uppercase bg-white/80 border border-current/20 shrink-0">
-                              {prov.status}
+
+                      {Array.isArray(healthReport.availableGeminiFlashModels) &&
+                        healthReport.availableGeminiFlashModels.length > 0 && (
+                          <div className="p-2.5 rounded-xl bg-white border border-slate-200 text-[11px] font-medium text-slate-600 flex flex-wrap items-center gap-1.5">
+                            <span className="font-black text-slate-800">
+                              Modelos Gemini Flash na cascata:
                             </span>
+                            {healthReport.availableGeminiFlashModels.slice(0, 8).map((mName) => {
+                              const isActive = mName === activeGeminiModel && hasActiveGemini;
+                              const isCongested = congestedSet.has(mName);
+                              return (
+                                <span
+                                  key={mName}
+                                  className={`px-2 py-0.5 rounded-md border font-mono text-[10px] font-bold ${
+                                    isActive
+                                      ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                                      : isCongested
+                                      ? 'bg-amber-50 border-amber-200 text-amber-800'
+                                      : 'bg-indigo-50 border-indigo-200 text-indigo-800'
+                                  }`}
+                                >
+                                  {mName}
+                                  {isActive ? ' • ONLINE' : isCongested ? ' • lento/429' : ''}
+                                </span>
+                              );
+                            })}
                           </div>
-                          <p className="text-[11px] font-medium mt-1 opacity-90 line-clamp-2">
-                            {prov.detail}
-                          </p>
+                        )}
+
+                      {congestedModels.length > 0 && (
+                        <div className="p-2.5 rounded-xl bg-amber-50/90 border border-amber-200 text-[11px] text-amber-900 space-y-1">
+                          <div className="font-black flex items-center gap-1.5">
+                            <AlertTriangle size={13} className="text-amber-600 shrink-0" />
+                            Avisos não bloqueantes (modelos congestionados ignorados automaticamente):
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {congestedModels.map((cw) => (
+                              <span
+                                key={cw.model}
+                                className="px-2 py-0.5 rounded-md bg-white/80 border border-amber-200 font-mono text-[10px] font-bold text-amber-900"
+                                title={cw.detail}
+                              >
+                                {cw.model} • {cw.status} ({cw.latencyMs}ms)
+                              </span>
+                            ))}
+                          </div>
                         </div>
-                      ))}
+                      )}
+
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                        {healthReport.providers.map((prov) => {
+                          const isNonBlockingOpenAi =
+                            prov.provider === 'openai' && !prov.ok && hasActiveGemini;
+                          return (
+                            <div
+                              key={prov.provider}
+                              className={`p-2.5 rounded-xl border text-xs ${
+                                prov.ok
+                                  ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                                  : isNonBlockingOpenAi
+                                  ? 'bg-slate-100 border-slate-200 text-slate-700'
+                                  : prov.status === '429 RPM' || prov.status === 'Indisponível'
+                                  ? 'bg-amber-50 border-amber-200 text-amber-900'
+                                  : 'bg-red-50 border-red-200 text-red-800'
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-1 font-black">
+                                <span className="truncate">{prov.model}</span>
+                                <span className="px-1.5 py-0.5 rounded-md text-[10px] uppercase bg-white/80 border border-current/20 shrink-0">
+                                  {prov.status}
+                                </span>
+                              </div>
+                              <p className="text-[11px] font-medium mt-1 opacity-90 line-clamp-2">
+                                {prov.detail}
+                              </p>
+                            </div>
+                          );
+                        })}
+                      </div>
                     </div>
-                  </div>
-                )}
+                  );
+                })()}
               </div>
 
               {/* Aviso de travas */}
@@ -1178,6 +1271,13 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
                   )}
                 </div>
               </div>
+
+              {fallbackNotice && !fatalError && (
+                <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-200 text-xs font-medium text-amber-900 flex items-start gap-2.5">
+                  <AlertTriangle size={16} className="text-amber-600 shrink-0 mt-0.5" />
+                  <span>{fallbackNotice}</span>
+                </div>
+              )}
 
               <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
                 <div className="bg-emerald-50 p-4 rounded-2xl border border-emerald-200">

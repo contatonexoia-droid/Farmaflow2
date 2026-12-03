@@ -47,9 +47,19 @@ export interface AiProviderHealthEntry {
   detail: string;
 }
 
+export interface AiModelProbeWarning {
+  model: string;
+  status: string;
+  latencyMs: number;
+  detail: string;
+}
+
 export interface AiProvidersHealthReport {
   checkedAt: string;
   anyHealthy: boolean;
+  anyGeminiHealthy?: boolean;
+  activeGeminiModel?: string | null;
+  congestedModels?: AiModelProbeWarning[];
   availableGeminiFlashModels: string[];
   resolvedPrimaryModel: string | null;
   resolvedSecondaryModel: string | null;
@@ -58,16 +68,21 @@ export interface AiProvidersHealthReport {
 
 export const OPENAI_FALLBACK_MODEL = "gpt-4o-mini";
 const MAX_RETRY_DELAY_MS = 20000;
+const GEMINI_CASCADE_CALL_TIMEOUT_MS = 30000;
+const DIAGNOSTIC_PROBE_TIMEOUT_MS = 12000;
 const MODEL_DISCOVERY_TTL_MS = 60 * 60 * 1000; // 1 hora
 const MODEL_BLACKLIST_TTL_MS = 6 * 60 * 60 * 1000; // 6 horas
 
-// Fallback seguro apenas quando models.list falhar ou retornar vazio (sem modelos legados 1.5/2.0/2.5)
+// Fallback seguro apenas quando models.list falhar ou retornar vazio (sem modelos legados 1.5/2.0 ou pro pesados)
 const SAFE_STATIC_GEMINI_FALLBACKS = [
-  "gemini-3-flash-preview",
   "gemini-flash-latest",
-  "gemini-3.1-flash-lite-preview",
+  "gemini-3-flash-preview",
+  "gemini-3.5-flash",
+  "gemini-3.6-flash",
+  "gemini-3.7-flash",
+  "gemini-3.8-flash",
   "gemini-flash-lite-latest",
-  "gemini-4-hydrogen",
+  "gemini-3.1-flash-lite-preview",
   "gemini-3.1-flash-lite",
 ];
 
@@ -411,27 +426,45 @@ export function extractAiErrorDetails(err: any): ExtractedAiErrorDetails {
   }
 
   if (
+    numericStatus === 408 ||
     numericStatus === 500 ||
     numericStatus === 502 ||
     numericStatus === 503 ||
     numericStatus === 504 ||
+    err?.name === "AbortError" ||
+    lower.includes("408") ||
     lower.includes("503") ||
+    lower.includes("high demand") ||
     lower.includes("unavailable") ||
     lower.includes("overloaded") ||
     lower.includes("deadline_exceeded") ||
+    lower.includes("timed out") ||
     lower.includes("timeout") ||
     lower.includes("etimedout") ||
     lower.includes("econnreset") ||
     lower.includes("fetch failed") ||
     lower.includes("network")
   ) {
+    const transientCode =
+      numericStatus === 408 || lower.includes("timeout") || err?.name === "AbortError"
+        ? 408
+        : numericStatus >= 500
+        ? numericStatus
+        : 503;
     return {
-      statusCode: numericStatus >= 500 ? numericStatus : 503,
+      statusCode: transientCode,
       kind: "transient",
-      rawCode: rawCode || String(numericStatus || 503),
+      rawCode: rawCode || String(transientCode),
       retryAfterMs: retryAfterMs || 4000,
-      message: nestedError?.message || rawMessage || "Serviço de IA temporariamente indisponível.",
-      sanitizedDetail: sanitizeDiagnosticMessage(nestedError?.message || rawMessage || "503"),
+      message:
+        nestedError?.message ||
+        rawMessage ||
+        (transientCode === 408
+          ? "Tempo limite excedido ao aguardar resposta do modelo de IA."
+          : "Serviço de IA temporariamente indisponível ou em alta demanda."),
+      sanitizedDetail: sanitizeDiagnosticMessage(
+        nestedError?.message || rawMessage || String(transientCode)
+      ),
     };
   }
 
@@ -472,46 +505,67 @@ function isNonTextUtilityModel(shortName: string): boolean {
   );
 }
 
+function isHeavyProModel(shortName: string): boolean {
+  const lower = shortName.toLowerCase();
+  return !lower.includes("flash") && (lower.includes("-pro") || lower === "gemini-pro");
+}
+
 function scoreGeminiTextModel(shortName: string): number {
   const lower = shortName.toLowerCase();
-  let score = 0;
 
-  // Preferir modelos Flash para tarefas rápidas/lote, depois Flash-Lite, depois Pro
-  const isFlash = lower.includes("flash");
-  const isLite = lower.includes("lite");
-  const isPro = lower.includes("-pro") && !isFlash;
+  // Excluir modelos Pro pesados das tarefas rápidas em lote/chat (ficam atrás caso includePro=true)
+  if (isHeavyProModel(lower)) {
+    const verMatch = lower.match(/^gemini-(\d+(?:\.\d+)?)/);
+    const ver = verMatch ? parseFloat(verMatch[1]) || 0 : 0;
+    return 2000 + Math.round(ver * 100);
+  }
 
-  if (isFlash && !isLite) score += 10000;
-  else if (isFlash && isLite) score += 6000;
-  else if (isPro) score += 2000;
+  // Tier 1 (Máxima prioridade: velocidade e estabilidade para lotes e chat)
+  const tier1Scores: Record<string, number> = {
+    "gemini-flash-latest": 50000,
+    "gemini-3-flash-preview": 49500,
+    "gemini-3-flash": 49200,
+    "gemini-3.5-flash": 48900,
+    "gemini-3.6-flash": 48600,
+  };
+  if (tier1Scores[lower] !== undefined) {
+    return tier1Scores[lower];
+  }
+  if (lower.startsWith("gemini-3.5-flash") && !lower.includes("lite")) return 47500;
+  if (lower.startsWith("gemini-3.6-flash") && !lower.includes("lite")) return 47200;
+
+  // Tier 2 (Modelos Flash mais recentes sujeitos a alta demanda / latência maior)
+  if (lower === "gemini-3.7-flash") return 40000;
+  if (lower.startsWith("gemini-3.7-flash") && !lower.includes("lite")) return 39500;
+  if (lower === "gemini-3.8-flash") return 39000;
+  if (lower.startsWith("gemini-3.8-flash") && !lower.includes("lite")) return 38500;
 
   // Extrai versão (ex: 4, 3.1, 3, 2.5)
   const verMatch = lower.match(/^gemini-(\d+(?:\.\d+)?)/);
-  if (verMatch) {
-    const version = parseFloat(verMatch[1]);
-    if (Number.isFinite(version)) {
-      score += Math.round(version * 400);
-    }
-  } else if (lower.includes("-latest")) {
-    // Aliases oficiais *-latest ficam logo após versões explícitas 3.x/4.x e acima de 2.x
-    score += 1100;
+  const version = verMatch ? parseFloat(verMatch[1]) || 0 : 0;
+  const versionBonus = Math.round(version * 200);
+  const stabilityBonus =
+    (lower.includes("-exp") ? -50 : 60) +
+    (lower.includes("preview") ? -20 : 30) +
+    (/-\d{2}-\d{4}$/.test(lower) || /-\d{3}$/.test(lower) ? -25 : 0);
+
+  // Tier 3 (Demais variantes *-flash ativas na chave)
+  const isFlash = lower.includes("flash");
+  const isLite = lower.includes("lite");
+
+  if (isFlash && !isLite) {
+    return 30000 + versionBonus + stabilityBonus;
   }
 
-  // Modelos estáveis / aliases -latest antes de snapshots experimentais com data
-  if (lower === "gemini-flash-latest" || lower === "gemini-flash-lite-latest") {
-    score += 40;
+  // Tier 4 (Variantes *-flash-lite ativas na chave)
+  if (lower === "gemini-flash-lite-latest") {
+    return 25000;
   }
-  if (!lower.includes("-exp")) {
-    score += 80;
-  }
-  if (!lower.includes("preview")) {
-    score += 40;
-  }
-  if (/-\d{2}-\d{4}$/.test(lower) || /-\d{3}$/.test(lower)) {
-    score -= 25;
+  if (isFlash && isLite) {
+    return 20000 + versionBonus + stabilityBonus;
   }
 
-  return score;
+  return 5000 + versionBonus + stabilityBonus;
 }
 
 async function fetchModelsListRaw(apiKey: string): Promise<Array<{ name: string; supportedActions: string[] }>> {
@@ -652,15 +706,15 @@ export async function discoverAvailableGeminiModels(options?: {
   const activeText = textCandidates.filter(
     (m) =>
       !isGeminiModelBlacklisted(m, resolvedKey) &&
-      (options?.includePro || m.toLowerCase().includes("flash"))
+      (options?.includePro ? !isNonTextUtilityModel(m) : m.toLowerCase().includes("flash") && !isHeavyProModel(m))
   );
-  const allActiveText = textCandidates.filter(
-    (m) => !isGeminiModelBlacklisted(m, resolvedKey)
+  const activeFlash = flashCandidates.filter(
+    (m) => !isGeminiModelBlacklisted(m, resolvedKey) && !isHeavyProModel(m)
   );
 
   return {
-    textModels: activeText.length > 0 ? activeText : allActiveText,
-    flashModels: flashCandidates.filter((m) => !isGeminiModelBlacklisted(m, resolvedKey)),
+    textModels: activeText.length > 0 ? activeText : activeFlash,
+    flashModels: activeFlash,
     imageModels: imageCandidates.filter((m) => !isGeminiModelBlacklisted(m, resolvedKey)),
   };
 }
@@ -971,7 +1025,7 @@ export async function generateStructuredJsonWithCascade<T = any>(params: {
   enginePreference?: AiEnginePreference;
   timeoutMs?: number;
 }): Promise<AiCascadeResult<T>> {
-  const timeoutMs = params.timeoutMs || 45000;
+  const timeoutMs = params.timeoutMs || GEMINI_CASCADE_CALL_TIMEOUT_MS;
   const preference = params.enginePreference || "auto";
   const diagnostics: string[] = [];
   const failures: Array<{ provider: AiProviderKey; modelName: string; details: ExtractedAiErrorDetails }> = [];
@@ -979,7 +1033,7 @@ export async function generateStructuredJsonWithCascade<T = any>(params: {
   const hasGemini = Boolean(process.env.GEMINI_API_KEY?.trim());
   const hasOpenAi = Boolean(process.env.OPENAI_API_KEY?.trim());
 
-  const geminiModels = hasGemini ? await resolveGeminiCandidateModels() : [];
+  const geminiModels = hasGemini ? await resolveGeminiCandidateModels({ includePro: false }) : [];
   const geminiSteps: CascadeStep[] = geminiModels.map((modelName) => ({
     provider: modelName.toLowerCase().includes("lite") ? "gemini-lite" : "gemini",
     modelName,
@@ -987,20 +1041,30 @@ export async function generateStructuredJsonWithCascade<T = any>(params: {
 
   const steps: CascadeStep[] = [];
   if (preference === "openai") {
-    steps.push({ provider: "openai", modelName: OPENAI_FALLBACK_MODEL });
+    if (hasOpenAi) {
+      steps.push({ provider: "openai", modelName: OPENAI_FALLBACK_MODEL });
+    }
     steps.push(...geminiSteps);
   } else {
+    // Percorre 100% dos modelos Gemini Flash / Flash-Lite disponíveis antes de recorrer à OpenAI
     if (geminiSteps.length > 0) {
       steps.push(...geminiSteps);
-    } else {
-      steps.push({ provider: "gemini", modelName: "gemini-auto" });
+    } else if (hasGemini) {
+      for (const fallback of SAFE_STATIC_GEMINI_FALLBACKS) {
+        if (!isGeminiModelBlacklisted(fallback)) {
+          steps.push({
+            provider: fallback.toLowerCase().includes("lite") ? "gemini-lite" : "gemini",
+            modelName: fallback,
+          });
+        }
+      }
     }
-    steps.push({ provider: "openai", modelName: OPENAI_FALLBACK_MODEL });
+    if (hasOpenAi) {
+      steps.push({ provider: "openai", modelName: OPENAI_FALLBACK_MODEL });
+    }
   }
 
   let geminiAuthAborted = false;
-  let geminiRateLimitedModelsTried = 0;
-  const MAX_GEMINI_RATE_LIMITED_CANDIDATES = 4;
 
   for (const step of steps) {
     const { provider, modelName } = step;
@@ -1025,7 +1089,6 @@ export async function generateStructuredJsonWithCascade<T = any>(params: {
 
       if (geminiAuthAborted) continue;
       if (isGeminiModelBlacklisted(modelName)) continue;
-      if (geminiRateLimitedModelsTried >= MAX_GEMINI_RATE_LIMITED_CANDIDATES) continue;
     }
 
     if (provider === "openai" && !hasOpenAi) {
@@ -1049,7 +1112,9 @@ export async function generateStructuredJsonWithCascade<T = any>(params: {
       provider === "openai" ? `OpenAI (${modelName})` : `Gemini (${modelName})`;
 
     let lastDetails: ExtractedAiErrorDetails | null = null;
-    const maxAttempts = 2;
+    // Regra obrigatória de cascata rápida: ao falhar por 408/timeout, 429, 503 ou 404 em um modelo Gemini,
+    // avança imediatamente para o próximo modelo Gemini disponível sem travar o lote.
+    const maxAttempts = 1;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       try {
@@ -1079,7 +1144,7 @@ export async function generateStructuredJsonWithCascade<T = any>(params: {
           providerUsed: provider,
           providerModel: modelName,
           diagnostics,
-          recommendedDelayMs: provider === "gemini-lite" ? 2500 : 1800,
+          recommendedDelayMs: provider === "gemini-lite" ? 2200 : 1500,
         };
       } catch (err: any) {
         const details = extractAiErrorDetails(err);
@@ -1087,36 +1152,16 @@ export async function generateStructuredJsonWithCascade<T = any>(params: {
 
         if (provider !== "openai" && details.kind === "model_unavailable") {
           blacklistUnavailableGeminiModel(modelName, details.sanitizedDetail);
-          break;
         }
 
         if (provider !== "openai" && details.kind === "auth_error") {
           geminiAuthAborted = true;
-          break;
-        }
-
-        const isRetryableOnSameProvider =
-          attempt < maxAttempts &&
-          (details.kind === "rpm_limit" || details.kind === "transient" || details.kind === "unknown") &&
-          (!details.retryAfterMs || details.retryAfterMs <= MAX_RETRY_DELAY_MS);
-
-        if (isRetryableOnSameProvider) {
-          const waitMs = details.retryAfterMs
-            ? Math.min(details.retryAfterMs, MAX_RETRY_DELAY_MS)
-            : details.kind === "rpm_limit"
-            ? 5000
-            : 2000;
-          await wait(waitMs);
-          continue;
         }
         break;
       }
     }
 
     if (lastDetails) {
-      if (provider !== "openai" && lastDetails.kind !== "model_unavailable") {
-        geminiRateLimitedModelsTried++;
-      }
       const tag =
         lastDetails.kind === "quota_exhausted"
           ? "Cota/Saldo Esgotado"
@@ -1126,6 +1171,8 @@ export async function generateStructuredJsonWithCascade<T = any>(params: {
           ? "Chave Inválida"
           : lastDetails.kind === "model_unavailable"
           ? "Modelo Indisponível"
+          : lastDetails.statusCode === 408
+          ? "Timeout"
           : lastDetails.rawCode || "Erro";
       diagnostics.push(`${providerLabel}: [${tag}] ${lastDetails.sanitizedDetail}`);
       failures.push({ provider, modelName, details: lastDetails });
@@ -1199,7 +1246,7 @@ async function probeSingleGeminiModel(model: string): Promise<void> {
       contents: "Responda apenas OK",
       config: { maxOutputTokens: 16 },
     }),
-    15000,
+    DIAGNOSTIC_PROBE_TIMEOUT_MS,
     model
   );
   if (!res?.text) throw new Error("Resposta vazia do modelo.");
@@ -1210,7 +1257,8 @@ async function probeGeminiSlotWithAutoAdvance(
   label: string,
   candidates: string[],
   alreadyClaimed: Set<string>,
-  hasGemini: boolean
+  hasGemini: boolean,
+  congestedWarnings: AiModelProbeWarning[]
 ): Promise<AiProviderHealthEntry> {
   if (!hasGemini) {
     return {
@@ -1240,45 +1288,67 @@ async function probeGeminiSlotWithAutoAdvance(
   }
 
   let lastEntry: AiProviderHealthEntry | null = null;
-  const maxProbes = Math.min(remaining.length, 3);
 
-  for (let idx = 0; idx < maxProbes; idx++) {
+  for (let idx = 0; idx < remaining.length; idx++) {
     const model = remaining[idx];
     alreadyClaimed.add(model.toLowerCase());
     const startedAt = Date.now();
     try {
       await probeSingleGeminiModel(model);
+      const latencyMs = Date.now() - startedAt;
+      const skippedNotice =
+        congestedWarnings.length > 0
+          ? `ONLINE (${latencyMs}ms) • Cascata avançou após aviso em: ${congestedWarnings
+              .slice(0, 3)
+              .map((w) => w.model)
+              .join(", ")}.`
+          : `Operacional e respondendo normalmente (${latencyMs}ms).`;
       return {
         provider,
         label,
         model,
         status: "OK",
         ok: true,
-        latencyMs: Date.now() - startedAt,
-        detail: "Operacional e respondendo normalmente.",
+        latencyMs,
+        detail: skippedNotice,
       };
     } catch (err: any) {
+      const latencyMs = Date.now() - startedAt;
       const details = extractAiErrorDetails(err);
       let status: AiProviderHealthEntry["status"] = "Indisponível";
       if (details.kind === "rpm_limit") status = "429 RPM";
       else if (details.kind === "quota_exhausted") status = "Cota/Saldo Esgotado";
       else if (details.kind === "auth_error") status = "Chave Inválida";
 
+      const detailText = details.sanitizedDetail || details.message;
       lastEntry = {
         provider,
         label,
         model,
         status,
         ok: false,
-        latencyMs: Date.now() - startedAt,
-        detail: details.sanitizedDetail || details.message,
+        latencyMs,
+        detail: detailText,
       };
+
+      if (details.kind === "auth_error") {
+        // Chave inválida não funcionará em nenhum outro modelo Gemini
+        break;
+      }
+
+      congestedWarnings.push({
+        model,
+        status: details.statusCode === 408 ? "Timeout 12s" : status,
+        latencyMs,
+        detail: detailText,
+      });
 
       if (details.kind === "model_unavailable") {
         blacklistUnavailableGeminiModel(model, details.sanitizedDetail);
-        continue;
       }
-      break;
+
+      // Continua testando os demais modelos Gemini Flash / Flash-Lite disponíveis na chave
+      continue;
     }
   }
 
@@ -1300,18 +1370,22 @@ export async function checkAiProvidersHealth(): Promise<AiProvidersHealthReport>
   const hasOpenAi = Boolean(process.env.OPENAI_API_KEY?.trim());
 
   const discovery = hasGemini
-    ? await discoverAvailableGeminiModels({ forceRefresh: true })
+    ? await discoverAvailableGeminiModels({ forceRefresh: true, includePro: false })
     : { textModels: [], flashModels: [], imageModels: [] };
 
-  const candidates = hasGemini ? await resolveGeminiCandidateModels() : [];
+  const candidates = hasGemini
+    ? await resolveGeminiCandidateModels({ includePro: false })
+    : [];
   const claimedModels = new Set<string>();
+  const congestedWarnings: AiModelProbeWarning[] = [];
 
   const primaryEntry = await probeGeminiSlotWithAutoAdvance(
     "gemini",
     "Gemini Principal (Ativo)",
     candidates,
     claimedModels,
-    hasGemini
+    hasGemini,
+    congestedWarnings
   );
 
   const secondaryEntry = await probeGeminiSlotWithAutoAdvance(
@@ -1319,7 +1393,8 @@ export async function checkAiProvidersHealth(): Promise<AiProvidersHealthReport>
     "Gemini Secundário (Fallback)",
     candidates,
     claimedModels,
-    hasGemini
+    hasGemini,
+    congestedWarnings
   );
 
   const openAiPromise: Promise<AiProviderHealthEntry> = (async () => {
@@ -1337,7 +1412,7 @@ export async function checkAiProvidersHealth(): Promise<AiProvidersHealthReport>
     const startedAt = Date.now();
     const apiKey = process.env.OPENAI_API_KEY!.trim();
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 15000);
+    const timer = setTimeout(() => controller.abort(), DIAGNOSTIC_PROBE_TIMEOUT_MS);
     try {
       const resp = await fetch("https://api.openai.com/v1/chat/completions", {
         method: "POST",
@@ -1398,10 +1473,19 @@ export async function checkAiProvidersHealth(): Promise<AiProvidersHealthReport>
   const activeFlashAfterProbe = discovery.flashModels.filter(
     (m) => !isGeminiModelBlacklisted(m)
   );
+  const anyGeminiHealthy = Boolean(primaryEntry.ok || secondaryEntry.ok);
+  const activeGeminiModel = primaryEntry.ok
+    ? primaryEntry.model
+    : secondaryEntry.ok
+    ? secondaryEntry.model
+    : null;
 
   return {
     checkedAt: new Date().toISOString(),
     anyHealthy: results.some((r) => r.ok),
+    anyGeminiHealthy,
+    activeGeminiModel,
+    congestedModels: congestedWarnings,
     availableGeminiFlashModels: activeFlashAfterProbe.slice(0, 12),
     resolvedPrimaryModel: primaryEntry.ok ? primaryEntry.model : primaryEntry.model,
     resolvedSecondaryModel: secondaryEntry.ok ? secondaryEntry.model : secondaryEntry.model,

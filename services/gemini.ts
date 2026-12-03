@@ -23,9 +23,19 @@ export interface AiProviderHealthEntry {
   detail: string;
 }
 
+export interface AiModelProbeWarning {
+  model: string;
+  status: string;
+  latencyMs: number;
+  detail: string;
+}
+
 export interface AiProvidersHealthResponse {
   checkedAt: string;
   anyHealthy: boolean;
+  anyGeminiHealthy?: boolean;
+  activeGeminiModel?: string | null;
+  congestedModels?: AiModelProbeWarning[];
   availableGeminiFlashModels?: string[];
   resolvedPrimaryModel?: string | null;
   resolvedSecondaryModel?: string | null;
@@ -176,6 +186,9 @@ export const checkCatalogAiHealth = async (
   return {
     checkedAt: String(data?.checkedAt || new Date().toISOString()),
     anyHealthy: Boolean(data?.anyHealthy),
+    anyGeminiHealthy: Boolean(data?.anyGeminiHealthy),
+    activeGeminiModel: data?.activeGeminiModel || null,
+    congestedModels: Array.isArray(data?.congestedModels) ? data.congestedModels : [],
     availableGeminiFlashModels: Array.isArray(data?.availableGeminiFlashModels)
       ? data.availableGeminiFlashModels
       : [],
@@ -346,6 +359,8 @@ export const categorizeCatalogMiniBatch = async (params: {
   providerUsed?: string;
   providerModel?: string;
   recommendedDelayMs?: number;
+  aiFallbackNotice?: string;
+  providerDiagnostics?: string[];
 }> => {
   const { tenantId, products, departments, persist = true, aiEnginePreference = "auto", signal } = params;
 
@@ -385,6 +400,10 @@ export const categorizeCatalogMiniBatch = async (params: {
     providerUsed: data?.providerUsed,
     providerModel: data?.providerModel,
     recommendedDelayMs: Number(data?.recommendedDelayMs) || 2000,
+    aiFallbackNotice: data?.aiFallbackNotice || undefined,
+    providerDiagnostics: Array.isArray(data?.providerDiagnostics)
+      ? data.providerDiagnostics
+      : undefined,
   };
 };
 

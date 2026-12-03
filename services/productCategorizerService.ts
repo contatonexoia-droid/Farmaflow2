@@ -459,6 +459,8 @@ export async function categorizeProductsBatchWithAi(
   providerUsed: string;
   providerModel?: string;
   recommendedDelayMs: number;
+  aiFallbackNotice?: string;
+  providerDiagnostics?: string[];
 }> {
   if (!Array.isArray(products) || products.length === 0) {
     return {
@@ -672,6 +674,9 @@ export async function categorizeProductsBatchWithAi(
   let providerUsed = "deterministic";
   let providerModel: string | undefined;
   let recommendedDelayMs = 0;
+  let aiCascadeFailed = false;
+  let aiFallbackNotice: string | undefined;
+  let providerDiagnostics: string[] = [];
 
   if (pendingForAi.length > 0 && enginePref !== "deterministic") {
     const departmentTreeSummary = effectiveTree.map((d) => ({
@@ -738,26 +743,44 @@ ${JSON.stringify(payloadForPrompt)}`;
       },
     };
 
-    const cascadeRes = await generateStructuredJsonWithCascade<any[]>({
-      prompt,
-      geminiSchema: categorizeSchema,
-      expectedType: "array",
-      maxOutputTokens: 8192,
-      enginePreference: enginePref,
-      openAiFormatInstruction: `Responda estritamente em JSON válido no formato {"results": [...]}, contendo um objeto para cada "ref" recebido ("ITEM_1"...) com as chaves: ref, matched_product_name, department (um de: ${JSON.stringify(allowedDeptNames)}), category, confidence ("high"|"medium"|"low"), reason.`,
-    });
+    try {
+      const cascadeRes = await generateStructuredJsonWithCascade<any[]>({
+        prompt,
+        geminiSchema: categorizeSchema,
+        expectedType: "array",
+        maxOutputTokens: 8192,
+        timeoutMs: 30000,
+        enginePreference: enginePref,
+        openAiFormatInstruction: `Responda estritamente em JSON válido no formato {"results": [...]}, contendo um objeto para cada "ref" recebido ("ITEM_1"...) com as chaves: ref, matched_product_name, department (um de: ${JSON.stringify(allowedDeptNames)}), category, confidence ("high"|"medium"|"low"), reason.`,
+      });
 
-    providerUsed = cascadeRes.providerUsed;
-    providerModel = cascadeRes.providerModel;
-    recommendedDelayMs = cascadeRes.recommendedDelayMs;
+      providerUsed = cascadeRes.providerUsed;
+      providerModel = cascadeRes.providerModel;
+      recommendedDelayMs = cascadeRes.recommendedDelayMs;
+      providerDiagnostics = cascadeRes.diagnostics || [];
 
-    for (const item of cascadeRes.data) {
-      if (!item) continue;
-      const refKey = normalizeCategorizeRefKey(item.ref || item.id);
-      const matchedCtx = refToCtx.get(refKey);
-      if (matchedCtx && !aiById.has(matchedCtx.prod.id)) {
-        aiById.set(matchedCtx.prod.id, item);
+      for (const item of cascadeRes.data) {
+        if (!item) continue;
+        const refKey = normalizeCategorizeRefKey(item.ref || item.id);
+        const matchedCtx = refToCtx.get(refKey);
+        if (matchedCtx && !aiById.has(matchedCtx.prod.id)) {
+          aiById.set(matchedCtx.prod.id, item);
+        }
       }
+    } catch (cascadeErr: any) {
+      // Fallback final seguro: finaliza os itens elegíveis via Camadas 0-Token (CMED + regras determinísticas)
+      // sem interromper o lote nem perder os itens já resolvidos na camada 0.
+      aiCascadeFailed = true;
+      providerUsed = "deterministic_fallback";
+      providerModel = undefined;
+      recommendedDelayMs = 250;
+      aiFallbackNotice =
+        cascadeErr?.message ||
+        "Provedores de IA externos indisponíveis neste lote; itens elegíveis concluídos via CMED e regras 0-Token.";
+      providerDiagnostics = Array.isArray(cascadeErr?.providerDiagnostics)
+        ? cascadeErr.providerDiagnostics
+        : [];
+      console.warn("[ProductCategorizer] Cascata IA falhou — aplicando fallback 0-Token (CMED/Regras):", aiFallbackNotice);
     }
   }
 
@@ -806,7 +829,7 @@ ${JSON.stringify(payloadForPrompt)}`;
 
     const aiItem = aiById.get(String(prod.id).trim());
     if (!aiItem) {
-      // Fallback seguro quando ANVISA CMED deu match exato mesmo se IA omitiu item
+      // Fallback seguro quando ANVISA CMED deu match exato mesmo se IA falhou/omitiu item
       if (anvisa.found) {
         const medFallback = buildMedicationDepartmentFallback(
           effectiveTree,
@@ -820,13 +843,67 @@ ${JSON.stringify(payloadForPrompt)}`;
             chosenDepartment: medFallback.department,
             chosenCategory: medFallback.category,
             confidence: "high",
-            reason: `CMED oficial (${anvisa.therapeuticClass || anvisa.activePrinciple || "EAN validado"})`,
+            reason: `CMED oficial (${anvisa.therapeuticClass || anvisa.activePrinciple || "EAN validado"} • 0 tokens)`,
             shouldPersist,
             tenantId,
             supabaseAdmin,
           });
           outcomes.push(outcome);
           continue;
+        }
+      }
+
+      if (aiCascadeFailed) {
+        if (!mustBeMedication) {
+          const nonMedFallback = buildNonMedicationFallback(
+            effectiveTree,
+            effectiveConfigs,
+            prod
+          );
+          if (nonMedFallback) {
+            const outcome = await finalizeAndPersistCategorizeOutcome({
+              ctx,
+              chosenDepartment: nonMedFallback.department,
+              chosenCategory: nonMedFallback.category,
+              confidence: "medium",
+              reason: `Fallback 0-Token (regras FarmaFlow: ${nonMedFallback.category})`,
+              shouldPersist,
+              tenantId,
+              supabaseAdmin,
+            });
+            outcomes.push(outcome);
+            continue;
+          }
+        } else if (medDeptObj) {
+          const detFallback = classifyProductCategory(
+            prod.name || "",
+            prod.manufacturer || "",
+            "",
+            anvisa.activePrinciple || prod.activePrinciple || "",
+            prod.description || "",
+            anvisa.drugType || prod.drugType || ""
+          );
+          const medSubcat = findUnambiguousSubcategoryInDepartment(
+            medDeptObj,
+            detFallback.subcategory,
+            effectiveConfigs,
+            true
+          );
+          if (medSubcat) {
+            const resolvedDept = getDepartmentForCategory(medSubcat, effectiveConfigs);
+            const outcome = await finalizeAndPersistCategorizeOutcome({
+              ctx,
+              chosenDepartment: resolvedDept,
+              chosenCategory: medSubcat,
+              confidence: "medium",
+              reason: `Fallback 0-Token medicamentoso (${medSubcat})`,
+              shouldPersist,
+              tenantId,
+              supabaseAdmin,
+            });
+            outcomes.push(outcome);
+            continue;
+          }
         }
       }
 
@@ -840,7 +917,9 @@ ${JSON.stringify(payloadForPrompt)}`;
         newDepartment: oldDepartment,
         newCategory: oldCategory,
         confidence: "low",
-        reason: "A IA não retornou a referência exata deste produto; mantido intacto para revisão manual.",
+        reason: aiCascadeFailed
+          ? "Provedores de IA externos indisponíveis no lote e item sem regra CMED/determinística conclusiva; mantido intacto."
+          : "A IA não retornou a referência exata deste produto; mantido intacto para revisão manual.",
         anvisaMatched: anvisa.found,
         updatedFields: [],
         patch: {},
@@ -1084,8 +1163,15 @@ ${JSON.stringify(payloadForPrompt)}`;
     outcomes.push(outcome);
   }
 
-  const resolvedWithoutAi = preResolvedById.size;
-  return { outcomes, resolvedWithoutAi, providerUsed, providerModel, recommendedDelayMs };
+  const resolvedWithoutAi = aiCascadeFailed ? outcomes.length : preResolvedById.size;
+  return {
+    outcomes,
+    resolvedWithoutAi,
+    providerUsed,
+    providerModel,
+    recommendedDelayMs,
+    ...(aiFallbackNotice ? { aiFallbackNotice, providerDiagnostics } : {}),
+  };
 }
 
 async function finalizeAndPersistCategorizeOutcome(params: {
