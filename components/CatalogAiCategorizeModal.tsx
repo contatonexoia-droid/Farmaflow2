@@ -836,11 +836,20 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
     }
   };
 
-  const getAuthHeadersForTemplateCopy = async (): Promise<Record<string, string>> => {
+  const getAuthHeadersForTemplateCopy = async (forceRefresh = false): Promise<Record<string, string>> => {
     let token = '';
     try {
       const { data } = await supabase.auth.getSession();
-      token = data?.session?.access_token || '';
+      let session = data?.session || null;
+      const expiresAtMs = session?.expires_at ? Number(session.expires_at) * 1000 : 0;
+      const isNearExpiry = expiresAtMs > 0 && expiresAtMs - Date.now() < 60000;
+      if (forceRefresh || !session?.access_token || isNearExpiry) {
+        const refreshed = await supabase.auth.refreshSession();
+        if (refreshed?.data?.session?.access_token) {
+          session = refreshed.data.session;
+        }
+      }
+      token = session?.access_token || '';
     } catch (_) {}
     if (!token && typeof window !== 'undefined') {
       try {
@@ -863,14 +872,19 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
     setIsLoadingTemplateStores(true);
     setTemplateCopyError(null);
     try {
-      const headers = await getAuthHeadersForTemplateCopy();
-      const res = await fetch(
-        `/api/v1/products/category-template-stores?targetTenantId=${encodeURIComponent(tenantId)}`,
-        {
+      let headers = await getAuthHeadersForTemplateCopy(false);
+      const url = `/api/v1/catalog-categories/template-stores?targetTenantId=${encodeURIComponent(tenantId)}`;
+      let res = await fetch(url, {
+        method: 'GET',
+        headers,
+      });
+      if (res.status === 401) {
+        headers = await getAuthHeadersForTemplateCopy(true);
+        res = await fetch(url, {
           method: 'GET',
           headers,
-        }
-      );
+        });
+      }
       const data = await res.json().catch(() => null);
       if (!res.ok) {
         throw new Error(data?.error || 'Não foi possível carregar as lojas-modelo disponíveis.');
@@ -905,16 +919,25 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
     setTemplateCopySummary(null);
 
     try {
-      const headers = await getAuthHeadersForTemplateCopy();
-      const res = await fetch('/api/v1/products/copy-categories-by-ean', {
+      const bodyPayload = JSON.stringify({
+        sourceTenantId: selectedSourceTenantId,
+        targetTenantId: tenantId,
+        overwriteExisting: overwriteTargetCategories,
+      });
+      let headers = await getAuthHeadersForTemplateCopy(false);
+      let res = await fetch('/api/v1/catalog-categories/copy-by-ean', {
         method: 'POST',
         headers,
-        body: JSON.stringify({
-          sourceTenantId: selectedSourceTenantId,
-          targetTenantId: tenantId,
-          overwriteExisting: overwriteTargetCategories,
-        }),
+        body: bodyPayload,
       });
+      if (res.status === 401) {
+        headers = await getAuthHeadersForTemplateCopy(true);
+        res = await fetch('/api/v1/catalog-categories/copy-by-ean', {
+          method: 'POST',
+          headers,
+          body: bodyPayload,
+        });
+      }
       const data = await res.json().catch(() => null);
       if (!res.ok) {
         throw new Error(data?.error || 'Falha ao aplicar organização por EAN da loja-modelo.');

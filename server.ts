@@ -146,7 +146,10 @@ if (typeof process !== "undefined" && !process.env.NODE_TLS_REJECT_UNAUTHORIZED)
 }
 
 const app = express();
-const PORT = Number(process.env.PORT) || 3000;
+const PORT =
+  Number(process.env.PORT) && Number(process.env.PORT) !== Number(process.env.NGINX_PORT)
+    ? Number(process.env.PORT)
+    : Number(process.env.DEFAULT_APP_PORT) || 3000;
 
 // Supabase Client for Server-side operations
 const SUPABASE_URL =
@@ -6661,9 +6664,18 @@ app.post(
   },
 );
 
-app.get("/api/v1/products/:id", async (req, res) => {
+app.get("/api/v1/products/:id", async (req, res, next) => {
   try {
     const rawId = req.params.id;
+    const lowerId = String(rawId || "").trim().toLowerCase();
+    if (
+      lowerId === "category-template-stores" ||
+      lowerId === "copy-categories-by-ean" ||
+      lowerId === "price-rules" ||
+      lowerId === "export"
+    ) {
+      return next();
+    }
     const tenantId = String(req.query.tenantId || req.query.tenant_id || "").trim();
 
     // 1. Tenta buscar por ID direto (filtrando por tenantId se informado)
@@ -23906,11 +23918,17 @@ const requireProductAiAuth = async (req: any, res: any, next: any) => {
     }
 
     const requestedTenantId = String(
-      req.body?.tenantId || req.query?.tenantId || req.headers["x-tenant-id"] || ""
+      req.body?.tenantId ||
+        req.body?.targetTenantId ||
+        req.query?.tenantId ||
+        req.query?.targetTenantId ||
+        req.headers["x-tenant-id"] ||
+        ""
     ).trim();
 
     let resolvedRole = String(user.user_metadata?.role || "").toLowerCase().trim();
     let userTenantIdFromTable = "";
+    let hasSuperAdminInTenantUsers = false;
 
     try {
       const { data: tuRows } = await supabaseAdmin
@@ -23919,6 +23937,11 @@ const requireProductAiAuth = async (req: any, res: any, next: any) => {
         .or(`id.eq.${user.id},supabase_user_id.eq.${user.id}`);
 
       if (Array.isArray(tuRows) && tuRows.length > 0) {
+        hasSuperAdminInTenantUsers = tuRows.some(
+          (r: any) =>
+            r.is_active !== false &&
+            String(r.role || "").toLowerCase().trim() === "super_admin"
+        );
         const matchedTenantRow = requestedTenantId
           ? tuRows.find((r: any) => r.tenant_id === requestedTenantId && r.is_active !== false)
           : tuRows.find((r: any) => r.is_active !== false) || tuRows[0];
@@ -23934,6 +23957,10 @@ const requireProductAiAuth = async (req: any, res: any, next: any) => {
       }
     } catch (_) {}
 
+    if (hasSuperAdminInTenantUsers) {
+      resolvedRole = "super_admin";
+    }
+
     const restrictedCatalogRoles = ["chat_only", "chat_agent", "atendente_chat"];
     if (resolvedRole && restrictedCatalogRoles.includes(resolvedRole)) {
       return res.status(403).json({
@@ -23943,13 +23970,18 @@ const requireProductAiAuth = async (req: any, res: any, next: any) => {
 
     const superAdmins = ["contato.nexoia@gmail.com", "admin@drogaria.com"];
     const userEmail = String(user.email || "").toLowerCase().trim();
+    const isGlobalSuperAdmin = Boolean(
+      (userEmail && superAdmins.includes(userEmail)) ||
+        resolvedRole === "super_admin" ||
+        String(user.app_metadata?.role || "").toLowerCase().trim() === "super_admin"
+    );
     let isMatchedStoreAdminEmail = false;
 
     if (requestedTenantId) {
       const metaTenantId = String(user.user_metadata?.tenant_id || user.user_metadata?.store_id || "").trim();
 
       let isTenantAuthorized =
-        (userEmail && superAdmins.includes(userEmail)) ||
+        isGlobalSuperAdmin ||
         (metaTenantId && metaTenantId === requestedTenantId) ||
         (userTenantIdFromTable && userTenantIdFromTable === requestedTenantId) ||
         user.id === requestedTenantId;
@@ -24012,9 +24044,10 @@ const requireProductAiAuth = async (req: any, res: any, next: any) => {
     const adminRoles = ["admin", "super_admin", "owner", "matriz", "admin_matriz", "network_admin", "gerente"];
     req.user = user;
     req.resolvedTenantId = requestedTenantId || undefined;
-    req.resolvedRole = resolvedRole;
+    req.resolvedRole = isGlobalSuperAdmin ? "super_admin" : resolvedRole;
+    req.isSuperAdmin = isGlobalSuperAdmin;
     req.isAdminOrSuperAdmin = Boolean(
-      (userEmail && superAdmins.includes(userEmail)) ||
+      isGlobalSuperAdmin ||
         adminRoles.includes(resolvedRole) ||
         isMatchedStoreAdminEmail ||
         (requestedTenantId && user.id === requestedTenantId) ||
@@ -24407,21 +24440,38 @@ function isEmptyOrGenericCategoryOrDept(val: any): boolean {
     .replace(/[\u0300-\u036f]/g, "")
     .replace(/\s+/g, " ")
     .trim();
-  return (
-    !norm ||
+  if (!norm) return true;
+  if (
     norm === "outros" ||
     norm === "geral" ||
     norm === "sem categoria" ||
     norm === "sem departamento" ||
     norm === "outros medicamentos" ||
+    norm === "diversos" ||
+    norm === "nao classificado" ||
     norm === "produtos para o dia a dia" ||
     norm === "snacks"
+  ) {
+    return true;
+  }
+  return (
+    norm.includes("outros") ||
+    norm.includes("geral") ||
+    norm.includes("sem categoria") ||
+    norm.includes("sem departamento") ||
+    norm.includes("diversos") ||
+    norm.includes("nao classificado")
   );
 }
 
 // Listar Lojas-Modelo elegíveis para cópia de categorização por EAN (0 Tokens)
 app.get(
-  ["/api/products/category-template-stores", "/api/v1/products/category-template-stores"],
+  [
+    "/api/v1/catalog-categories/template-stores",
+    "/api/catalog-categories/template-stores",
+    "/api/products/category-template-stores",
+    "/api/v1/products/category-template-stores",
+  ],
   requireProductAiAuth,
   async (req: any, res) => {
     try {
@@ -24437,7 +24487,9 @@ app.get(
       const userEmail = String(req.user?.email || "").toLowerCase().trim();
       const resolvedRole = String(req.resolvedRole || "").toLowerCase().trim();
       const isSuperAdmin = Boolean(
-        (userEmail && superAdmins.includes(userEmail)) || resolvedRole === "super_admin"
+        req.isSuperAdmin === true ||
+          (userEmail && superAdmins.includes(userEmail)) ||
+          resolvedRole === "super_admin"
       );
 
       const allowedRoles = [
@@ -24499,8 +24551,9 @@ app.get(
             while (true) {
               const { data: rows, error: pErr } = await supabaseAdmin
                 .from("products")
-                .select("barcode, category, department")
+                .select("id, barcode, category, department")
                 .eq("tenant_id", tId)
+                .order("id", { ascending: true })
                 .range(from, from + pageSize - 1);
               if (pErr || !Array.isArray(rows) || rows.length === 0) break;
               totalProductsCount += rows.length;
@@ -24537,19 +24590,31 @@ app.get(
         })
       );
 
-      storesWithCounts.sort((a, b) => {
-        if (a.isSameNetwork !== b.isSameNetwork) return a.isSameNetwork ? -1 : 1;
-        if (b.categorizedCount !== a.categorizedCount) return b.categorizedCount - a.categorizedCount;
+      // Para SUPER_ADMIN: lista todas as outras lojas da plataforma que possuam produtos categorizados com EAN válido, ordenando da loja com mais itens categorizados para a com menos
+      const filteredStores = isSuperAdmin
+        ? storesWithCounts.filter((s) => s.categorizedCount > 0 || s.isSameNetwork)
+        : storesWithCounts;
+
+      filteredStores.sort((a, b) => {
+        if (!isSuperAdmin && a.isSameNetwork !== b.isSameNetwork) {
+          return a.isSameNetwork ? -1 : 1;
+        }
+        if (b.categorizedCount !== a.categorizedCount) {
+          return b.categorizedCount - a.categorizedCount;
+        }
+        if (a.isSameNetwork !== b.isSameNetwork) {
+          return a.isSameNetwork ? -1 : 1;
+        }
         return a.name.localeCompare(b.name, "pt-BR");
       });
 
       return res.json({
         success: true,
         isSuperAdmin,
-        stores: storesWithCounts,
+        stores: filteredStores,
       });
     } catch (err: any) {
-      console.error("[API /api/v1/products/category-template-stores Error]:", err?.message || err);
+      console.error("[API /api/v1/catalog-categories/template-stores Error]:", err?.message || err);
       return res.status(500).json({
         error: err?.message || "Erro ao carregar lojas-modelo disponíveis.",
       });
@@ -24559,7 +24624,12 @@ app.get(
 
 // Copiar organização de categorias por EAN de uma Loja-Modelo para a Loja Destino (0 Tokens)
 app.post(
-  ["/api/products/copy-categories-by-ean", "/api/v1/products/copy-categories-by-ean"],
+  [
+    "/api/v1/catalog-categories/copy-by-ean",
+    "/api/catalog-categories/copy-by-ean",
+    "/api/products/copy-categories-by-ean",
+    "/api/v1/products/copy-categories-by-ean",
+  ],
   requireProductAiAuth,
   async (req: any, res) => {
     try {
@@ -24585,7 +24655,9 @@ app.post(
       const userEmail = String(req.user?.email || "").toLowerCase().trim();
       const resolvedRole = String(req.resolvedRole || "").toLowerCase().trim();
       const isSuperAdmin = Boolean(
-        (userEmail && superAdmins.includes(userEmail)) || resolvedRole === "super_admin"
+        req.isSuperAdmin === true ||
+          (userEmail && superAdmins.includes(userEmail)) ||
+          resolvedRole === "super_admin"
       );
 
       const allowedRoles = [
@@ -24639,15 +24711,16 @@ app.post(
         ? targetTenant.departments
         : [];
 
-      // 1. Ler todos os produtos da sourceTenantId com EAN válido (8 a 14 dígitos) e department/category preenchidos
+      // 1. Ler todos os produtos da sourceTenantId com EAN válido (8 a 14 dígitos) e department/category específicos (paginação completa em loop)
       const sourceByEan = new Map<string, { department: string; category: string }>();
       let sourceFrom = 0;
       const pageSize = 1000;
       while (true) {
         const { data: sourceRows, error: srcErr } = await supabaseAdmin
           .from("products")
-          .select("barcode, category, department")
+          .select("id, barcode, category, department")
           .eq("tenant_id", sourceTenantId)
+          .order("id", { ascending: true })
           .range(sourceFrom, sourceFrom + pageSize - 1);
         if (srcErr) throw srcErr;
         if (!Array.isArray(sourceRows) || sourceRows.length === 0) break;
@@ -24661,6 +24734,7 @@ app.post(
             String(row.department || "").trim() ||
             (rawCategory ? getDepartmentForCategory(rawCategory, sourceDepts) : "");
 
+          // Trava Anti-Rebaixamento: nunca copiar categorias genéricas da loja-modelo
           if (
             isEmptyOrGenericCategoryOrDept(rawDepartment) ||
             isEmptyOrGenericCategoryOrDept(rawCategory)
@@ -24760,7 +24834,7 @@ app.post(
         }
       }
 
-      // 3. Ler produtos da loja destino e identificar matches por EAN
+      // 3. Ler produtos da loja destino em paginação completa e identificar matches por EAN
       const targetProducts: any[] = [];
       let targetFrom = 0;
       while (true) {
@@ -24768,6 +24842,7 @@ app.post(
           .from("products")
           .select("id, barcode, category, department")
           .eq("tenant_id", targetTenantId)
+          .order("id", { ascending: true })
           .range(targetFrom, targetFrom + pageSize - 1);
         if (tgtErr) throw tgtErr;
         if (!Array.isArray(targetRows) || targetRows.length === 0) break;
@@ -24945,7 +25020,7 @@ app.post(
         updatedItems,
       });
     } catch (err: any) {
-      console.error("[API /api/v1/products/copy-categories-by-ean Error]:", err?.message || err);
+      console.error("[API /api/v1/catalog-categories/copy-by-ean Error]:", err?.message || err);
       return res.status(500).json({
         error: err?.message || "Erro ao copiar organização de categorias por EAN.",
       });
@@ -26229,7 +26304,11 @@ async function runInovafarmaAutoSyncScheduler(triggerSource = "cron_15m"): Promi
 }
 
 async function startServer() {
-  const listenPort = Number(process.env.PORT) || 3000;
+  const envPort = Number(process.env.PORT);
+  const nginxPort = Number(process.env.NGINX_PORT);
+  const defaultAppPort = Number(process.env.DEFAULT_APP_PORT) || 3000;
+  const listenPort =
+    envPort && (!nginxPort || envPort !== nginxPort) ? envPort : defaultAppPort;
 
   if (process.env.NODE_ENV !== "production") {
     let viteMiddleware: any = null;
