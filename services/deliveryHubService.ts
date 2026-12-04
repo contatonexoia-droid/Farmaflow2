@@ -33,6 +33,62 @@ const geocodeCache = new Map<string, { lat: number; lng: number; expiresAt: numb
 const COURIER_STALE_MS = 3 * 60 * 1000;
 const courierLocationsFallbackMap = new Map<string, any>();
 
+interface DeliveryLiveLocationEvent {
+  courierUserId: string;
+  supabaseUserId?: string;
+  tenantId: string;
+  networkKey: string;
+  lat: number | null;
+  lng: number | null;
+  heading: number | null;
+  speedKmh: number | null;
+  accuracyMeters: number | null;
+  availabilityStatus: "OFFLINE" | "AVAILABLE" | "PLANNED_ROUTE" | "IN_ROUTE";
+  isOnline: boolean;
+  lastPingAt: string;
+}
+
+interface DeliveryLiveSseClient {
+  id: string;
+  res: Response;
+  networkKey: string;
+  authorizedBranchIds: Set<string>;
+  heartbeatTimer: ReturnType<typeof setInterval>;
+  cleanup: () => void;
+}
+
+const DELIVERY_LIVE_SSE_HEARTBEAT_MS = 20000;
+let deliveryLiveSseClientSeq = 0;
+const deliveryLiveSseClientsByNetwork = new Map<string, Set<DeliveryLiveSseClient>>();
+
+function emitCourierLocationToNetwork(event: DeliveryLiveLocationEvent): void {
+  if (!event.networkKey) return;
+  const clients = deliveryLiveSseClientsByNetwork.get(event.networkKey);
+  if (!clients || clients.size === 0) return;
+
+  const payload = `event: courier_location\ndata: ${JSON.stringify(event)}\n\n`;
+  for (const client of Array.from(clients)) {
+    if (
+      client.authorizedBranchIds.size > 0 &&
+      !client.authorizedBranchIds.has(String(event.tenantId))
+    ) {
+      continue;
+    }
+    if (client.res.writableEnded || client.res.destroyed) {
+      client.cleanup();
+      continue;
+    }
+    try {
+      client.res.write(payload);
+      if (typeof (client.res as any).flush === "function") {
+        (client.res as any).flush();
+      }
+    } catch {
+      client.cleanup();
+    }
+  }
+}
+
 export function isTenantDeliveryHubEnabled(tenantRow: any): boolean {
   if (!tenantRow) return false;
   return Boolean(
@@ -2893,6 +2949,21 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
         console.warn("[DeliveryHub CourierLocation Resilient Catch]:", dbErr);
       }
 
+      emitCourierLocationToNetwork({
+        courierUserId: primaryCourierUuid,
+        supabaseUserId: String(ctx.user.id),
+        tenantId: courierTenantId,
+        networkKey: ctx.networkKey,
+        lat: resolvedLat,
+        lng: resolvedLng,
+        heading: upsertPayload.heading,
+        speedKmh: upsertPayload.speed_kmh,
+        accuracyMeters: upsertPayload.accuracy_meters,
+        availabilityStatus,
+        isOnline,
+        lastPingAt: nowIso,
+      });
+
       console.log(
         `[DeliveryGps] courier=${primaryCourierUuid} tenant=${courierTenantId} online=${isOnline} lat=${
           resolvedLat ?? "null"
@@ -2906,6 +2977,102 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
     } catch (err: any) {
       console.error("[DeliveryHub CourierLocation Error]:", err);
       return res.status(500).json({ success: false, error: err?.message || "Erro ao registrar localização GPS." });
+    }
+  });
+
+  // 14B. Stream SSE em tempo real de coordenadas dos motoboys da rede (autenticado + isolado por networkKey)
+  app.get("/api/v1/delivery-hub/live-stream", async (req: Request, res: Response) => {
+    try {
+      const auth = await authenticateDeliveryHubRequest(supabaseAdmin, req);
+      if ("error" in auth) {
+        return res.status(auth.status).json({ success: false, error: auth.error });
+      }
+      const { ctx } = auth;
+      if (ctx.isCourier) {
+        return res.status(403).json({ success: false, error: "Acesso restrito aos gestores da torre." });
+      }
+      if (!ctx.networkKey || ctx.authorizedBranches.length === 0) {
+        return res.status(403).json({ success: false, error: "Nenhuma filial autorizada para o stream ao vivo." });
+      }
+
+      res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+      res.setHeader("Cache-Control", "no-cache, no-transform");
+      res.setHeader("Connection", "keep-alive");
+      res.setHeader("X-Accel-Buffering", "no");
+      if (typeof res.flushHeaders === "function") {
+        res.flushHeaders();
+      }
+
+      const clientId = `sse_${Date.now()}_${++deliveryLiveSseClientSeq}`;
+      const authorizedBranchIds = new Set(ctx.authorizedBranches.map((b: any) => String(b.id)));
+      let cleaned = false;
+
+      let clientsSet = deliveryLiveSseClientsByNetwork.get(ctx.networkKey);
+      if (!clientsSet) {
+        clientsSet = new Set<DeliveryLiveSseClient>();
+        deliveryLiveSseClientsByNetwork.set(ctx.networkKey, clientsSet);
+      }
+
+      const client: DeliveryLiveSseClient = {
+        id: clientId,
+        res,
+        networkKey: ctx.networkKey,
+        authorizedBranchIds,
+        heartbeatTimer: setInterval(() => {
+          if (cleaned || res.writableEnded || res.destroyed) {
+            client.cleanup();
+            return;
+          }
+          try {
+            res.write(": ping\n\n");
+            if (typeof (res as any).flush === "function") {
+              (res as any).flush();
+            }
+          } catch {
+            client.cleanup();
+          }
+        }, DELIVERY_LIVE_SSE_HEARTBEAT_MS),
+        cleanup: () => {
+          if (cleaned) return;
+          cleaned = true;
+          clearInterval(client.heartbeatTimer);
+          const setForNet = deliveryLiveSseClientsByNetwork.get(ctx.networkKey);
+          if (setForNet) {
+            setForNet.delete(client);
+            if (setForNet.size === 0) {
+              deliveryLiveSseClientsByNetwork.delete(ctx.networkKey);
+            }
+          }
+        },
+      };
+
+      clientsSet.add(client);
+
+      req.on("close", client.cleanup);
+      res.on("close", client.cleanup);
+      res.on("error", client.cleanup);
+
+      res.write(
+        `event: connected\ndata: ${JSON.stringify({
+          ok: true,
+          networkKey: ctx.networkKey,
+          serverTime: new Date().toISOString(),
+        })}\n\n`
+      );
+      if (typeof (res as any).flush === "function") {
+        (res as any).flush();
+      }
+    } catch (err: any) {
+      if (!res.headersSent) {
+        return res
+          .status(500)
+          .json({ success: false, error: err?.message || "Erro ao iniciar stream ao vivo do mapa." });
+      }
+      try {
+        res.end();
+      } catch {
+        // Ignore stream termination errors
+      }
     }
   });
 

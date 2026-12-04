@@ -24,12 +24,85 @@ interface UseCourierGpsOptions {
   hasActiveInProgressRoute: boolean;
 }
 
-const MIN_PING_INTERVAL_MS = 6000;
-const HEARTBEAT_INTERVAL_MS = 45000;
+const MOVING_PING_INTERVAL_MS = 2500;
+const STATIONARY_PING_INTERVAL_MS = 15000;
+const HEARTBEAT_INTERVAL_MS = 15000;
 const MOBILE_GPS_POLL_INTERVAL_MS = 15000;
-const MIN_DISPLACEMENT_METERS = 15;
+const MIN_MOVING_DISPLACEMENT_METERS = 5;
+const MOVING_SPEED_MS_THRESHOLD = 1; // 1 m/s (~3.6 km/h)
+const MAX_ACCEPTABLE_ACCURACY_METERS = 80;
+const RECENT_VALID_FIX_WINDOW_MS = 120000;
 const TOKEN_EXPIRY_BUFFER_MS = 60000;
 export const COURIER_GPS_ACTIVE_STORAGE_KEY = "ff_courier_gps_active";
+
+interface NativeBackgroundLocation {
+  latitude?: number;
+  longitude?: number;
+  accuracy?: number;
+  speed?: number | null;
+  bearing?: number | null;
+  altitude?: number | null;
+  time?: number | null;
+}
+
+interface NativeBackgroundGeoError {
+  code?: string;
+  message?: string;
+}
+
+interface NativeBackgroundGeolocationPlugin {
+  addWatcher: (
+    options: {
+      backgroundTitle?: string;
+      backgroundMessage?: string;
+      requestPermissions?: boolean;
+      stale?: boolean;
+      distanceFilter?: number;
+    },
+    callback: (
+      location?: NativeBackgroundLocation,
+      error?: NativeBackgroundGeoError
+    ) => void
+  ) => Promise<string>;
+  removeWatcher: (options: { id: string }) => Promise<void>;
+  openSettings?: () => Promise<void>;
+}
+
+let activeNativeWatcherId: string | null = null;
+let nativeWatcherStartPromise: Promise<string | null> | null = null;
+let activeNativeLocationHandler:
+  | ((location?: NativeBackgroundLocation, error?: NativeBackgroundGeoError) => void)
+  | null = null;
+
+export function isNativeCourierAppRuntime(): boolean {
+  if (typeof window === "undefined") return false;
+  const cap = (window as any)?.Capacitor;
+  return Boolean(cap?.isNativePlatform?.() && cap?.Plugins?.BackgroundGeolocation);
+}
+
+function getNativeBackgroundGeolocationPlugin(): NativeBackgroundGeolocationPlugin | null {
+  if (typeof window === "undefined") return null;
+  const cap = (window as any)?.Capacitor;
+  const isNativeCourierApp = Boolean(
+    cap?.isNativePlatform?.() && cap?.Plugins?.BackgroundGeolocation
+  );
+  return isNativeCourierApp
+    ? (cap.Plugins.BackgroundGeolocation as NativeBackgroundGeolocationPlugin)
+    : null;
+}
+
+async function removeActiveNativeBackgroundWatcher(): Promise<void> {
+  const plugin = getNativeBackgroundGeolocationPlugin();
+  const watcherId = activeNativeWatcherId;
+  activeNativeWatcherId = null;
+  activeNativeLocationHandler = null;
+  if (!plugin || !watcherId) return;
+  try {
+    await plugin.removeWatcher({ id: watcherId });
+  } catch {
+    // Ignore native plugin cleanup error
+  }
+}
 
 function readPersistedGpsActive(): boolean {
   if (typeof window === "undefined") return false;
@@ -157,6 +230,7 @@ export async function forceDeliveryHubRelogin(options?: {
   fallbackToken?: string;
 }): Promise<void> {
   writePersistedGpsActive(false);
+  await removeActiveNativeBackgroundWatcher();
   if (options?.tenantId) {
     try {
       await deliveryHubFetch(
@@ -208,6 +282,19 @@ function haversineMeters(lat1: number, lon1: number, lat2: number, lon2: number)
   return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
+function calculateBearingDegrees(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const phi1 = (lat1 * Math.PI) / 180;
+  const phi2 = (lat2 * Math.PI) / 180;
+  const dLambda = ((lon2 - lon1) * Math.PI) / 180;
+  const y = Math.sin(dLambda) * Math.cos(phi2);
+  const x =
+    Math.cos(phi1) * Math.sin(phi2) -
+    Math.sin(phi1) * Math.cos(phi2) * Math.cos(dLambda);
+  const theta = Math.atan2(y, x);
+  const degrees = ((theta * 180) / Math.PI + 360) % 360;
+  return Number(degrees.toFixed(1));
+}
+
 async function readBatteryLevelSafe(): Promise<number | null> {
   try {
     const nav: any = navigator;
@@ -238,18 +325,26 @@ export function useCourierGps({
   const [lastPingAt, setLastPingAt] = useState<number | null>(null);
   const [secondsSinceLastPing, setSecondsSinceLastPing] = useState<number | null>(null);
   const [wakeLockActive, setWakeLockActive] = useState<boolean>(false);
+  const [isNativeBackgroundGps, setIsNativeBackgroundGps] = useState<boolean>(() =>
+    isNativeCourierAppRuntime()
+  );
 
   const watchIdRef = useRef<number | null>(null);
   const pollIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const wakeLockRef = useRef<any>(null);
   const isOnlineRef = useRef<boolean>(readPersistedGpsActive());
   const coordsRef = useRef<CourierGpsCoords | null>(null);
+  const lastValidFixAtRef = useRef<number>(0);
   const lastSentAtRef = useRef<number>(0);
   const lastSentCoordsRef = useRef<{ lat: number; lng: number } | null>(null);
 
   const enabledRef = useRef<boolean>(enabled);
   const tenantIdRef = useRef<string>(tenantId);
   const accessTokenRef = useRef<string | undefined>(accessToken);
+
+  useEffect(() => {
+    setIsNativeBackgroundGps(isNativeCourierAppRuntime());
+  }, []);
 
   useEffect(() => {
     enabledRef.current = enabled;
@@ -437,10 +532,192 @@ export function useCourierGps({
     }
   }, []);
 
+  const processGpsReading = useCallback(
+    (
+      rawLat: number,
+      rawLng: number,
+      rawAccuracy: number | null,
+      rawSpeedMs: number | null,
+      rawHeadingDeg: number | null,
+      forceImmediate = false
+    ) => {
+      const lat = Number(rawLat);
+      const lng = Number(rawLng);
+      if (!Number.isFinite(lat) || !Number.isFinite(lng) || (lat === 0 && lng === 0)) return;
+
+      const now = Date.now();
+      const validAccuracy =
+        rawAccuracy !== null && rawAccuracy !== undefined && Number.isFinite(rawAccuracy)
+          ? rawAccuracy
+          : null;
+      const accuracyMeters = validAccuracy !== null ? Math.round(validAccuracy) : null;
+
+      // Filtro anti-pulo: se já existe posição válida recente, descarta leituras ruidosas (> 80m)
+      const prevCoords = coordsRef.current;
+      const hasRecentValidPosition =
+        prevCoords !== null &&
+        lastValidFixAtRef.current > 0 &&
+        now - lastValidFixAtRef.current <= RECENT_VALID_FIX_WINDOW_MS;
+      if (
+        hasRecentValidPosition &&
+        validAccuracy !== null &&
+        validAccuracy > MAX_ACCEPTABLE_ACCURACY_METERS
+      ) {
+        return;
+      }
+
+      const validSpeedMs =
+        rawSpeedMs !== null &&
+        rawSpeedMs !== undefined &&
+        Number.isFinite(rawSpeedMs) &&
+        rawSpeedMs >= 0
+          ? rawSpeedMs
+          : null;
+      const speedKmh = validSpeedMs !== null ? Number((validSpeedMs * 3.6).toFixed(1)) : null;
+
+      const movedFromPrevMeters = prevCoords
+        ? haversineMeters(prevCoords.lat, prevCoords.lng, lat, lng)
+        : 0;
+
+      // Garantia de heading (0–360°): usa heading/bearing do GPS ou calcula azimute entre ponto anterior e atual
+      let heading: number | null =
+        rawHeadingDeg !== null &&
+        rawHeadingDeg !== undefined &&
+        Number.isFinite(rawHeadingDeg) &&
+        rawHeadingDeg >= 0 &&
+        rawHeadingDeg <= 360
+          ? Number(rawHeadingDeg.toFixed(1))
+          : null;
+
+      if (heading === null) {
+        if (prevCoords && movedFromPrevMeters >= MIN_MOVING_DISPLACEMENT_METERS) {
+          heading = calculateBearingDegrees(prevCoords.lat, prevCoords.lng, lat, lng);
+        } else if (prevCoords && prevCoords.heading !== null) {
+          heading = prevCoords.heading;
+        }
+      }
+
+      const nextCoords: CourierGpsCoords = {
+        lat,
+        lng,
+        accuracyMeters,
+        speedKmh,
+        heading,
+      };
+
+      coordsRef.current = nextCoords;
+      lastValidFixAtRef.current = now;
+      setCoords(nextCoords);
+      setGpsStatus("active");
+      setErrorMessage(null);
+
+      const elapsed = now - lastSentAtRef.current;
+      const movedFromLastSentMeters = lastSentCoordsRef.current
+        ? haversineMeters(
+            lastSentCoordsRef.current.lat,
+            lastSentCoordsRef.current.lng,
+            nextCoords.lat,
+            nextCoords.lng
+          )
+        : Infinity;
+
+      const isMoving =
+        movedFromLastSentMeters >= MIN_MOVING_DISPLACEMENT_METERS ||
+        (validSpeedMs !== null && validSpeedMs > MOVING_SPEED_MS_THRESHOLD);
+
+      // Throttle adaptativo: 2.5s em movimento / 15s parado
+      const requiredIntervalMs = isMoving
+        ? MOVING_PING_INTERVAL_MS
+        : STATIONARY_PING_INTERVAL_MS;
+
+      if (forceImmediate || lastSentAtRef.current === 0 || elapsed >= requiredIntervalMs) {
+        void postLocation(true, nextCoords);
+      }
+    },
+    [postLocation]
+  );
+
   const startWatch = useCallback(() => {
     if (!enabledRef.current) return;
     stopWatch();
     setErrorMessage(null);
+
+    // Ponte nativa APK Android (@capacitor-community/background-geolocation via window.Capacitor)
+    const nativeBgPlugin = getNativeBackgroundGeolocationPlugin();
+    if (nativeBgPlugin) {
+      setIsNativeBackgroundGps(true);
+      setGpsStatus((prev) => (prev === "active" && coordsRef.current ? "active" : "starting"));
+      // Registra presença ONLINE imediata enquanto o serviço nativo obtém o primeiro fix
+      void postLocation(true, coordsRef.current);
+
+      activeNativeLocationHandler = (location, err) => {
+        if (!isOnlineRef.current || !enabledRef.current) return;
+        if (err) {
+          if (err.code === "NOT_AUTHORIZED") {
+            setGpsStatus("denied");
+            setErrorMessage(
+              "Autorize a localização em 'Permitir o tempo todo' nas configurações do app para rastreamento com tela apagada."
+            );
+          } else {
+            setGpsStatus("error");
+            setErrorMessage("Ative a localização do celular para aparecer no mapa da farmácia.");
+          }
+          if (lastSentAtRef.current === 0) {
+            void postLocation(true, coordsRef.current);
+          }
+          return;
+        }
+        if (location && location.latitude !== undefined && location.longitude !== undefined) {
+          processGpsReading(
+            Number(location.latitude),
+            Number(location.longitude),
+            location.accuracy !== undefined && location.accuracy !== null
+              ? Number(location.accuracy)
+              : null,
+            location.speed !== undefined && location.speed !== null ? Number(location.speed) : null,
+            location.bearing !== undefined && location.bearing !== null
+              ? Number(location.bearing)
+              : null,
+            false
+          );
+        }
+      };
+
+      if (!activeNativeWatcherId && !nativeWatcherStartPromise) {
+        nativeWatcherStartPromise = nativeBgPlugin
+          .addWatcher(
+            {
+              backgroundTitle: "FarmaFlow Entregas • Turno Online",
+              backgroundMessage: "Compartilhando localização em tempo real para novas rotas.",
+              requestPermissions: true,
+              stale: false,
+              distanceFilter: 5,
+            },
+            (location, err) => {
+              activeNativeLocationHandler?.(location, err);
+            }
+          )
+          .then((watcherId) => {
+            if (!isOnlineRef.current) {
+              void nativeBgPlugin.removeWatcher({ id: watcherId }).catch(() => {});
+              return null;
+            }
+            activeNativeWatcherId = watcherId;
+            return watcherId;
+          })
+          .catch(() => {
+            setGpsStatus("error");
+            setErrorMessage(
+              "Não foi possível iniciar o GPS em segundo plano. Verifique as permissões de localização."
+            );
+            return null;
+          })
+          .finally(() => {
+            nativeWatcherStartPromise = null;
+          });
+      }
+      return;
+    }
 
     if (typeof navigator === "undefined" || !navigator.geolocation) {
       setGpsStatus("unavailable");
@@ -454,48 +731,16 @@ export function useCourierGps({
     void postLocation(true, coordsRef.current);
 
     const handlePosition = (pos: GeolocationPosition, forceImmediate = false) => {
-      const lat = Number(pos.coords.latitude);
-      const lng = Number(pos.coords.longitude);
-      if (!Number.isFinite(lat) || !Number.isFinite(lng) || (lat === 0 && lng === 0)) return;
-
-      const nextCoords: CourierGpsCoords = {
-        lat,
-        lng,
-        accuracyMeters: Number.isFinite(pos.coords.accuracy) ? Math.round(pos.coords.accuracy) : null,
-        speedKmh:
-          pos.coords.speed !== null && Number.isFinite(pos.coords.speed) && pos.coords.speed >= 0
-            ? Number((pos.coords.speed * 3.6).toFixed(1))
-            : null,
-        heading:
-          pos.coords.heading !== null && Number.isFinite(pos.coords.heading) && pos.coords.heading >= 0
-            ? Number(pos.coords.heading.toFixed(1))
-            : null,
-      };
-
-      coordsRef.current = nextCoords;
-      setCoords(nextCoords);
-      setGpsStatus("active");
-      setErrorMessage(null);
-
-      const now = Date.now();
-      const elapsed = now - lastSentAtRef.current;
-      const movedMeters = lastSentCoordsRef.current
-        ? haversineMeters(
-            lastSentCoordsRef.current.lat,
-            lastSentCoordsRef.current.lng,
-            nextCoords.lat,
-            nextCoords.lng
-          )
-        : Infinity;
-
-      if (
-        forceImmediate ||
-        lastSentAtRef.current === 0 ||
-        elapsed >= MIN_PING_INTERVAL_MS ||
-        movedMeters > MIN_DISPLACEMENT_METERS
-      ) {
-        void postLocation(true, nextCoords);
-      }
+      processGpsReading(
+        Number(pos.coords.latitude),
+        Number(pos.coords.longitude),
+        Number.isFinite(pos.coords.accuracy) ? pos.coords.accuracy : null,
+        pos.coords.speed !== null && Number.isFinite(pos.coords.speed) ? pos.coords.speed : null,
+        pos.coords.heading !== null && Number.isFinite(pos.coords.heading)
+          ? pos.coords.heading
+          : null,
+        forceImmediate
+      );
     };
 
     const handleGeoError = (err: GeolocationPositionError) => {
@@ -514,13 +759,13 @@ export function useCourierGps({
     navigator.geolocation.getCurrentPosition(
       (pos) => handlePosition(pos, true),
       () => {},
-      { enableHighAccuracy: true, maximumAge: 3000, timeout: 12000 }
+      { enableHighAccuracy: true, maximumAge: 0, timeout: 10000 }
     );
 
     watchIdRef.current = navigator.geolocation.watchPosition(
       (pos) => handlePosition(pos, false),
       handleGeoError,
-      { enableHighAccuracy: true, maximumAge: 3000, timeout: 15000 }
+      { enableHighAccuracy: true, maximumAge: 0, timeout: 10000 }
     );
 
     // Reforço a cada 15s para celulares que pausam watchPosition em segundo plano ou parados
@@ -528,17 +773,17 @@ export function useCourierGps({
       if (!isOnlineRef.current || !enabledRef.current) return;
       if (typeof navigator !== "undefined" && navigator.geolocation) {
         navigator.geolocation.getCurrentPosition(
-          (pos) => handlePosition(pos, true),
+          (pos) => handlePosition(pos, false),
           () => {
-            if (Date.now() - lastSentAtRef.current >= MOBILE_GPS_POLL_INTERVAL_MS) {
+            if (Date.now() - lastSentAtRef.current >= STATIONARY_PING_INTERVAL_MS) {
               void postLocation(true, coordsRef.current);
             }
           },
-          { enableHighAccuracy: true, maximumAge: 5000, timeout: 10000 }
+          { enableHighAccuracy: true, maximumAge: 0, timeout: 10000 }
         );
       }
     }, MOBILE_GPS_POLL_INTERVAL_MS);
-  }, [postLocation, stopWatch]);
+  }, [postLocation, processGpsReading, stopWatch]);
 
   const goOnline = useCallback(() => {
     if (!enabledRef.current) return;
@@ -559,6 +804,7 @@ export function useCourierGps({
     setErrorMessage(null);
     setSyncErrorMessage(null);
     stopWatch();
+    await removeActiveNativeBackgroundWatcher();
     await releaseWakeLock();
     await postLocation(false, coordsRef.current);
   }, [postLocation, releaseWakeLock, stopWatch]);
@@ -614,43 +860,30 @@ export function useCourierGps({
         setIsOnline(true);
       }
       writePersistedGpsActive(true);
-      if (watchIdRef.current === null || pollIntervalRef.current === null) {
+      if (isNativeCourierAppRuntime()) {
+        startWatch();
+      } else if (watchIdRef.current === null || pollIntervalRef.current === null) {
         startWatch();
       } else if (typeof navigator !== "undefined" && navigator.geolocation) {
         navigator.geolocation.getCurrentPosition(
           (pos) => {
-            const lat = Number(pos.coords.latitude);
-            const lng = Number(pos.coords.longitude);
-            if (Number.isFinite(lat) && Number.isFinite(lng) && (lat !== 0 || lng !== 0)) {
-              const nextCoords: CourierGpsCoords = {
-                lat,
-                lng,
-                accuracyMeters: Number.isFinite(pos.coords.accuracy)
-                  ? Math.round(pos.coords.accuracy)
-                  : null,
-                speedKmh:
-                  pos.coords.speed !== null &&
-                  Number.isFinite(pos.coords.speed) &&
-                  pos.coords.speed >= 0
-                    ? Number((pos.coords.speed * 3.6).toFixed(1))
-                    : null,
-                heading:
-                  pos.coords.heading !== null &&
-                  Number.isFinite(pos.coords.heading) &&
-                  pos.coords.heading >= 0
-                    ? Number(pos.coords.heading.toFixed(1))
-                    : null,
-              };
-              coordsRef.current = nextCoords;
-              setCoords(nextCoords);
-              setGpsStatus("active");
-              void postLocation(true, nextCoords);
-            }
+            processGpsReading(
+              Number(pos.coords.latitude),
+              Number(pos.coords.longitude),
+              Number.isFinite(pos.coords.accuracy) ? pos.coords.accuracy : null,
+              pos.coords.speed !== null && Number.isFinite(pos.coords.speed)
+                ? pos.coords.speed
+                : null,
+              pos.coords.heading !== null && Number.isFinite(pos.coords.heading)
+                ? pos.coords.heading
+                : null,
+              true
+            );
           },
           () => {
             void postLocation(true, coordsRef.current);
           },
-          { enableHighAccuracy: true, maximumAge: 3000, timeout: 10000 }
+          { enableHighAccuracy: true, maximumAge: 0, timeout: 10000 }
         );
       } else {
         void postLocation(true, coordsRef.current);
@@ -677,8 +910,8 @@ export function useCourierGps({
     window.addEventListener("pageshow", onPageShow);
     window.addEventListener("focus", onWindowFocus);
 
-    // IMPORTANTE: Nunca envia { isOnline: false } no unmount / pagehide / beforeunload.
-    // Apenas limpa timers locais da aba encerrada; no servidor o motoboy permanece ONLINE até desligar explicitamente.
+    // IMPORTANTE: Nunca envia { isOnline: false } nem remove o BackgroundGeolocation nativo no unmount / pagehide / beforeunload.
+    // Apenas limpa timers locais da aba encerrada; o motoboy permanece ONLINE até desligar explicitamente ou fazer Logout.
     return () => {
       document.removeEventListener("visibilitychange", onVisibilityChange);
       window.removeEventListener("pageshow", onPageShow);
@@ -686,7 +919,16 @@ export function useCourierGps({
       stopWatch();
       void releaseWakeLock();
     };
-  }, [enabled, tenantId, acquireWakeLock, postLocation, releaseWakeLock, startWatch, stopWatch]);
+  }, [
+    enabled,
+    tenantId,
+    acquireWakeLock,
+    postLocation,
+    processGpsReading,
+    releaseWakeLock,
+    startWatch,
+    stopWatch,
+  ]);
 
   return {
     isOnline,
@@ -698,6 +940,7 @@ export function useCourierGps({
     lastPingAt,
     secondsSinceLastPing,
     wakeLockActive,
+    isNativeBackgroundGps,
     goOnline,
     goOffline,
     toggleOnline,

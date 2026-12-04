@@ -1,0 +1,21 @@
+{
+  "name": "farmaflow-motoboy-app",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Aplicativo Android nativo (Capacitor 6) para motoboys do FarmaFlow com GPS continuo em segundo plano.",
+  "scripts": {
+    "cap:add:android": "cap add android",
+    "cap:configure:android": "node scripts/configure-android.mjs",
+    "cap:sync": "cap sync android",
+    "android:prepare": "node scripts/configure-android.mjs && cap sync android"
+  },
+  "dependencies": {
+    "@capacitor-community/background-geolocation": "^1.2.26",
+    "@capacitor/android": "^6.2.0",
+    "@capacitor/core": "^6.2.0"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^6.2.0",
+    "typescript": "^5.7.2"
+  }
+}

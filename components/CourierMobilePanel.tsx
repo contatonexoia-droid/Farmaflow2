@@ -20,6 +20,8 @@ import {
   Radio,
   MapPinOff,
   ShieldCheck,
+  Smartphone,
+  Download,
 } from "lucide-react";
 import { AuthSession, DeliveryRoute, DeliveryRouteStop, PharmacyConfig } from "../types";
 import { supabase } from "../services/supabase";
@@ -165,6 +167,7 @@ export const CourierMobilePanel: React.FC<CourierMobilePanelProps> = ({ tenant, 
     coords: gpsCoords,
     secondsSinceLastPing,
     wakeLockActive,
+    isNativeBackgroundGps,
     toggleOnline: toggleGpsOnline,
     retryGps,
     pingOnCriticalAction,
@@ -174,6 +177,50 @@ export const CourierMobilePanel: React.FC<CourierMobilePanelProps> = ({ tenant, 
     accessToken: session?.access_token,
     hasActiveInProgressRoute: activeRoutes.length > 0,
   });
+
+  const isAndroidBrowser = useMemo(() => {
+    if (typeof navigator === "undefined") return false;
+    const ua = navigator.userAgent || "";
+    const isIOS = /iPad|iPhone|iPod/i.test(ua);
+    return !isIOS && /Android/i.test(ua);
+  }, []);
+
+  const [apkInfo, setApkInfo] = useState<{
+    apkAvailable: boolean;
+    downloadUrl: string;
+    filename: string;
+  } | null>(null);
+  const [apkDownloadClicked, setApkDownloadClicked] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (isNativeBackgroundGps || !isAndroidBrowser) {
+      setApkInfo(null);
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await courierFetch("/api/v1/delivery-hub/courier-app/info");
+        if (!res.ok) return;
+        const data = await res.json();
+        if (!cancelled && data && typeof data.apkAvailable === "boolean") {
+          setApkInfo({
+            apkAvailable: Boolean(data.apkAvailable),
+            downloadUrl:
+              typeof data.downloadUrl === "string" && data.downloadUrl.startsWith("/")
+                ? data.downloadUrl
+                : "/api/v1/delivery-hub/courier-app/download",
+            filename: String(data.filename || "farmaflow-motoboy.apk"),
+          });
+        }
+      } catch {
+        // Fallback silencioso para instalador PWA
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [isNativeBackgroundGps, isAndroidBrowser, courierFetch]);
 
   const handleStartRoute = async (routeId: string) => {
     setBusyRouteId(routeId);
@@ -307,11 +354,51 @@ export const CourierMobilePanel: React.FC<CourierMobilePanelProps> = ({ tenant, 
 
   return (
     <div className="max-w-xl mx-auto pb-20 space-y-4">
-      <DeliveryPwaInstallControl
-        variant="banner"
-        tenantId={tenant.id}
-        profileLabel="App do Motoboy"
-      />
+      {!isNativeBackgroundGps &&
+        (isAndroidBrowser && apkInfo?.apkAvailable ? (
+          <div className="bg-gradient-to-r from-emerald-50 to-teal-50 border border-emerald-200 rounded-2xl px-3.5 py-3 space-y-2.5 shadow-xs">
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-9 h-9 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0 shadow-xs">
+                  <Smartphone size={18} />
+                </div>
+                <div className="min-w-0">
+                  <p className="text-xs font-black text-emerald-950 truncate">
+                    Baixar App de Entregas
+                  </p>
+                  <p className="text-[11px] text-emerald-800/90 font-semibold leading-snug">
+                    App Android com GPS contínuo (tela apagada)
+                  </p>
+                </div>
+              </div>
+              <a
+                href={apkInfo.downloadUrl}
+                download={apkInfo.filename}
+                onClick={() => setApkDownloadClicked(true)}
+                className="shrink-0 px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-[11px] font-black uppercase tracking-wider flex items-center gap-1.5 transition-colors shadow-xs cursor-pointer"
+              >
+                <Download size={13} />
+                <span>BAIXAR APP</span>
+              </a>
+            </div>
+            <p
+              className={`text-[11px] leading-snug rounded-xl px-2.5 py-1.5 border ${
+                apkDownloadClicked
+                  ? "bg-emerald-100/90 border-emerald-300 text-emerald-950 font-bold"
+                  : "bg-white/75 border-emerald-100 text-emerald-900/90 font-semibold"
+              }`}
+            >
+              1. Abra o arquivo baixado • 2. Autorize instalar • 3. Ao abrir, escolha Localização{" "}
+              <strong>&ldquo;Permitir o tempo todo&rdquo;</strong>
+            </p>
+          </div>
+        ) : (
+          <DeliveryPwaInstallControl
+            variant="banner"
+            tenantId={tenant.id}
+            profileLabel="App do Motoboy"
+          />
+        ))}
 
       {/* Barra de Turno & GPS em Tempo Real */}
       <div className="bg-white rounded-3xl border border-gray-100 p-3.5 shadow-xs space-y-2.5">
@@ -348,15 +435,26 @@ export const CourierMobilePanel: React.FC<CourierMobilePanelProps> = ({ tenant, 
           )}
         </div>
 
-        <p className="text-[11px] font-semibold text-gray-600 px-1 leading-snug">
-          Mantenha o app aberto ou em segundo plano na tela durante o turno para envio contínuo do GPS.
-        </p>
-
-        {gpsOnline && wakeLockActive && (
-          <div className="text-[11px] font-bold text-emerald-700 flex items-center gap-1.5 px-1">
-            <ShieldCheck size={13} className="shrink-0" />
-            <span>Tela mantida ativa durante seu turno online.</span>
+        {isNativeBackgroundGps ? (
+          <div className="bg-emerald-50 border border-emerald-200 text-emerald-800 px-3 py-2 rounded-2xl text-[11px] font-bold flex items-center gap-2">
+            <ShieldCheck size={15} className="text-emerald-600 shrink-0" />
+            <span>
+              GPS nativo ativo em segundo plano (funciona com a tela apagada e com Waze/Maps aberto).
+            </span>
           </div>
+        ) : (
+          <>
+            <p className="text-[11px] font-semibold text-gray-600 px-1 leading-snug">
+              Mantenha o app aberto ou em segundo plano na tela durante o turno para envio contínuo do GPS.
+            </p>
+
+            {gpsOnline && wakeLockActive && (
+              <div className="text-[11px] font-bold text-emerald-700 flex items-center gap-1.5 px-1">
+                <ShieldCheck size={13} className="shrink-0" />
+                <span>Tela mantida ativa durante seu turno online.</span>
+              </div>
+            )}
+          </>
         )}
 
         {gpsOnline && gpsSyncErrorMsg && (

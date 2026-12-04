@@ -1,0 +1,91 @@
+name: Build FarmaFlow Motoboy APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Versão do APK (ex: 1.0.0)"
+        required: false
+        default: "1.0.0"
+        type: string
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mobile-courier-app
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Setup Java 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install mobile-courier-app dependencies
+        run: npm install
+
+      - name: Add Android platform if missing
+        run: |
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+
+      - name: Configure Android permissions and sync Capacitor
+        env:
+          APP_VERSION: ${{ inputs.version || '1.0.0' }}
+        run: |
+          node scripts/configure-android.mjs
+          npx cap sync android
+
+      - name: Build Android APK (Release if keystore secrets exist, else Debug)
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          cd android
+          chmod +x gradlew
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$ANDROID_KEY_PASSWORD" ]; then
+            echo "Keystore detectado — compilando APK Release assinado..."
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > app/release.keystore
+            ./gradlew assembleRelease \
+              -Pandroid.injected.signing.store.file="$(pwd)/app/release.keystore" \
+              -Pandroid.injected.signing.store.password="$ANDROID_KEYSTORE_PASSWORD" \
+              -Pandroid.injected.signing.key.alias="$ANDROID_KEY_ALIAS" \
+              -Pandroid.injected.signing.key.password="$ANDROID_KEY_PASSWORD"
+            APK_SRC="$(find app/build/outputs/apk/release -name '*.apk' | head -n 1)"
+          else
+            echo "Sem keystore configurado — compilando APK Debug instalável..."
+            ./gradlew assembleDebug
+            APK_SRC="$(find app/build/outputs/apk/debug -name '*.apk' | head -n 1)"
+          fi
+
+          if [ -z "$APK_SRC" ] || [ ! -f "$APK_SRC" ]; then
+            echo "Erro: arquivo APK não encontrado após build Gradle."
+            exit 1
+          fi
+
+          mkdir -p ../dist-apk
+          cp "$APK_SRC" ../dist-apk/farmaflow-motoboy.apk
+          ls -lh ../dist-apk/farmaflow-motoboy.apk
+
+      - name: Upload farmaflow-motoboy.apk artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: farmaflow-motoboy-apk-${{ inputs.version || '1.0.0' }}
+          path: mobile-courier-app/dist-apk/farmaflow-motoboy.apk
+          retention-days: 30

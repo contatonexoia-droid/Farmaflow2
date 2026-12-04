@@ -168,7 +168,19 @@ const supabaseAdmin = createClient(SUPABASE_URL, process.env.SUPABASE_SERVICE_RO
   }
 });
 
-app.use(compression());
+app.use(
+  compression({
+    filter: (req, res) => {
+      if (
+        req.path.includes("/live-stream") ||
+        String(req.headers.accept || "").includes("text/event-stream")
+      ) {
+        return false;
+      }
+      return compression.filter(req, res);
+    },
+  })
+);
 app.use(cors());
 app.use(express.json({ limit: "50mb" }));
 app.use(express.urlencoded({ limit: "50mb", extended: true }));
@@ -810,7 +822,103 @@ app.use("/api/v1/delivery-hub/live-map", (_req, res, next) => {
   next();
 });
 
+app.use("/api/v1/delivery-hub/live-stream", (_req, res, next) => {
+  res.setHeader("Cache-Control", "no-cache, no-transform");
+  res.setHeader("X-Accel-Buffering", "no");
+  next();
+});
+
 registerDeliveryHubRoutes(app, supabaseAdmin);
+
+// ============================================================================
+// DOWNLOAD DO APK NATIVO "FARMAFLOW MOTOBOY" (ANDROID BACKGROUND GPS)
+// ============================================================================
+function resolveCourierApkSource(): {
+  available: boolean;
+  externalUrl: string | null;
+  localFilePath: string | null;
+} {
+  const rawExternalUrl = String(process.env.COURIER_APK_DOWNLOAD_URL || "").trim();
+  if (rawExternalUrl) {
+    try {
+      const parsed = new URL(rawExternalUrl);
+      if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+        return {
+          available: true,
+          externalUrl: parsed.toString(),
+          localFilePath: null,
+        };
+      }
+    } catch {
+      // Ignora URL malformada e tenta arquivo local
+    }
+  }
+
+  const downloadsDir = path.resolve(process.cwd(), "public", "downloads");
+  const apkFilePath = path.resolve(downloadsDir, "farmaflow-motoboy.apk");
+  const isConfined = apkFilePath.startsWith(downloadsDir + path.sep);
+  if (isConfined && fs.existsSync(apkFilePath)) {
+    try {
+      if (fs.statSync(apkFilePath).isFile()) {
+        return {
+          available: true,
+          externalUrl: null,
+          localFilePath: apkFilePath,
+        };
+      }
+    } catch {
+      // Ignore fs stat errors
+    }
+  }
+
+  return { available: false, externalUrl: null, localFilePath: null };
+}
+
+app.get("/api/v1/delivery-hub/courier-app/info", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+  try {
+    const authHeader = String(req.headers.authorization || "");
+    const bearerToken = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+    if (!bearerToken) {
+      return res.status(401).json({ success: false, error: "Sessão expirada ou não autenticada." });
+    }
+    const { data: authData, error: authError } = await supabaseAdmin.auth.getUser(bearerToken);
+    if (authError || !authData?.user) {
+      return res.status(401).json({ success: false, error: "Sessão expirada ou não autenticada." });
+    }
+
+    const source = resolveCourierApkSource();
+    return res.json({
+      apkAvailable: source.available,
+      downloadUrl: "/api/v1/delivery-hub/courier-app/download",
+      filename: "farmaflow-motoboy.apk",
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      success: false,
+      error: err?.message || "Erro ao consultar disponibilidade do app do motoboy.",
+    });
+  }
+});
+
+app.get("/api/v1/delivery-hub/courier-app/download", (_req, res) => {
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  const source = resolveCourierApkSource();
+
+  if (source.externalUrl) {
+    return res.redirect(302, source.externalUrl);
+  }
+  if (source.localFilePath) {
+    res.setHeader("Content-Type", "application/vnd.android.package-archive");
+    res.setHeader("Content-Disposition", 'attachment; filename="farmaflow-motoboy.apk"');
+    return res.sendFile(source.localFilePath);
+  }
+  return res.status(404).json({
+    success: false,
+    error: "APK do FarmaFlow Motoboy ainda não disponível para download.",
+  });
+});
 
 app.get("/api/v1/version", (req, res) => {
   res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
