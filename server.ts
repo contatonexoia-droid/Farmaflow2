@@ -35,6 +35,19 @@ import { csatManager } from "./services/csatManager.js";
 import { contactMergeManager } from "./services/contactMergeManager.js";
 import { inboxStore } from "./services/inboxStore.js";
 import { chatStore } from "./services/chatStore.js";
+import {
+  authenticateChatAssignmentUser,
+  listEligibleChatAgents,
+  registerChatAssignmentSseClient,
+  claimConversation,
+  takeoverConversation,
+  transferConversationToAgentOrQueue,
+  verifySendAssignmentGuard,
+  enrichConversationsWithAssignmentMetadata,
+  clearAssignmentOnFinalize,
+  clearAssignmentOnReopen,
+  attachLastAttendantToLatestCsat,
+} from "./services/chatAssignmentService.js";
 import { teamStore } from "./services/teamStore.js";
 import { aiAgentService, DEFAULT_AI_AGENT_PROMPT, DEFAULT_MANIPULACAO_PROMPT, DEFAULT_MANIPULACAO_FORWARD_MESSAGE, isDrugstoreDefaultPrompt, isLegacyManipulacaoV1Prompt, isolateUrlsInText, extractUrlAndCleanText, ensureStoreUrlCacheBuster, formatToWhatsAppMarkdown, cleanSearchInterjections, PHARMA_EXPANSIONS, extractProductSize, productMatchesSize } from "./services/aiAgentService.js";
 import {
@@ -173,6 +186,7 @@ app.use(
     filter: (req, res) => {
       if (
         req.path.includes("/live-stream") ||
+        req.path.includes("/assignment-stream") ||
         String(req.headers.accept || "").includes("text/event-stream")
       ) {
         return false;
@@ -19464,6 +19478,14 @@ app.post("/api/v1/chat/webhook", requireChatEnabled, async (req, res) => {
                   bot_handoff_reason: "WEBLOJA_ORDER_RECEIVED"
                 });
               } else if (wasReopened) {
+                // Limpa atribuição anterior ao reabrir conversa finalizada para retornar à fila Aguardando
+                try {
+                  const reopenCandidates = await resolveStoreCandidateIds(storeId);
+                  await clearAssignmentOnReopen(supabaseAdmin, storeId, reopenCandidates, conversation);
+                } catch (reopenErr: any) {
+                  console.warn("[WEBHOOK] Aviso ao limpar atribuição na reabertura:", reopenErr?.message || reopenErr);
+                }
+
                 // Se a conversa foi reaberta de um estágio finalizado, notifica a mudança de estágio para o Kanban atualizar em tempo real
                 realtimeHub.broadcastToStore(storeId, "conversation_stage_changed", {
                   conversationId: conversation.id,
@@ -19472,7 +19494,9 @@ app.post("/api/v1/chat/webhook", requireChatEnabled, async (req, res) => {
                   status: conversation.status || "OPEN",
                   is_bot_active: conversation.is_bot_active,
                   is_human_controlled: conversation.is_human_controlled,
-                  assigned_user_id: conversation.assigned_user_id,
+                  assigned_user_id: null,
+                  assigned_user_name: null,
+                  assigned_at: null,
                   updated_at: conversation.updated_at || new Date().toISOString()
                 });
               }
@@ -19489,6 +19513,7 @@ app.post("/api/v1/chat/webhook", requireChatEnabled, async (req, res) => {
                 const ratingNum = parseInt(String(effectiveText || text).trim(), 10);
                 if (!isNaN(ratingNum) && ratingNum >= 1 && ratingNum <= 5) {
                   await csatManager.recordCsatResponse(storeId, conversation.id, ratingNum);
+                  void attachLastAttendantToLatestCsat(supabaseAdmin, conversation);
                 }
               } catch (csatErr: any) {
                 console.warn("[WEBHOOK] Aviso ao processar CSAT:", csatErr.message);
@@ -21601,9 +21626,118 @@ app.get("/api/v1/chat/conversations", async (req, res) => {
       }
     );
 
-    return res.json({ data: conversations });
+    const candidateStoreIds = storeId && storeId !== "default"
+      ? await resolveStoreCandidateIds(storeId)
+      : [];
+    const enrichedConversations = await enrichConversationsWithAssignmentMetadata(
+      supabaseAdmin,
+      storeId,
+      candidateStoreIds,
+      conversations
+    );
+
+    return res.json({ data: enrichedConversations });
   } catch (err: any) {
     return res.status(500).json({ error: err.message });
+  }
+});
+
+// ============================================================================
+// TRAVA VISUAL DE ATENDIMENTO POR COLABORADOR (SSE, AGENTES, CLAIM, TAKEOVER)
+// ============================================================================
+app.use("/api/v1/chat/assignment-stream", (_req, res, next) => {
+  res.setHeader("X-Accel-Buffering", "no");
+  next();
+});
+
+app.get("/api/v1/chat/assignment-stream", async (req, res) => {
+  try {
+    const auth = await authenticateChatAssignmentUser(
+      supabaseAdmin,
+      req,
+      resolveStoreCandidateIds
+    );
+    if (!auth.actor) {
+      return res.status(auth.status || 401).json({ error: auth.error || "Não autorizado." });
+    }
+    registerChatAssignmentSseClient(req, res, auth.actor.storeId, auth.actor.candidateStoreIds);
+  } catch (err: any) {
+    if (!res.headersSent) {
+      return res.status(500).json({ error: err?.message || "Erro ao iniciar stream de atribuição." });
+    }
+  }
+});
+
+app.get("/api/v1/chat/agents", async (req, res) => {
+  try {
+    const auth = await authenticateChatAssignmentUser(
+      supabaseAdmin,
+      req,
+      resolveStoreCandidateIds
+    );
+    if (!auth.actor) {
+      return res.status(auth.status || 401).json({ error: auth.error || "Não autorizado." });
+    }
+    const agents = await listEligibleChatAgents(
+      supabaseAdmin,
+      auth.actor.storeId,
+      auth.actor.candidateStoreIds
+    );
+    return res.json({ success: true, data: agents });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || "Erro ao listar atendentes da loja." });
+  }
+});
+
+app.post("/api/v1/chat/conversations/:id/claim", async (req, res) => {
+  try {
+    const conversationId = String(req.params.id || "").trim();
+    if (!conversationId) {
+      return res.status(400).json({ success: false, error: "conversationId é obrigatório." });
+    }
+    const auth = await authenticateChatAssignmentUser(
+      supabaseAdmin,
+      req,
+      resolveStoreCandidateIds
+    );
+    if (!auth.actor) {
+      return res.status(auth.status || 401).json({ success: false, error: auth.error || "Não autorizado." });
+    }
+    const result = await claimConversation(
+      supabaseAdmin,
+      conversationId,
+      auth.actor,
+      resolveStoreCandidateIds
+    );
+    return res.status(result.status).json(result.body);
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || "Erro ao assumir atendimento." });
+  }
+});
+
+app.post("/api/v1/chat/conversations/:id/takeover", async (req, res) => {
+  try {
+    const conversationId = String(req.params.id || "").trim();
+    if (!conversationId) {
+      return res.status(400).json({ success: false, error: "conversationId é obrigatório." });
+    }
+    const auth = await authenticateChatAssignmentUser(
+      supabaseAdmin,
+      req,
+      resolveStoreCandidateIds
+    );
+    if (!auth.actor) {
+      return res.status(auth.status || 401).json({ success: false, error: auth.error || "Não autorizado." });
+    }
+    const result = await takeoverConversation(
+      supabaseAdmin,
+      conversationId,
+      auth.actor,
+      resolveStoreCandidateIds
+    );
+    return res.status(result.status).json(result.body);
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || "Erro ao puxar atendimento." });
   }
 });
 
@@ -21680,6 +21814,22 @@ app.post("/api/v1/chat/send", requireChatEnabled, async (req, res) => {
         success: false,
         error: accessCheck.error || "Permissão negada para enviar mensagens nesta conversa."
       });
+    }
+
+    // Guarda de colisão de atendimento para mensagens humanas enviadas ao WhatsApp:
+    // - Se atribuída a outro colaborador -> 409 Conflict
+    // - Se livre (assigned_user_id IS NULL) -> atribui automaticamente ao remetente como rede de segurança
+    if (!is_private && sender_type !== "BOT" && sender_type !== "SYSTEM") {
+      const sendGuard = await verifySendAssignmentGuard(
+        supabaseAdmin,
+        req,
+        storeId,
+        conversation_id,
+        resolveStoreCandidateIds
+      );
+      if (sendGuard.blocked) {
+        return res.status(sendGuard.status || 409).json(sendGuard.body);
+      }
     }
 
     // Resolução blindada da instância CONNECTED para mensagens enviadas ao cliente:
@@ -25541,6 +25691,22 @@ const handleStageUpdate = async (req: express.Request, res: express.Response) =>
       return res.status(400).json({ error: `Estágio inválido: ${targetStageInput}. Válidos: ${validStages.join(", ")}` });
     }
 
+    // Captura estado anterior da conversa antes de finalizar para preservar atendente em CSAT/métricas
+    const isFinalizingRequest = targetStageInput === "finalizado" || targetStageInput === "CLOSED";
+    let previousConvSnapshot: any = null;
+    if (isFinalizingRequest) {
+      try {
+        const { data: prevRow } = await supabaseAdmin
+          .from("chat_conversations")
+          .select("*")
+          .eq("id", conversationId)
+          .maybeSingle();
+        previousConvSnapshot = prevRow;
+      } catch {
+        // Non-blocking
+      }
+    }
+
     const updated = await chatStore.updateConversationStage(
       conversationId, 
       storeId, 
@@ -25551,6 +25717,33 @@ const handleStageUpdate = async (req: express.Request, res: express.Response) =>
     
     // Broadcast em tempo real para todos os atendentes conectados no Kanban
     const finalStage = updated?.kanban_stage || targetStageInput;
+
+    if (finalStage === "finalizado" || finalStage === "CLOSED") {
+      try {
+        const finalizeCandidates = storeId && storeId !== "default"
+          ? await resolveStoreCandidateIds(storeId)
+          : [];
+        const finalizeAuth = req.headers["authorization"]
+          ? await authenticateChatAssignmentUser(supabaseAdmin, req, resolveStoreCandidateIds, storeId)
+          : {};
+        await clearAssignmentOnFinalize(
+          supabaseAdmin,
+          storeId,
+          finalizeCandidates,
+          conversationId,
+          previousConvSnapshot,
+          finalizeAuth.actor || null
+        );
+        if (updated) {
+          updated.assigned_user_id = null;
+          (updated as any).assigned_user_name = null;
+          (updated as any).assigned_at = null;
+        }
+      } catch (finErr: any) {
+        console.warn("[Stage Finalize Cleanup Warning]:", finErr?.message || finErr);
+      }
+    }
+
     realtimeHub.broadcastToStore(storeId, "conversation_stage_changed", {
       conversationId,
       stage: finalStage,
@@ -25558,7 +25751,9 @@ const handleStageUpdate = async (req: express.Request, res: express.Response) =>
       status: updated?.status,
       is_bot_active: updated?.is_bot_active,
       is_human_controlled: updated?.is_human_controlled,
-      assigned_user_id: updated?.assigned_user_id,
+      assigned_user_id: (finalStage === "finalizado" || finalStage === "CLOSED") ? null : updated?.assigned_user_id,
+      assigned_user_name: (finalStage === "finalizado" || finalStage === "CLOSED") ? null : (updated as any)?.assigned_user_name,
+      assigned_at: (finalStage === "finalizado" || finalStage === "CLOSED") ? null : (updated as any)?.assigned_at,
       manual: isManual,
       updated_at: new Date().toISOString()
     });
@@ -25586,12 +25781,42 @@ const handleTransferConversation = async (req: express.Request, res: express.Res
     let inboxId: string | undefined = req.body.inboxId || req.body.inbox_id || undefined;
     let teamId: string | undefined = req.body.teamId || req.body.team_id || undefined;
     let departmentName: string | undefined = req.body.department || req.body.sector || undefined;
-    const userId = req.body.userId || req.body.assignedUserId || req.body.assigned_user_id || req.body.assigned_to || undefined;
+    const hasExplicitTargetUserId = Object.prototype.hasOwnProperty.call(req.body || {}, "targetUserId");
+    const isReturnToQueueRequest =
+      (hasExplicitTargetUserId && req.body.targetUserId === null) ||
+      req.body?.returnToQueue === true;
+    const rawTargetUserId = hasExplicitTargetUserId
+      ? req.body.targetUserId
+      : (req.body.userId || req.body.assignedUserId || req.body.assigned_user_id || req.body.assigned_to || undefined);
+    const userId = typeof rawTargetUserId === "string" && rawTargetUserId.trim() ? rawTargetUserId.trim() : undefined;
     const fromUserId = req.body.fromUserId || (req.headers["x-user-id"] as string) || undefined;
     const reason = req.body.reason || req.body.notes || undefined;
 
     if (!conversationId) {
       return res.status(400).json({ error: "conversationId é obrigatório para transferência." });
+    }
+
+    // Fluxo dedicado de Trava Visual por Colaborador:
+    // - Devolver para a fila (targetUserId === null)
+    // - Transferir para colega específico da mesma loja (sem troca de departamento)
+    if (isReturnToQueueRequest || (userId && !inboxId && !teamId && !departmentName)) {
+      const auth = await authenticateChatAssignmentUser(
+        supabaseAdmin,
+        req,
+        resolveStoreCandidateIds,
+        storeId !== "default" ? storeId : undefined
+      );
+      if (!auth.actor) {
+        return res.status(auth.status || 401).json({ success: false, error: auth.error || "Não autorizado." });
+      }
+      const transferResult = await transferConversationToAgentOrQueue(
+        supabaseAdmin,
+        String(conversationId).trim(),
+        isReturnToQueueRequest ? null : (userId || null),
+        auth.actor,
+        resolveStoreCandidateIds
+      );
+      return res.status(transferResult.status).json(transferResult.body);
     }
 
     if (!inboxId && !userId && !departmentName && !teamId) {

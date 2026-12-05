@@ -15,11 +15,62 @@ import { getStoreSlug, getStoreUrl } from '../lib/store';
 const DEMO_TENANT_ID = 'tenant-id'; // Assume this for now if not passed
 
 const FILTER_TABS = [
-  { id: 'todas', label: 'Todas' },
-  { id: 'minhas', label: 'Minhas' },
-  { id: 'nao_atribuidas', label: 'Fila' },
+  { id: 'aguardando', label: 'Aguardando' },
+  { id: 'meus', label: 'Meus' },
+  { id: 'equipe', label: 'Equipe' },
+  { id: 'todos', label: 'Todos' },
   { id: 'finalizadas', label: 'Finalizadas' }
 ];
+
+const getFirstName = (fullName?: string | null, fallback = 'Atendente'): string => {
+  const clean = String(fullName || '').trim();
+  if (!clean) return fallback;
+  return clean.split(/\s+/)[0] || fallback;
+};
+
+const getAgentBadgeColors = (seed: string, isDark: boolean): string => {
+  const lightPalette = [
+    'bg-blue-50 text-blue-700 border-blue-200',
+    'bg-indigo-50 text-indigo-700 border-indigo-200',
+    'bg-teal-50 text-teal-700 border-teal-200',
+    'bg-violet-50 text-violet-700 border-violet-200',
+    'bg-rose-50 text-rose-700 border-rose-200',
+    'bg-cyan-50 text-cyan-700 border-cyan-200',
+  ];
+  const darkPalette = [
+    'bg-blue-950/60 text-blue-300 border-blue-800/60',
+    'bg-indigo-950/60 text-indigo-300 border-indigo-800/60',
+    'bg-teal-950/60 text-teal-300 border-teal-800/60',
+    'bg-violet-950/60 text-violet-300 border-violet-800/60',
+    'bg-rose-950/60 text-rose-300 border-rose-800/60',
+    'bg-cyan-950/60 text-cyan-300 border-cyan-800/60',
+  ];
+  const src = String(seed || 'agent').toLowerCase();
+  let hash = 0;
+  for (let i = 0; i < src.length; i++) {
+    hash = src.charCodeAt(i) + ((hash << 5) - hash);
+  }
+  const palette = isDark ? darkPalette : lightPalette;
+  return palette[Math.abs(hash) % palette.length];
+};
+
+const formatAssignedTime = (iso?: string | null): string => {
+  if (!iso) return '';
+  try {
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) return '';
+    return d.toLocaleTimeString('pt-BR', {
+      hour: '2-digit',
+      minute: '2-digit',
+      timeZone: 'America/Sao_Paulo',
+    });
+  } catch {
+    return '';
+  }
+};
+
+const isInternalTimelineMessage = (msg: any): boolean =>
+  Boolean(msg?.sender_type === 'SYSTEM' || msg?.is_internal === true);
 
 const WA_BG_PATTERN_LIGHT = `url("data:image/svg+xml,%3Csvg width='52' height='52' viewBox='0 0 52 52' xmlns='http://www.w3.org/2000/svg'%3E%3Cg fill='none' fill-rule='evenodd'%3E%3Cg fill='%238696a0' fill-opacity='0.08'%3E%3Cpath d='M10 10h4v4h-4zM36 12a3 3 0 1 1 0 6 3 3 0 0 1 0-6zm-18 22h6v2h-6zm20 6a2 2 0 1 1 0 4 2 2 0 0 1 0-4zM8 36a2 2 0 1 1 0 4 2 2 0 0 1 0-4zm16-20a2 2 0 1 1 0 4 2 2 0 0 1 0-4z'/%3E%3C/g%3E%3C/g%3E%3C/svg%3E")`;
 const WA_BG_PATTERN_DARK = `url("data:image/svg+xml,%3Csvg width='52' height='52' viewBox='0 0 52 52' xmlns='http://www.w3.org/2000/svg'%3E%3Cg fill='none' fill-rule='evenodd'%3E%3Cg fill='%238696a0' fill-opacity='0.05'%3E%3Cpath d='M10 10h4v4h-4zM36 12a3 3 0 1 1 0 6 3 3 0 0 1 0-6zm-18 22h6v2h-6zm20 6a2 2 0 1 1 0 4 2 2 0 0 1 0-4zM8 36a2 2 0 1 1 0 4 2 2 0 0 1 0-4zm16-20a2 2 0 1 1 0 4 2 2 0 0 1 0-4z'/%3E%3C/g%3E%3C/g%3E%3C/svg%3E")`;
@@ -154,7 +205,7 @@ export const ChatCentral = ({
   const [messageInput, setMessageInput] = useState('');
   const [isPrivateNote, setIsPrivateNote] = useState(false);
   const [selectedImagePreview, setSelectedImagePreview] = useState<string | null>(null);
-  const [filter, setFilter] = useState('todas'); // minhas, nao_atribuidas, todas, finalizadas
+  const [filter, setFilter] = useState('todos'); // aguardando, meus, equipe, todos, finalizadas
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedInboxId, setSelectedInboxId] = useState('all');
   const [inboxes, setInboxes] = useState<any[]>([]);
@@ -166,6 +217,11 @@ export const ChatCentral = ({
 
   const [isConnectModalOpen, setIsConnectModalOpen] = useState(false);
   const [isTransferModalOpen, setIsTransferModalOpen] = useState(false);
+  const [isAssignmentActionLoading, setIsAssignmentActionLoading] = useState(false);
+  const [takeoverConfirmTarget, setTakeoverConfirmTarget] = useState<{
+    conversationId: string;
+    assignedUserName: string;
+  } | null>(null);
   const [isMenuOpen, setIsMenuOpen] = useState(false);
   const [activeView, setActiveView] = useState<'LIST' | 'CHAT' | 'SIDEBAR'>('LIST');
   const [sidebarTab, setSidebarTab] = useState<'cliente' | 'catalogo' | 'pedido'>('cliente');
@@ -889,7 +945,122 @@ export const ChatCentral = ({
       }
     }, 5000);
 
+    // 3. Stream SSE dedicado de Trava de Atendimento em tempo real (claim, takeover, transfer, finalize, reopened)
+    let sseAborted = false;
+    let sseAbortController: AbortController | null = null;
+    let sseReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let sseBackoffMs = 1500;
+
+    const applyRealtimeAssignmentPatch = (evt: any) => {
+      if (!evt?.conversationId) return;
+      const convId = String(evt.conversationId);
+      const patch: Record<string, any> = {
+        assigned_user_id: evt.assignedUserId ?? null,
+        assigned_to: evt.assignedUserId ?? null,
+        assigned_user_name: evt.assignedUserName ?? null,
+        assigned_at: evt.assignedAt ?? null,
+      };
+      if (evt.kanban_stage) {
+        patch.kanban_stage = evt.kanban_stage;
+        patch.stage = evt.kanban_stage;
+      }
+      if (evt.status) patch.status = evt.status;
+      if (typeof evt.is_bot_active === 'boolean') patch.is_bot_active = evt.is_bot_active;
+      if (typeof evt.is_human_controlled === 'boolean') patch.is_human_controlled = evt.is_human_controlled;
+
+      // Remove qualquer lock otimista obsoleto para prevalecer a verdade do servidor
+      delete optimisticLockRef.current[convId];
+
+      setConversations((prev) =>
+        prev.map((c) => (String(c.id) === convId ? { ...c, ...patch } : c))
+      );
+
+      setSelectedConversation((prev: any) =>
+        prev && String(prev.id) === convId ? { ...prev, ...patch } : prev
+      );
+
+      if (evt.internalMessage) {
+        const cached = messagesCacheRef.current.get(convId);
+        if (cached) {
+          messagesCacheRef.current.set(convId, deduplicateChatMessages([...cached, evt.internalMessage]));
+        }
+        if (selectedChatIdRef.current === convId && !userClosedChatRef.current) {
+          setMessages((prev) => deduplicateChatMessages([...prev, evt.internalMessage]));
+        }
+      }
+    };
+
+    const connectAssignmentStream = async () => {
+      if (sseAborted || !tenantId || tenantId === 'default' || tenantId === DEMO_TENANT_ID) return;
+      try {
+        const { data: sessionData } = await supabase.auth.getSession();
+        const token = sessionData?.session?.access_token;
+        if (!token || sseAborted) return;
+
+        sseAbortController = new AbortController();
+        const response = await fetch(
+          `/api/v1/chat/assignment-stream?tenantId=${encodeURIComponent(tenantId)}`,
+          {
+            method: 'GET',
+            headers: {
+              Authorization: `Bearer ${token}`,
+              'x-tenant-id': tenantId,
+              Accept: 'text/event-stream',
+            },
+            signal: sseAbortController.signal,
+          }
+        );
+
+        if (!response.ok || !response.body) {
+          throw new Error(`SSE HTTP ${response.status}`);
+        }
+
+        sseBackoffMs = 1500;
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+
+        while (!sseAborted) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const frames = buffer.split('\n\n');
+          buffer = frames.pop() || '';
+
+          for (const frame of frames) {
+            const lines = frame.split('\n');
+            let eventName = 'message';
+            const dataLines: string[] = [];
+            for (const line of lines) {
+              if (line.startsWith('event:')) eventName = line.slice(6).trim();
+              else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
+            }
+            if (eventName === 'assignment' && dataLines.length > 0) {
+              try {
+                const parsed = JSON.parse(dataLines.join('\n'));
+                applyRealtimeAssignmentPatch(parsed);
+              } catch (_) {}
+            }
+          }
+        }
+      } catch (_) {
+        // Reconexão silenciosa com backoff (polling 5s + Supabase Realtime mantêm fallback)
+      }
+
+      if (!sseAborted) {
+        sseReconnectTimer = setTimeout(() => {
+          sseBackoffMs = Math.min(sseBackoffMs * 2, 15000);
+          void connectAssignmentStream();
+        }, sseBackoffMs);
+      }
+    };
+
+    void connectAssignmentStream();
+
     return () => {
+      sseAborted = true;
+      if (sseReconnectTimer) clearTimeout(sseReconnectTimer);
+      if (sseAbortController) sseAbortController.abort();
       supabase.removeChannel(channel);
       clearInterval(intervalId);
     };
@@ -903,11 +1074,12 @@ export const ChatCentral = ({
     fetchConversations();
   }, [tenantId, isOperador, userId, selectedInboxId, inboxes.length]);
 
-  // Contadores dinâmicos para as abas de status
+  // Contadores dinâmicos para as abas de status (Aguardando, Meus, Equipe, Todos, Finalizadas)
   const tabCounters = useMemo(() => {
-    let todas = 0;
-    let minhas = 0;
-    let naoAtribuidas = 0;
+    let todos = 0;
+    let meus = 0;
+    let aguardando = 0;
+    let equipe = 0;
     let finalizadas = 0;
 
     conversations.forEach((c: any) => {
@@ -927,15 +1099,30 @@ export const ChatCentral = ({
       if (isClosed) {
         finalizadas++;
       } else {
-        todas++;
+        todos++;
         const assignedVal = String(c.assigned_user_id || c.assigned_to || '').trim();
         const isMine = isConversationAssignedToIdentifiers(c, operatorIdentifiers);
-        if (isMine) minhas++;
-        if (!assignedVal) naoAtribuidas++;
+        if (!assignedVal) {
+          aguardando++;
+        } else if (isMine) {
+          meus++;
+        } else {
+          equipe++;
+        }
       }
     });
 
-    return { todas, minhas, naoAtribuidas, finalizadas };
+    return {
+      todos,
+      meus,
+      aguardando,
+      equipe,
+      finalizadas,
+      // Aliases legados
+      todas: todos,
+      minhas: meus,
+      naoAtribuidas: aguardando,
+    };
   }, [conversations, selectedInboxId, selectedTeamId, operatorIdentifiers, isOperador, allowedInboxIds, inboxes]);
 
   // Contadores dinâmicos de Atendimentos Hoje e Aguardando na Fila (Dashboard rápido)
@@ -1023,11 +1210,12 @@ export const ChatCentral = ({
       });
       if (!passesBaseFilters) return false;
 
-      // 6. Filtro por Aba de Status (Todas, Minhas, Não Atribuídas, Finalizadas)
+      // 6. Filtro por Aba de Status (Aguardando, Meus, Equipe, Todos, Finalizadas)
       const isClosed = conv.status === 'CLOSED' || conv.status === 'finalizado' || conv.kanban_stage === 'CLOSED' || conv.kanban_stage === 'finalizado';
       const assignedVal = String(conv.assigned_user_id || conv.assigned_to || '').trim();
       const isMine = isConversationAssignedToIdentifiers(conv, operatorIdentifiers);
       const isUnassigned = !assignedVal;
+      const isAssignedToColleague = Boolean(assignedVal) && !isMine;
 
       const normalizedFilter = filter.toLowerCase().trim();
 
@@ -1040,15 +1228,24 @@ export const ChatCentral = ({
         return false;
       }
 
-      if (normalizedFilter === 'minhas') {
+      if (normalizedFilter === 'meus' || normalizedFilter === 'minhas') {
         return isMine;
       }
 
-      if (normalizedFilter === 'nao_atribuidas' || normalizedFilter === 'não atribuídas' || normalizedFilter === 'nao atribuidas') {
+      if (normalizedFilter === 'equipe') {
+        return isAssignedToColleague;
+      }
+
+      if (
+        normalizedFilter === 'aguardando' ||
+        normalizedFilter === 'nao_atribuidas' ||
+        normalizedFilter === 'não atribuídas' ||
+        normalizedFilter === 'nao atribuidas'
+      ) {
         return isUnassigned;
       }
 
-      // 'todas' exibe todas as conversas ativas (não fechadas)
+      // 'todos' / 'todas' exibe todas as conversas ativas (não fechadas)
       return true;
     });
   }, [conversations, filter, searchQuery, selectedInboxId, selectedTeamId, selectedTagId, operatorIdentifiers, isOperador, allowedInboxIds, inboxes]);
@@ -1625,7 +1822,9 @@ export const ChatCentral = ({
                 ...prev,
                 last_message_content: targetMsg.content,
                 last_message_at: new Date().toISOString(),
-                assigned_user_id: prev.assigned_user_id || effectiveUserId,
+                assigned_user_id: json?.conversation?.assigned_user_id || prev.assigned_user_id || effectiveUserId,
+                assigned_user_name: json?.conversation?.assigned_user_name || prev.assigned_user_name,
+                assigned_at: json?.conversation?.assigned_at || prev.assigned_at,
                 is_human_controlled: true,
                 is_bot_active: false,
                 status: 'human_takeover',
@@ -1635,6 +1834,42 @@ export const ChatCentral = ({
         );
         fetchConversations();
         return true;
+      }
+
+      // 409 Conflict: conversa pertence a outro colaborador -> alterna UI imediatamente para Modo Leitura (Estado C)
+      if (res.status === 409) {
+        removePendingLocalMessage(convId, targetMsg.id);
+        setMessages((prev) => prev.filter((m) => m.id !== targetMsg.id));
+        const cachedMsgs = messagesCacheRef.current.get(convId);
+        if (cachedMsgs) {
+          messagesCacheRef.current.set(convId, cachedMsgs.filter((m) => m.id !== targetMsg.id));
+        }
+
+        if (json?.assignedUserId || json?.assignedUserName) {
+          const conflictPatch = {
+            assigned_user_id: json.assignedUserId ?? null,
+            assigned_to: json.assignedUserId ?? null,
+            assigned_user_name: json.assignedUserName ?? 'Outro colaborador',
+            assigned_at: json.assignedAt ?? new Date().toISOString(),
+            is_human_controlled: true,
+            is_bot_active: false,
+          };
+          delete optimisticLockRef.current[convId];
+          setSelectedConversation((prev: any) =>
+            prev && prev.id === convId ? { ...prev, ...conflictPatch } : prev
+          );
+          setConversations((prev) =>
+            prev.map((c) => (c.id === convId ? { ...c, ...conflictPatch } : c))
+          );
+        }
+
+        const conflictMsg =
+          json?.error ||
+          `Atendimento em andamento com ${json?.assignedUserName || 'outro colaborador'}. Puxe o atendimento para responder.`;
+        if (!opts?.suppressErrorToast) {
+          toast.error(conflictMsg);
+        }
+        return false;
       }
 
       const serverError =
@@ -2271,64 +2506,200 @@ export const ChatCentral = ({
     fetchCustomerContext(selectedConversation, { background: hasCachedCtx });
   }, [selectedConversation?.id, selectedConversation?.contact?.phone_number]);
 
+  const getAssignmentAuthHeaders = async (currentTenantId: string): Promise<Record<string, string>> => {
+    let token = '';
+    try {
+      const { data: sessionData } = await supabase.auth.getSession();
+      token = sessionData?.session?.access_token || '';
+    } catch (_) {}
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'x-tenant-id': currentTenantId,
+      'x-user-id': effectiveUserId || userId || '',
+      'x-user-role': cleanRole || '',
+    };
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+    return headers;
+  };
+
+  const applyConversationPatchLocally = (convId: string, patch: Record<string, any>, internalMsg?: any) => {
+    delete optimisticLockRef.current[convId];
+    setSelectedConversation((prev: any) =>
+      prev && prev.id === convId ? { ...prev, ...patch } : prev
+    );
+    setConversations((prev) =>
+      prev.map((c) => (c.id === convId ? { ...c, ...patch } : c))
+    );
+    if (internalMsg) {
+      const cached = messagesCacheRef.current.get(convId);
+      if (cached) {
+        messagesCacheRef.current.set(convId, deduplicateChatMessages([...cached, internalMsg]));
+      }
+      if (selectedChatIdRef.current === convId && !userClosedChatRef.current) {
+        setMessages((prev) => deduplicateChatMessages([...prev, internalMsg]));
+      }
+    }
+  };
+
   const handleAssumeConversation = async () => {
-    if (!selectedConversation) return;
+    if (!selectedConversation || isAssignmentActionLoading) return;
     const convId = selectedConversation.id;
-    const targetUserId = effectiveUserId || 'my-user-id';
     const currentTenantId = tenantId || localUser?.tenant_id || currentUser?.tenant_id || 'default';
 
-    const patch = {
-      assigned_user_id: targetUserId,
-      assigned_to: targetUserId,
-      is_human_controlled: true,
-      is_bot_active: false,
-      status: 'human_takeover',
-      kanban_stage: 'em_atendimento',
-      stage: 'em_atendimento'
-    };
-
-    optimisticLockRef.current[convId] = {
-      until: Date.now() + 12000,
-      patch
-    };
-
-    const updated = {
-      ...selectedConversation,
-      ...patch
-    };
-    setSelectedConversation(updated);
-    setConversations(prev => prev.map(c => c.id === convId ? { ...c, ...patch } : c));
-
+    setIsAssignmentActionLoading(true);
     try {
-      await fetch(`/api/v1/chat/conversations/${convId}/stage`, {
+      const headers = await getAssignmentAuthHeaders(currentTenantId);
+      const res = await fetch(`/api/v1/chat/conversations/${convId}/claim`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-tenant-id': currentTenantId
-        },
-        body: JSON.stringify({
-          storeId: currentTenantId,
-          stage: 'em_atendimento',
-          assignedUserId: targetUserId
-        })
+        headers,
+        body: JSON.stringify({ storeId: currentTenantId, tenantId: currentTenantId }),
       });
-    } catch (e) {
-      console.warn('Erro ao persistir assumir conversa na API:', e);
-    }
 
-    try {
-      await supabase
-        .from('chat_conversations')
-        .update({
+      const json = await res.json().catch(() => ({}));
+
+      if (res.status === 409) {
+        const winnerName = json?.assignedUserName || 'Outro colaborador';
+        applyConversationPatchLocally(convId, {
+          assigned_user_id: json?.assignedUserId || null,
+          assigned_to: json?.assignedUserId || null,
+          assigned_user_name: winnerName,
+          assigned_at: json?.assignedAt || new Date().toISOString(),
           is_human_controlled: true,
           is_bot_active: false,
           status: 'human_takeover',
           kanban_stage: 'em_atendimento',
-          bot_handoff_reason: `ASSIGNED:${targetUserId}`,
-          updated_at: new Date().toISOString()
-        })
-        .eq('id', convId);
-    } catch (_) {}
+        });
+        toast.error(`${winnerName} acabou de assumir este atendimento`);
+        return;
+      }
+
+      if (!res.ok) {
+        toast.error(json?.error || 'Não foi possível assumir o atendimento.');
+        return;
+      }
+
+      const srvConv = json?.conversation || {};
+      applyConversationPatchLocally(
+        convId,
+        {
+          assigned_user_id: srvConv.assigned_user_id || effectiveUserId,
+          assigned_to: srvConv.assigned_user_id || effectiveUserId,
+          assigned_user_name:
+            srvConv.assigned_user_name ||
+            localUser?.name ||
+            currentUser?.name ||
+            'Você',
+          assigned_at: srvConv.assigned_at || new Date().toISOString(),
+          is_human_controlled: true,
+          is_bot_active: false,
+          status: srvConv.status || 'human_takeover',
+          kanban_stage: srvConv.kanban_stage || 'em_atendimento',
+          stage: srvConv.kanban_stage || 'em_atendimento',
+        },
+        json?.internalMessage
+      );
+      toast.success('Atendimento assumido por você.');
+    } catch (e: any) {
+      toast.error(e?.message || 'Erro de conexão ao assumir atendimento.');
+    } finally {
+      setIsAssignmentActionLoading(false);
+    }
+  };
+
+  const handleConfirmTakeover = async () => {
+    if (!takeoverConfirmTarget || isAssignmentActionLoading) return;
+    const convId = takeoverConfirmTarget.conversationId;
+    const currentTenantId = tenantId || localUser?.tenant_id || currentUser?.tenant_id || 'default';
+
+    setIsAssignmentActionLoading(true);
+    try {
+      const headers = await getAssignmentAuthHeaders(currentTenantId);
+      const res = await fetch(`/api/v1/chat/conversations/${convId}/takeover`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ storeId: currentTenantId, tenantId: currentTenantId }),
+      });
+      const json = await res.json().catch(() => ({}));
+
+      if (!res.ok) {
+        toast.error(json?.error || 'Não foi possível puxar o atendimento.');
+        return;
+      }
+
+      const srvConv = json?.conversation || {};
+      applyConversationPatchLocally(
+        convId,
+        {
+          assigned_user_id: srvConv.assigned_user_id || effectiveUserId,
+          assigned_to: srvConv.assigned_user_id || effectiveUserId,
+          assigned_user_name:
+            srvConv.assigned_user_name ||
+            localUser?.name ||
+            currentUser?.name ||
+            'Você',
+          assigned_at: srvConv.assigned_at || new Date().toISOString(),
+          is_human_controlled: true,
+          is_bot_active: false,
+          status: srvConv.status || 'human_takeover',
+          kanban_stage: srvConv.kanban_stage || 'em_atendimento',
+          stage: srvConv.kanban_stage || 'em_atendimento',
+        },
+        json?.internalMessage
+      );
+      setTakeoverConfirmTarget(null);
+      toast.success('Você puxou este atendimento.');
+    } catch (e: any) {
+      toast.error(e?.message || 'Erro de conexão ao puxar atendimento.');
+    } finally {
+      setIsAssignmentActionLoading(false);
+    }
+  };
+
+  const handleReturnToQueue = async () => {
+    if (!selectedConversation || isAssignmentActionLoading) return;
+    const convId = selectedConversation.id;
+    const currentTenantId = tenantId || localUser?.tenant_id || currentUser?.tenant_id || 'default';
+
+    setIsAssignmentActionLoading(true);
+    try {
+      const headers = await getAssignmentAuthHeaders(currentTenantId);
+      const res = await fetch(`/api/v1/chat/conversations/${convId}/transfer`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          storeId: currentTenantId,
+          tenantId: currentTenantId,
+          conversationId: convId,
+          targetUserId: null,
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast.error(json?.error || 'Não foi possível devolver o atendimento para a fila.');
+        return;
+      }
+
+      const srvConv = json?.conversation || json?.data || {};
+      applyConversationPatchLocally(
+        convId,
+        {
+          assigned_user_id: null,
+          assigned_to: null,
+          assigned_user_name: null,
+          assigned_at: null,
+          is_human_controlled: false,
+          status: srvConv.status || 'OPEN',
+          kanban_stage: srvConv.kanban_stage || 'novos_triagem',
+          stage: srvConv.kanban_stage || 'novos_triagem',
+        },
+        json?.internalMessage
+      );
+      toast.info('Atendimento devolvido para a fila (Aguardando).');
+    } catch (e: any) {
+      toast.error(e?.message || 'Erro ao devolver atendimento para a fila.');
+    } finally {
+      setIsAssignmentActionLoading(false);
+    }
   };
 
   const handleSelectConversation = (conv: any) => {
@@ -2350,89 +2721,87 @@ export const ChatCentral = ({
     setActiveView('CHAT');
   };
 
-  const handleTransfer = async (transferData: { userId?: string, inboxId?: string }) => {
+  const handleTransfer = async (transferData: {
+    userId?: string;
+    targetUserId?: string | null;
+    targetUserName?: string;
+    inboxId?: string;
+  }) => {
     if (!selectedConversation) return;
-    
+
     const convId = selectedConversation.id;
     const currentTenantId = tenantId || localUser?.tenant_id || currentUser?.tenant_id || "default";
-
-    // Optimistic UI update
-    let updated = { ...selectedConversation };
-    
-    if (transferData.userId) {
-       updated.assigned_user_id = transferData.userId;
-       updated.assigned_to = transferData.userId;
-       updated.is_human_controlled = true;
-       updated.is_bot_active = false;
-       updated.status = 'human_takeover';
-       updated.kanban_stage = 'em_atendimento';
-       updated.stage = 'em_atendimento';
-    }
-    
-    if (transferData.inboxId) {
-       updated.inbox_id = transferData.inboxId;
-       if (!transferData.userId) {
-         updated.assigned_user_id = null;
-         updated.assigned_to = null;
-         updated.is_human_controlled = false;
-         updated.is_bot_active = false;
-         updated.status = 'OPEN';
-         updated.kanban_stage = 'novos_triagem';
-         updated.stage = 'novos_triagem';
-       }
-    }
+    const resolvedTargetUserId = transferData.targetUserId ?? transferData.userId;
 
     // Se o operador transferiu para um departamento fora de suas caixas permitidas,
     // a conversa sai da sua visualização de forma suave
-    const isTransferredAwayFromOperator = isOperador && transferData.inboxId && allowedInboxIds.length > 0 && !allowedInboxIds.includes(transferData.inboxId);
-
-    if (isTransferredAwayFromOperator) {
-      setSelectedConversation(null);
-      setConversations(prev => prev.filter(c => c.id !== convId));
-    } else {
-      setSelectedConversation(updated);
-      setConversations(prev => prev.map(c => c.id === convId ? updated : c));
-    }
+    const isTransferredAwayFromOperator =
+      isOperador &&
+      transferData.inboxId &&
+      allowedInboxIds.length > 0 &&
+      !allowedInboxIds.includes(transferData.inboxId);
 
     try {
-      let token = "";
-      try {
-        const { data: sessionData } = await supabase.auth.getSession();
-        token = sessionData?.session?.access_token || "";
-      } catch (_) {}
-
-      const headers: Record<string, string> = {
-        'Content-Type': 'application/json',
-        'x-tenant-id': currentTenantId,
-        'x-user-id': userId || "",
-        'x-user-role': cleanRole || ""
+      const headers = await getAssignmentAuthHeaders(currentTenantId);
+      const bodyPayload: Record<string, any> = {
+        storeId: currentTenantId,
+        tenantId: currentTenantId,
+        conversationId: convId,
+        fromUserId: userId,
       };
-      if (token) headers['Authorization'] = `Bearer ${token}`;
+      if (transferData.inboxId) bodyPayload.inboxId = transferData.inboxId;
+      if (resolvedTargetUserId !== undefined) {
+        bodyPayload.targetUserId = resolvedTargetUserId;
+        if (resolvedTargetUserId) bodyPayload.userId = resolvedTargetUserId;
+      }
 
       const res = await fetch(`/api/v1/chat/conversations/${convId}/transfer`, {
         method: 'POST',
         headers,
-        body: JSON.stringify({
-          storeId: currentTenantId,
-          tenantId: currentTenantId,
-          conversationId: convId,
-          inboxId: transferData.inboxId,
-          userId: transferData.userId,
-          fromUserId: userId
-        })
+        body: JSON.stringify(bodyPayload),
       });
 
+      const json = await res.json().catch(() => ({}));
+
       if (res.ok) {
-        if (!isTransferredAwayFromOperator) {
-          fetchMessages(convId);
+        const srvConv = json?.conversation || json?.data || {};
+        if (isTransferredAwayFromOperator) {
+          setSelectedConversation(null);
+          setConversations((prev) => prev.filter((c) => c.id !== convId));
+        } else {
+          applyConversationPatchLocally(
+            convId,
+            {
+              ...(transferData.inboxId ? { inbox_id: transferData.inboxId } : {}),
+              assigned_user_id: srvConv.assigned_user_id ?? (resolvedTargetUserId || null),
+              assigned_to: srvConv.assigned_user_id ?? (resolvedTargetUserId || null),
+              assigned_user_name:
+                srvConv.assigned_user_name ??
+                (resolvedTargetUserId ? transferData.targetUserName || null : null),
+              assigned_at:
+                srvConv.assigned_at ?? (resolvedTargetUserId ? new Date().toISOString() : null),
+              is_human_controlled: srvConv.is_human_controlled ?? Boolean(resolvedTargetUserId),
+              is_bot_active: srvConv.is_bot_active ?? false,
+              status: srvConv.status || (resolvedTargetUserId ? 'human_takeover' : 'OPEN'),
+              kanban_stage: srvConv.kanban_stage || (resolvedTargetUserId ? 'em_atendimento' : 'novos_triagem'),
+            },
+            json?.internalMessage
+          );
+          if (!json?.internalMessage) {
+            fetchMessages(convId, { background: true });
+          }
         }
+        toast.success(
+          resolvedTargetUserId
+            ? `Atendimento transferido para ${transferData.targetUserName || 'colega'}.`
+            : 'Conversa transferida com sucesso.'
+        );
         fetchConversations();
       } else {
-        const errJson = await res.json().catch(() => ({}));
-        console.error("Erro na transferência de conversa:", errJson.error || res.statusText);
+        toast.error(json?.error || 'Erro ao transferir conversa.');
       }
-    } catch (err) {
-      console.error("Exceção ao disparar transferência de conversa:", err);
+    } catch (err: any) {
+      toast.error(err?.message || 'Erro de conexão ao transferir conversa.');
     }
   };
 
@@ -2486,7 +2855,11 @@ export const ChatCentral = ({
       kanban_stage: 'finalizado',
       stage: 'finalizado',
       is_bot_active: false,
-      is_human_controlled: false
+      is_human_controlled: false,
+      assigned_user_id: null,
+      assigned_to: null,
+      assigned_user_name: null,
+      assigned_at: null,
     };
 
     optimisticLockRef.current[convId] = {
@@ -2510,12 +2883,10 @@ export const ChatCentral = ({
     setActiveView('LIST');
 
     try {
+      const headers = await getAssignmentAuthHeaders(currentTenantId);
       await fetch(`/api/v1/chat/conversations/${convId}/stage`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-tenant-id': currentTenantId
-        },
+        headers,
         body: JSON.stringify({
           storeId: currentTenantId,
           stage: 'finalizado'
@@ -2524,20 +2895,30 @@ export const ChatCentral = ({
     } catch (e) {
       console.warn('Erro ao finalizar conversa na API:', e);
     }
-
-    try {
-      await supabase
-        .from('chat_conversations')
-        .update({
-          status: 'CLOSED',
-          kanban_stage: 'finalizado',
-          is_bot_active: false,
-          is_human_controlled: false,
-          updated_at: new Date().toISOString()
-        })
-        .eq('id', convId);
-    } catch (_) {}
   };
+
+  // Estados de trava visual da conversa selecionada (A = Livre / B = Minha / C = Outro colega)
+  const selectedIsClosed = Boolean(
+    selectedConversation &&
+      (selectedConversation.status === 'CLOSED' ||
+        selectedConversation.status === 'finalizado' ||
+        selectedConversation.kanban_stage === 'CLOSED' ||
+        selectedConversation.kanban_stage === 'finalizado')
+  );
+  const selectedAssignedId = String(
+    selectedConversation?.assigned_user_id || selectedConversation?.assigned_to || ''
+  ).trim();
+  const selectedHasAssignee = Boolean(selectedAssignedId) && !selectedIsClosed;
+  const selectedIsAssignedToMe = Boolean(
+    selectedHasAssignee && isConversationAssignedToIdentifiers(selectedConversation, operatorIdentifiers)
+  );
+  const selectedIsAssignedToOther = selectedHasAssignee && !selectedIsAssignedToMe;
+  const selectedAssigneeFullName =
+    String(selectedConversation?.assigned_user_name || '').trim() || 'Outro colaborador';
+  const selectedAssigneeFirstName = getFirstName(selectedAssigneeFullName, 'Colega');
+  const selectedAssignedAtLabel = formatAssignedTime(
+    selectedConversation?.assigned_at || selectedConversation?.updated_at
+  );
 
   const activeFilterCount =
     ((!isOperador && selectedInboxId !== 'all') || (isOperador && inboxes.length > 1 && selectedInboxId !== inboxes[0]?.id) ? 1 : 0) +
@@ -2900,28 +3281,34 @@ export const ChatCentral = ({
                 )}
               </div>
 
-              {/* Linha 3: Pílulas compactas sem barra de rolagem horizontal */}
+              {/* Linha 3: Pílulas compactas sem barra de rolagem horizontal (Aguardando / Meus / Equipe / Todos / Finalizadas) */}
               <div className="flex flex-wrap items-center gap-1 pt-0.5">
                 {FILTER_TABS.map((tab) => {
                   const isActive = filter.toLowerCase().trim() === tab.id;
                   const count =
-                    tab.id === 'todas'
-                      ? tabCounters.todas
-                      : tab.id === 'minhas'
-                        ? tabCounters.minhas
-                        : tab.id === 'nao_atribuidas'
-                          ? tabCounters.naoAtribuidas
-                          : tabCounters.finalizadas;
+                    tab.id === 'aguardando'
+                      ? tabCounters.aguardando
+                      : tab.id === 'meus'
+                        ? tabCounters.meus
+                        : tab.id === 'equipe'
+                          ? tabCounters.equipe
+                          : tab.id === 'todos'
+                            ? tabCounters.todos
+                            : tabCounters.finalizadas;
                   return (
                     <button
                       key={tab.id}
                       type="button"
                       onClick={() => setFilter(tab.id)}
-                      className={`px-2.5 py-1 rounded-full text-[11px] font-bold transition-all flex items-center gap-1 cursor-pointer ${
+                      className={`px-2 py-1 rounded-full text-[11px] font-bold transition-all flex items-center gap-1 cursor-pointer ${
                         isActive
-                          ? isDarkTheme
-                            ? 'bg-[#00a884]/25 text-[#00a884]'
-                            : 'bg-[#e7fce3] text-[#008069]'
+                          ? tab.id === 'aguardando'
+                            ? isDarkTheme
+                              ? 'bg-amber-500/25 text-amber-300'
+                              : 'bg-amber-100 text-amber-800'
+                            : isDarkTheme
+                              ? 'bg-[#00a884]/25 text-[#00a884]'
+                              : 'bg-[#e7fce3] text-[#008069]'
                           : isDarkTheme
                             ? 'bg-[#202c33] text-[#8696a0] hover:bg-[#2a3942] hover:text-[#e9edef]'
                             : 'bg-[#f0f2f5] text-gray-600 hover:bg-gray-200/70 hover:text-gray-900'
@@ -2931,12 +3318,18 @@ export const ChatCentral = ({
                       <span
                         className={`text-[10px] px-1 rounded-full font-black ${
                           isActive
-                            ? isDarkTheme
-                              ? 'text-[#00a884]'
-                              : 'text-[#008069]'
-                            : isDarkTheme
-                              ? 'text-[#8696a0]'
-                              : 'text-gray-500'
+                            ? tab.id === 'aguardando'
+                              ? isDarkTheme
+                                ? 'text-amber-300'
+                                : 'text-amber-800'
+                              : isDarkTheme
+                                ? 'text-[#00a884]'
+                                : 'text-[#008069]'
+                            : tab.id === 'aguardando' && count > 0
+                              ? 'text-amber-600'
+                              : isDarkTheme
+                                ? 'text-[#8696a0]'
+                                : 'text-gray-500'
                         }`}
                       >
                         {count}
@@ -2958,13 +3351,15 @@ export const ChatCentral = ({
                   <p className={`text-[11px] max-w-xs ${isDarkTheme ? 'text-[#8696a0]' : 'text-gray-500'}`}>
                     {searchQuery
                       ? `Nenhum resultado para "${searchQuery}".`
-                      : filter === 'minhas'
-                        ? 'Você não possui conversas atribuídas no momento.'
-                        : filter === 'nao_atribuidas'
-                          ? 'Não há conversas pendentes na fila.'
-                          : filter === 'finalizadas'
-                            ? 'Nenhum atendimento finalizado neste filtro.'
-                            : 'Nenhuma conversa ativa no momento.'}
+                      : filter === 'meus' || filter === 'minhas'
+                        ? 'Você não possui atendimentos assumidos no momento.'
+                        : filter === 'aguardando' || filter === 'nao_atribuidas'
+                          ? 'Não há clientes aguardando na fila no momento.'
+                          : filter === 'equipe'
+                            ? 'Nenhum colega está atendendo conversas neste filtro.'
+                            : filter === 'finalizadas'
+                              ? 'Nenhum atendimento finalizado neste filtro.'
+                              : 'Nenhuma conversa ativa no momento.'}
                   </p>
                   {(searchQuery || selectedTagId !== 'all' || selectedTeamId !== 'all') && (
                     <button
@@ -3077,11 +3472,40 @@ export const ChatCentral = ({
                             <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-slate-200/80 text-slate-700">
                               Fim
                             </span>
-                          ) : isWaiting || !conv.assigned_user_id ? (
-                            <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-orange-100 text-orange-700">
-                              Fila
+                          ) : conv.assigned_user_id ? (
+                            (() => {
+                              const convIsMine = isConversationAssignedToIdentifiers(conv, operatorIdentifiers);
+                              const assigneeName = String(conv.assigned_user_name || '').trim();
+                              const firstName = assigneeName ? getFirstName(assigneeName) : (convIsMine ? 'Você' : 'Atendido');
+                              const badgeCls = convIsMine
+                                ? isDarkTheme
+                                  ? 'bg-[#00a884]/20 text-[#00a884] border-[#00a884]/40'
+                                  : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                : getAgentBadgeColors(assigneeName || String(conv.assigned_user_id), isDarkTheme);
+                              return (
+                                <span
+                                  className={`text-[9px] font-bold px-1.5 py-0.5 rounded border max-w-[92px] truncate ${badgeCls}`}
+                                  title={
+                                    convIsMine
+                                      ? 'Atendido por você'
+                                      : `Em atendimento com ${assigneeName || 'outro colaborador'}`
+                                  }
+                                >
+                                  👤 {firstName}
+                                </span>
+                              );
+                            })()
+                          ) : (
+                            <span
+                              className={`text-[9px] font-bold px-1.5 py-0.5 rounded border ${
+                                isDarkTheme
+                                  ? 'bg-amber-500/20 text-amber-300 border-amber-500/30'
+                                  : 'bg-amber-50 text-amber-700 border-amber-200'
+                              }`}
+                            >
+                              Aguardando
                             </span>
-                          ) : null}
+                          )}
 
                           {Array.isArray(conv.labels) &&
                             conv.labels.slice(0, 2).map((lbl: any) => (
@@ -3308,18 +3732,42 @@ export const ChatCentral = ({
                       )}
                     </div>
 
-                    {selectedConversation.assigned_user_id ? (
+                    {selectedIsAssignedToMe ? (
                       <>
+                        <span
+                          className={`hidden xl:inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-bold border ${
+                            isDarkTheme
+                              ? 'bg-[#00a884]/20 border-[#00a884]/40 text-[#00a884]'
+                              : 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                          }`}
+                        >
+                          <User className="w-3 h-3" /> Atendido por você
+                        </span>
                         <button
                           type="button"
+                          disabled={isAssignmentActionLoading}
                           onClick={() => setIsTransferModalOpen(true)}
-                          className={`px-2.5 py-1 text-[11px] font-bold rounded-lg border transition-colors cursor-pointer ${
+                          className={`px-2 py-1 text-[11px] font-bold rounded-lg border transition-colors cursor-pointer disabled:opacity-50 ${
                             isDarkTheme
                               ? 'bg-[#111b21] border-[#2a3942] text-[#e9edef] hover:bg-[#2a3942]'
                               : 'bg-white border-gray-200 text-gray-700 hover:bg-gray-100'
                           }`}
                         >
                           Transferir
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isAssignmentActionLoading}
+                          onClick={handleReturnToQueue}
+                          title="Devolver conversa para a fila Aguardando"
+                          className={`px-2 py-1 text-[11px] font-bold rounded-lg border transition-colors cursor-pointer disabled:opacity-50 flex items-center gap-1 ${
+                            isDarkTheme
+                              ? 'bg-amber-950/40 border-amber-700/50 text-amber-300 hover:bg-amber-900/50'
+                              : 'bg-amber-50 border-amber-200 text-amber-800 hover:bg-amber-100'
+                          }`}
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          <span className="hidden lg:inline">Devolver p/ fila</span>
                         </button>
                         <button
                           type="button"
@@ -3333,13 +3781,43 @@ export const ChatCentral = ({
                           <CheckCircle2 className="w-3 h-3" /> Finalizar
                         </button>
                       </>
+                    ) : selectedIsAssignedToOther ? (
+                      <>
+                        <span
+                          className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-bold border ${getAgentBadgeColors(
+                            selectedAssigneeFullName,
+                            isDarkTheme
+                          )}`}
+                          title={`Em atendimento com ${selectedAssigneeFullName}`}
+                        >
+                          <Lock className="w-3 h-3" /> Com {selectedAssigneeFirstName}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={isAssignmentActionLoading}
+                          onClick={() =>
+                            setTakeoverConfirmTarget({
+                              conversationId: selectedConversation.id,
+                              assignedUserName: selectedAssigneeFullName,
+                            })
+                          }
+                          className={`px-2.5 py-1 text-[11px] font-bold rounded-lg border transition-colors cursor-pointer disabled:opacity-50 ${
+                            isDarkTheme
+                              ? 'bg-[#111b21] border-[#2a3942] text-[#e9edef] hover:bg-[#2a3942]'
+                              : 'bg-white border-gray-300 text-gray-700 hover:bg-gray-100'
+                          }`}
+                        >
+                          Puxar atendimento
+                        </button>
+                      </>
                     ) : (
                       <button
                         type="button"
+                        disabled={isAssignmentActionLoading}
                         onClick={handleAssumeConversation}
-                        className="flex items-center gap-1 px-3 py-1 bg-[#00a884] hover:bg-[#008f6f] text-white text-[11px] font-bold rounded-lg transition-colors shadow-2xs cursor-pointer"
+                        className="flex items-center gap-1 px-3 py-1 bg-[#00a884] hover:bg-[#008f6f] text-white text-[11px] font-bold rounded-lg transition-colors shadow-2xs cursor-pointer disabled:opacity-60"
                       >
-                        <UserPlus className="w-3 h-3" /> Assumir
+                        <UserPlus className="w-3 h-3" /> {isAssignmentActionLoading ? 'Assumindo...' : 'Assumir'}
                       </button>
                     )}
 
@@ -3434,13 +3912,28 @@ export const ChatCentral = ({
                       )}
                     </button>
 
-                    {!selectedConversation.assigned_user_id ? (
+                    {!selectedHasAssignee ? (
                       <button
                         type="button"
+                        disabled={isAssignmentActionLoading}
                         onClick={handleAssumeConversation}
-                        className="flex items-center gap-1 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl transition-colors shadow-sm"
+                        className="flex items-center gap-1 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl transition-colors shadow-sm disabled:opacity-60"
                       >
                         <UserPlus className="w-3.5 h-3.5" /> <span>Assumir</span>
+                      </button>
+                    ) : selectedIsAssignedToOther ? (
+                      <button
+                        type="button"
+                        disabled={isAssignmentActionLoading}
+                        onClick={() =>
+                          setTakeoverConfirmTarget({
+                            conversationId: selectedConversation.id,
+                            assignedUserName: selectedAssigneeFullName,
+                          })
+                        }
+                        className="flex items-center gap-1 px-2.5 py-1.5 bg-gray-100 hover:bg-gray-200 text-gray-700 text-xs font-bold rounded-xl border border-gray-300 transition-colors"
+                      >
+                        <Lock className="w-3.5 h-3.5" /> <span>Puxar</span>
                       </button>
                     ) : (
                       <div className="relative">
@@ -3459,7 +3952,10 @@ export const ChatCentral = ({
                               className="fixed inset-0 z-40"
                               onClick={() => setIsMenuOpen(false)}
                             />
-                            <div className="absolute right-0 top-full mt-2 w-52 max-w-[calc(100vw-2rem)] bg-white rounded-xl shadow-2xl border border-gray-100 py-1.5 z-[100] origin-top-right animate-in fade-in zoom-in-95">
+                            <div className="absolute right-0 top-full mt-2 w-56 max-w-[calc(100vw-2rem)] bg-white rounded-xl shadow-2xl border border-gray-100 py-1.5 z-[100] origin-top-right animate-in fade-in zoom-in-95">
+                              <div className="px-4 py-2 text-[11px] font-bold text-emerald-700 bg-emerald-50/70 border-b border-gray-100">
+                                Atendido por você
+                              </div>
                               <button
                                 type="button"
                                 onClick={() => {
@@ -3470,6 +3966,17 @@ export const ChatCentral = ({
                               >
                                 <UserPlus className="w-4 h-4 text-gray-500" />
                                 Transferir Atendimento
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  handleReturnToQueue();
+                                  setIsMenuOpen(false);
+                                }}
+                                className="w-full text-left px-4 py-2.5 text-xs font-bold text-amber-700 hover:bg-amber-50 flex items-center gap-2"
+                              >
+                                <RotateCcw className="w-4 h-4 text-amber-600" />
+                                Devolver para a fila
                               </button>
                               <button
                                 type="button"
@@ -3548,6 +4055,33 @@ export const ChatCentral = ({
                   ) : null}
 
                   {messages.map((msg, index) => {
+                    // Eventos internos discretos de atendimento (claim / takeover / transfer / fila)
+                    // Nunca enviados ao WhatsApp e diferenciados visualmente dos balões de conversa
+                    if (isInternalTimelineMessage(msg)) {
+                      const evtTime = formatAssignedTime(msg.created_at);
+                      return (
+                        <div
+                          key={`${msg.id || 'sys'}_${index}`}
+                          className="flex justify-center my-2 px-4 select-none"
+                        >
+                          <div
+                            className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-medium border shadow-2xs ${
+                              isDarkTheme
+                                ? 'bg-[#182229]/90 border-[#2a3942] text-[#aebac1]'
+                                : 'bg-gray-100/95 border-gray-200/90 text-gray-600'
+                            }`}
+                          >
+                            <span>{msg.content}</span>
+                            {evtTime && (
+                              <span className="opacity-65 font-mono text-[10px]">
+                                • {evtTime}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    }
+
                     const deleted = isMsgDeleted(msg);
                     const allowDelete = canDeleteMessage(msg);
                     const rawUrl = deleted
@@ -3952,8 +4486,8 @@ export const ChatCentral = ({
                   })}
                 </div>
 
-                {/* Área de envio (rodapé) compacta estilo WhatsApp Web */}
-                {selectedConversation.assigned_user_id ? (
+                {/* Área de envio (rodapé) compacta estilo WhatsApp Web com Trava Visual (Estados A / B / C) */}
+                {selectedIsAssignedToMe ? (
                   <div
                     className={`px-3 py-2 border-t pb-safe flex-shrink-0 ${
                       isDarkTheme
@@ -4188,6 +4722,59 @@ export const ChatCentral = ({
                       </button>
                     </div>
                   </div>
+                ) : selectedIsAssignedToOther ? (
+                  <div
+                    className={`px-4 py-3.5 border-t pb-safe flex-shrink-0 flex flex-col sm:flex-row items-center justify-between gap-3 ${
+                      isDarkTheme
+                        ? 'bg-[#202c33] border-[#2a3942] text-[#e9edef]'
+                        : 'bg-[#f0f2f5] border-gray-200 text-gray-700'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <div
+                        className={`w-8 h-8 rounded-full flex items-center justify-center shrink-0 ${
+                          isDarkTheme ? 'bg-[#2a3942] text-amber-300' : 'bg-amber-100 text-amber-700'
+                        }`}
+                      >
+                        <Lock className="w-4 h-4" />
+                      </div>
+                      <div className="min-w-0">
+                        <p className="text-xs font-bold truncate">
+                          Em atendimento com{' '}
+                          <span className={isDarkTheme ? 'text-white' : 'text-gray-900'}>
+                            {selectedAssigneeFullName}
+                          </span>
+                          {selectedAssignedAtLabel ? ` desde ${selectedAssignedAtLabel}` : ''}
+                        </p>
+                        <p
+                          className={`text-[11px] truncate ${
+                            isDarkTheme ? 'text-[#8696a0]' : 'text-gray-500'
+                          }`}
+                        >
+                          Modo somente leitura — puxe o atendimento para assumir e responder ao cliente.
+                        </p>
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={isAssignmentActionLoading}
+                      onClick={() =>
+                        setTakeoverConfirmTarget({
+                          conversationId: selectedConversation.id,
+                          assignedUserName: selectedAssigneeFullName,
+                        })
+                      }
+                      className={`px-4 py-2 rounded-xl text-xs font-bold border transition-colors shrink-0 cursor-pointer disabled:opacity-60 flex items-center gap-1.5 ${
+                        isDarkTheme
+                          ? 'bg-[#111b21] border-[#2a3942] text-[#e9edef] hover:bg-[#2a3942]'
+                          : 'bg-white border-gray-300 text-gray-800 hover:bg-gray-100 shadow-2xs'
+                      }`}
+                    >
+                      <UserPlus className="w-3.5 h-3.5" />
+                      <span>Puxar atendimento</span>
+                    </button>
+                  </div>
                 ) : (
                   <div
                     className={`p-4 border-t text-center flex flex-col items-center justify-center pb-safe flex-shrink-0 ${
@@ -4201,10 +4788,12 @@ export const ChatCentral = ({
                     </p>
                     <button
                       type="button"
+                      disabled={isAssignmentActionLoading}
                       onClick={handleAssumeConversation}
-                      className="px-5 py-2 bg-[#00a884] hover:bg-[#008f6f] text-white text-xs font-bold rounded-xl shadow-sm transition-all flex items-center gap-2 cursor-pointer"
+                      className="px-5 py-2 bg-[#00a884] hover:bg-[#008f6f] text-white text-xs font-bold rounded-xl shadow-sm transition-all flex items-center gap-2 cursor-pointer disabled:opacity-60"
                     >
-                      <UserPlus className="w-4 h-4" /> Assumir Atendimento
+                      <UserPlus className="w-4 h-4" />
+                      <span>{isAssignmentActionLoading ? 'Assumindo atendimento...' : 'Assumir atendimento'}</span>
                     </button>
                   </div>
                 )}
@@ -4614,8 +5203,59 @@ export const ChatCentral = ({
         isOpen={isTransferModalOpen}
         onClose={() => setIsTransferModalOpen(false)}
         onTransfer={handleTransfer}
+        onReturnToQueue={selectedIsAssignedToMe ? handleReturnToQueue : undefined}
         tenantId={tenantId}
+        currentAssigneeId={selectedConversation?.assigned_user_id || null}
       />
+
+      {/* Modal de Confirmação para Puxar Atendimento (Takeover) */}
+      {takeoverConfirmTarget && (
+        <div
+          className="fixed inset-0 z-50 bg-black/50 backdrop-blur-[1px] flex items-center justify-center p-4 animate-in fade-in duration-150"
+          onClick={() => {
+            if (!isAssignmentActionLoading) setTakeoverConfirmTarget(null);
+          }}
+        >
+          <div
+            className="bg-white rounded-2xl shadow-2xl border border-gray-200 w-full max-w-sm p-5 space-y-4 animate-in zoom-in-95 duration-150"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-full bg-amber-100 text-amber-700 flex items-center justify-center shrink-0">
+                <UserPlus className="w-5 h-5" />
+              </div>
+              <div className="min-w-0">
+                <h3 className="text-sm font-black text-gray-900">Puxar atendimento?</h3>
+                <p className="text-xs text-gray-600 mt-1 leading-relaxed">
+                  Tem certeza que deseja puxar este atendimento de{' '}
+                  <strong className="text-gray-900">{takeoverConfirmTarget.assignedUserName}</strong>?
+                  O histórico permanecerá visível e você passará a responder ao cliente.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={isAssignmentActionLoading}
+                onClick={() => setTakeoverConfirmTarget(null)}
+                className="px-3.5 py-2 rounded-xl text-xs font-bold text-gray-600 hover:bg-gray-100 transition-colors cursor-pointer disabled:opacity-50"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={isAssignmentActionLoading}
+                onClick={handleConfirmTakeover}
+                className="px-4 py-2 rounded-xl text-xs font-black bg-[#00a884] hover:bg-[#008f6f] text-white transition-colors cursor-pointer disabled:opacity-60 flex items-center gap-1.5"
+              >
+                <UserPlus className="w-3.5 h-3.5" />
+                <span>{isAssignmentActionLoading ? 'Puxando...' : 'Puxar atendimento'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {!isOperador && !isChatOnly && (
         <WhatsAppConnectModal

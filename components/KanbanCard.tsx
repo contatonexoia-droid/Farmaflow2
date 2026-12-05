@@ -199,12 +199,44 @@ export const KanbanCard: React.FC<KanbanCardProps> = ({
           </span>
         )}
 
-        {/* Assigned operator badge */}
-        {conversation.assigned_user_id && (
-          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 bg-blue-50 border border-blue-200 text-blue-700 text-[10px] font-medium rounded-lg">
-            <span>👤 Atribuído</span>
-          </span>
-        )}
+        {/* Assigned operator badge (or Aguardando when open & unassigned) */}
+        {(() => {
+          const isClosedCard =
+            conversation.status === 'CLOSED' ||
+            conversation.status === 'finalizado' ||
+            conversation.kanban_stage === 'CLOSED' ||
+            conversation.kanban_stage === 'finalizado';
+          if (isClosedCard) return null;
+          if (conversation.assigned_user_id) {
+            const rawName = String(conversation.assigned_user_name || '').trim();
+            const firstName = rawName ? rawName.split(/\s+/)[0] : 'Atribuído';
+            const palette = [
+              'bg-blue-50 border-blue-200 text-blue-700',
+              'bg-indigo-50 border-indigo-200 text-indigo-700',
+              'bg-teal-50 border-teal-200 text-teal-700',
+              'bg-violet-50 border-violet-200 text-violet-700',
+              'bg-rose-50 border-rose-200 text-rose-700',
+              'bg-cyan-50 border-cyan-200 text-cyan-700',
+            ];
+            const seed = rawName || String(conversation.assigned_user_id);
+            let h = 0;
+            for (let i = 0; i < seed.length; i++) h = seed.charCodeAt(i) + ((h << 5) - h);
+            const badgeCls = palette[Math.abs(h) % palette.length];
+            return (
+              <span
+                className={`inline-flex items-center gap-1 px-1.5 py-0.5 border text-[10px] font-bold rounded-lg ${badgeCls}`}
+                title={rawName ? `Em atendimento com ${rawName}` : 'Em atendimento'}
+              >
+                <span>👤 {firstName}</span>
+              </span>
+            );
+          }
+          return (
+            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 bg-amber-50 border border-amber-200 text-amber-700 text-[10px] font-bold rounded-lg">
+              <span>Aguardando</span>
+            </span>
+          );
+        })()}
 
         {/* Labels / Tags */}
         {conversation.labels && conversation.labels.map((lbl: any) => (
