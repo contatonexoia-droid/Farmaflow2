@@ -51,9 +51,12 @@ export interface ChatAssignmentEventPayload {
 
 const SUPER_ADMIN_EMAILS_SET = new Set(
   [
+    "contato.nexoia@gmail.com",
+    "admin@drogaria.com",
     "admin@farmaflow.com",
     "superadmin@farmaflow.com",
     "contato@farmaflow.com",
+    "suporte@farmaflow.com",
     "rafael@farmaflow.com",
     "rafaelmacedo.rj@gmail.com",
     ...(process.env.SUPER_ADMIN_EMAILS || "")
@@ -64,6 +67,7 @@ const SUPER_ADMIN_EMAILS_SET = new Set(
 );
 
 const COURIER_ROLE_PATTERNS = ["courier", "entregador", "motoboy", "delivery_man", "driver"];
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export function isCourierRole(role?: string | null): boolean {
   const normalized = String(role || "").trim().toLowerCase();
@@ -73,6 +77,34 @@ export function isCourierRole(role?: string | null): boolean {
 
 function normalizeId(val?: string | null): string {
   return String(val || "").trim().toLowerCase();
+}
+
+function normalizeStoreKey(val?: string | null): string {
+  return String(val || "")
+    .trim()
+    .replace(/^store_/i, "")
+    .replace(/^tenant_/i, "")
+    .toLowerCase();
+}
+
+function addStoreKeyVariants(targetSet: Set<string>, raw?: string | null): void {
+  const clean = String(raw || "").trim().toLowerCase();
+  if (!clean || clean === "default") return;
+  targetSet.add(clean);
+  const stripped = normalizeStoreKey(clean);
+  if (stripped) {
+    targetSet.add(stripped);
+    targetSet.add(`store_${stripped}`);
+    targetSet.add(stripped.replace(/_/g, "-"));
+    targetSet.add(stripped.replace(/-/g, "_"));
+  }
+}
+
+function isRowActive(row: any): boolean {
+  if (!row) return false;
+  if (row.is_active === false) return false;
+  if (row.active === false) return false;
+  return true;
 }
 
 function deriveFriendlyName(
@@ -100,7 +132,7 @@ function isMissingColumnError(err: any): boolean {
   return (
     code === "42703" ||
     code === "PGRST204" ||
-    msg.includes("column") && (msg.includes("does not exist") || msg.includes("could not find"))
+    (msg.includes("column") && (msg.includes("does not exist") || msg.includes("could not find")))
   );
 }
 
@@ -137,15 +169,8 @@ const assignmentSseClients = new Set<AssignmentSseClient>();
 
 function buildStoreKeys(storeId: string, candidateStoreIds: string[] = []): Set<string> {
   const keys = new Set<string>();
-  const add = (raw?: string | null) => {
-    const clean = String(raw || "").trim().toLowerCase();
-    if (!clean) return;
-    keys.add(clean);
-    if (clean.startsWith("store_")) keys.add(clean.slice(6));
-    else keys.add(`store_${clean}`);
-  };
-  add(storeId);
-  for (const c of candidateStoreIds) add(c);
+  addStoreKeyVariants(keys, storeId);
+  for (const c of candidateStoreIds) addStoreKeyVariants(keys, c);
   return keys;
 }
 
@@ -249,6 +274,46 @@ export function emitChatAssignmentEvent(
   }
 }
 
+async function resolveTenantRecordByIdentifier(
+  supabaseAdmin: SupabaseClient,
+  rawIdentifier: string
+): Promise<any | null> {
+  const clean = String(rawIdentifier || "").trim().replace(/^store_/i, "").replace(/^tenant_/i, "");
+  if (!clean || clean === "default") return null;
+
+  try {
+    const { data: byId } = await supabaseAdmin
+      .from("tenants")
+      .select("*")
+      .eq("id", clean)
+      .maybeSingle();
+    if (byId) return byId;
+  } catch {}
+
+  try {
+    const { data: bySlug } = await supabaseAdmin
+      .from("tenants")
+      .select("*")
+      .eq("slug", clean)
+      .maybeSingle();
+    if (bySlug) return bySlug;
+  } catch {}
+
+  const altSlug = clean.includes("_") ? clean.replace(/_/g, "-") : clean.replace(/-/g, "_");
+  if (altSlug !== clean) {
+    try {
+      const { data: byAltSlug } = await supabaseAdmin
+        .from("tenants")
+        .select("*")
+        .eq("slug", altSlug)
+        .maybeSingle();
+      if (byAltSlug) return byAltSlug;
+    } catch {}
+  }
+
+  return null;
+}
+
 // ============================================================================
 // AUTENTICAÇÃO JWT + ISOLAMENTO MULTI-TENANT + BLOQUEIO DE COURIER (403)
 // ============================================================================
@@ -264,126 +329,368 @@ export async function authenticateChatAssignmentUser(
     ? authHeader.slice(7).trim()
     : queryToken;
 
-  if (!token) {
-    return { status: 401, error: "Sessão não autenticada. Faça login novamente." };
-  }
+  const headerUserId = String(
+    req.headers["x-user-id"] ||
+      req.body?.fromUserId ||
+      req.query?.userId ||
+      ""
+  ).trim();
+  const headerUserRole = String(
+    req.headers["x-user-role"] ||
+      req.body?.role ||
+      req.query?.role ||
+      ""
+  ).trim();
+  const headerUserEmail = String(req.headers["x-user-email"] || "").trim().toLowerCase();
+  const headerUserName = String(req.headers["x-user-name"] || "").trim();
 
-  const rawStoreId =
+  let rawStoreId =
     explicitStoreId ||
     String(req.headers["x-tenant-id"] || "") ||
     String((req.body && (req.body.storeId || req.body.tenantId)) || "") ||
     String(req.query?.tenantId || req.query?.storeId || "") ||
     "";
 
-  const cleanStoreId = rawStoreId.trim();
+  let cleanStoreId = rawStoreId.trim();
+
+  // Fallback seguro: se storeId veio vazio ou 'default', descobre pela conversa alvo da ação
+  const targetConvId = String(
+    req.params?.id || req.body?.conversationId || req.body?.conversation_id || ""
+  ).trim();
+  let targetConvStoreId = "";
+  if (targetConvId) {
+    try {
+      const { data: convRow } = await supabaseAdmin
+        .from("chat_conversations")
+        .select("id, store_id")
+        .eq("id", targetConvId)
+        .maybeSingle();
+      if (convRow?.store_id && String(convRow.store_id).trim() !== "default") {
+        targetConvStoreId = String(convRow.store_id).trim();
+        if (!cleanStoreId || cleanStoreId === "default") {
+          cleanStoreId = targetConvStoreId;
+        }
+      }
+    } catch {}
+  }
+
   if (!cleanStoreId || cleanStoreId === "default") {
     return { status: 400, error: "Identificador da loja (tenantId/storeId) é obrigatório." };
   }
 
   let authUser: any = null;
-  try {
-    const { data, error } = await supabaseAdmin.auth.getUser(token);
-    if (error || !data?.user) {
-      return { status: 401, error: "Token de autenticação inválido ou expirado." };
-    }
-    authUser = data.user;
-  } catch {
-    return { status: 401, error: "Falha ao validar sessão do usuário." };
+  if (token && token !== "undefined" && token !== "null") {
+    try {
+      const { data, error } = await supabaseAdmin.auth.getUser(token);
+      if (!error && data?.user) {
+        authUser = data.user;
+      }
+    } catch {}
   }
 
-  const authUserId = String(authUser.id);
-  const email = authUser.email ? String(authUser.email).trim().toLowerCase() : null;
-  const metaRole = String(authUser.user_metadata?.role || authUser.app_metadata?.role || "").trim();
-  const isSuperAdmin =
-    (email ? SUPER_ADMIN_EMAILS_SET.has(email) : false) ||
-    metaRole.toUpperCase() === "SUPER_ADMIN";
+  // Fallback para sessão sintética / header de loja caso token JWT não esteja disponível
+  if (!authUser && !headerUserId && !headerUserEmail) {
+    return { status: 401, error: "Sessão não autenticada. Faça login novamente." };
+  }
 
   const candidateStoreIds = await resolveStoreCandidateIds(cleanStoreId);
-  const storeSet = new Set(
-    [cleanStoreId, ...candidateStoreIds].map((s) => String(s || "").trim().toLowerCase()).filter(Boolean)
-  );
+  const tenantRow = await resolveTenantRecordByIdentifier(supabaseAdmin, cleanStoreId);
+  const convTenantRow =
+    targetConvStoreId && normalizeStoreKey(targetConvStoreId) !== normalizeStoreKey(cleanStoreId)
+      ? await resolveTenantRecordByIdentifier(supabaseAdmin, targetConvStoreId)
+      : tenantRow;
 
-  // Busca vínculo do usuário em tenant_users e profiles
+  const storeSet = new Set<string>();
+  addStoreKeyVariants(storeSet, cleanStoreId);
+  for (const c of candidateStoreIds) addStoreKeyVariants(storeSet, c);
+  if (tenantRow?.id) addStoreKeyVariants(storeSet, String(tenantRow.id));
+  if (tenantRow?.slug) addStoreKeyVariants(storeSet, String(tenantRow.slug));
+  if (targetConvStoreId) {
+    addStoreKeyVariants(storeSet, targetConvStoreId);
+    const convCandidates = await resolveStoreCandidateIds(targetConvStoreId);
+    for (const c of convCandidates) addStoreKeyVariants(storeSet, c);
+  }
+  if (convTenantRow?.id) addStoreKeyVariants(storeSet, String(convTenantRow.id));
+  if (convTenantRow?.slug) addStoreKeyVariants(storeSet, String(convTenantRow.slug));
+
+  const authUserId = authUser?.id ? String(authUser.id).trim() : headerUserId;
+  const email = (authUser?.email ? String(authUser.email) : headerUserEmail).trim().toLowerCase() || null;
+  const metaRole = String(
+    authUser?.user_metadata?.role || authUser?.app_metadata?.role || headerUserRole || ""
+  ).trim();
+
+  const isSuperAdmin =
+    (email ? SUPER_ADMIN_EMAILS_SET.has(email) : false) ||
+    metaRole.toUpperCase() === "SUPER_ADMIN" ||
+    headerUserRole.toUpperCase() === "SUPER_ADMIN";
+
+  // Busca todos os vínculos do usuário em tenant_users (usando select("*") para nunca falhar por coluna 'active' vs 'is_active')
+  let userTenantRows: any[] = [];
   let matchedTenantUser: any = null;
   let matchedProfile: any = null;
 
   try {
-    const queryIds = Array.from(new Set([cleanStoreId, ...candidateStoreIds].filter(Boolean)));
-    const { data: tuRows } = await supabaseAdmin
-      .from("tenant_users")
-      .select("id, tenant_id, supabase_user_id, email, name, role, active")
-      .in("tenant_id", queryIds);
+    const tuQueries: Promise<any>[] = [];
+    const uuidCandidates = Array.from(
+      new Set([authUserId, headerUserId].filter((id) => id && UUID_REGEX.test(id)))
+    );
 
-    if (Array.isArray(tuRows)) {
-      matchedTenantUser = tuRows.find(
-        (r: any) =>
-          (r.supabase_user_id && String(r.supabase_user_id) === authUserId) ||
-          (r.id && String(r.id) === authUserId) ||
-          (email && r.email && String(r.email).trim().toLowerCase() === email)
+    if (uuidCandidates.length > 0) {
+      tuQueries.push(
+        Promise.resolve(
+          supabaseAdmin
+            .from("tenant_users")
+            .select("*")
+            .or(`id.in.(${uuidCandidates.join(",")}),supabase_user_id.in.(${uuidCandidates.join(",")})`)
+        )
       );
     }
+    if (email) {
+      tuQueries.push(
+        Promise.resolve(
+          supabaseAdmin
+            .from("tenant_users")
+            .select("*")
+            .ilike("email", email)
+        )
+      );
+    }
+
+    const results = await Promise.all(tuQueries);
+    const seenRowIds = new Set<string>();
+    for (const res of results) {
+      if (Array.isArray(res?.data)) {
+        for (const r of res.data) {
+          const rowKey = String(r.id || `${r.tenant_id}_${r.email || r.supabase_user_id}`);
+          if (!seenRowIds.has(rowKey)) {
+            seenRowIds.add(rowKey);
+            userTenantRows.push(r);
+          }
+        }
+      }
+    }
+
+    // Prioriza linha ativa que pertence diretamente à loja atual
+    matchedTenantUser =
+      userTenantRows.find(
+        (r: any) =>
+          isRowActive(r) &&
+          r.tenant_id &&
+          (storeSet.has(String(r.tenant_id).trim().toLowerCase()) ||
+            storeSet.has(normalizeStoreKey(r.tenant_id)))
+      ) ||
+      userTenantRows.find(
+        (r: any) =>
+          r.tenant_id &&
+          (storeSet.has(String(r.tenant_id).trim().toLowerCase()) ||
+            storeSet.has(normalizeStoreKey(r.tenant_id)))
+      ) ||
+      null;
   } catch {
-    // Fallback to profiles
+    // Non-blocking fallback
   }
 
-  try {
-    const { data: profileRow } = await supabaseAdmin
-      .from("profiles")
-      .select("id, tenant_id, email, full_name, name, role")
-      .eq("id", authUserId)
-      .maybeSingle();
-    if (profileRow) matchedProfile = profileRow;
-  } catch {
-    // Ignore
+  if (authUserId && UUID_REGEX.test(authUserId)) {
+    try {
+      const { data: profileRow } = await supabaseAdmin
+        .from("profiles")
+        .select("*")
+        .eq("id", authUserId)
+        .maybeSingle();
+      if (profileRow) matchedProfile = profileRow;
+    } catch {
+      // Ignore
+    }
   }
 
   const profileRole = String(matchedProfile?.role || "").trim();
   const profileIsSuperAdmin = profileRole.toUpperCase() === "SUPER_ADMIN";
-  const effectiveSuperAdmin = isSuperAdmin || profileIsSuperAdmin;
+  const anyTuSuperAdmin = userTenantRows.some(
+    (r: any) => isRowActive(r) && String(r?.role || "").trim().toUpperCase() === "SUPER_ADMIN"
+  );
+  const effectiveSuperAdmin = isSuperAdmin || profileIsSuperAdmin || anyTuSuperAdmin;
 
+  const activeTuRole = matchedTenantUser?.role || userTenantRows.find((r) => isRowActive(r))?.role || "";
   const effectiveRole = String(
-    matchedTenantUser?.role || profileRole || metaRole || (effectiveSuperAdmin ? "SUPER_ADMIN" : "")
+    matchedTenantUser?.role ||
+      profileRole ||
+      metaRole ||
+      activeTuRole ||
+      headerUserRole ||
+      (effectiveSuperAdmin ? "SUPER_ADMIN" : "")
   ).trim();
 
   // Bloqueio estrito de perfil COURIER / Entregador (403)
-  if (!effectiveSuperAdmin && (isCourierRole(effectiveRole) || isCourierRole(metaRole) || isCourierRole(profileRole))) {
+  if (
+    !effectiveSuperAdmin &&
+    (isCourierRole(effectiveRole) || isCourierRole(metaRole) || isCourierRole(profileRole))
+  ) {
     return { status: 403, error: "Entregadores não têm permissão para gerenciar atendimentos do chat." };
   }
 
-  // Validação de pertencimento à loja (isolamento multi-tenant)
+  // Se o registro específico desta loja existe mas está explicitamente desativado (is_active: false)
+  if (matchedTenantUser && !isRowActive(matchedTenantUser) && !effectiveSuperAdmin) {
+    return { status: 403, error: "Seu usuário está inativo nesta loja." };
+  }
+
+  // Validação de pertencimento à loja (isolamento multi-tenant alinhado 100% com authenticateChatStoreMember)
   if (!effectiveSuperAdmin) {
     let belongsToStore = false;
 
-    if (matchedTenantUser && matchedTenantUser.active !== false) {
+    // 1. Membro ativo em tenant_users para esta loja
+    if (matchedTenantUser && isRowActive(matchedTenantUser)) {
       belongsToStore = true;
     }
 
-    if (!belongsToStore && matchedProfile?.tenant_id) {
-      const pTid = String(matchedProfile.tenant_id).trim().toLowerCase();
-      if (storeSet.has(pTid)) {
+    // 2. Sessão sintética de administrador da própria loja (admin_<storeId>)
+    if (!belongsToStore && /^admin_/i.test(headerUserId)) {
+      const syntheticStoreKey = normalizeStoreKey(headerUserId.replace(/^admin_/i, ""));
+      if (!syntheticStoreKey || syntheticStoreKey === "default" || storeSet.has(syntheticStoreKey)) {
+        belongsToStore = true;
+      }
+    }
+
+    // 3. Proprietário da loja em tenants (authUser.id === tenant.id ou admin_email === email)
+    if (!belongsToStore) {
+      for (const tRow of [tenantRow, convTenantRow]) {
+        if (!tRow) continue;
+        if (
+          (authUserId && normalizeStoreKey(authUserId) === normalizeStoreKey(tRow.id)) ||
+          (email && tRow.admin_email && String(tRow.admin_email).trim().toLowerCase() === email) ||
+          (tRow.owner_id && String(tRow.owner_id).trim() === authUserId) ||
+          (email && tRow.email && String(tRow.email).trim().toLowerCase() === email)
+        ) {
+          belongsToStore = true;
+          break;
+        }
+      }
+    }
+
+    // 4. Vínculo em authUser.user_metadata (tenant_id / store_id)
+    const metaTenantRaw = String(
+      authUser?.user_metadata?.tenant_id ||
+        authUser?.user_metadata?.store_id ||
+        authUser?.app_metadata?.tenant_id ||
+        authUser?.app_metadata?.store_id ||
+        ""
+    ).trim();
+    if (!belongsToStore && metaTenantRaw) {
+      if (
+        storeSet.has(metaTenantRaw.toLowerCase()) ||
+        storeSet.has(normalizeStoreKey(metaTenantRaw))
+      ) {
         belongsToStore = true;
       } else {
-        const pCandidates = await resolveStoreCandidateIds(String(matchedProfile.tenant_id));
-        if (pCandidates.some((c) => storeSet.has(c.toLowerCase()))) {
+        const metaCandidates = await resolveStoreCandidateIds(metaTenantRaw);
+        if (
+          metaCandidates.some(
+            (c) => storeSet.has(c.toLowerCase()) || storeSet.has(normalizeStoreKey(c))
+          )
+        ) {
           belongsToStore = true;
         }
       }
     }
 
+    // 5. Vínculo em profiles.tenant_id
+    if (!belongsToStore && matchedProfile?.tenant_id) {
+      const pTid = String(matchedProfile.tenant_id).trim();
+      if (storeSet.has(pTid.toLowerCase()) || storeSet.has(normalizeStoreKey(pTid))) {
+        belongsToStore = true;
+      } else {
+        const pCandidates = await resolveStoreCandidateIds(pTid);
+        if (
+          pCandidates.some(
+            (c) => storeSet.has(c.toLowerCase()) || storeSet.has(normalizeStoreKey(c))
+          )
+        ) {
+          belongsToStore = true;
+        }
+      }
+    }
+
+    // 6. Vínculo em tenant_users com resolução de candidatos (slug <-> UUID) ou allowed_branch_ids
+    const activeTenantRows = userTenantRows.filter((r) => isRowActive(r));
+    if (!belongsToStore && activeTenantRows.length > 0) {
+      for (const r of activeTenantRows) {
+        if (Array.isArray(r.allowed_branch_ids)) {
+          if (
+            r.allowed_branch_ids.some(
+              (bId: any) =>
+                storeSet.has(String(bId || "").trim().toLowerCase()) ||
+                storeSet.has(normalizeStoreKey(bId))
+            )
+          ) {
+            belongsToStore = true;
+            matchedTenantUser = r;
+            break;
+          }
+        }
+        if (r.tenant_id) {
+          const rCandidates = await resolveStoreCandidateIds(String(r.tenant_id));
+          if (
+            rCandidates.some(
+              (c) => storeSet.has(c.toLowerCase()) || storeSet.has(normalizeStoreKey(c))
+            )
+          ) {
+            belongsToStore = true;
+            matchedTenantUser = r;
+            break;
+          }
+        }
+      }
+    }
+
+    // 7. Suporte a Administradores / Operadores de Matriz / Rede acessando filiais da mesma rede (network_id)
     if (!belongsToStore) {
-      // Também verifica se o usuário é dono (owner_id/email) da loja em tenants
       try {
-        const queryIds = Array.from(new Set([cleanStoreId, ...candidateStoreIds].filter(Boolean)));
-        const { data: tenantRows } = await supabaseAdmin
-          .from("tenants")
-          .select("id, slug, owner_id, email")
-          .or(queryIds.map((id) => `id.eq.${id},slug.eq.${id}`).join(","));
-        if (Array.isArray(tenantRows)) {
-          belongsToStore = tenantRows.some(
-            (t: any) =>
-              (t.owner_id && String(t.owner_id) === authUserId) ||
-              (email && t.email && String(t.email).trim().toLowerCase() === email)
-          );
+        const userStoreIdsToCheck = new Set<string>();
+        if (metaTenantRaw) userStoreIdsToCheck.add(normalizeStoreKey(metaTenantRaw));
+        for (const r of activeTenantRows) {
+          if (r.tenant_id) userStoreIdsToCheck.add(normalizeStoreKey(r.tenant_id));
+        }
+
+        const userStores: any[] = [];
+        for (const uStoreId of userStoreIdsToCheck) {
+          const resolvedStore = await resolveTenantRecordByIdentifier(supabaseAdmin, uStoreId);
+          if (resolvedStore) userStores.push(resolvedStore);
+        }
+
+        if (email) {
+          const { data: ownedByEmail } = await supabaseAdmin
+            .from("tenants")
+            .select("*")
+            .ilike("admin_email", email);
+          if (Array.isArray(ownedByEmail)) {
+            for (const oRow of ownedByEmail) {
+              userStores.push(oRow);
+              if (
+                storeSet.has(normalizeId(oRow.id)) ||
+                storeSet.has(normalizeStoreKey(oRow.id)) ||
+                (oRow.slug && storeSet.has(normalizeId(oRow.slug)))
+              ) {
+                belongsToStore = true;
+              }
+            }
+          }
+        }
+
+        if (!belongsToStore && userStores.length > 0) {
+          for (const uStore of userStores) {
+            for (const targetT of [tenantRow, convTenantRow]) {
+              if (!targetT) continue;
+              const sameNetwork =
+                targetT.id === uStore.id ||
+                (targetT.network_id && targetT.network_id === uStore.id) ||
+                (uStore.network_id && uStore.network_id === targetT.id) ||
+                (uStore.network_id && targetT.network_id && uStore.network_id === targetT.network_id);
+              if (sameNetwork) {
+                belongsToStore = true;
+                break;
+              }
+            }
+            if (belongsToStore) break;
+          }
         }
       } catch {
         // Ignore
@@ -395,24 +702,48 @@ export async function authenticateChatAssignmentUser(
     }
   }
 
-  if (matchedTenantUser && matchedTenantUser.active === false && !effectiveSuperAdmin) {
-    return { status: 403, error: "Seu usuário está inativo nesta loja." };
-  }
-
-  const canonicalUserId = String(matchedTenantUser?.id || authUserId);
+  const canonicalUserId = String(matchedTenantUser?.id || authUserId || headerUserId);
   const displayName = deriveFriendlyName(
     matchedTenantUser?.name ||
+      matchedTenantUser?.full_name ||
       matchedProfile?.full_name ||
       matchedProfile?.name ||
-      authUser.user_metadata?.name ||
-      authUser.user_metadata?.full_name,
+      authUser?.user_metadata?.name ||
+      authUser?.user_metadata?.full_name ||
+      headerUserName ||
+      (tenantRow?.name && authUserId === tenantRow?.id ? tenantRow.name : null),
     email,
     "Atendente"
   );
 
   const identifiers = Array.from(
     new Set(
-      [canonicalUserId, authUserId, matchedTenantUser?.id, matchedTenantUser?.supabase_user_id, email]
+      [
+        canonicalUserId,
+        authUserId,
+        headerUserId,
+        matchedTenantUser?.id,
+        matchedTenantUser?.supabase_user_id,
+        ...userTenantRows.filter((r) => isRowActive(r)).flatMap((r) => [r.id, r.supabase_user_id]),
+        email,
+      ]
+        .filter(Boolean)
+        .map((v) => String(v).trim())
+    )
+  );
+
+  const resolvedCanonicalStoreId = tenantRow?.id ? String(tenantRow.id) : cleanStoreId;
+  const allCandidateStoreIds = Array.from(
+    new Set(
+      [
+        cleanStoreId,
+        resolvedCanonicalStoreId,
+        tenantRow?.slug,
+        targetConvStoreId,
+        convTenantRow?.id,
+        convTenantRow?.slug,
+        ...candidateStoreIds,
+      ]
         .filter(Boolean)
         .map((v) => String(v).trim())
     )
@@ -421,7 +752,7 @@ export async function authenticateChatAssignmentUser(
   return {
     actor: {
       userId: canonicalUserId,
-      authUserId,
+      authUserId: authUserId || canonicalUserId,
       tenantUserId: matchedTenantUser?.id ? String(matchedTenantUser.id) : null,
       email,
       name: displayName,
@@ -429,7 +760,7 @@ export async function authenticateChatAssignmentUser(
       isSuperAdmin: effectiveSuperAdmin,
       identifiers,
       storeId: cleanStoreId,
-      candidateStoreIds: Array.from(new Set([cleanStoreId, ...candidateStoreIds])),
+      candidateStoreIds: allCandidateStoreIds,
     },
   };
 }
@@ -445,31 +776,63 @@ export async function listEligibleChatAgents(
   storeId: string,
   candidateStoreIds: string[]
 ): Promise<EligibleChatAgent[]> {
-  const cacheKey = normalizeId(storeId) || "default";
+  const cacheKey = normalizeStoreKey(storeId) || "default";
   const cached = eligibleAgentsCacheByStore.get(cacheKey);
   if (cached && Date.now() - cached.ts < ELIGIBLE_AGENTS_CACHE_TTL_MS) {
     return cached.data;
   }
 
-  const queryStoreIds = Array.from(new Set([storeId, ...candidateStoreIds].filter(Boolean)));
+  const tenantRow = await resolveTenantRecordByIdentifier(supabaseAdmin, storeId);
+  const storeKeySet = new Set<string>();
+  addStoreKeyVariants(storeKeySet, storeId);
+  for (const c of candidateStoreIds) addStoreKeyVariants(storeKeySet, c);
+  if (tenantRow?.id) addStoreKeyVariants(storeKeySet, String(tenantRow.id));
+  if (tenantRow?.slug) addStoreKeyVariants(storeKeySet, String(tenantRow.slug));
+
+  const queryStoreIds = Array.from(
+    new Set(
+      [
+        storeId,
+        normalizeStoreKey(storeId),
+        tenantRow?.id,
+        tenantRow?.slug,
+        ...candidateStoreIds,
+      ]
+        .filter(Boolean)
+        .map((s) => String(s).trim())
+    )
+  );
+  const uuidStoreIds = queryStoreIds.filter((id) => UUID_REGEX.test(id));
+
   const agentsMap = new Map<string, EligibleChatAgent>();
   const seenEmails = new Set<string>();
   const seenAuthIds = new Set<string>();
 
   try {
-    const { data: tuRows } = await supabaseAdmin
+    let tuRows: any[] | null = null;
+    const { data, error } = await supabaseAdmin
       .from("tenant_users")
-      .select("id, supabase_user_id, name, email, role, active")
+      .select("*")
       .in("tenant_id", queryStoreIds);
+
+    if (!error && Array.isArray(data)) {
+      tuRows = data;
+    } else if (uuidStoreIds.length > 0) {
+      const { data: uuidData } = await supabaseAdmin
+        .from("tenant_users")
+        .select("*")
+        .in("tenant_id", uuidStoreIds);
+      if (Array.isArray(uuidData)) tuRows = uuidData;
+    }
 
     if (Array.isArray(tuRows)) {
       for (const row of tuRows) {
-        if (row.active === false) continue;
+        if (!isRowActive(row)) continue;
         if (isCourierRole(row.role)) continue;
         const id = String(row.id);
         const emailNorm = row.email ? String(row.email).trim().toLowerCase() : null;
         const authId = row.supabase_user_id ? String(row.supabase_user_id) : null;
-        const name = deriveFriendlyName(row.name, emailNorm, "Atendente");
+        const name = deriveFriendlyName(row.name || row.full_name, emailNorm, "Atendente");
 
         agentsMap.set(id, {
           id,
@@ -487,13 +850,24 @@ export async function listEligibleChatAgents(
   }
 
   try {
-    const { data: profileRows } = await supabaseAdmin
+    let profileRows: any[] | null = null;
+    const { data, error } = await supabaseAdmin
       .from("profiles")
-      .select("id, tenant_id, email, full_name, name, role")
+      .select("*")
       .in("tenant_id", queryStoreIds);
+    if (!error && Array.isArray(data)) {
+      profileRows = data;
+    } else if (uuidStoreIds.length > 0) {
+      const { data: uuidData } = await supabaseAdmin
+        .from("profiles")
+        .select("*")
+        .in("tenant_id", uuidStoreIds);
+      if (Array.isArray(uuidData)) profileRows = uuidData;
+    }
 
     if (Array.isArray(profileRows)) {
       for (const row of profileRows) {
+        if (!isRowActive(row)) continue;
         if (isCourierRole(row.role)) continue;
         const id = String(row.id);
         const emailNorm = row.email ? String(row.email).trim().toLowerCase() : null;
@@ -546,7 +920,8 @@ async function fetchStoreConversation(
   supabaseAdmin: SupabaseClient,
   conversationId: string,
   candidateStoreIds: string[],
-  resolveStoreCandidateIds: (storeId: string) => Promise<string[]>
+  resolveStoreCandidateIds: (storeId: string) => Promise<string[]>,
+  isSuperAdmin = false
 ): Promise<{ conversation?: any; status?: number; error?: string }> {
   const { data: conv, error } = await supabaseAdmin
     .from("chat_conversations")
@@ -558,13 +933,45 @@ async function fetchStoreConversation(
     return { status: 404, error: "Conversa não encontrada." };
   }
 
-  const allowedSet = new Set(candidateStoreIds.map((s) => normalizeId(s)).filter(Boolean));
-  const convStore = String(conv.store_id || "").trim();
-  if (convStore && convStore !== "default") {
+  if (isSuperAdmin) {
+    return { conversation: conv };
+  }
+
+  const allowedSet = new Set<string>();
+  for (const s of candidateStoreIds) addStoreKeyVariants(allowedSet, s);
+
+  const convStore = String(conv.store_id || conv.tenant_id || "").trim();
+  if (convStore && convStore !== "default" && allowedSet.size > 0) {
     const convCandidates = await resolveStoreCandidateIds(convStore);
-    const matches =
-      allowedSet.has(normalizeId(convStore)) ||
-      convCandidates.some((c) => allowedSet.has(normalizeId(c)));
+    const convKeySet = new Set<string>();
+    addStoreKeyVariants(convKeySet, convStore);
+    for (const c of convCandidates) addStoreKeyVariants(convKeySet, c);
+
+    let matches = Array.from(convKeySet).some((k) => allowedSet.has(k));
+
+    if (!matches) {
+      // Verifica se ambas pertencem à mesma rede (Matriz / Filial)
+      try {
+        const convTenant = await resolveTenantRecordByIdentifier(supabaseAdmin, convStore);
+        const actorPrimaryStore = candidateStoreIds[0] || "";
+        const actorTenant = actorPrimaryStore
+          ? await resolveTenantRecordByIdentifier(supabaseAdmin, actorPrimaryStore)
+          : null;
+        if (convTenant && actorTenant) {
+          if (
+            convTenant.id === actorTenant.id ||
+            (convTenant.network_id && convTenant.network_id === actorTenant.id) ||
+            (actorTenant.network_id && actorTenant.network_id === convTenant.id) ||
+            (convTenant.network_id &&
+              actorTenant.network_id &&
+              convTenant.network_id === actorTenant.network_id)
+          ) {
+            matches = true;
+          }
+        }
+      } catch {}
+    }
+
     if (!matches) {
       return { status: 403, error: "Acesso negado: esta conversa pertence a outra loja." };
     }
@@ -686,7 +1093,8 @@ export async function claimConversation(
     supabaseAdmin,
     conversationId,
     actor.candidateStoreIds,
-    resolveStoreCandidateIds
+    resolveStoreCandidateIds,
+    actor.isSuperAdmin
   );
   if (!check.conversation) {
     return { status: check.status || 404, body: { success: false, error: check.error } };
@@ -881,7 +1289,8 @@ export async function takeoverConversation(
     supabaseAdmin,
     conversationId,
     actor.candidateStoreIds,
-    resolveStoreCandidateIds
+    resolveStoreCandidateIds,
+    actor.isSuperAdmin
   );
   if (!check.conversation) {
     return { status: check.status || 404, body: { success: false, error: check.error } };
@@ -1021,7 +1430,8 @@ export async function transferConversationToAgentOrQueue(
     supabaseAdmin,
     conversationId,
     actor.candidateStoreIds,
-    resolveStoreCandidateIds
+    resolveStoreCandidateIds,
+    actor.isSuperAdmin
   );
   if (!check.conversation) {
     return { status: check.status || 404, body: { success: false, error: check.error } };

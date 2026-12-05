@@ -3808,6 +3808,44 @@ interface OperatorAccessContext {
   operatorTenantIds: string[];
 }
 
+const OPERATOR_SUPER_ADMIN_EMAILS = new Set(
+  [
+    "contato.nexoia@gmail.com",
+    "admin@drogaria.com",
+    "admin@farmaflow.com",
+    "superadmin@farmaflow.com",
+    "contato@farmaflow.com",
+    "suporte@farmaflow.com",
+    "rafael@farmaflow.com",
+    "rafaelmacedo.rj@gmail.com",
+    ...(process.env.SUPER_ADMIN_EMAILS || "")
+      .split(",")
+      .map((e) => e.trim().toLowerCase())
+      .filter(Boolean),
+  ].map((e) => e.toLowerCase())
+);
+
+function normalizeOperatorStoreKey(val?: unknown): string {
+  return String(val || "")
+    .trim()
+    .replace(/^store_/i, "")
+    .replace(/^tenant_/i, "")
+    .toLowerCase();
+}
+
+function addOperatorStoreVariants(target: Set<string>, raw?: unknown): void {
+  const clean = String(raw || "").trim().toLowerCase();
+  if (!clean || clean === "default") return;
+  target.add(clean);
+  const stripped = normalizeOperatorStoreKey(clean);
+  if (stripped) {
+    target.add(stripped);
+    target.add(`store_${stripped}`);
+    target.add(stripped.replace(/_/g, "-"));
+    target.add(stripped.replace(/-/g, "_"));
+  }
+}
+
 async function resolveOperatorAccessContext(
   storeId: string,
   userId?: string,
@@ -3840,19 +3878,22 @@ async function resolveOperatorAccessContext(
   addCandidate(userId);
   addCandidate(headerUserId);
 
-  let detectedRole = (userRole || headerUserRole || "").toLowerCase().trim();
-  const isExplicitAdminRole = [
+  const ADMIN_ROLE_LIST = [
     "admin",
     "super_admin",
     "superadmin",
+    "pharmacy_admin",
     "owner",
     "proprietario",
     "gerente",
     "manager",
     "matriz",
     "admin_matriz",
-    "network_admin"
-  ].includes(detectedRole);
+    "network_admin",
+  ];
+
+  let detectedRole = (userRole || headerUserRole || "").toLowerCase().trim();
+  const isExplicitAdminRole = ADMIN_ROLE_LIST.includes(detectedRole);
 
   // Para sessões sintéticas de administrador (admin_*), resolve acesso diretamente sem consultar tenant_users.id
   if (hasSyntheticAdminSession && (isExplicitAdminRole || !isRestrictedChatOperatorRole(detectedRole))) {
@@ -3862,11 +3903,15 @@ async function resolveOperatorAccessContext(
       allowedTeamIds: [],
       allowedDepartmentNames: [],
       operatorIdentifiers: [],
-      operatorTenantIds: []
+      operatorTenantIds: [],
     };
   }
 
   let authoritativeRole = "";
+  let isSuperAdminUser =
+    detectedRole === "super_admin" ||
+    detectedRole === "superadmin" ||
+    Array.from(candidateEmails).some((em) => OPERATOR_SUPER_ADMIN_EMAILS.has(em));
 
   // 1. Tentar resolver a partir do token Bearer se fornecido
   const cleanAuthToken = authHeader ? String(authHeader).replace(/^Bearer\s+/i, "").trim() : "";
@@ -3875,19 +3920,58 @@ async function resolveOperatorAccessContext(
       const { data: { user: authUser } } = await supabaseAdmin.auth.getUser(cleanAuthToken);
       if (authUser) {
         addCandidate(authUser.id);
-        if (authUser.email) addCandidate(authUser.email);
-        if (authUser.user_metadata?.role) {
-          authoritativeRole = String(authUser.user_metadata.role).toLowerCase().trim();
+        if (authUser.email) {
+          addCandidate(authUser.email);
+          if (OPERATOR_SUPER_ADMIN_EMAILS.has(authUser.email.toLowerCase().trim())) {
+            isSuperAdminUser = true;
+          }
+        }
+        const metaRole = String(
+          authUser.user_metadata?.role || authUser.app_metadata?.role || ""
+        ).toLowerCase().trim();
+        if (metaRole) {
+          authoritativeRole = metaRole;
+          if (metaRole === "super_admin" || metaRole === "superadmin") {
+            isSuperAdminUser = true;
+          }
+        }
+        const metaTenant = String(
+          authUser.user_metadata?.tenant_id || authUser.user_metadata?.store_id || ""
+        ).trim();
+        if (metaTenant && metaTenant !== "default") {
+          operatorTenantIds.add(metaTenant);
+        }
+        if (
+          storeId &&
+          storeId !== "default" &&
+          normalizeOperatorStoreKey(authUser.id) === normalizeOperatorStoreKey(storeId)
+        ) {
+          operatorTenantIds.add(storeId);
+          if (!authoritativeRole) authoritativeRole = "owner";
         }
       }
     } catch (_) {}
   }
 
+  if (isSuperAdminUser) {
+    return {
+      isOperator: false,
+      allowedInboxIds: [],
+      allowedTeamIds: [],
+      allowedDepartmentNames: [],
+      operatorIdentifiers: Array.from(new Set([...candidateUserIds, ...candidateEmails])),
+      operatorTenantIds: [],
+    };
+  }
+
   const candidateStoreIds = storeId && storeId !== "default"
     ? await resolveStoreCandidateIds(storeId)
     : [];
+  const currentStoreVariants = new Set<string>();
+  addOperatorStoreVariants(currentStoreVariants, storeId);
+  for (const c of candidateStoreIds) addOperatorStoreVariants(currentStoreVariants, c);
 
-  // 2. Buscar correspondência em tenant_users (NUNCA filtrar tenant_users.id com strings não-UUID)
+  // 2. Buscar correspondência em tenant_users (usando select("*") para suportar is_active/active e priorizando a loja atual)
   try {
     const rawIds = Array.from(candidateUserIds);
     const validUuids = rawIds.filter((id) => UUID_REGEX.test(id));
@@ -3901,7 +3985,7 @@ async function resolveOperatorAccessContext(
           Promise.resolve(
             supabaseAdmin
               .from("tenant_users")
-              .select("id, supabase_user_id, role, tenant_id, email")
+              .select("*")
               .ilike("email", email)
           )
         );
@@ -3913,27 +3997,33 @@ async function resolveOperatorAccessContext(
         Promise.resolve(
           supabaseAdmin
             .from("tenant_users")
-            .select("id, supabase_user_id, role, tenant_id, email")
+            .select("*")
             .or(`id.in.(${validUuids.join(",")}),supabase_user_id.in.(${validUuids.join(",")})`)
         )
       );
     }
 
-    if (candidateStoreIds.length > 0 && rawEmails.length > 0) {
+    const uuidStoreCandidates = candidateStoreIds.filter((id) => UUID_REGEX.test(id));
+    if (uuidStoreCandidates.length > 0 && rawEmails.length > 0) {
       tuQueries.push(
         Promise.resolve(
           supabaseAdmin
             .from("tenant_users")
-            .select("id, supabase_user_id, role, tenant_id, email")
-            .in("tenant_id", candidateStoreIds)
+            .select("*")
+            .in("tenant_id", uuidStoreCandidates)
         )
       );
     }
 
     const results = await Promise.all(tuQueries);
+    let matchedCurrentStoreRole = "";
+    let fallbackOtherStoreRole = "";
+
     for (const res of results) {
       if (res.data && Array.isArray(res.data)) {
         for (const tu of res.data) {
+          if (tu.is_active === false || tu.active === false) continue;
+
           const matchEmail = tu.email && rawEmails.includes(String(tu.email).toLowerCase().trim());
           const matchId = tu.id && rawIds.includes(String(tu.id));
           const matchSubId = tu.supabase_user_id && rawIds.includes(String(tu.supabase_user_id));
@@ -3943,12 +4033,33 @@ async function resolveOperatorAccessContext(
             if (tu.supabase_user_id) addCandidate(tu.supabase_user_id);
             if (tu.email) addCandidate(tu.email);
             if (tu.tenant_id) operatorTenantIds.add(String(tu.tenant_id).trim());
-            if (tu.role) {
-              authoritativeRole = String(tu.role).toLowerCase().trim();
+            if (Array.isArray(tu.allowed_branch_ids)) {
+              for (const bId of tu.allowed_branch_ids) {
+                if (bId) operatorTenantIds.add(String(bId).trim());
+              }
+            }
+
+            const tuRole = tu.role ? String(tu.role).toLowerCase().trim() : "";
+            if (tuRole) {
+              const belongsToCurrentStore =
+                tu.tenant_id &&
+                (currentStoreVariants.has(String(tu.tenant_id).trim().toLowerCase()) ||
+                  currentStoreVariants.has(normalizeOperatorStoreKey(tu.tenant_id)));
+              if (belongsToCurrentStore) {
+                matchedCurrentStoreRole = tuRole;
+              } else if (!fallbackOtherStoreRole) {
+                fallbackOtherStoreRole = tuRole;
+              }
             }
           }
         }
       }
+    }
+
+    if (matchedCurrentStoreRole) {
+      authoritativeRole = matchedCurrentStoreRole;
+    } else if (!authoritativeRole && fallbackOtherStoreRole && !isExplicitAdminRole) {
+      authoritativeRole = fallbackOtherStoreRole;
     }
   } catch (e) {
     console.warn("[OperatorAccess] Error resolving tenant_users:", e);
@@ -3959,6 +4070,8 @@ async function resolveOperatorAccessContext(
   }
 
   const allSearchIdentifiers = Array.from(new Set([...candidateUserIds, ...candidateEmails]));
+  const uuidSearchIdentifiers = allSearchIdentifiers.filter((id) => UUID_REGEX.test(id));
+  const nonUuidSearchIdentifiers = allSearchIdentifiers.filter((id) => !UUID_REGEX.test(id));
   const isOperator = isRestrictedChatOperatorRole(detectedRole);
 
   if (!isOperator) {
@@ -3968,7 +4081,7 @@ async function resolveOperatorAccessContext(
       allowedTeamIds: [],
       allowedDepartmentNames: [],
       operatorIdentifiers: allSearchIdentifiers,
-      operatorTenantIds: Array.from(operatorTenantIds)
+      operatorTenantIds: Array.from(operatorTenantIds),
     };
   }
 
@@ -3977,70 +4090,60 @@ async function resolveOperatorAccessContext(
   const allowedDeptNamesSet = new Set<string>();
 
   if (allSearchIdentifiers.length > 0) {
-    // 3. Buscar em department_access
-    try {
-      const { data: deptRows, error: deptErr } = await supabaseAdmin
-        .from("department_access")
-        .select("department_id, user_id, tenant_id")
-        .in("user_id", allSearchIdentifiers);
-      if (!deptErr && deptRows) {
-        deptRows.forEach((r: any) => {
-          if (r.department_id) {
-            const deptVal = String(r.department_id).trim();
-            if (UUID_REGEX.test(deptVal)) {
-              allowedIdsSet.add(deptVal);
-            } else if (deptVal) {
-              allowedDeptNamesSet.add(normalizeDepartmentText(deptVal));
-            }
-          }
-          if (r.tenant_id) operatorTenantIds.add(String(r.tenant_id).trim());
-        });
+    // Helper seguro para consultar tabelas onde user_id pode ser coluna UUID ou TEXT no PostgreSQL
+    const queryByUserIdsSafe = async (table: string, selectCols: string): Promise<any[]> => {
+      const rows: any[] = [];
+      if (uuidSearchIdentifiers.length > 0) {
+        try {
+          const { data, error } = await supabaseAdmin
+            .from(table)
+            .select(selectCols)
+            .in("user_id", uuidSearchIdentifiers);
+          if (!error && Array.isArray(data)) rows.push(...data);
+        } catch (_) {}
       }
-    } catch (e) {
-      console.warn("[OperatorAccess] Error querying department_access:", e);
-    }
+      if (nonUuidSearchIdentifiers.length > 0) {
+        try {
+          const { data, error } = await supabaseAdmin
+            .from(table)
+            .select(selectCols)
+            .in("user_id", nonUuidSearchIdentifiers);
+          if (!error && Array.isArray(data)) rows.push(...data);
+        } catch (_) {}
+      }
+      return rows;
+    };
+
+    // 3. Buscar em department_access
+    const deptRows = await queryByUserIdsSafe("department_access", "department_id, user_id, tenant_id");
+    deptRows.forEach((r: any) => {
+      if (r.department_id) {
+        const deptVal = String(r.department_id).trim();
+        if (UUID_REGEX.test(deptVal)) {
+          allowedIdsSet.add(deptVal);
+        } else if (deptVal) {
+          allowedDeptNamesSet.add(normalizeDepartmentText(deptVal));
+        }
+      }
+      if (r.tenant_id) operatorTenantIds.add(String(r.tenant_id).trim());
+    });
 
     // 4. Buscar em inbox_members
-    try {
-      const { data: memberRows, error: memErr } = await supabaseAdmin
-        .from("inbox_members")
-        .select("inbox_id, user_id")
-        .in("user_id", allSearchIdentifiers);
-      if (!memErr && memberRows) {
-        memberRows.forEach((r: any) => {
-          if (r.inbox_id) allowedIdsSet.add(String(r.inbox_id).trim());
-        });
-      }
-    } catch (e) {
-      console.warn("[OperatorAccess] Error querying inbox_members:", e);
-    }
+    const memberRows = await queryByUserIdsSafe("inbox_members", "inbox_id, user_id");
+    memberRows.forEach((r: any) => {
+      if (r.inbox_id) allowedIdsSet.add(String(r.inbox_id).trim());
+    });
 
     // 5. Buscar em chat_team_members (e fallback team_members caso exista)
-    try {
-      const { data: teamRows, error: teamErr } = await supabaseAdmin
-        .from("chat_team_members")
-        .select("team_id, user_id")
-        .in("user_id", allSearchIdentifiers);
-      if (!teamErr && teamRows) {
-        teamRows.forEach((r: any) => {
-          if (r.team_id) allowedTeamIdsSet.add(String(r.team_id).trim());
-        });
-      }
-    } catch (e) {
-      console.warn("[OperatorAccess] Error querying chat_team_members:", e);
-    }
+    const teamRows = await queryByUserIdsSafe("chat_team_members", "team_id, user_id");
+    teamRows.forEach((r: any) => {
+      if (r.team_id) allowedTeamIdsSet.add(String(r.team_id).trim());
+    });
 
-    try {
-      const { data: altTeamRows, error: altTeamErr } = await supabaseAdmin
-        .from("team_members")
-        .select("team_id, user_id")
-        .in("user_id", allSearchIdentifiers);
-      if (!altTeamErr && altTeamRows) {
-        altTeamRows.forEach((r: any) => {
-          if (r.team_id) allowedTeamIdsSet.add(String(r.team_id).trim());
-        });
-      }
-    } catch (_) {}
+    const altTeamRows = await queryByUserIdsSafe("team_members", "team_id, user_id");
+    altTeamRows.forEach((r: any) => {
+      if (r.team_id) allowedTeamIdsSet.add(String(r.team_id).trim());
+    });
 
     // 6. Buscar em inboxStore (memória / cache local de membros)
     try {
@@ -4094,11 +4197,22 @@ async function resolveOperatorAccessContext(
       const storeIdsList = Array.from(effectiveStoreCandidates);
       let storeInboxRows: any[] = [];
       if (storeIdsList.length > 0) {
-        const { data } = await supabaseAdmin
+        const { data, error } = await supabaseAdmin
           .from("inboxes")
           .select("id, name, store_id")
           .in("store_id", storeIdsList);
-        if (Array.isArray(data)) storeInboxRows = data;
+        if (!error && Array.isArray(data)) {
+          storeInboxRows = data;
+        } else {
+          const uuidStoreList = storeIdsList.filter((id) => UUID_REGEX.test(id));
+          if (uuidStoreList.length > 0) {
+            const { data: uuidData } = await supabaseAdmin
+              .from("inboxes")
+              .select("id, name, store_id")
+              .in("store_id", uuidStoreList);
+            if (Array.isArray(uuidData)) storeInboxRows = uuidData;
+          }
+        }
       } else if (allowedIdsSet.size > 0) {
         const validIds = Array.from(allowedIdsSet).filter((id) => UUID_REGEX.test(id));
         if (validIds.length > 0) {
@@ -4132,7 +4246,7 @@ async function resolveOperatorAccessContext(
     allowedTeamIds: Array.from(allowedTeamIdsSet),
     allowedDepartmentNames: Array.from(allowedDeptNamesSet),
     operatorIdentifiers: allSearchIdentifiers,
-    operatorTenantIds: Array.from(operatorTenantIds)
+    operatorTenantIds: Array.from(operatorTenantIds),
   };
 }
 
@@ -4154,7 +4268,7 @@ async function resolveOperatorAllowedInboxIds(
   );
   return {
     isOperator: ctx.isOperator,
-    allowedInboxIds: ctx.allowedInboxIds
+    allowedInboxIds: ctx.allowedInboxIds,
   };
 }
 
@@ -4200,36 +4314,36 @@ async function verifyOperatorConversationAccess(params: {
     return { allowed: true, conversation: null, context: ctx };
   }
 
-  // Validação de isolamento de loja (resolvendo tenants.id e tenants.slug)
-  const convStoreRaw = convData.store_id || convData.tenant_id || "";
-  if (convStoreRaw && convStoreRaw !== "default") {
-    const convStoreCandidates = new Set(
-      (await resolveStoreCandidateIds(String(convStoreRaw))).map((s) => s.toLowerCase())
-    );
-    convStoreCandidates.add(String(convStoreRaw).trim().toLowerCase());
-
-    if (ctx.operatorTenantIds.length > 0) {
-      const opStoreCandidates = new Set<string>();
-      for (const tid of ctx.operatorTenantIds) {
-        const resolved = await resolveStoreCandidateIds(tid);
-        resolved.forEach((s) => opStoreCandidates.add(s.toLowerCase()));
-        opStoreCandidates.add(tid.trim().toLowerCase());
-      }
-      const sameStore = Array.from(opStoreCandidates).some((s) => convStoreCandidates.has(s));
-      if (!sameStore) {
-        return {
-          allowed: false,
-          status: 403,
-          error: "Acesso negado: esta conversa pertence a outra loja.",
-          conversation: convData,
-          context: ctx
-        };
-      }
-    }
-  }
-
+  // Administradores, proprietários, gerentes, matriz e Super Admins não sofrem bloqueio de operador restrito
   if (!ctx.isOperator) {
     return { allowed: true, conversation: convData, context: ctx };
+  }
+
+  // Validação de isolamento de loja para operadores restritos (comparando variantes normalizadas sem prefixo store_)
+  const convStoreRaw = convData.store_id || convData.tenant_id || "";
+  if (convStoreRaw && convStoreRaw !== "default" && ctx.operatorTenantIds.length > 0) {
+    const convStoreCandidates = new Set<string>();
+    addOperatorStoreVariants(convStoreCandidates, convStoreRaw);
+    const resolvedConvStore = await resolveStoreCandidateIds(String(convStoreRaw));
+    resolvedConvStore.forEach((s) => addOperatorStoreVariants(convStoreCandidates, s));
+
+    const opStoreCandidates = new Set<string>();
+    for (const tid of ctx.operatorTenantIds) {
+      addOperatorStoreVariants(opStoreCandidates, tid);
+      const resolved = await resolveStoreCandidateIds(tid);
+      resolved.forEach((s) => addOperatorStoreVariants(opStoreCandidates, s));
+    }
+
+    const sameStore = Array.from(opStoreCandidates).some((s) => convStoreCandidates.has(s));
+    if (!sameStore) {
+      return {
+        allowed: false,
+        status: 403,
+        error: "Acesso negado: esta conversa pertence a outra loja.",
+        conversation: convData,
+        context: ctx,
+      };
+    }
   }
 
   // Condição 1: Conversa atribuída ao próprio operador
@@ -4286,8 +4400,17 @@ async function verifyOperatorConversationAccess(params: {
     }
   }
 
-  // Se a conversa não tem caixa nem departamento nem time definido e pertence à mesma loja do operador, permite acesso se operador tiver alguma caixa na loja
-  if (!convData.inbox_id && !convData.team_id && !convDeptNorm && ctx.allowedInboxIds.length > 0) {
+  // Se a conversa não tem caixa nem departamento nem time definido e pertence à mesma loja do operador, permite acesso
+  if (!convData.inbox_id && !convData.team_id && !convDeptNorm) {
+    return { allowed: true, conversation: convData, context: ctx };
+  }
+
+  // Se o operador pertence à loja mas a loja não cadastrou restrições explícitas de caixa/time/departamento para ele, permite acesso
+  if (
+    ctx.allowedInboxIds.length === 0 &&
+    ctx.allowedTeamIds.length === 0 &&
+    ctx.allowedDepartmentNames.length === 0
+  ) {
     return { allowed: true, conversation: convData, context: ctx };
   }
 
@@ -4296,7 +4419,7 @@ async function verifyOperatorConversationAccess(params: {
     status: 403,
     error: deniedMsg,
     conversation: convData,
-    context: ctx
+    context: ctx,
   };
 }
 

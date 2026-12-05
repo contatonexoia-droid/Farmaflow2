@@ -2458,18 +2458,49 @@ export const ChatCentral = ({
     fetchCustomerContext(selectedConversation, { background: hasCachedCtx });
   }, [selectedConversation?.id, selectedConversation?.contact?.phone_number]);
 
+  const resolveActiveChatTenantId = (conv?: any): string => {
+    const convStore = String(conv?.store_id || conv?.tenant_id || '').trim();
+    const candidates = [
+      tenantId,
+      convStore && convStore !== 'default' ? convStore : '',
+      localUser?.tenant_id,
+      currentUser?.tenant_id,
+      typeof localStorage !== 'undefined' ? localStorage.getItem('ff_tenant_id') : '',
+      typeof localStorage !== 'undefined' ? localStorage.getItem('farmaflow_current_tenant_id') : '',
+    ];
+    for (const c of candidates) {
+      const clean = String(c || '').trim();
+      if (clean && clean !== 'default' && clean !== 'undefined' && clean !== 'null') {
+        return clean;
+      }
+    }
+    return 'default';
+  };
+
   const getAssignmentAuthHeaders = async (currentTenantId: string): Promise<Record<string, string>> => {
     let token = '';
     try {
       const { data: sessionData } = await supabase.auth.getSession();
       token = sessionData?.session?.access_token || '';
     } catch (_) {}
+    const resolvedEmail = String(localUser?.email || currentUser?.email || '').trim();
+    const resolvedName = String(
+      localUser?.name ||
+        localUser?.full_name ||
+        localUser?.user_metadata?.name ||
+        localUser?.user_metadata?.full_name ||
+        currentUser?.name ||
+        currentUser?.full_name ||
+        ''
+    ).trim();
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       'x-tenant-id': currentTenantId,
       'x-user-id': effectiveUserId || userId || '',
       'x-user-role': cleanRole || '',
     };
+    if (resolvedEmail) headers['x-user-email'] = resolvedEmail;
+    if (resolvedName) headers['x-user-name'] = resolvedName;
     if (token) headers['Authorization'] = `Bearer ${token}`;
     return headers;
   };
@@ -2496,7 +2527,7 @@ export const ChatCentral = ({
   const handleAssumeConversation = async () => {
     if (!selectedConversation || isAssignmentActionLoading) return;
     const convId = selectedConversation.id;
-    const currentTenantId = tenantId || localUser?.tenant_id || currentUser?.tenant_id || 'default';
+    const currentTenantId = resolveActiveChatTenantId(selectedConversation);
 
     setIsAssignmentActionLoading(true);
     try {
@@ -2561,7 +2592,11 @@ export const ChatCentral = ({
   const handleConfirmTakeover = async () => {
     if (!takeoverConfirmTarget || isAssignmentActionLoading) return;
     const convId = takeoverConfirmTarget.conversationId;
-    const currentTenantId = tenantId || localUser?.tenant_id || currentUser?.tenant_id || 'default';
+    const targetConv =
+      selectedConversation?.id === convId
+        ? selectedConversation
+        : conversations.find((c) => c.id === convId);
+    const currentTenantId = resolveActiveChatTenantId(targetConv);
 
     setIsAssignmentActionLoading(true);
     try {
@@ -2610,7 +2645,7 @@ export const ChatCentral = ({
   const handleReturnToQueue = async () => {
     if (!selectedConversation || isAssignmentActionLoading) return;
     const convId = selectedConversation.id;
-    const currentTenantId = tenantId || localUser?.tenant_id || currentUser?.tenant_id || 'default';
+    const currentTenantId = resolveActiveChatTenantId(selectedConversation);
 
     setIsAssignmentActionLoading(true);
     try {
@@ -2682,7 +2717,7 @@ export const ChatCentral = ({
     if (!selectedConversation) return;
 
     const convId = selectedConversation.id;
-    const currentTenantId = tenantId || localUser?.tenant_id || currentUser?.tenant_id || "default";
+    const currentTenantId = resolveActiveChatTenantId(selectedConversation);
     const resolvedTargetUserId = transferData.targetUserId ?? transferData.userId;
 
     // Se o operador transferiu para um departamento fora de suas caixas permitidas,
@@ -2760,7 +2795,7 @@ export const ChatCentral = ({
   const handleToggleBot = async () => {
     if (!selectedConversation) return;
     const convId = selectedConversation.id;
-    const currentTenantId = tenantId || localUser?.tenant_id || currentUser?.tenant_id || 'default';
+    const currentTenantId = resolveActiveChatTenantId(selectedConversation);
     const currentStatus = selectedConversation.is_bot_active !== false && !selectedConversation.is_human_controlled && !selectedConversation.assigned_user_id;
     const nextStatus = !currentStatus;
     
@@ -2800,7 +2835,7 @@ export const ChatCentral = ({
   const handleCloseConversation = async () => {
     if (!selectedConversation) return;
     const convId = selectedConversation.id;
-    const currentTenantId = tenantId || localUser?.tenant_id || currentUser?.tenant_id || 'default';
+    const currentTenantId = resolveActiveChatTenantId(selectedConversation);
 
     const patch = {
       status: 'CLOSED',
