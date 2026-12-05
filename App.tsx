@@ -6140,9 +6140,18 @@ const App: React.FC = () => {
                       <ChatAnalyticsDashboard
                         tenantId={currentTenant.id}
                         tenantName={currentTenant.name}
+                        activeStoreId={currentTenant.id}
+                        activeStoreName={currentTenant.name}
                         currentUser={session?.user}
-                        userRole={session?.role}
+                        userRole={session?.role || (session?.type === "SUPER_ADMIN" ? "super_admin" : "")}
+                        isMatrixView={isMatrixAdmin}
                         isMatrixAdmin={isMatrixAdmin}
+                        masterTenantId={
+                          session?.masterTenantId ||
+                          (currentTenant?.isNetworkMaster ? currentTenant.id : currentTenant?.networkId) ||
+                          undefined
+                        }
+                        networkStores={networkTenants}
                         networkTenants={networkTenants}
                         onOpenConversation={(req) => {
                           if (!req?.conversationId) return;

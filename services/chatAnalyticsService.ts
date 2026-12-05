@@ -100,6 +100,7 @@ export interface ChatAnalyticsStoreComparisonItem {
 export interface ChatAnalyticsOverviewResponse {
   isNetworkCapable: boolean;
   isConsolidatedView: boolean;
+  activeScopeLabel: string;
   availableStores: ChatAnalyticsStoreOption[];
   storesComparison: ChatAnalyticsStoreComparisonItem[];
   networkCsatSummary: {
@@ -2061,9 +2062,14 @@ export async function getChatAnalyticsOverview(
       };
     });
 
+  const activeScopeLabel = isConsolidatedView
+    ? `Visão consolidada da rede • ${enrichedAvailableStores.length} unidades`
+    : resolvedTargetStores[0]?.name || defaultCanonicalStore.name;
+
   return {
     isNetworkCapable,
     isConsolidatedView,
+    activeScopeLabel,
     availableStores: enrichedAvailableStores,
     storesComparison,
     networkCsatSummary: {

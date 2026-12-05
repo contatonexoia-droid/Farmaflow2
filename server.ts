@@ -22479,6 +22479,227 @@ app.post("/api/v1/chat/conversations/:id/takeover", async (req, res) => {
 // ============================================================================
 // INDICADORES GERENCIAIS DA CENTRAL DE CHAT E PESQUISA CSAT
 // ============================================================================
+interface MatrixNetworkStoreRecord {
+  id: string;
+  name: string;
+  slug: string;
+  is_network_master: boolean;
+  network_id: string | null;
+  admin_email: string | null;
+}
+
+async function fetchTenantRowsLight(
+  queryBuilder: (cols: string) => any
+): Promise<MatrixNetworkStoreRecord[]> {
+  const fullCols = "id, name, slug, is_network_master, network_id, admin_email";
+  const fallbackCols = "id, name, slug, is_network_master, network_id";
+
+  let res = await queryBuilder(fullCols);
+  if (res?.error) {
+    console.warn(
+      "[ChatAnalytics] Fallback ao consultar tabela tenants:",
+      res.error?.message || res.error
+    );
+    res = await queryBuilder(fallbackCols);
+  }
+  if (res?.error || !Array.isArray(res?.data)) {
+    return [];
+  }
+  return res.data.map((row: any) => ({
+    id: String(row.id || "").trim(),
+    name: String(row.name || "").trim() || "Loja",
+    slug: String(row.slug || "").trim(),
+    is_network_master: row.is_network_master === true,
+    network_id: row.network_id ? String(row.network_id).trim() : null,
+    admin_email: row.admin_email ? String(row.admin_email).trim().toLowerCase() : null,
+  }));
+}
+
+async function resolveMatrixNetworkStores(params: {
+  anchorStoreId: string;
+  anchorCandidates: string[];
+  effectiveRole: string;
+  actor: any;
+  opCtx: OperatorAccessContext;
+  rawUserId: string;
+  rawUserEmail: string;
+  clientMatrixHeader: boolean;
+  headerMasterTenantId: string;
+}): Promise<{
+  anchorTenant: MatrixNetworkStoreRecord | null;
+  masterNetworkId: string | null;
+  networkTenants: MatrixNetworkStoreRecord[];
+  isNetworkCapable: boolean;
+}> {
+  const {
+    anchorStoreId,
+    anchorCandidates,
+    effectiveRole,
+    actor,
+    opCtx,
+    rawUserId,
+    rawUserEmail,
+    clientMatrixHeader,
+    headerMasterTenantId,
+  } = params;
+
+  const idLookupList = Array.from(
+    new Set([anchorStoreId, ...anchorCandidates].map((s) => String(s || "").trim()).filter(Boolean))
+  );
+
+  let anchorRows = await fetchTenantRowsLight((cols) =>
+    supabaseAdmin.from("tenants").select(cols).in("id", idLookupList).limit(1)
+  );
+  if (anchorRows.length === 0) {
+    anchorRows = await fetchTenantRowsLight((cols) =>
+      supabaseAdmin.from("tenants").select(cols).eq("slug", anchorStoreId).limit(1)
+    );
+  }
+
+  const anchorTenant = anchorRows[0] || null;
+  const canonicalAnchorId = anchorTenant?.id || anchorStoreId;
+
+  // Mesma regra de App.tsx (loadNetworkTenants):
+  // masterNetworkId = network_id da filial OU id da própria matriz (quando is_network_master = true ou possui filiais vinculadas)
+  let masterNetworkId: string | null =
+    anchorTenant?.network_id && anchorTenant.network_id.trim() !== ""
+      ? anchorTenant.network_id.trim()
+      : anchorTenant?.is_network_master === true
+        ? anchorTenant.id
+        : canonicalAnchorId;
+
+  let networkTenants: MatrixNetworkStoreRecord[] = [];
+  if (masterNetworkId) {
+    const netRows = await fetchTenantRowsLight((cols) =>
+      supabaseAdmin
+        .from("tenants")
+        .select(cols)
+        .or(`id.eq.${masterNetworkId},network_id.eq.${masterNetworkId}`)
+    );
+
+    if (netRows.length > 0) {
+      networkTenants = [...netRows].sort((a, b) => {
+        const aIsMaster = a.id === masterNetworkId || a.is_network_master === true;
+        const bIsMaster = b.id === masterNetworkId || b.is_network_master === true;
+        if (aIsMaster && !bIsMaster) return -1;
+        if (!aIsMaster && bIsMaster) return 1;
+        return a.name.localeCompare(b.name, "pt-BR");
+      });
+    }
+  }
+
+  // Se consultamos pelo próprio anchorId sem is_network_master e só voltou 1 loja, não é rede
+  if (networkTenants.length <= 1 && !anchorTenant?.is_network_master && !anchorTenant?.network_id) {
+    masterNetworkId = null;
+  }
+
+  const restrictedSingleStoreRoles = new Set([
+    "operador",
+    "balconista",
+    "atendente",
+    "chat_agent",
+    "chat_only",
+    "atendente_chat",
+    "atendente de chat",
+    "farmaceutico",
+    "farmacêutico",
+    "caixa",
+    "vendedor",
+    "entregador",
+    "delivery_manager",
+    "courier",
+    "gerente",
+  ]);
+  const explicitMatrixRoles = new Set([
+    "matriz",
+    "admin_matriz",
+    "network_admin",
+    "master",
+    "super_admin",
+  ]);
+
+  const isRestrictedOperator =
+    opCtx.isOperator || restrictedSingleStoreRoles.has(effectiveRole);
+
+  const masterTenantRecord =
+    networkTenants.find((t) => t.id === masterNetworkId || t.is_network_master === true) ||
+    anchorTenant;
+
+  const actorEmail = String(actor?.email || rawUserEmail || "").trim().toLowerCase();
+  const actorUserId = String(actor?.userId || rawUserId || "").trim();
+
+  let isMasterAdminVerified = false;
+  if (Boolean(actor?.isSuperAdmin) || explicitMatrixRoles.has(effectiveRole)) {
+    isMasterAdminVerified = true;
+  } else if (
+    masterTenantRecord?.admin_email &&
+    actorEmail &&
+    masterTenantRecord.admin_email === actorEmail
+  ) {
+    isMasterAdminVerified = true;
+  } else if (
+    anchorTenant?.is_network_master === true &&
+    (!effectiveRole ||
+      effectiveRole === "owner" ||
+      effectiveRole === "admin" ||
+      effectiveRole === "store_admin" ||
+      effectiveRole === "pharmacy_admin")
+  ) {
+    isMasterAdminVerified = true;
+  } else if (
+    masterNetworkId &&
+    (!effectiveRole ||
+      effectiveRole === "owner" ||
+      effectiveRole === "admin" ||
+      effectiveRole === "store_admin" ||
+      effectiveRole === "pharmacy_admin")
+  ) {
+    // Verifica no servidor se o usuário autenticado possui vínculo administrativo na loja Matriz (mesmo estando navegando em uma filial)
+    if (actor?.storeId && String(actor.storeId).trim() === masterNetworkId) {
+      isMasterAdminVerified = true;
+    } else if (actorUserId || actorEmail) {
+      try {
+        const masterCands = await resolveStoreCandidateIdsCached(masterNetworkId);
+        const masterIdsToCheck = Array.from(new Set([masterNetworkId, ...masterCands]));
+        const { data: tuRows } = await supabaseAdmin
+          .from("tenant_users")
+          .select("user_id, email, role, tenant_id, active")
+          .in("tenant_id", masterIdsToCheck);
+
+        if (Array.isArray(tuRows)) {
+          const matchedMasterRow = tuRows.find((r: any) => {
+            if (r?.active === false) return false;
+            const rRole = String(r?.role || "").trim().toLowerCase();
+            if (restrictedSingleStoreRoles.has(rRole)) return false;
+            const matchId = actorUserId && String(r?.user_id || "").trim() === actorUserId;
+            const matchEmail =
+              actorEmail && String(r?.email || "").trim().toLowerCase() === actorEmail;
+            return Boolean(matchId || matchEmail);
+          });
+          if (matchedMasterRow) {
+            isMasterAdminVerified = true;
+          }
+        }
+      } catch {
+        // Non-blocking
+      }
+    }
+  }
+
+  const isNetworkCapable =
+    !isRestrictedOperator &&
+    Boolean(masterNetworkId) &&
+    networkTenants.length > 1 &&
+    isMasterAdminVerified;
+
+  return {
+    anchorTenant,
+    masterNetworkId,
+    networkTenants,
+    isNetworkCapable,
+  };
+}
+
 async function resolveChatAnalyticsOperatorAccess(req: express.Request) {
   const rawRole = String(req.headers["x-user-role"] || "").trim().toLowerCase();
   if (rawRole.includes("courier") || rawRole.includes("entregador") || rawRole.includes("motoboy")) {
@@ -22523,7 +22744,11 @@ async function resolveChatAnalyticsOperatorAccess(req: express.Request) {
   }
 
   const rawUserId = String(req.headers["x-user-id"] || "").trim();
+  const rawUserEmail = String(req.headers["x-user-email"] || "").trim().toLowerCase();
   const authHeader = (req.headers["authorization"] as string) || undefined;
+  const clientMatrixHeader =
+    String(req.headers["x-is-matrix-admin"] || "").trim().toLowerCase() === "true";
+  const headerMasterTenantId = String(req.headers["x-master-tenant-id"] || "").trim();
 
   const [auth, opCtx] = await Promise.all([
     authenticateChatAssignmentUser(
@@ -22541,7 +22766,7 @@ async function resolveChatAnalyticsOperatorAccess(req: express.Request) {
   ]);
 
   let isAuthenticated = false;
-  let actor = auth.actor || null;
+  const actor = auth.actor || null;
 
   if (actor) {
     isAuthenticated = true;
@@ -22574,108 +22799,24 @@ async function resolveChatAnalyticsOperatorAccess(req: express.Request) {
 
   const anchorCandidates = await resolveStoreCandidateIdsCached(anchorStoreId);
 
-  // Busca dados da loja âncora para identificar se faz parte de uma Rede/Matriz
-  const { data: anchorRows } = await supabaseAdmin
-    .from("tenants")
-    .select("id, name, slug, is_network_master, network_id, admin_email, owner_id")
-    .in("id", anchorCandidates.length > 0 ? anchorCandidates : [anchorStoreId])
-    .limit(1);
-
-  let anchorTenant: any = anchorRows?.[0] || null;
-  if (!anchorTenant) {
-    const { data: bySlugRows } = await supabaseAdmin
-      .from("tenants")
-      .select("id, name, slug, is_network_master, network_id, admin_email, owner_id")
-      .eq("slug", anchorStoreId)
-      .limit(1);
-    anchorTenant = bySlugRows?.[0] || null;
-  }
+  const {
+    anchorTenant,
+    masterNetworkId,
+    networkTenants,
+    isNetworkCapable,
+  } = await resolveMatrixNetworkStores({
+    anchorStoreId,
+    anchorCandidates,
+    effectiveRole,
+    actor,
+    opCtx,
+    rawUserId,
+    rawUserEmail,
+    clientMatrixHeader,
+    headerMasterTenantId,
+  });
 
   const canonicalAnchorId = String(anchorTenant?.id || anchorStoreId).trim();
-  const masterNetworkId = anchorTenant?.network_id
-    ? String(anchorTenant.network_id).trim()
-    : anchorTenant?.is_network_master === true
-      ? String(anchorTenant.id).trim()
-      : null;
-
-  let networkTenants: Array<{
-    id: string;
-    name: string;
-    slug?: string | null;
-    is_network_master?: boolean | null;
-    network_id?: string | null;
-    admin_email?: string | null;
-    owner_id?: string | null;
-  }> = [];
-
-  if (masterNetworkId) {
-    const { data: netRows } = await supabaseAdmin
-      .from("tenants")
-      .select("id, name, slug, is_network_master, network_id, admin_email, owner_id")
-      .or(`id.eq.${masterNetworkId},network_id.eq.${masterNetworkId}`);
-
-    if (Array.isArray(netRows) && netRows.length > 0) {
-      networkTenants = [...netRows].sort((a, b) => {
-        const aIsMaster = a.id === masterNetworkId || a.is_network_master === true;
-        const bIsMaster = b.id === masterNetworkId || b.is_network_master === true;
-        if (aIsMaster && !bIsMaster) return -1;
-        if (!aIsMaster && bIsMaster) return 1;
-        return String(a.name || "").localeCompare(String(b.name || ""), "pt-BR");
-      });
-    }
-  }
-
-  // Verifica se o usuário tem permissão real de Matriz/Rede
-  const restrictedSingleStoreRoles = new Set([
-    "operador",
-    "balconista",
-    "atendente",
-    "chat_agent",
-    "chat_only",
-    "farmaceutico",
-    "farmacêutico",
-    "caixa",
-    "vendedor",
-    "entregador",
-    "delivery_manager",
-    "courier",
-    "gerente",
-  ]);
-  const explicitMatrixRoles = new Set([
-    "matriz",
-    "admin_matriz",
-    "network_admin",
-    "master",
-    "super_admin",
-  ]);
-
-  const isRestrictedOperator =
-    opCtx.isOperator || restrictedSingleStoreRoles.has(effectiveRole);
-
-  const masterTenantRecord =
-    networkTenants.find((t) => t.id === masterNetworkId || t.is_network_master === true) ||
-    anchorTenant;
-
-  const actorUserId = String(actor?.userId || rawUserId || "").trim();
-  const actorEmail = String(actor?.email || "").trim().toLowerCase();
-  const isMasterOwnerOrAdmin =
-    Boolean(masterTenantRecord) &&
-    ((actorUserId && String(masterTenantRecord.owner_id || "").trim() === actorUserId) ||
-      (actorEmail &&
-        String(masterTenantRecord.admin_email || "").trim().toLowerCase() === actorEmail));
-
-  const clientMatrixHeader =
-    String(req.headers["x-is-matrix-admin"] || "").trim().toLowerCase() === "true";
-
-  const isNetworkCapable =
-    !isRestrictedOperator &&
-    Boolean(masterNetworkId) &&
-    networkTenants.length > 1 &&
-    (Boolean(actor?.isSuperAdmin) ||
-      explicitMatrixRoles.has(effectiveRole) ||
-      isMasterOwnerOrAdmin ||
-      ((effectiveRole === "owner" || effectiveRole === "admin" || effectiveRole === "store_admin") &&
-        (anchorTenant?.is_network_master === true || clientMatrixHeader)));
 
   // Bloqueio estrito Multi-Tenant: filial ou loja avulsa NUNCA pode pedir visão consolidada (ALL)
   if (isRequestedConsolidated && !isNetworkCapable) {
@@ -22687,18 +22828,22 @@ async function resolveChatAnalyticsOperatorAccess(req: express.Request) {
   }
 
   // Se selecionou uma loja específica, valida se pertence à rede (para Matriz) ou à própria loja (para Filial/Avulsa)
-  let targetSingleTenant = anchorTenant || {
+  let targetSingleTenant: MatrixNetworkStoreRecord = anchorTenant || {
     id: canonicalAnchorId,
-    name: "Unidade",
+    name: String(req.headers["x-tenant-name"] || "").trim() || "Loja",
+    slug: "",
     is_network_master: false,
+    network_id: null,
+    admin_email: null,
   };
 
   if (!isRequestedConsolidated && requestedStoreId) {
     if (isNetworkCapable) {
+      const cleanReq = requestedStoreId.toLowerCase();
       const matchedInNetwork = networkTenants.find(
         (t) =>
-          t.id === requestedStoreId ||
-          (t.slug && t.slug.toLowerCase() === requestedStoreId.toLowerCase())
+          t.id.toLowerCase() === cleanReq ||
+          (t.slug && t.slug.toLowerCase() === cleanReq)
       );
       if (!matchedInNetwork) {
         return {
@@ -22709,14 +22854,19 @@ async function resolveChatAnalyticsOperatorAccess(req: express.Request) {
       }
       targetSingleTenant = matchedInNetwork;
     } else {
-      const allowedOwnIds = new Set<string>([
-        canonicalAnchorId,
-        baseStoreId,
-        ...anchorCandidates,
-        ...(opCtx.operatorTenantIds || []),
-      ].filter(Boolean));
+      const allowedOwnIds = new Set<string>(
+        [
+          canonicalAnchorId,
+          baseStoreId,
+          anchorTenant?.slug || "",
+          ...anchorCandidates,
+          ...(opCtx.operatorTenantIds || []),
+        ]
+          .filter(Boolean)
+          .map((v) => v.toLowerCase())
+      );
 
-      if (!allowedOwnIds.has(requestedStoreId)) {
+      if (!allowedOwnIds.has(requestedStoreId.toLowerCase())) {
         return {
           allowed: false as const,
           status: 403,
@@ -22729,13 +22879,15 @@ async function resolveChatAnalyticsOperatorAccess(req: express.Request) {
   const availableStores = isNetworkCapable
     ? networkTenants.map((t) => ({
         id: String(t.id),
-        name: String(t.name || "Unidade"),
+        slug: t.slug || undefined,
+        name: String(t.name || "Loja"),
         isMatrix: t.id === masterNetworkId || t.is_network_master === true,
       }))
     : [
         {
           id: String(targetSingleTenant.id || canonicalAnchorId),
-          name: String(targetSingleTenant.name || "Unidade"),
+          slug: targetSingleTenant.slug || undefined,
+          name: String(targetSingleTenant.name || "Loja"),
           isMatrix: Boolean(targetSingleTenant.is_network_master),
         },
       ];
@@ -22745,28 +22897,42 @@ async function resolveChatAnalyticsOperatorAccess(req: express.Request) {
     : [
         {
           id: String(targetSingleTenant.id || canonicalAnchorId),
-          name: String(targetSingleTenant.name || "Unidade"),
+          slug: targetSingleTenant.slug || undefined,
+          name: String(targetSingleTenant.name || "Loja"),
           isMatrix:
             targetSingleTenant.id === masterNetworkId ||
             Boolean(targetSingleTenant.is_network_master),
         },
       ];
 
+  // Resolve todas as chaves candidatas (id, slug, store_id, tenant_id) de cada unidade da rede em paralelo
   const targetStores = await Promise.all(
     targetStoresSource.map(async (s) => {
-      const cands = await resolveStoreCandidateIdsCached(s.id);
+      const [byIdCands, bySlugCands] = await Promise.all([
+        resolveStoreCandidateIdsCached(s.id),
+        s.slug ? resolveStoreCandidateIdsCached(s.slug) : Promise.resolve([] as string[]),
+      ]);
+      const combinedCandidates = Array.from(
+        new Set(
+          [s.id, s.slug || "", ...byIdCands, ...bySlugCands]
+            .map((v) => String(v || "").trim())
+            .filter(Boolean)
+        )
+      );
       return {
         id: s.id,
+        slug: s.slug,
         name: s.name,
         isMatrix: s.isMatrix,
-        candidateIds: cands.length > 0 ? cands : [s.id],
+        candidateIds: combinedCandidates.length > 0 ? combinedCandidates : [s.id],
       };
     })
   );
 
   const primaryStore = targetStores[0] || {
     id: canonicalAnchorId,
-    name: String(targetSingleTenant.name || "Unidade"),
+    slug: targetSingleTenant.slug || undefined,
+    name: String(targetSingleTenant.name || "Loja"),
     isMatrix: false,
     candidateIds: anchorCandidates.length > 0 ? anchorCandidates : [canonicalAnchorId],
   };
