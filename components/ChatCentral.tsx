@@ -267,11 +267,13 @@ export const ChatCentral = ({
   // Cache em memória por conversa/contato + controle anti-race-condition
   const messagesCacheRef = useRef<Map<string, any[]>>(new Map());
   const customerContextCacheRef = useRef<Map<string, { orders: any[]; continuousUse: any; expandedOrderIds: string[] }>>(new Map());
-  const messagesReqIdRef = useRef<number>(0);
+  const latestRequestIdRef = useRef<number>(0);
+  const messagesReqIdRef = latestRequestIdRef;
   const contextReqIdRef = useRef<number>(0);
   const messagesAbortRef = useRef<AbortController | null>(null);
   const contextAbortRef = useRef<AbortController | null>(null);
   const lastTransitionedConvIdRef = useRef<string | null>(null);
+  const selectedConversationId = selectedConversation?.id ? String(selectedConversation.id) : null;
 
   const getContactCacheKey = (conv: any): string => {
     if (!conv) return '';
@@ -288,8 +290,8 @@ export const ChatCentral = ({
   }, [tenantId]);
 
   useEffect(() => {
-    selectedChatIdRef.current = selectedConversation?.id || null;
-  }, [selectedConversation?.id]);
+    selectedChatIdRef.current = selectedConversationId;
+  }, [selectedConversationId]);
 
   useEffect(() => {
     activeViewRef.current = activeView;
@@ -918,25 +920,58 @@ export const ChatCentral = ({
         { event: '*', schema: 'public', table: 'chat_conversations' },
         (payload) => {
           const updatedConv: any = payload?.new;
-          if (payload?.eventType === 'UPDATE' && updatedConv?.id && updatedConv.last_message_content !== undefined) {
-            setConversations((prev) =>
-              prev.map((c) =>
-                c.id === updatedConv.id
-                  ? {
-                      ...c,
-                      last_message_content: updatedConv.last_message_content,
-                      updated_at: updatedConv.updated_at || c.updated_at,
-                    }
-                  : c
-              )
-            );
+          if (payload?.eventType === 'UPDATE' && updatedConv?.id) {
+            const convId = String(updatedConv.id);
+            const patch: Record<string, any> = {};
+            if (updatedConv.last_message_content !== undefined) {
+              patch.last_message_content = updatedConv.last_message_content;
+            }
+            if (updatedConv.last_message_at !== undefined) {
+              patch.last_message_at = updatedConv.last_message_at;
+            }
+            if (updatedConv.updated_at !== undefined) {
+              patch.updated_at = updatedConv.updated_at;
+            }
+            if ('assigned_user_id' in updatedConv) {
+              patch.assigned_user_id = updatedConv.assigned_user_id ?? null;
+              patch.assigned_to = updatedConv.assigned_user_id ?? null;
+              delete optimisticLockRef.current[convId];
+            }
+            if ('assigned_user_name' in updatedConv) {
+              patch.assigned_user_name = updatedConv.assigned_user_name ?? null;
+            }
+            if ('assigned_at' in updatedConv) {
+              patch.assigned_at = updatedConv.assigned_at ?? null;
+            }
+            if (updatedConv.status !== undefined) {
+              patch.status = updatedConv.status;
+            }
+            if (updatedConv.kanban_stage !== undefined) {
+              patch.kanban_stage = updatedConv.kanban_stage;
+              patch.stage = updatedConv.kanban_stage;
+            }
+            if (typeof updatedConv.is_bot_active === 'boolean') {
+              patch.is_bot_active = updatedConv.is_bot_active;
+            }
+            if (typeof updatedConv.is_human_controlled === 'boolean') {
+              patch.is_human_controlled = updatedConv.is_human_controlled;
+            }
+
+            if (Object.keys(patch).length > 0) {
+              setConversations((prev) =>
+                prev.map((c) => (String(c.id) === convId ? { ...c, ...patch } : c))
+              );
+              setSelectedConversation((prev: any) =>
+                prev && String(prev.id) === convId ? { ...prev, ...patch } : prev
+              );
+            }
           }
           fetchConversationsRef.current();
         }
       )
       .subscribe();
 
-    // 2. Short-polling fallback seguro para ambientes sem WebSocket ou sincronização garantida
+    // 2. Short-polling fallback seguro (sem abrir conexões SSE HTTP/1.1 permanentes que saturam o navegador)
     const intervalId = setInterval(() => {
       fetchConversationsRef.current();
       const currentOpenId = selectedChatIdRef.current;
@@ -945,122 +980,7 @@ export const ChatCentral = ({
       }
     }, 5000);
 
-    // 3. Stream SSE dedicado de Trava de Atendimento em tempo real (claim, takeover, transfer, finalize, reopened)
-    let sseAborted = false;
-    let sseAbortController: AbortController | null = null;
-    let sseReconnectTimer: ReturnType<typeof setTimeout> | null = null;
-    let sseBackoffMs = 1500;
-
-    const applyRealtimeAssignmentPatch = (evt: any) => {
-      if (!evt?.conversationId) return;
-      const convId = String(evt.conversationId);
-      const patch: Record<string, any> = {
-        assigned_user_id: evt.assignedUserId ?? null,
-        assigned_to: evt.assignedUserId ?? null,
-        assigned_user_name: evt.assignedUserName ?? null,
-        assigned_at: evt.assignedAt ?? null,
-      };
-      if (evt.kanban_stage) {
-        patch.kanban_stage = evt.kanban_stage;
-        patch.stage = evt.kanban_stage;
-      }
-      if (evt.status) patch.status = evt.status;
-      if (typeof evt.is_bot_active === 'boolean') patch.is_bot_active = evt.is_bot_active;
-      if (typeof evt.is_human_controlled === 'boolean') patch.is_human_controlled = evt.is_human_controlled;
-
-      // Remove qualquer lock otimista obsoleto para prevalecer a verdade do servidor
-      delete optimisticLockRef.current[convId];
-
-      setConversations((prev) =>
-        prev.map((c) => (String(c.id) === convId ? { ...c, ...patch } : c))
-      );
-
-      setSelectedConversation((prev: any) =>
-        prev && String(prev.id) === convId ? { ...prev, ...patch } : prev
-      );
-
-      if (evt.internalMessage) {
-        const cached = messagesCacheRef.current.get(convId);
-        if (cached) {
-          messagesCacheRef.current.set(convId, deduplicateChatMessages([...cached, evt.internalMessage]));
-        }
-        if (selectedChatIdRef.current === convId && !userClosedChatRef.current) {
-          setMessages((prev) => deduplicateChatMessages([...prev, evt.internalMessage]));
-        }
-      }
-    };
-
-    const connectAssignmentStream = async () => {
-      if (sseAborted || !tenantId || tenantId === 'default' || tenantId === DEMO_TENANT_ID) return;
-      try {
-        const { data: sessionData } = await supabase.auth.getSession();
-        const token = sessionData?.session?.access_token;
-        if (!token || sseAborted) return;
-
-        sseAbortController = new AbortController();
-        const response = await fetch(
-          `/api/v1/chat/assignment-stream?tenantId=${encodeURIComponent(tenantId)}`,
-          {
-            method: 'GET',
-            headers: {
-              Authorization: `Bearer ${token}`,
-              'x-tenant-id': tenantId,
-              Accept: 'text/event-stream',
-            },
-            signal: sseAbortController.signal,
-          }
-        );
-
-        if (!response.ok || !response.body) {
-          throw new Error(`SSE HTTP ${response.status}`);
-        }
-
-        sseBackoffMs = 1500;
-        const reader = response.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = '';
-
-        while (!sseAborted) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          const frames = buffer.split('\n\n');
-          buffer = frames.pop() || '';
-
-          for (const frame of frames) {
-            const lines = frame.split('\n');
-            let eventName = 'message';
-            const dataLines: string[] = [];
-            for (const line of lines) {
-              if (line.startsWith('event:')) eventName = line.slice(6).trim();
-              else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
-            }
-            if (eventName === 'assignment' && dataLines.length > 0) {
-              try {
-                const parsed = JSON.parse(dataLines.join('\n'));
-                applyRealtimeAssignmentPatch(parsed);
-              } catch (_) {}
-            }
-          }
-        }
-      } catch (_) {
-        // Reconexão silenciosa com backoff (polling 5s + Supabase Realtime mantêm fallback)
-      }
-
-      if (!sseAborted) {
-        sseReconnectTimer = setTimeout(() => {
-          sseBackoffMs = Math.min(sseBackoffMs * 2, 15000);
-          void connectAssignmentStream();
-        }, sseBackoffMs);
-      }
-    };
-
-    void connectAssignmentStream();
-
     return () => {
-      sseAborted = true;
-      if (sseReconnectTimer) clearTimeout(sseReconnectTimer);
-      if (sseAbortController) sseAbortController.abort();
       supabase.removeChannel(channel);
       clearInterval(intervalId);
     };
@@ -1250,24 +1170,23 @@ export const ChatCentral = ({
     });
   }, [conversations, filter, searchQuery, selectedInboxId, selectedTeamId, selectedTagId, operatorIdentifiers, isOperador, allowedInboxIds, inboxes]);
 
-  // Busca mensagens apenas quando o ID da conversa ativa muda (nunca força setActiveView('CHAT') em background polling)
+  // Busca mensagens dependendo exclusivamente do ID primitivo da conversa selecionada (selectedConversationId)
   useEffect(() => {
-    const convId = selectedConversation?.id;
-    if (convId && !userClosedChatRef.current) {
-      if (lastTransitionedConvIdRef.current !== convId) {
-        prepareConversationTransition(selectedConversation);
-      }
-      const hasCachedMsgs = messagesCacheRef.current.has(convId);
-      fetchMessages(convId, { background: hasCachedMsgs });
-      if (convId === '2') {
-        setTimeout(() => {
-          if (selectedChatIdRef.current === '2') {
-            setOtherUserViewing('Ana Silva');
-          }
-        }, 3000);
-      }
+    if (!selectedConversationId || userClosedChatRef.current) return;
+
+    selectedChatIdRef.current = selectedConversationId;
+    if (lastTransitionedConvIdRef.current !== selectedConversationId) {
+      prepareConversationTransition(selectedConversation || { id: selectedConversationId });
     }
-  }, [selectedConversation?.id]);
+
+    const cachedMsgs = messagesCacheRef.current.get(selectedConversationId);
+    if (cachedMsgs) {
+      setMessages(mergeWithPendingLocalMessages(selectedConversationId, cachedMsgs));
+      setIsLoadingMessages(false);
+    }
+
+    void fetchMessages(selectedConversationId, { background: Boolean(cachedMsgs) });
+  }, [selectedConversationId]);
 
   // Auto-scroll interno exclusivo do container de mensagens (sem nunca rolar a página inteira via scrollIntoView)
   useEffect(() => {
@@ -1598,19 +1517,45 @@ export const ChatCentral = ({
   };
 
   const fetchMessages = async (conversationId: string, opts: { background?: boolean } = {}) => {
-    const reqId = ++messagesReqIdRef.current;
+    const cleanConvId = String(conversationId || '').trim();
+    if (!cleanConvId) return;
+
+    const isBackground = Boolean(opts.background);
+    // Só incrementa latestRequestIdRef quando NÃO for polling de background,
+    // impedindo que o setInterval de 5s invalide o carregamento inicial e trave isLoadingMessages em true!
+    const reqId = isBackground
+      ? latestRequestIdRef.current
+      : ++latestRequestIdRef.current;
+
     const isStale = () =>
       userClosedChatRef.current ||
-      selectedChatIdRef.current !== conversationId ||
-      messagesReqIdRef.current !== reqId;
+      selectedChatIdRef.current !== cleanConvId ||
+      (!isBackground && latestRequestIdRef.current !== reqId);
+
+    // Exibe cache imediatamente se disponível para nunca bloquear a tela com skeleton
+    const cachedNow = messagesCacheRef.current.get(cleanConvId);
+    if (cachedNow && cachedNow.length > 0) {
+      if (!isBackground) {
+        setMessages(mergeWithPendingLocalMessages(cleanConvId, cachedNow));
+        setIsLoadingMessages(false);
+      }
+    } else if (!isBackground) {
+      setIsLoadingMessages(true);
+    }
 
     let controller: AbortController | null = null;
-    if (!opts.background && typeof AbortController !== 'undefined') {
-      if (messagesAbortRef.current) {
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
+    if (typeof AbortController !== 'undefined') {
+      if (!isBackground && messagesAbortRef.current) {
         try { messagesAbortRef.current.abort(); } catch (_) {}
       }
       controller = new AbortController();
-      messagesAbortRef.current = controller;
+      if (!isBackground) {
+        messagesAbortRef.current = controller;
+      }
+      timeoutId = setTimeout(() => {
+        try { controller?.abort(); } catch (_) {}
+      }, 12000);
     }
 
     try {
@@ -1628,7 +1573,7 @@ export const ChatCentral = ({
       } catch (_) {}
 
       const queryParams = userId ? `&userId=${encodeURIComponent(userId)}&role=${encodeURIComponent(cleanRole)}&tenantId=${encodeURIComponent(currentTenantId || tenantId || 'default')}` : '';
-      const res = await fetch(`/api/v1/chat/messages?conversationId=${encodeURIComponent(conversationId)}${queryParams}`, {
+      const res = await fetch(`/api/v1/chat/messages?conversationId=${encodeURIComponent(cleanConvId)}&limit=100${queryParams}`, {
         headers,
         ...(controller ? { signal: controller.signal } : {})
       });
@@ -1637,10 +1582,10 @@ export const ChatCentral = ({
       if (res.ok) {
         const json = await res.json();
         if (isStale()) return;
-        if (json.data) {
+        if (Array.isArray(json?.data)) {
           const dedupedServer = deduplicateChatMessages(json.data);
-          messagesCacheRef.current.set(conversationId, dedupedServer);
-          setMessages(mergeWithPendingLocalMessages(conversationId, dedupedServer));
+          messagesCacheRef.current.set(cleanConvId, dedupedServer);
+          setMessages(mergeWithPendingLocalMessages(cleanConvId, dedupedServer));
           return;
         }
       }
@@ -1648,9 +1593,9 @@ export const ChatCentral = ({
       const { data, error } = await supabase
         .from('chat_messages')
         .select('*')
-        .eq('conversation_id', conversationId)
+        .eq('conversation_id', cleanConvId)
         .order('created_at', { ascending: false })
-        .limit(200);
+        .limit(100);
 
       if (isStale()) return;
 
@@ -1658,7 +1603,7 @@ export const ChatCentral = ({
         console.error('[ChatCentral] Erro ao consultar chat_messages no Supabase:', error.message, error);
       } else if (data) {
         if (isOperador && allowedInboxIds.length > 0) {
-          const conv = conversations.find(c => c.id === conversationId);
+          const conv = conversations.find(c => c.id === cleanConvId);
           const assignedToMe = conv ? isConversationAssignedToIdentifiers(conv, operatorIdentifiers) : false;
           if (conv && !assignedToMe && conv.inbox_id && !allowedInboxIds.includes(conv.inbox_id)) {
             setMessages([]);
@@ -1696,14 +1641,21 @@ export const ChatCentral = ({
           };
         }));
         if (isStale()) return;
-        messagesCacheRef.current.set(conversationId, formatted);
-        setMessages(mergeWithPendingLocalMessages(conversationId, formatted));
+        messagesCacheRef.current.set(cleanConvId, formatted);
+        setMessages(mergeWithPendingLocalMessages(cleanConvId, formatted));
       }
     } catch (e: any) {
-      if (e?.name === 'AbortError') return;
-      console.warn("Error fetching messages", e);
+      if (e?.name !== 'AbortError') {
+        console.warn("Error fetching messages", e);
+      }
     } finally {
-      if (!isStale()) {
+      if (timeoutId) clearTimeout(timeoutId);
+      // Garante que isLoadingMessages NUNCA fique preso em true após AbortError, timeout ou re-render
+      if (
+        userClosedChatRef.current ||
+        !selectedChatIdRef.current ||
+        (selectedChatIdRef.current === cleanConvId && latestRequestIdRef.current === reqId)
+      ) {
         setIsLoadingMessages(false);
       }
     }
@@ -3735,56 +3687,63 @@ export const ChatCentral = ({
                     {selectedIsAssignedToMe ? (
                       <>
                         <span
-                          className={`hidden xl:inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-bold border ${
+                          title="Atendido por você"
+                          className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[10px] font-bold border shrink-0 ${
                             isDarkTheme
                               ? 'bg-[#00a884]/20 border-[#00a884]/40 text-[#00a884]'
                               : 'bg-emerald-50 border-emerald-200 text-emerald-700'
                           }`}
                         >
-                          <User className="w-3 h-3" /> Atendido por você
+                          <User className="w-3 h-3" />
+                          <span className="hidden 2xl:inline">Atendido por você</span>
+                          <span className="2xl:hidden">Você</span>
                         </span>
                         <button
                           type="button"
                           disabled={isAssignmentActionLoading}
                           onClick={() => setIsTransferModalOpen(true)}
-                          className={`px-2 py-1 text-[11px] font-bold rounded-lg border transition-colors cursor-pointer disabled:opacity-50 ${
+                          title="Transferir atendimento para outro colega ou departamento"
+                          className={`px-2 py-1 text-[11px] font-bold rounded-lg border transition-colors cursor-pointer disabled:opacity-50 flex items-center gap-1 shrink-0 ${
                             isDarkTheme
                               ? 'bg-[#111b21] border-[#2a3942] text-[#e9edef] hover:bg-[#2a3942]'
                               : 'bg-white border-gray-200 text-gray-700 hover:bg-gray-100'
                           }`}
                         >
-                          Transferir
+                          <Users className="w-3 h-3" />
+                          <span className="hidden xl:inline">Transferir</span>
                         </button>
                         <button
                           type="button"
                           disabled={isAssignmentActionLoading}
                           onClick={handleReturnToQueue}
                           title="Devolver conversa para a fila Aguardando"
-                          className={`px-2 py-1 text-[11px] font-bold rounded-lg border transition-colors cursor-pointer disabled:opacity-50 flex items-center gap-1 ${
+                          className={`px-2 py-1 text-[11px] font-bold rounded-lg border transition-colors cursor-pointer disabled:opacity-50 flex items-center gap-1 shrink-0 ${
                             isDarkTheme
                               ? 'bg-amber-950/40 border-amber-700/50 text-amber-300 hover:bg-amber-900/50'
                               : 'bg-amber-50 border-amber-200 text-amber-800 hover:bg-amber-100'
                           }`}
                         >
                           <RotateCcw className="w-3 h-3" />
-                          <span className="hidden lg:inline">Devolver p/ fila</span>
+                          <span className="hidden 2xl:inline">Devolver p/ fila</span>
                         </button>
                         <button
                           type="button"
                           onClick={handleCloseConversation}
-                          className={`flex items-center gap-1 px-2.5 py-1 text-[11px] font-bold rounded-lg border transition-colors cursor-pointer ${
+                          title="Finalizar conversa"
+                          className={`flex items-center gap-1 px-2 py-1 text-[11px] font-bold rounded-lg border transition-colors cursor-pointer shrink-0 ${
                             isDarkTheme
                               ? 'bg-red-950/50 border-red-800/50 text-red-300 hover:bg-red-900/60'
                               : 'bg-red-50 hover:bg-red-100 text-red-600 border-red-200'
                           }`}
                         >
-                          <CheckCircle2 className="w-3 h-3" /> Finalizar
+                          <CheckCircle2 className="w-3 h-3" />
+                          <span>Finalizar</span>
                         </button>
                       </>
                     ) : selectedIsAssignedToOther ? (
                       <>
                         <span
-                          className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-bold border ${getAgentBadgeColors(
+                          className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-bold border shrink-0 ${getAgentBadgeColors(
                             selectedAssigneeFullName,
                             isDarkTheme
                           )}`}
@@ -3801,13 +3760,14 @@ export const ChatCentral = ({
                               assignedUserName: selectedAssigneeFullName,
                             })
                           }
-                          className={`px-2.5 py-1 text-[11px] font-bold rounded-lg border transition-colors cursor-pointer disabled:opacity-50 ${
+                          title={`Puxar atendimento de ${selectedAssigneeFullName}`}
+                          className={`px-2 py-1 text-[11px] font-bold rounded-lg border transition-colors cursor-pointer disabled:opacity-50 shrink-0 ${
                             isDarkTheme
                               ? 'bg-[#111b21] border-[#2a3942] text-[#e9edef] hover:bg-[#2a3942]'
                               : 'bg-white border-gray-300 text-gray-700 hover:bg-gray-100'
                           }`}
                         >
-                          Puxar atendimento
+                          Puxar
                         </button>
                       </>
                     ) : (
@@ -3815,7 +3775,7 @@ export const ChatCentral = ({
                         type="button"
                         disabled={isAssignmentActionLoading}
                         onClick={handleAssumeConversation}
-                        className="flex items-center gap-1 px-3 py-1 bg-[#00a884] hover:bg-[#008f6f] text-white text-[11px] font-bold rounded-lg transition-colors shadow-2xs cursor-pointer disabled:opacity-60"
+                        className="flex items-center gap-1 px-3 py-1 bg-[#00a884] hover:bg-[#008f6f] text-white text-[11px] font-bold rounded-lg transition-colors shadow-2xs cursor-pointer disabled:opacity-60 shrink-0"
                       >
                         <UserPlus className="w-3 h-3" /> {isAssignmentActionLoading ? 'Assumindo...' : 'Assumir'}
                       </button>

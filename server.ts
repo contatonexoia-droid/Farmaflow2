@@ -21660,6 +21660,7 @@ app.get("/api/v1/chat/assignment-stream", async (req, res) => {
     if (!auth.actor) {
       return res.status(auth.status || 401).json({ error: auth.error || "Não autorizado." });
     }
+    res.flushHeaders?.();
     registerChatAssignmentSseClient(req, res, auth.actor.storeId, auth.actor.candidateStoreIds);
   } catch (err: any) {
     if (!res.headersSent) {
@@ -21743,7 +21744,7 @@ app.post("/api/v1/chat/conversations/:id/takeover", async (req, res) => {
 
 app.get("/api/v1/chat/messages", async (req, res) => {
   try {
-    const conversationId = req.query.conversationId as string;
+    const conversationId = String(req.query.conversationId || "").trim();
     if (!conversationId) {
       return res.status(400).json({ error: "conversationId é obrigatório" });
     }
@@ -21752,24 +21753,82 @@ app.get("/api/v1/chat/messages", async (req, res) => {
     const userId = (req.query.userId as string) || (req.headers["x-user-id"] as string) || undefined;
     const userRole = (req.query.role as string) || (req.headers["x-user-role"] as string) || undefined;
     const authHeader = req.headers["authorization"] as string | undefined;
+    const requestedLimitRaw = Number(req.query.limit || 100);
+    const safeLimit = Number.isFinite(requestedLimitRaw)
+      ? Math.max(20, Math.min(100, Math.floor(requestedLimitRaw)))
+      : 100;
 
-    const accessCheck = await verifyOperatorConversationAccess({
-      storeId,
-      conversationId,
-      userId,
-      userRole,
-      authHeader,
-      headerUserId: req.headers["x-user-id"] as string,
-      headerUserRole: req.headers["x-user-role"] as string,
-      deniedErrorMessage: "Permissão negada para acessar mensagens desta conversa."
-    });
+    // Executa validação de acesso e busca indexada das últimas mensagens em paralelo para resposta sub-100ms
+    const [accessCheck, dbQuery] = await Promise.all([
+      verifyOperatorConversationAccess({
+        storeId,
+        conversationId,
+        userId,
+        userRole,
+        authHeader,
+        headerUserId: req.headers["x-user-id"] as string,
+        headerUserRole: req.headers["x-user-role"] as string,
+        deniedErrorMessage: "Permissão negada para acessar mensagens desta conversa."
+      }),
+      supabaseAdmin
+        .from("chat_messages")
+        .select("*")
+        .eq("conversation_id", conversationId)
+        .order("created_at", { ascending: false })
+        .limit(safeLimit),
+    ]);
 
     if (!accessCheck.allowed) {
       return res.status(accessCheck.status || 403).json({ error: accessCheck.error });
     }
 
+    if (!dbQuery.error && Array.isArray(dbQuery.data)) {
+      const chronological = [...dbQuery.data].reverse().map((row: any) => {
+        const isDeleted =
+          row.is_deleted === true ||
+          (row.is_deleted === undefined &&
+            (row.content === "🚫 Mensagem apagada" || row.content === "🚫 Nota interna apagada"));
+        const mediaUrl = isDeleted ? undefined : (row.media_url || row.mediaUrl);
+        const mediaType = isDeleted
+          ? "text"
+          : (row.media_type ||
+            row.mediaType ||
+            row.type ||
+            (mediaUrl
+              ? mediaUrl.startsWith("data:audio") || /\.(ogg|oga|opus|mp3|wav|m4a)/i.test(mediaUrl)
+                ? "audio"
+                : "image"
+              : "text"));
+        let parsedReactions = row.reactions;
+        if (typeof parsedReactions === "string") {
+          try {
+            parsedReactions = JSON.parse(parsedReactions);
+          } catch (_) {
+            parsedReactions = [];
+          }
+        }
+        if (!Array.isArray(parsedReactions)) {
+          parsedReactions = row.reaction ? [{ emoji: row.reaction, created_at: row.created_at }] : [];
+        }
+        return {
+          ...row,
+          is_deleted: isDeleted,
+          content: isDeleted ? (row.is_private ? "🚫 Nota interna apagada" : "🚫 Mensagem apagada") : row.content,
+          reaction: isDeleted ? null : (row.reaction || (parsedReactions.length > 0 ? parsedReactions[parsedReactions.length - 1].emoji : null)),
+          reactions: isDeleted ? [] : parsedReactions,
+          remote_id: row.remote_id || null,
+          media_url: mediaUrl,
+          mediaUrl: mediaUrl,
+          media_type: mediaType,
+          mediaType: mediaType,
+          type: mediaType,
+        };
+      });
+      return res.json({ data: chronological });
+    }
+
     const messages = await chatStore.getMessages(conversationId);
-    return res.json({ data: messages });
+    return res.json({ data: messages.slice(-safeLimit) });
   } catch (err: any) {
     return res.status(500).json({ error: err.message });
   }

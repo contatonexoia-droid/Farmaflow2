@@ -160,47 +160,54 @@ export function registerChatAssignmentSseClient(
   res.setHeader("Cache-Control", "no-cache, no-transform");
   res.setHeader("Connection", "keep-alive");
   res.setHeader("X-Accel-Buffering", "no");
-  if (typeof (res as any).flushHeaders === "function") {
-    (res as any).flushHeaders();
-  }
+  res.flushHeaders?.();
 
   const clientId = `${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
   const storeKeys = buildStoreKeys(storeId, candidateStoreIds);
 
+  let cleaned = false;
+  let heartbeat: ReturnType<typeof setInterval> | null = null;
+
+  const client: AssignmentSseClient = {
+    id: clientId,
+    res,
+    storeKeys,
+    heartbeat: null as any,
+  };
+
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    if (heartbeat) {
+      clearInterval(heartbeat);
+      heartbeat = null;
+    }
+    assignmentSseClients.delete(client);
+  };
+
+  req.on("close", cleanup);
+  req.on("error", cleanup);
+  res.on("close", cleanup);
+  res.on("error", cleanup);
+  res.on("finish", cleanup);
+
   try {
     res.write(`event: connected\ndata: ${JSON.stringify({ ok: true, storeId, timestamp: new Date().toISOString() })}\n\n`);
   } catch {
+    cleanup();
     return;
   }
 
-  const heartbeat = setInterval(() => {
+  heartbeat = setInterval(() => {
     try {
       res.write(`: ping ${Date.now()}\n\n`);
     } catch {
       cleanup();
     }
   }, 20000);
-
-  const client: AssignmentSseClient = {
-    id: clientId,
-    res,
-    storeKeys,
-    heartbeat,
-  };
-
-  let cleaned = false;
-  const cleanup = () => {
-    if (cleaned) return;
-    cleaned = true;
-    clearInterval(heartbeat);
-    assignmentSseClients.delete(client);
-  };
+  client.heartbeat = heartbeat;
 
   assignmentSseClients.add(client);
-  req.on("close", cleanup);
-  req.on("error", cleanup);
-  res.on("close", cleanup);
-  res.on("finish", cleanup);
 }
 
 export function emitChatAssignmentEvent(
@@ -428,13 +435,22 @@ export async function authenticateChatAssignmentUser(
 }
 
 // ============================================================================
-// LISTAR ATENDENTES ELEGÍVEIS DA LOJA (GET /api/v1/chat/agents)
+// LISTAR ATENDENTES ELEGÍVEIS DA LOJA (GET /api/v1/chat/agents) COM CACHE EM MEMÓRIA
 // ============================================================================
+const eligibleAgentsCacheByStore = new Map<string, { ts: number; data: EligibleChatAgent[] }>();
+const ELIGIBLE_AGENTS_CACHE_TTL_MS = 15000;
+
 export async function listEligibleChatAgents(
   supabaseAdmin: SupabaseClient,
   storeId: string,
   candidateStoreIds: string[]
 ): Promise<EligibleChatAgent[]> {
+  const cacheKey = normalizeId(storeId) || "default";
+  const cached = eligibleAgentsCacheByStore.get(cacheKey);
+  if (cached && Date.now() - cached.ts < ELIGIBLE_AGENTS_CACHE_TTL_MS) {
+    return cached.data;
+  }
+
   const queryStoreIds = Array.from(new Set([storeId, ...candidateStoreIds].filter(Boolean)));
   const agentsMap = new Map<string, EligibleChatAgent>();
   const seenEmails = new Set<string>();
@@ -500,7 +516,9 @@ export async function listEligibleChatAgents(
     // Non-blocking
   }
 
-  return Array.from(agentsMap.values()).sort((a, b) => a.name.localeCompare(b.name, "pt-BR"));
+  const sortedAgents = Array.from(agentsMap.values()).sort((a, b) => a.name.localeCompare(b.name, "pt-BR"));
+  eligibleAgentsCacheByStore.set(cacheKey, { ts: Date.now(), data: sortedAgents });
+  return sortedAgents;
 }
 
 async function resolveAgentDisplayNameById(
