@@ -6143,6 +6143,7 @@ const App: React.FC = () => {
                         activeStoreId={currentTenant.id}
                         activeStoreName={currentTenant.name}
                         currentUser={session?.user}
+                        accessToken={session?.access_token}
                         userRole={session?.role || (session?.type === "SUPER_ADMIN" ? "super_admin" : "")}
                         isMatrixView={isMatrixAdmin}
                         isMatrixAdmin={isMatrixAdmin}

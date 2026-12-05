@@ -22491,27 +22491,50 @@ interface MatrixNetworkStoreRecord {
 async function fetchTenantRowsLight(
   queryBuilder: (cols: string) => any
 ): Promise<MatrixNetworkStoreRecord[]> {
-  const fullCols = "id, name, slug, is_network_master, network_id, admin_email";
-  const fallbackCols = "id, name, slug, is_network_master, network_id";
+  const colAttempts = [
+    "id, name, slug, is_network_master, network_id, admin_email",
+    "id, name, is_network_master, network_id, admin_email",
+    "id, name, is_network_master, network_id",
+    "*",
+  ];
 
-  let res = await queryBuilder(fullCols);
+  let res: any = null;
+  for (const cols of colAttempts) {
+    try {
+      res = await queryBuilder(cols);
+      if (!res?.error) break;
+    } catch (err: any) {
+      res = { error: err, data: null };
+    }
+  }
+
   if (res?.error) {
     console.warn(
-      "[ChatAnalytics] Fallback ao consultar tabela tenants:",
+      "[ChatAnalytics] Falha ao consultar tabela tenants:",
       res.error?.message || res.error
     );
-    res = await queryBuilder(fallbackCols);
-  }
-  if (res?.error || !Array.isArray(res?.data)) {
     return [];
   }
+
+  if (!Array.isArray(res?.data)) {
+    return [];
+  }
+
   return res.data.map((row: any) => ({
     id: String(row.id || "").trim(),
     name: String(row.name || "").trim() || "Loja",
     slug: String(row.slug || "").trim(),
-    is_network_master: row.is_network_master === true,
-    network_id: row.network_id ? String(row.network_id).trim() : null,
-    admin_email: row.admin_email ? String(row.admin_email).trim().toLowerCase() : null,
+    is_network_master: row.is_network_master === true || row.isnetworkmaster === true,
+    network_id: row.network_id
+      ? String(row.network_id).trim()
+      : row.networkid
+        ? String(row.networkid).trim()
+        : null,
+    admin_email: row.admin_email
+      ? String(row.admin_email).trim().toLowerCase()
+      : row.adminemail
+        ? String(row.adminemail).trim().toLowerCase()
+        : null,
   }));
 }
 
@@ -22523,8 +22546,6 @@ async function resolveMatrixNetworkStores(params: {
   opCtx: OperatorAccessContext;
   rawUserId: string;
   rawUserEmail: string;
-  clientMatrixHeader: boolean;
-  headerMasterTenantId: string;
 }): Promise<{
   anchorTenant: MatrixNetworkStoreRecord | null;
   masterNetworkId: string | null;
@@ -22539,8 +22560,6 @@ async function resolveMatrixNetworkStores(params: {
     opCtx,
     rawUserId,
     rawUserEmail,
-    clientMatrixHeader,
-    headerMasterTenantId,
   } = params;
 
   const idLookupList = Array.from(
@@ -22551,9 +22570,46 @@ async function resolveMatrixNetworkStores(params: {
     supabaseAdmin.from("tenants").select(cols).in("id", idLookupList).limit(1)
   );
   if (anchorRows.length === 0) {
-    anchorRows = await fetchTenantRowsLight((cols) =>
-      supabaseAdmin.from("tenants").select(cols).eq("slug", anchorStoreId).limit(1)
-    );
+    try {
+      const { data: slugRow, error: slugErr } = await supabaseAdmin
+        .from("tenants")
+        .select("*")
+        .eq("slug", anchorStoreId)
+        .limit(1)
+        .maybeSingle();
+      if (!slugErr && slugRow) {
+        anchorRows = [
+          {
+            id: String(slugRow.id || "").trim(),
+            name: String(slugRow.name || "").trim() || "Loja",
+            slug: String(slugRow.slug || "").trim(),
+            is_network_master: slugRow.is_network_master === true,
+            network_id: slugRow.network_id ? String(slugRow.network_id).trim() : null,
+            admin_email: slugRow.admin_email ? String(slugRow.admin_email).trim().toLowerCase() : null,
+          },
+        ];
+      }
+    } catch {
+      // Coluna slug pode não existir nesta tabela tenants
+    }
+  }
+
+  if (anchorRows.length === 0) {
+    const cachedAnchor = await getTenantCachedOrFetch(anchorStoreId).catch(() => null);
+    if (cachedAnchor?.id) {
+      anchorRows = [
+        {
+          id: String(cachedAnchor.id || "").trim(),
+          name: String(cachedAnchor.name || "").trim() || "Loja",
+          slug: String(cachedAnchor.slug || "").trim(),
+          is_network_master: cachedAnchor.is_network_master === true,
+          network_id: cachedAnchor.network_id ? String(cachedAnchor.network_id).trim() : null,
+          admin_email: cachedAnchor.admin_email
+            ? String(cachedAnchor.admin_email).trim().toLowerCase()
+            : null,
+        },
+      ];
+    }
   }
 
   const anchorTenant = anchorRows[0] || null;
@@ -22561,6 +22617,7 @@ async function resolveMatrixNetworkStores(params: {
 
   // Mesma regra de App.tsx (loadNetworkTenants):
   // masterNetworkId = network_id da filial OU id da própria matriz (quando is_network_master = true ou possui filiais vinculadas)
+  // NÃO filtra por WhatsApp conectado: uma Matriz sem WhatsApp conectado consolida normalmente todas as filiais vinculadas.
   let masterNetworkId: string | null =
     anchorTenant?.network_id && anchorTenant.network_id.trim() !== ""
       ? anchorTenant.network_id.trim()
@@ -22570,17 +22627,24 @@ async function resolveMatrixNetworkStores(params: {
 
   let networkTenants: MatrixNetworkStoreRecord[] = [];
   if (masterNetworkId) {
+    const cleanMaster = masterNetworkId.replace(/^store_/i, "").trim();
+    const masterVariants = Array.from(
+      new Set([masterNetworkId, cleanMaster, cleanMaster ? `store_${cleanMaster}` : ""].filter(Boolean))
+    );
+    const orClause = masterVariants
+      .flatMap((mid) => [`id.eq.${mid}`, `network_id.eq.${mid}`])
+      .join(",");
+
     const netRows = await fetchTenantRowsLight((cols) =>
-      supabaseAdmin
-        .from("tenants")
-        .select(cols)
-        .or(`id.eq.${masterNetworkId},network_id.eq.${masterNetworkId}`)
+      supabaseAdmin.from("tenants").select(cols).or(orClause)
     );
 
     if (netRows.length > 0) {
       networkTenants = [...netRows].sort((a, b) => {
-        const aIsMaster = a.id === masterNetworkId || a.is_network_master === true;
-        const bIsMaster = b.id === masterNetworkId || b.is_network_master === true;
+        const aIsMaster =
+          masterVariants.includes(a.id) || a.is_network_master === true;
+        const bIsMaster =
+          masterVariants.includes(b.id) || b.is_network_master === true;
         if (aIsMaster && !bIsMaster) return -1;
         if (!aIsMaster && bIsMaster) return 1;
         return a.name.localeCompare(b.name, "pt-BR");
@@ -22617,9 +22681,28 @@ async function resolveMatrixNetworkStores(params: {
     "master",
     "super_admin",
   ]);
+  const adminOwnerRoles = new Set([
+    "",
+    "owner",
+    "proprietario",
+    "proprietário",
+    "admin",
+    "store_admin",
+    "pharmacy_admin",
+  ]);
+
+  const isPrivilegedSuperOrMatrix =
+    Boolean(actor?.isSuperAdmin) || explicitMatrixRoles.has(effectiveRole);
 
   const isRestrictedOperator =
-    opCtx.isOperator || restrictedSingleStoreRoles.has(effectiveRole);
+    !isPrivilegedSuperOrMatrix &&
+    (restrictedSingleStoreRoles.has(effectiveRole) ||
+      (opCtx.isOperator &&
+        !(
+          (anchorTenant?.is_network_master === true ||
+            (anchorTenant?.id === masterNetworkId && networkTenants.length > 1)) &&
+          adminOwnerRoles.has(effectiveRole)
+        )));
 
   const masterTenantRecord =
     networkTenants.find((t) => t.id === masterNetworkId || t.is_network_master === true) ||
@@ -22629,7 +22712,7 @@ async function resolveMatrixNetworkStores(params: {
   const actorUserId = String(actor?.userId || rawUserId || "").trim();
 
   let isMasterAdminVerified = false;
-  if (Boolean(actor?.isSuperAdmin) || explicitMatrixRoles.has(effectiveRole)) {
+  if (isPrivilegedSuperOrMatrix) {
     isMasterAdminVerified = true;
   } else if (
     masterTenantRecord?.admin_email &&
@@ -22638,24 +22721,19 @@ async function resolveMatrixNetworkStores(params: {
   ) {
     isMasterAdminVerified = true;
   } else if (
-    anchorTenant?.is_network_master === true &&
-    (!effectiveRole ||
-      effectiveRole === "owner" ||
-      effectiveRole === "admin" ||
-      effectiveRole === "store_admin" ||
-      effectiveRole === "pharmacy_admin")
+    (anchorTenant?.is_network_master === true ||
+      (anchorTenant?.id && anchorTenant.id === masterNetworkId && networkTenants.length > 1)) &&
+    adminOwnerRoles.has(effectiveRole)
   ) {
     isMasterAdminVerified = true;
-  } else if (
-    masterNetworkId &&
-    (!effectiveRole ||
-      effectiveRole === "owner" ||
-      effectiveRole === "admin" ||
-      effectiveRole === "store_admin" ||
-      effectiveRole === "pharmacy_admin")
-  ) {
-    // Verifica no servidor se o usuário autenticado possui vínculo administrativo na loja Matriz (mesmo estando navegando em uma filial)
-    if (actor?.storeId && String(actor.storeId).trim() === masterNetworkId) {
+  } else if (masterNetworkId && adminOwnerRoles.has(effectiveRole)) {
+    const cleanMasterKey = normalizeOperatorStoreKey(masterNetworkId);
+    const actorMatchesMasterStore =
+      (actor?.storeId && normalizeOperatorStoreKey(actor.storeId) === cleanMasterKey) ||
+      (Array.isArray(actor?.candidateStoreIds) &&
+        actor.candidateStoreIds.some((cid: string) => normalizeOperatorStoreKey(cid) === cleanMasterKey));
+
+    if (actorMatchesMasterStore) {
       isMasterAdminVerified = true;
     } else if (actorUserId || actorEmail) {
       try {
@@ -22663,15 +22741,29 @@ async function resolveMatrixNetworkStores(params: {
         const masterIdsToCheck = Array.from(new Set([masterNetworkId, ...masterCands]));
         const { data: tuRows } = await supabaseAdmin
           .from("tenant_users")
-          .select("user_id, email, role, tenant_id, active")
+          .select("id, user_id, supabase_user_id, email, role, tenant_id, active, is_active")
           .in("tenant_id", masterIdsToCheck);
+
+        const actorIdSet = new Set(
+          [
+            actorUserId,
+            actor?.authUserId,
+            actor?.tenantUserId,
+            ...(Array.isArray(actor?.identifiers) ? actor.identifiers : []),
+          ]
+            .filter(Boolean)
+            .map((v) => String(v).trim().toLowerCase())
+        );
 
         if (Array.isArray(tuRows)) {
           const matchedMasterRow = tuRows.find((r: any) => {
-            if (r?.active === false) return false;
+            if (r?.active === false || r?.is_active === false) return false;
             const rRole = String(r?.role || "").trim().toLowerCase();
             if (restrictedSingleStoreRoles.has(rRole)) return false;
-            const matchId = actorUserId && String(r?.user_id || "").trim() === actorUserId;
+            const matchId =
+              (r?.user_id && actorIdSet.has(String(r.user_id).trim().toLowerCase())) ||
+              (r?.supabase_user_id && actorIdSet.has(String(r.supabase_user_id).trim().toLowerCase())) ||
+              (r?.id && actorIdSet.has(String(r.id).trim().toLowerCase()));
             const matchEmail =
               actorEmail && String(r?.email || "").trim().toLowerCase() === actorEmail;
             return Boolean(matchId || matchEmail);
@@ -22710,27 +22802,29 @@ async function resolveChatAnalyticsOperatorAccess(req: express.Request) {
     };
   }
 
-  const requestedStoreId = String(
-    req.query?.storeId ||
-      req.query?.tenantId ||
-      req.body?.storeId ||
-      req.body?.tenantId ||
-      req.headers["x-tenant-id"] ||
-      ""
-  ).trim();
+  // Ordem estrita de precedência: storeId=ALL (case-insensitive) ou scope=all/network NUNCA são sobrescritos por headers
+  const rawQueryStoreId = String(req.query?.storeId || req.query?.tenantId || "").trim();
+  const rawBodyStoreId = String(req.body?.storeId || req.body?.tenantId || "").trim();
+  const rawHeaderStoreId = String(req.headers["x-store-id"] || req.headers["x-tenant-id"] || "").trim();
+
+  const scopeParam = String(req.query?.scope || req.body?.scope || "").trim().toLowerCase();
+  const isRequestedConsolidated =
+    rawQueryStoreId.toUpperCase() === "ALL" ||
+    rawBodyStoreId.toUpperCase() === "ALL" ||
+    scopeParam === "network" ||
+    scopeParam === "all";
+
+  const requestedStoreId = isRequestedConsolidated
+    ? "ALL"
+    : rawQueryStoreId || rawBodyStoreId || rawHeaderStoreId;
 
   const baseStoreId = String(
     req.query?.baseStoreId ||
       req.body?.baseStoreId ||
       req.headers["x-tenant-id"] ||
+      req.headers["x-store-id"] ||
       ""
   ).trim();
-
-  const scopeParam = String(req.query?.scope || req.body?.scope || "").trim().toLowerCase();
-  const isRequestedConsolidated =
-    requestedStoreId.toUpperCase() === "ALL" ||
-    scopeParam === "network" ||
-    scopeParam === "all";
 
   const anchorStoreId =
     !isRequestedConsolidated && requestedStoreId ? requestedStoreId : baseStoreId;
@@ -22746,9 +22840,6 @@ async function resolveChatAnalyticsOperatorAccess(req: express.Request) {
   const rawUserId = String(req.headers["x-user-id"] || "").trim();
   const rawUserEmail = String(req.headers["x-user-email"] || "").trim().toLowerCase();
   const authHeader = (req.headers["authorization"] as string) || undefined;
-  const clientMatrixHeader =
-    String(req.headers["x-is-matrix-admin"] || "").trim().toLowerCase() === "true";
-  const headerMasterTenantId = String(req.headers["x-master-tenant-id"] || "").trim();
 
   const [auth, opCtx] = await Promise.all([
     authenticateChatAssignmentUser(
@@ -22812,8 +22903,6 @@ async function resolveChatAnalyticsOperatorAccess(req: express.Request) {
     opCtx,
     rawUserId,
     rawUserEmail,
-    clientMatrixHeader,
-    headerMasterTenantId,
   });
 
   const canonicalAnchorId = String(anchorTenant?.id || anchorStoreId).trim();

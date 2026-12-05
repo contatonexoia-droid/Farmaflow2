@@ -46,6 +46,7 @@ interface ChatAnalyticsDashboardProps {
     role?: string;
     email?: string;
   } | null;
+  accessToken?: string;
   userRole?: string;
   isMatrixView?: boolean;
   isMatrixAdmin?: boolean;
@@ -205,6 +206,7 @@ export const ChatAnalyticsDashboard: React.FC<ChatAnalyticsDashboardProps> = ({
   activeStoreId,
   activeStoreName,
   currentUser,
+  accessToken,
   userRole,
   isMatrixView = false,
   isMatrixAdmin = false,
@@ -228,13 +230,27 @@ export const ChatAnalyticsDashboard: React.FC<ChatAnalyticsDashboardProps> = ({
     effectiveMatrixFlag || hasMultipleNetworkProps ? 'ALL' : effectiveStoreId
   );
   const userChangedFilterRef = useRef<boolean>(false);
+  const hasInitializedMatrixDefaultRef = useRef<boolean>(
+    effectiveMatrixFlag || hasMultipleNetworkProps
+  );
+  const activeFetchControllerRef = useRef<AbortController | null>(null);
+  const latestRequestIdRef = useRef<number>(0);
 
-  // Sincroniza filtro padrão quando as props de Matriz ou unidade carregam sem sobrescrever ALL na Matriz
+  // Sincroniza filtro padrão na primeira carga de Matriz (ALL) ou loja avulsa sem nunca reverter ALL após resposta da API ou re-render
   useEffect(() => {
     if (!effectiveMatrixFlag && effectiveNetworkStores.length <= 1) {
-      setSelectedStoreFilter(effectiveStoreId);
-      userChangedFilterRef.current = false;
-    } else if ((effectiveMatrixFlag || effectiveNetworkStores.length > 1) && !userChangedFilterRef.current) {
+      if (!userChangedFilterRef.current) {
+        setSelectedStoreFilter(effectiveStoreId);
+      }
+      return;
+    }
+
+    if (
+      (effectiveMatrixFlag || effectiveNetworkStores.length > 1) &&
+      !userChangedFilterRef.current &&
+      !hasInitializedMatrixDefaultRef.current
+    ) {
+      hasInitializedMatrixDefaultRef.current = true;
       setSelectedStoreFilter('ALL');
     }
   }, [effectiveMatrixFlag, effectiveNetworkStores.length, effectiveStoreId]);
@@ -279,12 +295,21 @@ export const ChatAnalyticsDashboard: React.FC<ChatAnalyticsDashboardProps> = ({
 
     try {
       const { data: sessionData } = await supabase.auth.getSession();
-      const token = sessionData?.session?.access_token;
+      const supaSession = sessionData?.session;
+      const token = supaSession?.access_token || accessToken;
       if (token) {
         headers['Authorization'] = `Bearer ${token}`;
       }
+      if (!headers['x-user-id'] && supaSession?.user?.id) {
+        headers['x-user-id'] = String(supaSession.user.id);
+      }
+      if (!headers['x-user-email'] && supaSession?.user?.email) {
+        headers['x-user-email'] = String(supaSession.user.email);
+      }
     } catch {
-      // Ignore
+      if (accessToken) {
+        headers['Authorization'] = `Bearer ${accessToken}`;
+      }
     }
     return headers;
   }, [
@@ -292,6 +317,7 @@ export const ChatAnalyticsDashboard: React.FC<ChatAnalyticsDashboardProps> = ({
     effectiveStoreName,
     currentUser?.id,
     currentUser?.email,
+    accessToken,
     effectiveRole,
     effectiveMatrixFlag,
     masterTenantId,
@@ -361,10 +387,20 @@ export const ChatAnalyticsDashboard: React.FC<ChatAnalyticsDashboardProps> = ({
 
   const fetchDashboardData = useCallback(async () => {
     if (!effectiveStoreId) return;
+
+    if (activeFetchControllerRef.current) {
+      activeFetchControllerRef.current.abort();
+    }
+    const controller = new AbortController();
+    activeFetchControllerRef.current = controller;
+    const reqId = ++latestRequestIdRef.current;
+
     setIsLoading(true);
     setErrorMsg(null);
     try {
       const headers = await buildAuthHeaders();
+      if (controller.signal.aborted || reqId !== latestRequestIdRef.current) return;
+
       const { fromIso, toIso } = computeDateRangeIso();
       const targetFilter = selectedStoreFilter || effectiveStoreId;
       const qs = new URLSearchParams({
@@ -374,7 +410,7 @@ export const ChatAnalyticsDashboard: React.FC<ChatAnalyticsDashboardProps> = ({
         to: toIso,
       });
       if (targetFilter === 'ALL') {
-        qs.set('scope', 'network');
+        qs.set('scope', 'all');
       }
 
       const singleSettingsStoreId = targetFilter !== 'ALL' ? targetFilter : effectiveStoreId;
@@ -384,36 +420,47 @@ export const ChatAnalyticsDashboard: React.FC<ChatAnalyticsDashboardProps> = ({
       });
 
       const [overviewRes, settingsRes] = await Promise.all([
-        fetch(`/api/v1/chat-analytics/overview?${qs.toString()}`, { headers }),
-        fetch(`/api/v1/chat-analytics/settings?${settingsQs.toString()}`, { headers }),
+        fetch(`/api/v1/chat-analytics/overview?${qs.toString()}`, {
+          headers,
+          signal: controller.signal,
+        }),
+        fetch(`/api/v1/chat-analytics/settings?${settingsQs.toString()}`, {
+          headers,
+          signal: controller.signal,
+        }),
       ]);
 
+      if (controller.signal.aborted || reqId !== latestRequestIdRef.current) return;
+
       const overviewJson = await overviewRes.json().catch(() => ({}));
+      if (controller.signal.aborted || reqId !== latestRequestIdRef.current) return;
+
       if (!overviewRes.ok || !overviewJson?.data) {
-        // Se uma conta sem permissão tentou ALL, faz fallback automático para o próprio effectiveStoreId
-        if (overviewRes.status === 403 && targetFilter === 'ALL') {
-          setSelectedStoreFilter(effectiveStoreId);
-          return;
-        }
         throw new Error(overviewJson?.error || 'Não foi possível carregar os indicadores do chat.');
       }
       setOverview(overviewJson.data);
 
       if (settingsRes.ok) {
         const settingsJson = await settingsRes.json().catch(() => ({}));
-        if (settingsJson?.data) {
+        if (!controller.signal.aborted && reqId === latestRequestIdRef.current && settingsJson?.data) {
           setSettings(settingsJson.data);
         }
       }
     } catch (err: any) {
+      if (err?.name === 'AbortError' || reqId !== latestRequestIdRef.current) return;
       setErrorMsg(err?.message || 'Erro ao carregar indicadores.');
     } finally {
-      setIsLoading(false);
+      if (reqId === latestRequestIdRef.current) {
+        setIsLoading(false);
+      }
     }
   }, [effectiveStoreId, selectedStoreFilter, buildAuthHeaders, computeDateRangeIso]);
 
   useEffect(() => {
     void fetchDashboardData();
+    return () => {
+      activeFetchControllerRef.current?.abort();
+    };
   }, [fetchDashboardData]);
 
   // Lista de unidades disponíveis para o seletor (exclusivo para Matriz)
@@ -550,6 +597,9 @@ export const ChatAnalyticsDashboard: React.FC<ChatAnalyticsDashboardProps> = ({
   };
 
   const isConsolidated = selectedStoreFilter === 'ALL' && effectiveIsNetworkCapable;
+  const isOverviewSyncedWithScope =
+    overview !== null && Boolean(overview.isConsolidatedView) === isConsolidated;
+
   const selectedUnitName = React.useMemo(() => {
     const isGenericLabel = (val?: string | null) => {
       const clean = String(val || '').trim().toLowerCase();
@@ -557,7 +607,11 @@ export const ChatAnalyticsDashboard: React.FC<ChatAnalyticsDashboardProps> = ({
     };
 
     if (isConsolidated) {
-      if (overview?.activeScopeLabel && !isGenericLabel(overview.activeScopeLabel)) {
+      if (
+        isOverviewSyncedWithScope &&
+        overview?.activeScopeLabel &&
+        !isGenericLabel(overview.activeScopeLabel)
+      ) {
         return overview.activeScopeLabel;
       }
       return `Visão consolidada da rede • ${availableStoresList.length} unidades`;
@@ -566,12 +620,17 @@ export const ChatAnalyticsDashboard: React.FC<ChatAnalyticsDashboardProps> = ({
     if (found?.name && !isGenericLabel(found.name)) {
       return found.name;
     }
-    if (overview?.activeScopeLabel && !isGenericLabel(overview.activeScopeLabel)) {
+    if (
+      isOverviewSyncedWithScope &&
+      overview?.activeScopeLabel &&
+      !isGenericLabel(overview.activeScopeLabel)
+    ) {
       return overview.activeScopeLabel;
     }
     return effectiveStoreName || '';
   }, [
     isConsolidated,
+    isOverviewSyncedWithScope,
     overview?.activeScopeLabel,
     availableStoresList,
     selectedStoreFilter,
@@ -603,9 +662,12 @@ export const ChatAnalyticsDashboard: React.FC<ChatAnalyticsDashboardProps> = ({
     }
   };
 
-  const csatActiveStoresCount = overview?.networkCsatSummary?.activeStoresCount ?? 0;
-  const csatTotalStoresCount =
-    overview?.networkCsatSummary?.totalStoresCount ?? availableStoresList.length;
+  const csatActiveStoresCount = isOverviewSyncedWithScope
+    ? (overview?.networkCsatSummary?.activeStoresCount ?? 0)
+    : 0;
+  const csatTotalStoresCount = isOverviewSyncedWithScope
+    ? (overview?.networkCsatSummary?.totalStoresCount ?? availableStoresList.length)
+    : availableStoresList.length;
 
   return (
     <div className="space-y-6 pb-10">
