@@ -22,10 +22,90 @@ const FILTER_TABS = [
   { id: 'finalizadas', label: 'Finalizadas' }
 ];
 
-const getFirstName = (fullName?: string | null, fallback = 'Atendente'): string => {
-  const clean = String(fullName || '').trim();
-  if (!clean) return fallback;
-  return clean.split(/\s+/)[0] || fallback;
+const GENERIC_AGENT_PLACEHOLDERS = new Set([
+  'atendido',
+  'outro',
+  'outro colaborador',
+  'outro atendente',
+  'proprietário',
+  'proprietario',
+  'proprietário(a)',
+  'proprietario(a)',
+  'atendente',
+  'colaborador',
+  'operador',
+  'usuário',
+  'usuario',
+  'user',
+  'admin',
+  'administrador',
+  'gerente',
+  'gestor',
+  'dono',
+  'dono da loja',
+  'farmácia',
+  'farmacia',
+  'loja',
+  'equipe',
+  'colega',
+  'sem nome',
+  'null',
+  'undefined',
+]);
+
+const isGenericPlaceholderAgentName = (raw?: string | null): boolean => {
+  const clean = String(raw || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  if (!clean) return true;
+  if (GENERIC_AGENT_PLACEHOLDERS.has(clean)) return true;
+  if (clean.startsWith('admin_') || clean.startsWith('user_')) return true;
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(clean)) return true;
+  return false;
+};
+
+const formatReadableEmailPrefix = (email?: string | null): string => {
+  const raw = String(email || '').trim();
+  if (!raw || !raw.includes('@')) return '';
+  const prefix = raw.split('@')[0].replace(/[._-]+/g, ' ').replace(/\d+/g, ' ').trim();
+  if (!prefix) return '';
+  return prefix
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase())
+    .join(' ');
+};
+
+export const formatFirstName = (fullName?: string | null, fallback = 'Colega'): string => {
+  const raw = String(fullName || '').trim();
+  if (!raw || isGenericPlaceholderAgentName(raw)) return fallback;
+  const normalized = raw.includes('@') ? formatReadableEmailPrefix(raw) : raw;
+  if (!normalized || isGenericPlaceholderAgentName(normalized)) return fallback;
+  const firstToken = normalized.split(/\s+/)[0] || '';
+  if (!firstToken || isGenericPlaceholderAgentName(firstToken)) return fallback;
+  return firstToken.charAt(0).toUpperCase() + firstToken.slice(1);
+};
+
+const getFirstName = (fullName?: string | null, fallback = 'Colega'): string =>
+  formatFirstName(fullName, fallback);
+
+const extractAssignedIdFromHandoff = (handoffReason?: any): string | null => {
+  if (typeof handoffReason !== 'string') return null;
+  const trimmed = handoffReason.trim();
+  for (const prefix of ['ASSIGNED:', 'TAKEOVER:', 'TRANSFERRED:']) {
+    if (trimmed.toUpperCase().startsWith(prefix)) {
+      const val = trimmed.slice(prefix.length).trim();
+      if (val && val !== 'null' && val !== 'undefined') return val;
+    }
+  }
+  return null;
+};
+
+const extractAssignedIdFromConv = (conv?: any): string => {
+  if (!conv) return '';
+  const direct = conv.assigned_user_id || conv.assigned_to || conv.agent_id;
+  if (direct && String(direct).trim() && String(direct).trim() !== 'null') {
+    return String(direct).trim();
+  }
+  return extractAssignedIdFromHandoff(conv.bot_handoff_reason) || '';
 };
 
 const getAgentBadgeColors = (seed: string, isDark: boolean): string => {
@@ -525,9 +605,22 @@ export const ChatCentral = ({
   const [localUser, setLocalUser] = useState<any>(currentUser || null);
   const [localRole, setLocalRole] = useState<string>(userRole || '');
 
+  const [storeAgentsList, setStoreAgentsList] = useState<any[]>([]);
+  const agentNamesMapRef = useRef<Map<string, string>>(new Map());
+
   useEffect(() => {
     if (currentUser) {
-      setLocalUser(currentUser);
+      setLocalUser((prev: any) => ({
+        ...(prev || {}),
+        ...currentUser,
+        tenant_user_id: currentUser.tenant_user_id || prev?.tenant_user_id,
+        supabase_user_id: currentUser.supabase_user_id || prev?.supabase_user_id || currentUser.id,
+        name:
+          (!isGenericPlaceholderAgentName(currentUser.name) ? currentUser.name : null) ||
+          (!isGenericPlaceholderAgentName(prev?.name) ? prev?.name : null) ||
+          currentUser.name ||
+          prev?.name,
+      }));
     }
     if (userRole) {
       setLocalRole(userRole);
@@ -535,9 +628,11 @@ export const ChatCentral = ({
   }, [currentUser, userRole]);
 
   useEffect(() => {
+    let isMounted = true;
     const fetchUser = async () => {
-      const { data: { user } } = await supabase.auth.getUser();
-      if (user) {
+      try {
+        const { data: { user } } = await supabase.auth.getUser();
+        if (!user || !isMounted) return;
         let extraData: any = {};
         try {
           const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(user.id || ''));
@@ -551,7 +646,7 @@ export const ChatCentral = ({
           if (orConditions.length > 0) {
             const { data: tu } = await supabase
               .from('tenant_users')
-              .select('id, supabase_user_id, role, tenant_id')
+              .select('id, supabase_user_id, name, email, role, tenant_id')
               .or(orConditions.join(','))
               .limit(1)
               .maybeSingle();
@@ -561,21 +656,40 @@ export const ChatCentral = ({
           }
         } catch (_) {}
 
-        setLocalUser({
+        if (!isMounted) return;
+        const metaName =
+          user.user_metadata?.full_name ||
+          user.user_metadata?.name ||
+          user.user_metadata?.display_name ||
+          '';
+        const resolvedRealName =
+          (!isGenericPlaceholderAgentName(extraData.name) ? extraData.name : '') ||
+          (!isGenericPlaceholderAgentName(metaName) ? metaName : '') ||
+          formatReadableEmailPrefix(extraData.email || user.email) ||
+          '';
+
+        setLocalUser((prev: any) => ({
+          ...(prev || {}),
           ...user,
+          name:
+            resolvedRealName ||
+            (!isGenericPlaceholderAgentName(prev?.name) ? prev?.name : '') ||
+            extraData.name ||
+            prev?.name,
           supabase_user_id: extraData.supabase_user_id || user.id,
-          tenant_user_id: extraData.id,
-          tenant_id: extraData.tenant_id
-        });
-        if (!localRole) {
+          tenant_user_id: extraData.id || prev?.tenant_user_id,
+          tenant_id: extraData.tenant_id || prev?.tenant_id,
+        }));
+        if (!localRole && (extraData.role || user.user_metadata?.role)) {
           setLocalRole((extraData.role || user.user_metadata?.role || '').toLowerCase());
         }
-      }
+      } catch (_) {}
     };
-    if (!localUser) {
-      fetchUser();
-    }
-  }, []);
+    fetchUser();
+    return () => {
+      isMounted = false;
+    };
+  }, [tenantId]);
 
   const cleanRole = (localRole || userRole || '').toLowerCase().trim();
   const isChatOnly = ['chat_agent', 'chat_only', 'atendente_chat', 'atendente de chat'].includes(cleanRole);
@@ -595,9 +709,64 @@ export const ChatCentral = ({
   }, [rawUserId, localUser?.email, currentUser?.email, tenantId]);
   const userId = effectiveUserId;
 
+  // Mapa em memória de todos os colaboradores/proprietário da loja (id, authUserId, tenantUserId, email -> Nome Real)
+  const agentNamesByIdMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const agent of storeAgentsList) {
+      if (!agent?.name || isGenericPlaceholderAgentName(agent.name)) continue;
+      const realName = String(agent.name).trim();
+      const candidateKeys = [
+        agent.id,
+        agent.authUserId,
+        agent.tenantUserId,
+        agent.email,
+        ...(Array.isArray(agent.identifiers) ? agent.identifiers : []),
+      ];
+      for (const k of candidateKeys) {
+        if (k && typeof k === 'string' && k.trim()) {
+          map.set(k.trim().toLowerCase(), realName);
+        }
+      }
+    }
+    const selfRealName = [
+      localUser?.name,
+      localUser?.full_name,
+      localUser?.user_metadata?.full_name,
+      localUser?.user_metadata?.name,
+      currentUser?.name,
+      currentUser?.full_name,
+      formatReadableEmailPrefix(localUser?.email || currentUser?.email),
+    ].find((n) => n && typeof n === 'string' && !isGenericPlaceholderAgentName(n));
+
+    if (selfRealName) {
+      [
+        effectiveUserId,
+        rawUserId,
+        localUser?.id,
+        localUser?.tenant_user_id,
+        localUser?.supabase_user_id,
+        localUser?.email,
+        currentUser?.id,
+        currentUser?.tenant_user_id,
+        currentUser?.supabase_user_id,
+        currentUser?.email,
+      ].forEach((k) => {
+        if (k && typeof k === 'string' && k.trim()) {
+          const norm = k.trim().toLowerCase();
+          if (!map.has(norm)) {
+            map.set(norm, String(selfRealName).trim());
+          }
+        }
+      });
+    }
+
+    agentNamesMapRef.current = map;
+    return map;
+  }, [storeAgentsList, effectiveUserId, rawUserId, localUser, currentUser]);
+
   const operatorIdentifiers = useMemo(() => {
     const ids = new Set<string>();
-    [
+    const seedIds = [
       effectiveUserId,
       rawUserId,
       localUser?.id,
@@ -608,13 +777,72 @@ export const ChatCentral = ({
       currentUser?.tenant_user_id,
       currentUser?.supabase_user_id,
       currentUser?.email,
-    ].forEach((val) => {
+    ];
+    seedIds.forEach((val) => {
       if (val && typeof val === 'string' && val.trim()) {
         ids.add(val.trim());
       }
     });
+
+    // Vincula todos os identificadores equivalentes (tenant_users.id <-> auth.users.id) do operador logado
+    if (storeAgentsList.length > 0 && ids.size > 0) {
+      const lowerSeeds = new Set(Array.from(ids).map((v) => v.toLowerCase()));
+      for (const agent of storeAgentsList) {
+        const agentKeys = [
+          agent?.id,
+          agent?.authUserId,
+          agent?.tenantUserId,
+          agent?.email,
+          ...(Array.isArray(agent?.identifiers) ? agent.identifiers : []),
+        ]
+          .filter((x) => typeof x === 'string' && x.trim())
+          .map((x) => x.trim());
+
+        if (agentKeys.some((k) => lowerSeeds.has(k.toLowerCase()))) {
+          agentKeys.forEach((k) => ids.add(k));
+        }
+      }
+    }
+
     return Array.from(ids);
-  }, [effectiveUserId, rawUserId, localUser, currentUser]);
+  }, [effectiveUserId, rawUserId, localUser, currentUser, storeAgentsList]);
+
+  const resolveConversationAssigneeRealName = (conv: any): string | null => {
+    if (!conv) return null;
+    const assignedId = extractAssignedIdFromConv(conv);
+    if (assignedId) {
+      const mapped =
+        agentNamesByIdMap.get(assignedId.toLowerCase()) ||
+        agentNamesMapRef.current.get(assignedId.toLowerCase());
+      if (mapped && !isGenericPlaceholderAgentName(mapped)) {
+        return mapped;
+      }
+    }
+    if (
+      conv.assigned_user_name &&
+      typeof conv.assigned_user_name === 'string' &&
+      !isGenericPlaceholderAgentName(conv.assigned_user_name)
+    ) {
+      return conv.assigned_user_name.trim();
+    }
+    if (
+      conv.last_assigned_user_name &&
+      typeof conv.last_assigned_user_name === 'string' &&
+      !isGenericPlaceholderAgentName(conv.last_assigned_user_name) &&
+      (!conv.last_assigned_user_id ||
+        !assignedId ||
+        String(conv.last_assigned_user_id).trim().toLowerCase() === assignedId.toLowerCase())
+    ) {
+      return conv.last_assigned_user_name.trim();
+    }
+    if (assignedId && assignedId.includes('@')) {
+      const fromEmail = formatReadableEmailPrefix(assignedId);
+      if (fromEmail && !isGenericPlaceholderAgentName(fromEmail)) {
+        return fromEmail;
+      }
+    }
+    return null;
+  };
 
   const fetchConversationsRef = useRef<(opts?: { background?: boolean }) => void>(() => {});
   const fetchMessagesRef = useRef<(convId: string, opts?: { background?: boolean }) => void>(() => {});
@@ -979,16 +1207,39 @@ export const ChatCentral = ({
             if (updatedConv.updated_at !== undefined) {
               patch.updated_at = updatedConv.updated_at;
             }
-            if ('assigned_user_id' in updatedConv) {
-              patch.assigned_user_id = updatedConv.assigned_user_id ?? null;
-              patch.assigned_to = updatedConv.assigned_user_id ?? null;
+            const hasAssignedField =
+              'assigned_user_id' in updatedConv || 'bot_handoff_reason' in updatedConv;
+            const incomingAssignedId =
+              updatedConv.assigned_user_id ||
+              updatedConv.assigned_to ||
+              extractAssignedIdFromHandoff(updatedConv.bot_handoff_reason) ||
+              null;
+
+            if (hasAssignedField) {
+              patch.assigned_user_id = incomingAssignedId;
+              patch.assigned_to = incomingAssignedId;
               delete optimisticLockRef.current[convId];
             }
-            if ('assigned_user_name' in updatedConv) {
-              patch.assigned_user_name = updatedConv.assigned_user_name ?? null;
+
+            if (incomingAssignedId) {
+              const mappedRealName =
+                agentNamesMapRef.current.get(String(incomingAssignedId).trim().toLowerCase()) ||
+                null;
+              const incomingValidName =
+                updatedConv.assigned_user_name &&
+                !isGenericPlaceholderAgentName(updatedConv.assigned_user_name)
+                  ? String(updatedConv.assigned_user_name).trim()
+                  : null;
+              if (mappedRealName || incomingValidName) {
+                patch.assigned_user_name = mappedRealName || incomingValidName;
+              }
+            } else if ('assigned_user_id' in updatedConv && !updatedConv.assigned_user_id) {
+              patch.assigned_user_name = null;
+              patch.assigned_at = null;
             }
-            if ('assigned_at' in updatedConv) {
-              patch.assigned_at = updatedConv.assigned_at ?? null;
+
+            if ('assigned_at' in updatedConv && updatedConv.assigned_at) {
+              patch.assigned_at = updatedConv.assigned_at;
             }
             if (updatedConv.status !== undefined) {
               patch.status = updatedConv.status;
@@ -1005,18 +1256,40 @@ export const ChatCentral = ({
             }
 
             if (Object.keys(patch).length > 0) {
+              const mergeRealtimeConvPatch = (c: any) => {
+                const merged = { ...c, ...patch };
+                const effId = extractAssignedIdFromConv(merged);
+                if (effId) {
+                  merged.assigned_user_id = effId;
+                  merged.assigned_to = effId;
+                  const resolvedName =
+                    agentNamesMapRef.current.get(effId.toLowerCase()) ||
+                    (!isGenericPlaceholderAgentName(merged.assigned_user_name)
+                      ? merged.assigned_user_name
+                      : null) ||
+                    (!isGenericPlaceholderAgentName(c.assigned_user_name) &&
+                    extractAssignedIdFromConv(c).toLowerCase() === effId.toLowerCase()
+                      ? c.assigned_user_name
+                      : null);
+                  if (resolvedName) {
+                    merged.assigned_user_name = resolvedName;
+                  }
+                }
+                return merged;
+              };
+
               let foundInList = false;
               setConversations((prev) =>
                 prev.map((c) => {
                   if (String(c.id) === convId) {
                     foundInList = true;
-                    return { ...c, ...patch };
+                    return mergeRealtimeConvPatch(c);
                   }
                   return c;
                 })
               );
               setSelectedConversation((prev: any) =>
-                prev && String(prev.id) === convId ? { ...prev, ...patch } : prev
+                prev && String(prev.id) === convId ? mergeRealtimeConvPatch(prev) : prev
               );
               if (foundInList) {
                 return;
@@ -1065,6 +1338,105 @@ export const ChatCentral = ({
   useEffect(() => {
     fetchInboxes();
   }, [tenantId, userId, cleanRole]);
+
+  // Carrega o mapa único de colaboradores da loja (1 request leve por sessão/loja, sem N+1)
+  useEffect(() => {
+    let cancelled = false;
+    const loadStoreAgents = async () => {
+      try {
+        const currentTenantId =
+          tenantId ||
+          localUser?.tenant_id ||
+          currentUser?.tenant_id ||
+          localStorage.getItem('ff_tenant_id') ||
+          localStorage.getItem('farmaflow_current_tenant_id') ||
+          '';
+        if (!currentTenantId || currentTenantId === 'default') return;
+
+        const headers: Record<string, string> = {
+          'x-tenant-id': currentTenantId,
+        };
+        if (effectiveUserId || userId) headers['x-user-id'] = effectiveUserId || userId;
+        if (cleanRole) headers['x-user-role'] = cleanRole;
+
+        try {
+          const { data: sessionData } = await supabase.auth.getSession();
+          if (sessionData?.session?.access_token) {
+            headers['authorization'] = `Bearer ${sessionData.session.access_token}`;
+          }
+        } catch (_) {}
+
+        const res = await fetch(
+          `/api/v1/chat/agents?storeId=${encodeURIComponent(currentTenantId)}&tenantId=${encodeURIComponent(currentTenantId)}`,
+          { headers }
+        );
+        if (!res.ok || cancelled) return;
+        const json = await res.json().catch(() => null);
+        if (cancelled) return;
+        const list = Array.isArray(json?.data)
+          ? json.data
+          : Array.isArray(json?.agents)
+            ? json.agents
+            : [];
+        if (list.length > 0) {
+          setStoreAgentsList(list);
+        }
+      } catch (_) {}
+    };
+    loadStoreAgents();
+    return () => {
+      cancelled = true;
+    };
+  }, [tenantId, userId, cleanRole]);
+
+  // Quando o mapa de agentes é carregado, hidrata imediatamente qualquer conversa em memória que estivesse sem assigned_user_name
+  useEffect(() => {
+    if (agentNamesByIdMap.size === 0) return;
+    setConversations((prev) => {
+      let changed = false;
+      const next = prev.map((c) => {
+        const effId = extractAssignedIdFromConv(c);
+        if (!effId) return c;
+        const mappedName = agentNamesByIdMap.get(effId.toLowerCase());
+        if (
+          mappedName &&
+          (!c.assigned_user_name ||
+            isGenericPlaceholderAgentName(c.assigned_user_name) ||
+            c.assigned_user_name !== mappedName)
+        ) {
+          changed = true;
+          return {
+            ...c,
+            assigned_user_id: c.assigned_user_id || effId,
+            assigned_to: c.assigned_to || effId,
+            assigned_user_name: mappedName,
+          };
+        }
+        return c;
+      });
+      return changed ? next : prev;
+    });
+    setSelectedConversation((prev: any) => {
+      if (!prev) return prev;
+      const effId = extractAssignedIdFromConv(prev);
+      if (!effId) return prev;
+      const mappedName = agentNamesByIdMap.get(effId.toLowerCase());
+      if (
+        mappedName &&
+        (!prev.assigned_user_name ||
+          isGenericPlaceholderAgentName(prev.assigned_user_name) ||
+          prev.assigned_user_name !== mappedName)
+      ) {
+        return {
+          ...prev,
+          assigned_user_id: prev.assigned_user_id || effId,
+          assigned_to: prev.assigned_to || effId,
+          assigned_user_name: mappedName,
+        };
+      }
+      return prev;
+    });
+  }, [agentNamesByIdMap]);
 
   useEffect(() => {
     fetchConversations();
@@ -1474,17 +1846,32 @@ export const ChatCentral = ({
 
       const normalizeConvRecord = (raw: any) => {
         let c = { ...raw };
-        if (typeof c.bot_handoff_reason === 'string' && c.bot_handoff_reason.startsWith('ASSIGNED:')) {
-          const encodedUser = c.bot_handoff_reason.slice('ASSIGNED:'.length);
-          if (!c.assigned_user_id && encodedUser) {
-            c.assigned_user_id = encodedUser;
-          }
+        const extractedHandoffUser = extractAssignedIdFromHandoff(c.bot_handoff_reason);
+        if (!c.assigned_user_id && extractedHandoffUser) {
+          c.assigned_user_id = extractedHandoffUser;
+          c.assigned_to = extractedHandoffUser;
         }
         const lock = optimisticLockRef.current[c.id];
         if (lock && Date.now() < lock.until) {
           c = { ...c, ...lock.patch };
         } else if (lock) {
           delete optimisticLockRef.current[c.id];
+        }
+
+        const effectiveAssignedId = extractAssignedIdFromConv(c);
+        if (effectiveAssignedId) {
+          c.assigned_user_id = effectiveAssignedId;
+          c.assigned_to = c.assigned_to || effectiveAssignedId;
+          const mappedAgentName =
+            agentNamesMapRef.current.get(effectiveAssignedId.toLowerCase()) || null;
+          if (
+            mappedAgentName &&
+            (!c.assigned_user_name || isGenericPlaceholderAgentName(c.assigned_user_name))
+          ) {
+            c.assigned_user_name = mappedAgentName;
+          } else if (isGenericPlaceholderAgentName(c.assigned_user_name)) {
+            c.assigned_user_name = mappedAgentName || null;
+          }
         }
 
         const isClosed = c.status === 'CLOSED' || c.status === 'finalizado' || c.kanban_stage === 'finalizado' || c.kanban_stage === 'CLOSED';
@@ -3098,17 +3485,15 @@ export const ChatCentral = ({
         selectedConversation.kanban_stage === 'CLOSED' ||
         selectedConversation.kanban_stage === 'finalizado')
   );
-  const selectedAssignedId = String(
-    selectedConversation?.assigned_user_id || selectedConversation?.assigned_to || ''
-  ).trim();
+  const selectedAssignedId = extractAssignedIdFromConv(selectedConversation);
   const selectedHasAssignee = Boolean(selectedAssignedId) && !selectedIsClosed;
   const selectedIsAssignedToMe = Boolean(
     selectedHasAssignee && isConversationAssignedToIdentifiers(selectedConversation, operatorIdentifiers)
   );
   const selectedIsAssignedToOther = selectedHasAssignee && !selectedIsAssignedToMe;
-  const selectedAssigneeFullName =
-    String(selectedConversation?.assigned_user_name || '').trim() || 'Outro colaborador';
-  const selectedAssigneeFirstName = getFirstName(selectedAssigneeFullName, 'Colega');
+  const selectedResolvedRealName = resolveConversationAssigneeRealName(selectedConversation);
+  const selectedAssigneeFullName = selectedResolvedRealName || 'Colega da equipe';
+  const selectedAssigneeFirstName = formatFirstName(selectedResolvedRealName, 'Colega');
   const selectedAssignedAtLabel = formatAssignedTime(
     selectedConversation?.assigned_at || selectedConversation?.updated_at
   );
@@ -3665,23 +4050,26 @@ export const ChatCentral = ({
                             <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-slate-200/80 text-slate-700">
                               Fim
                             </span>
-                          ) : conv.assigned_user_id ? (
+                          ) : extractAssignedIdFromConv(conv) ? (
                             (() => {
+                              const convAssignedId = extractAssignedIdFromConv(conv);
                               const convIsMine = isConversationAssignedToIdentifiers(conv, operatorIdentifiers);
-                              const assigneeName = String(conv.assigned_user_name || '').trim();
-                              const firstName = assigneeName ? getFirstName(assigneeName) : (convIsMine ? 'Você' : 'Atendido');
+                              const realAssigneeName = resolveConversationAssigneeRealName(conv);
+                              const firstName = convIsMine
+                                ? 'Você'
+                                : formatFirstName(realAssigneeName, 'Colega');
                               const badgeCls = convIsMine
                                 ? isDarkTheme
                                   ? 'bg-[#00a884]/20 text-[#00a884] border-[#00a884]/40'
                                   : 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                                : getAgentBadgeColors(assigneeName || String(conv.assigned_user_id), isDarkTheme);
+                                : getAgentBadgeColors(realAssigneeName || convAssignedId, isDarkTheme);
                               return (
                                 <span
-                                  className={`text-[9px] font-bold px-1.5 py-0.5 rounded border max-w-[92px] truncate ${badgeCls}`}
+                                  className={`text-[9px] font-bold px-1.5 py-0.5 rounded border max-w-[96px] truncate ${badgeCls}`}
                                   title={
                                     convIsMine
-                                      ? 'Atendido por você'
-                                      : `Em atendimento com ${assigneeName || 'outro colaborador'}`
+                                      ? `Atendido por você${realAssigneeName ? ` (${realAssigneeName})` : ''}`
+                                      : `Em atendimento com ${realAssigneeName || firstName}`
                                   }
                                 >
                                   👤 {firstName}
@@ -4039,9 +4427,9 @@ export const ChatCentral = ({
                             selectedAssigneeFullName,
                             isDarkTheme
                           )}`}
-                          title={`Em atendimento com ${selectedAssigneeFullName}`}
+                          title={selectedAssigneeFullName}
                         >
-                          <Lock className="w-3 h-3" /> Com {selectedAssigneeFirstName}
+                          <Lock className="w-3 h-3" /> 👤 Com {selectedAssigneeFirstName}
                         </span>
                         <button
                           type="button"

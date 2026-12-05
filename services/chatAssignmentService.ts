@@ -18,13 +18,16 @@ export interface AuthenticatedChatActor {
 export interface EligibleChatAgent {
   id: string;
   authUserId?: string | null;
+  tenantUserId?: string | null;
   name: string;
   role: string;
   email?: string | null;
+  identifiers?: string[];
 }
 
 export interface ChatAssignmentOverlay {
   assigned_user_id: string | null;
+  assigned_user_ids?: string[];
   assigned_user_name: string | null;
   assigned_at: string | null;
   updated_at: string;
@@ -107,23 +110,149 @@ function isRowActive(row: any): boolean {
   return true;
 }
 
+const GENERIC_PLACEHOLDER_NAMES_SET = new Set([
+  "outro colaborador",
+  "outro",
+  "colega",
+  "colaborador",
+  "atendido",
+  "atendente",
+  "atendente de chat",
+  "atendente_chat",
+  "chat_agent",
+  "chat_only",
+  "proprietario",
+  "proprietário",
+  "owner",
+  "dono",
+  "admin",
+  "administrador",
+  "admin matriz",
+  "admin_matriz",
+  "super_admin",
+  "superadmin",
+  "usuario",
+  "usuário",
+  "user",
+  "operador",
+  "operator",
+  "balconista",
+  "gerente",
+  "equipe",
+  "loja",
+  "farmacia",
+  "farmácia",
+  "drogaria",
+  "suporte",
+  "atendimento",
+  "sem nome",
+  "desconhecido",
+  "voce",
+  "você",
+]);
+
+export function isGenericAgentPlaceholderName(raw?: string | null): boolean {
+  const clean = String(raw || "").trim();
+  if (!clean) return true;
+  const lower = clean.toLowerCase();
+  const accentStripped = lower.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+  if (GENERIC_PLACEHOLDER_NAMES_SET.has(lower) || GENERIC_PLACEHOLDER_NAMES_SET.has(accentStripped)) {
+    return true;
+  }
+  if (
+    /^admin[_-]/i.test(clean) ||
+    /^store[_-]/i.test(clean) ||
+    /^tenant[_-]/i.test(clean) ||
+    UUID_REGEX.test(clean)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function extractReadableNameFromEmail(email?: string | null): string | null {
+  const cleanEmail = String(email || "").trim().toLowerCase();
+  if (!cleanEmail || !cleanEmail.includes("@")) return null;
+  const rawPrefix = cleanEmail.split("@")[0].trim();
+  if (!rawPrefix) return null;
+
+  const rawTokens = rawPrefix
+    .replace(/[._-]+/g, " ")
+    .split(/\s+/)
+    .map((t) => t.replace(/\d+$/g, "").trim())
+    .filter((t) => t.length >= 2 && !/^\d+$/.test(t));
+
+  if (rawTokens.length === 0) return null;
+
+  const genericEmailPrefixes = new Set([
+    "contato",
+    "admin",
+    "adm",
+    "financeiro",
+    "suporte",
+    "atendimento",
+    "sac",
+    "comercial",
+    "vendas",
+    "loja",
+    "farmacia",
+    "drogaria",
+  ]);
+  const nonGenericTokens = rawTokens.filter((t) => !genericEmailPrefixes.has(t));
+  const chosenTokens = nonGenericTokens.length > 0 ? nonGenericTokens : rawTokens;
+
+  const formatted = chosenTokens
+    .map((w) => w[0].toUpperCase() + w.slice(1).toLowerCase())
+    .join(" ")
+    .trim();
+
+  return formatted || null;
+}
+
+export function pickBestRealAgentName(
+  candidates: Array<string | null | undefined>,
+  email?: string | null,
+  fallback = "Colaborador"
+): string {
+  let detectedEmail = email && email.includes("@") ? email : null;
+  for (const cand of candidates) {
+    const clean = String(cand || "").trim();
+    if (!clean) continue;
+    if (clean.includes("@")) {
+      if (!detectedEmail) detectedEmail = clean;
+      continue;
+    }
+    if (!isGenericAgentPlaceholderName(clean)) {
+      return clean;
+    }
+  }
+  const fromEmail = extractReadableNameFromEmail(detectedEmail);
+  if (fromEmail && !isGenericAgentPlaceholderName(fromEmail)) {
+    return fromEmail;
+  }
+  return fallback;
+}
+
 function deriveFriendlyName(
   primaryName?: string | null,
   email?: string | null,
-  fallback = "Atendente"
+  fallback = "Colaborador"
 ): string {
-  const clean = String(primaryName || "").trim();
-  if (clean && !clean.includes("@")) return clean;
-  if (email && email.includes("@")) {
-    const prefix = email.split("@")[0].replace(/[._-]+/g, " ").trim();
-    if (prefix) {
-      return prefix
-        .split(/\s+/)
-        .map((w) => (w ? w[0].toUpperCase() + w.slice(1) : ""))
-        .join(" ");
+  return pickBestRealAgentName([primaryName], email, fallback);
+}
+
+export function extractAssignedUserIdFromHandoffReason(reason?: string | null): string | null {
+  if (typeof reason !== "string") return null;
+  const trimmed = reason.trim();
+  for (const prefix of ["ASSIGNED:", "TAKEOVER:", "TRANSFERRED:"]) {
+    if (trimmed.toUpperCase().startsWith(prefix)) {
+      const extracted = trimmed.slice(prefix.length).trim();
+      if (extracted && extracted !== "null" && extracted !== "undefined") {
+        return extracted;
+      }
     }
   }
-  return clean || fallback;
+  return null;
 }
 
 function isMissingColumnError(err: any): boolean {
@@ -702,34 +831,35 @@ export async function authenticateChatAssignmentUser(
     }
   }
 
-  const canonicalUserId = String(matchedTenantUser?.id || authUserId || headerUserId);
-  const displayName = deriveFriendlyName(
-    matchedTenantUser?.name ||
-      matchedTenantUser?.full_name ||
-      matchedProfile?.full_name ||
-      matchedProfile?.name ||
-      authUser?.user_metadata?.name ||
-      authUser?.user_metadata?.full_name ||
-      headerUserName ||
-      (tenantRow?.name && authUserId === tenantRow?.id ? tenantRow.name : null),
-    email,
-    "Atendente"
-  );
+  // Se o registro de tenant_users tiver name = 'Proprietário' (criado na migração) ou vazio,
+  // pickBestRealAgentName ignora o placeholder genérico e prioriza nome real / metadata / prefixo do e-mail
+  const tenantStoreLabel = String(tenantRow?.name || "").trim().toLowerCase();
+  const candidateNames = [
+    matchedTenantUser?.name,
+    matchedTenantUser?.full_name,
+    matchedTenantUser?.display_name,
+    matchedProfile?.full_name,
+    matchedProfile?.name,
+    authUser?.user_metadata?.full_name,
+    authUser?.user_metadata?.name,
+    headerUserName,
+  ].filter((n) => {
+    const c = String(n || "").trim();
+    if (!c) return false;
+    if (tenantStoreLabel && c.toLowerCase() === tenantStoreLabel) return false;
+    return true;
+  });
 
-  const identifiers = Array.from(
-    new Set(
-      [
-        canonicalUserId,
-        authUserId,
-        headerUserId,
-        matchedTenantUser?.id,
-        matchedTenantUser?.supabase_user_id,
-        ...userTenantRows.filter((r) => isRowActive(r)).flatMap((r) => [r.id, r.supabase_user_id]),
-        email,
-      ]
-        .filter(Boolean)
-        .map((v) => String(v).trim())
-    )
+  // Prioriza authUserId (UUID em auth.users) quando disponível para compatibilidade 100% com FKs e frontend session.user.id,
+  // mantendo tenant_users.id e todos os aliases em actor.identifiers
+  const preferredAuthUuid =
+    (authUserId && UUID_REGEX.test(authUserId) ? authUserId : null) ||
+    (matchedTenantUser?.supabase_user_id && UUID_REGEX.test(String(matchedTenantUser.supabase_user_id))
+      ? String(matchedTenantUser.supabase_user_id)
+      : null);
+
+  const canonicalUserId = String(
+    preferredAuthUuid || matchedTenantUser?.id || authUserId || headerUserId
   );
 
   const resolvedCanonicalStoreId = tenantRow?.id ? String(tenantRow.id) : cleanStoreId;
@@ -743,6 +873,52 @@ export async function authenticateChatAssignmentUser(
         convTenantRow?.id,
         convTenantRow?.slug,
         ...candidateStoreIds,
+      ]
+        .filter(Boolean)
+        .map((v) => String(v).trim())
+    )
+  );
+
+  let displayName = pickBestRealAgentName(candidateNames, email, "Colaborador");
+  if (isGenericAgentPlaceholderName(displayName)) {
+    try {
+      const storeMap = await resolveStoreAgentNamesMap(
+        supabaseAdmin,
+        cleanStoreId,
+        allCandidateStoreIds
+      );
+      for (const idCand of [
+        canonicalUserId,
+        authUserId,
+        matchedTenantUser?.id,
+        matchedTenantUser?.supabase_user_id,
+        headerUserId,
+        email,
+      ]) {
+        const mapped = idCand ? storeMap.namesById.get(normalizeId(String(idCand))) : null;
+        if (mapped && !isGenericAgentPlaceholderName(mapped)) {
+          displayName = mapped;
+          break;
+        }
+      }
+    } catch {
+      // Ignore
+    }
+  }
+
+  const identifiers = Array.from(
+    new Set(
+      [
+        canonicalUserId,
+        authUserId,
+        headerUserId,
+        matchedTenantUser?.id,
+        matchedTenantUser?.supabase_user_id,
+        (matchedTenantUser as any)?.user_id,
+        ...userTenantRows
+          .filter((r) => isRowActive(r))
+          .flatMap((r) => [r.id, r.supabase_user_id, (r as any).user_id]),
+        email,
       ]
         .filter(Boolean)
         .map((v) => String(v).trim())
@@ -766,28 +942,97 @@ export async function authenticateChatAssignmentUser(
 }
 
 // ============================================================================
-// LISTAR ATENDENTES ELEGÍVEIS DA LOJA (GET /api/v1/chat/agents) COM CACHE EM MEMÓRIA
+// MAPA COMPLETO DE NOMES REAIS DA LOJA COM CACHE EM MEMÓRIA (45s) — ZERO N+1
+// Indexa cada colaborador por TODOS os IDs possíveis:
+// - tenant_users.id
+// - tenant_users.supabase_user_id (auth.users.id)
+// - tenant_users.user_id
+// - profiles.id / users.id
+// - tenants.owner_id / admin_<storeId>
+// - email
 // ============================================================================
-const eligibleAgentsCacheByStore = new Map<string, { ts: number; data: EligibleChatAgent[] }>();
-const ELIGIBLE_AGENTS_CACHE_TTL_MS = 15000;
+export interface StoreAgentNamesResolution {
+  namesById: Map<string, string>;
+  agentsList: EligibleChatAgent[];
+  identifiersByAgentId: Map<string, string[]>;
+}
 
-export async function listEligibleChatAgents(
+const storeAgentNamesCache = new Map<string, { ts: number; data: StoreAgentNamesResolution }>();
+const STORE_AGENT_NAMES_CACHE_TTL_MS = 45_000;
+
+let authUsersGlobalCache: {
+  ts: number;
+  byId: Map<string, { id: string; email: string | null; name: string | null }>;
+  byEmail: Map<string, { id: string; email: string | null; name: string | null }>;
+} | null = null;
+const AUTH_USERS_GLOBAL_CACHE_TTL_MS = 60_000;
+
+async function getAuthUsersLookupCached(supabaseAdmin: SupabaseClient) {
+  if (
+    authUsersGlobalCache &&
+    Date.now() - authUsersGlobalCache.ts < AUTH_USERS_GLOBAL_CACHE_TTL_MS
+  ) {
+    return authUsersGlobalCache;
+  }
+  const byId = new Map<string, { id: string; email: string | null; name: string | null }>();
+  const byEmail = new Map<string, { id: string; email: string | null; name: string | null }>();
+  try {
+    const { data } = await supabaseAdmin.auth.admin.listUsers({ perPage: 1000 });
+    for (const u of data?.users || []) {
+      if (!u?.id) continue;
+      const meta = u.user_metadata || {};
+      const emailNorm = u.email ? String(u.email).trim().toLowerCase() : null;
+      const bestMetaName = pickBestRealAgentName(
+        [meta.full_name, meta.name, meta.display_name, meta.user_name],
+        emailNorm,
+        ""
+      );
+      const entry = {
+        id: String(u.id),
+        email: emailNorm,
+        name: bestMetaName || null,
+      };
+      byId.set(normalizeId(u.id), entry);
+      if (emailNorm) byEmail.set(emailNorm, entry);
+    }
+  } catch {
+    // Non-blocking
+  }
+  authUsersGlobalCache = { ts: Date.now(), byId, byEmail };
+  return authUsersGlobalCache;
+}
+
+export async function resolveStoreAgentNamesMap(
   supabaseAdmin: SupabaseClient,
   storeId: string,
-  candidateStoreIds: string[]
-): Promise<EligibleChatAgent[]> {
+  candidateStoreIds: string[] = []
+): Promise<StoreAgentNamesResolution> {
   const cacheKey = normalizeStoreKey(storeId) || "default";
-  const cached = eligibleAgentsCacheByStore.get(cacheKey);
-  if (cached && Date.now() - cached.ts < ELIGIBLE_AGENTS_CACHE_TTL_MS) {
+  const cached = storeAgentNamesCache.get(cacheKey);
+  if (cached && Date.now() - cached.ts < STORE_AGENT_NAMES_CACHE_TTL_MS) {
     return cached.data;
   }
 
   const tenantRow = await resolveTenantRecordByIdentifier(supabaseAdmin, storeId);
-  const storeKeySet = new Set<string>();
-  addStoreKeyVariants(storeKeySet, storeId);
-  for (const c of candidateStoreIds) addStoreKeyVariants(storeKeySet, c);
-  if (tenantRow?.id) addStoreKeyVariants(storeKeySet, String(tenantRow.id));
-  if (tenantRow?.slug) addStoreKeyVariants(storeKeySet, String(tenantRow.slug));
+  const networkStoreIds: string[] = [];
+  if (tenantRow?.network_id || tenantRow?.id) {
+    try {
+      const netId = tenantRow.network_id || tenantRow.id;
+      const { data: netRows } = await supabaseAdmin
+        .from("tenants")
+        .select("id, slug")
+        .or(`id.eq.${netId},network_id.eq.${netId}`)
+        .limit(50);
+      if (Array.isArray(netRows)) {
+        for (const nr of netRows) {
+          if (nr?.id) networkStoreIds.push(String(nr.id));
+          if (nr?.slug) networkStoreIds.push(String(nr.slug));
+        }
+      }
+    } catch {
+      // Ignore
+    }
+  }
 
   const queryStoreIds = Array.from(
     new Set(
@@ -797,102 +1042,327 @@ export async function listEligibleChatAgents(
         tenantRow?.id,
         tenantRow?.slug,
         ...candidateStoreIds,
+        ...networkStoreIds,
       ]
         .filter(Boolean)
         .map((s) => String(s).trim())
     )
   );
   const uuidStoreIds = queryStoreIds.filter((id) => UUID_REGEX.test(id));
+  const tenantStoreNameLower = String(tenantRow?.name || "").trim().toLowerCase();
 
-  const agentsMap = new Map<string, EligibleChatAgent>();
-  const seenEmails = new Set<string>();
-  const seenAuthIds = new Set<string>();
+  // 1. Consulta em lote única para tenant_users, profiles e users da loja/rede
+  const [tuRes, profRes, usersRes] = await Promise.all([
+    (async () => {
+      try {
+        const { data, error } = await supabaseAdmin
+          .from("tenant_users")
+          .select("*")
+          .in("tenant_id", queryStoreIds);
+        if (!error && Array.isArray(data)) return data;
+        if (uuidStoreIds.length > 0) {
+          const { data: uuidData } = await supabaseAdmin
+            .from("tenant_users")
+            .select("*")
+            .in("tenant_id", uuidStoreIds);
+          if (Array.isArray(uuidData)) return uuidData;
+        }
+      } catch {}
+      return [] as any[];
+    })(),
+    (async () => {
+      try {
+        const { data, error } = await supabaseAdmin
+          .from("profiles")
+          .select("*")
+          .in("tenant_id", queryStoreIds);
+        if (!error && Array.isArray(data)) return data;
+        if (uuidStoreIds.length > 0) {
+          const { data: uuidData } = await supabaseAdmin
+            .from("profiles")
+            .select("*")
+            .in("tenant_id", uuidStoreIds);
+          if (Array.isArray(uuidData)) return uuidData;
+        }
+      } catch {}
+      return [] as any[];
+    })(),
+    (async () => {
+      try {
+        const { data, error } = await supabaseAdmin
+          .from("users")
+          .select("*")
+          .in("tenant_id", queryStoreIds);
+        if (!error && Array.isArray(data)) return data;
+      } catch {}
+      return [] as any[];
+    })(),
+  ]);
 
-  try {
-    let tuRows: any[] | null = null;
-    const { data, error } = await supabaseAdmin
-      .from("tenant_users")
-      .select("*")
-      .in("tenant_id", queryStoreIds);
+  // Busca perfis adicionais pelos supabase_user_id encontrados em tenant_users (caso profiles.tenant_id esteja vazio)
+  const extraAuthUuids = Array.from(
+    new Set(
+      [
+        ...tuRes.map((r: any) => r?.supabase_user_id || r?.user_id),
+        tenantRow?.owner_id,
+      ]
+        .filter((id) => id && UUID_REGEX.test(String(id)))
+        .map((id) => String(id))
+    )
+  );
 
-    if (!error && Array.isArray(data)) {
-      tuRows = data;
-    } else if (uuidStoreIds.length > 0) {
-      const { data: uuidData } = await supabaseAdmin
-        .from("tenant_users")
-        .select("*")
-        .in("tenant_id", uuidStoreIds);
-      if (Array.isArray(uuidData)) tuRows = uuidData;
-    }
-
-    if (Array.isArray(tuRows)) {
-      for (const row of tuRows) {
-        if (!isRowActive(row)) continue;
-        if (isCourierRole(row.role)) continue;
-        const id = String(row.id);
-        const emailNorm = row.email ? String(row.email).trim().toLowerCase() : null;
-        const authId = row.supabase_user_id ? String(row.supabase_user_id) : null;
-        const name = deriveFriendlyName(row.name || row.full_name, emailNorm, "Atendente");
-
-        agentsMap.set(id, {
-          id,
-          authUserId: authId,
-          name,
-          role: String(row.role || "OPERATOR"),
-          email: emailNorm,
-        });
-        if (emailNorm) seenEmails.add(emailNorm);
-        if (authId) seenAuthIds.add(authId);
-      }
-    }
-  } catch {
-    // Non-blocking
-  }
-
-  try {
-    let profileRows: any[] | null = null;
-    const { data, error } = await supabaseAdmin
-      .from("profiles")
-      .select("*")
-      .in("tenant_id", queryStoreIds);
-    if (!error && Array.isArray(data)) {
-      profileRows = data;
-    } else if (uuidStoreIds.length > 0) {
-      const { data: uuidData } = await supabaseAdmin
+  let extraProfiles: any[] = [];
+  if (extraAuthUuids.length > 0) {
+    try {
+      const { data: pByIds } = await supabaseAdmin
         .from("profiles")
         .select("*")
-        .in("tenant_id", uuidStoreIds);
-      if (Array.isArray(uuidData)) profileRows = uuidData;
-    }
-
-    if (Array.isArray(profileRows)) {
-      for (const row of profileRows) {
-        if (!isRowActive(row)) continue;
-        if (isCourierRole(row.role)) continue;
-        const id = String(row.id);
-        const emailNorm = row.email ? String(row.email).trim().toLowerCase() : null;
-        if (seenAuthIds.has(id) || agentsMap.has(id)) continue;
-        if (emailNorm && seenEmails.has(emailNorm)) continue;
-
-        const name = deriveFriendlyName(row.full_name || row.name, emailNorm, "Atendente");
-        agentsMap.set(id, {
-          id,
-          authUserId: id,
-          name,
-          role: String(row.role || "ADMIN"),
-          email: emailNorm,
-        });
-        if (emailNorm) seenEmails.add(emailNorm);
-        seenAuthIds.add(id);
-      }
-    }
-  } catch {
-    // Non-blocking
+        .in("id", extraAuthUuids);
+      if (Array.isArray(pByIds)) extraProfiles = pByIds;
+    } catch {}
   }
 
-  const sortedAgents = Array.from(agentsMap.values()).sort((a, b) => a.name.localeCompare(b.name, "pt-BR"));
-  eligibleAgentsCacheByStore.set(cacheKey, { ts: Date.now(), data: sortedAgents });
-  return sortedAgents;
+  const allProfiles = [...profRes, ...extraProfiles];
+  const profileById = new Map<string, any>();
+  const profileByEmail = new Map<string, any>();
+  for (const p of allProfiles) {
+    if (p?.id) profileById.set(normalizeId(p.id), p);
+    if (p?.email) profileByEmail.set(normalizeId(p.email), p);
+  }
+
+  const userRowById = new Map<string, any>();
+  const userRowByEmail = new Map<string, any>();
+  for (const u of usersRes) {
+    if (u?.id) userRowById.set(normalizeId(u.id), u);
+    if (u?.email) userRowByEmail.set(normalizeId(u.email), u);
+  }
+
+  // Verifica se algum colaborador tem nome genérico (ex: 'Proprietário') ou ausente para enriquecer via cache global do auth.admin (sem N+1)
+  const needsAuthAdminLookup =
+    tuRes.some((r: any) => isGenericAgentPlaceholderName(r?.name || r?.full_name)) ||
+    Boolean(tenantRow?.owner_id || tenantRow?.admin_email);
+
+  const authLookup = needsAuthAdminLookup
+    ? await getAuthUsersLookupCached(supabaseAdmin)
+    : null;
+
+  const namesById = new Map<string, string>();
+  const identifiersByAgentId = new Map<string, string[]>();
+  const agentsByCanonicalKey = new Map<string, EligibleChatAgent>();
+
+  const registerAgentEntry = (params: {
+    primaryId: string;
+    authUserId?: string | null;
+    tenantUserId?: string | null;
+    extraIds?: Array<string | null | undefined>;
+    email?: string | null;
+    role: string;
+    candidateNames: Array<string | null | undefined>;
+    isActive: boolean;
+  }) => {
+    const {
+      primaryId,
+      authUserId,
+      tenantUserId,
+      extraIds = [],
+      email,
+      role,
+      candidateNames,
+      isActive,
+    } = params;
+
+    const emailNorm = email ? String(email).trim().toLowerCase() : null;
+    const authNorm = authUserId ? normalizeId(authUserId) : null;
+    const prof =
+      (authNorm && profileById.get(authNorm)) ||
+      (primaryId && profileById.get(normalizeId(primaryId))) ||
+      (emailNorm && profileByEmail.get(emailNorm)) ||
+      null;
+    const uRow =
+      (authNorm && userRowById.get(authNorm)) ||
+      (primaryId && userRowById.get(normalizeId(primaryId))) ||
+      (emailNorm && userRowByEmail.get(emailNorm)) ||
+      null;
+    const authUserEntry =
+      (authNorm && authLookup?.byId.get(authNorm)) ||
+      (primaryId && authLookup?.byId.get(normalizeId(primaryId))) ||
+      (emailNorm && authLookup?.byEmail.get(emailNorm)) ||
+      null;
+
+    const resolvedEmail =
+      emailNorm ||
+      (prof?.email ? String(prof.email).trim().toLowerCase() : null) ||
+      (uRow?.email ? String(uRow.email).trim().toLowerCase() : null) ||
+      authUserEntry?.email ||
+      null;
+
+    const filteredCandidates = [
+      ...candidateNames,
+      prof?.full_name,
+      prof?.name,
+      prof?.display_name,
+      uRow?.name,
+      uRow?.full_name,
+      authUserEntry?.name,
+    ].filter((n) => {
+      const c = String(n || "").trim();
+      if (!c) return false;
+      if (tenantStoreNameLower && c.toLowerCase() === tenantStoreNameLower) return false;
+      return true;
+    });
+
+    const realName = pickBestRealAgentName(filteredCandidates, resolvedEmail, "Colaborador");
+
+    const allIds = Array.from(
+      new Set(
+        [
+          primaryId,
+          authUserId,
+          tenantUserId,
+          authUserEntry?.id,
+          prof?.id,
+          uRow?.id,
+          resolvedEmail,
+          ...extraIds,
+        ]
+          .filter(Boolean)
+          .map((v) => String(v).trim())
+      )
+    );
+
+    for (const idVal of allIds) {
+      const norm = normalizeId(idVal);
+      if (!norm) continue;
+      const existingName = namesById.get(norm);
+      if (!existingName || isGenericAgentPlaceholderName(existingName)) {
+        namesById.set(norm, realName);
+      }
+      identifiersByAgentId.set(norm, allIds);
+    }
+
+    if (isActive && !isCourierRole(role)) {
+      const canonicalAgentId = String(authUserId || tenantUserId || primaryId);
+      const canonicalKey = normalizeId(canonicalAgentId) || normalizeId(resolvedEmail) || normalizeId(primaryId);
+      if (canonicalKey && !agentsByCanonicalKey.has(canonicalKey)) {
+        agentsByCanonicalKey.set(canonicalKey, {
+          id: canonicalAgentId,
+          authUserId: authUserId || authUserEntry?.id || null,
+          tenantUserId: tenantUserId || null,
+          name: realName,
+          role: String(role || "OPERATOR"),
+          email: resolvedEmail,
+          identifiers: allIds,
+        });
+      }
+    }
+  };
+
+  // Processa tenant_users
+  for (const row of tuRes) {
+    if (!row) continue;
+    const tuId = row.id ? String(row.id) : "";
+    const authId = row.supabase_user_id
+      ? String(row.supabase_user_id)
+      : row.user_id
+        ? String(row.user_id)
+        : null;
+    const roleStr = String(row.role || "OPERATOR");
+    const isOwnerOrAdmin = ["owner", "admin", "proprietario", "proprietário", "admin_matriz"].includes(
+      roleStr.toLowerCase()
+    );
+    const extraOwnerAliases = isOwnerOrAdmin
+      ? [
+          tenantRow?.id ? `admin_${tenantRow.id}` : null,
+          tenantRow?.slug ? `admin_${tenantRow.slug}` : null,
+          `admin_${normalizeStoreKey(storeId)}`,
+        ]
+      : [];
+
+    registerAgentEntry({
+      primaryId: authId || tuId,
+      authUserId: authId,
+      tenantUserId: tuId || null,
+      extraIds: [row.user_id, ...extraOwnerAliases],
+      email: row.email,
+      role: roleStr,
+      candidateNames: [row.name, row.full_name, row.display_name],
+      isActive: isRowActive(row),
+    });
+  }
+
+  // Processa profiles
+  for (const row of allProfiles) {
+    if (!row?.id) continue;
+    registerAgentEntry({
+      primaryId: String(row.id),
+      authUserId: String(row.id),
+      tenantUserId: null,
+      email: row.email,
+      role: String(row.role || "ADMIN"),
+      candidateNames: [row.full_name, row.name, row.display_name],
+      isActive: isRowActive(row),
+    });
+  }
+
+  // Processa users
+  for (const row of usersRes) {
+    if (!row?.id) continue;
+    registerAgentEntry({
+      primaryId: String(row.id),
+      authUserId: row.supabase_user_id ? String(row.supabase_user_id) : String(row.id),
+      tenantUserId: null,
+      email: row.email,
+      role: String(row.role || "OPERATOR"),
+      candidateNames: [row.name, row.full_name],
+      isActive: isRowActive(row),
+    });
+  }
+
+  // Processa proprietário da loja em tenants (owner_id / admin_email) caso ainda não esteja indexado
+  if (tenantRow) {
+    const ownerId = tenantRow.owner_id ? String(tenantRow.owner_id).trim() : null;
+    const ownerEmail =
+      (tenantRow.admin_email ? String(tenantRow.admin_email).trim().toLowerCase() : null) ||
+      (tenantRow.email ? String(tenantRow.email).trim().toLowerCase() : null);
+    if (ownerId || ownerEmail) {
+      registerAgentEntry({
+        primaryId: ownerId || `admin_${tenantRow.id}`,
+        authUserId: ownerId,
+        tenantUserId: null,
+        extraIds: [
+          tenantRow.id ? `admin_${tenantRow.id}` : null,
+          tenantRow.slug ? `admin_${tenantRow.slug}` : null,
+          `admin_${normalizeStoreKey(storeId)}`,
+        ],
+        email: ownerEmail,
+        role: "owner",
+        candidateNames: [tenantRow.owner_name, tenantRow.admin_name, tenantRow.responsible_name],
+        isActive: true,
+      });
+    }
+  }
+
+  const sortedAgents = Array.from(agentsByCanonicalKey.values()).sort((a, b) =>
+    a.name.localeCompare(b.name, "pt-BR")
+  );
+
+  const resolution: StoreAgentNamesResolution = {
+    namesById,
+    agentsList: sortedAgents,
+    identifiersByAgentId,
+  };
+
+  storeAgentNamesCache.set(cacheKey, { ts: Date.now(), data: resolution });
+  return resolution;
+}
+
+export async function listEligibleChatAgents(
+  supabaseAdmin: SupabaseClient,
+  storeId: string,
+  candidateStoreIds: string[]
+): Promise<EligibleChatAgent[]> {
+  const res = await resolveStoreAgentNamesMap(supabaseAdmin, storeId, candidateStoreIds);
+  return res.agentsList;
 }
 
 async function resolveAgentDisplayNameById(
@@ -903,14 +1373,8 @@ async function resolveAgentDisplayNameById(
 ): Promise<string | null> {
   if (!targetId) return null;
   const targetNorm = normalizeId(targetId);
-  const agents = await listEligibleChatAgents(supabaseAdmin, storeId, candidateStoreIds);
-  const found = agents.find(
-    (a) =>
-      normalizeId(a.id) === targetNorm ||
-      normalizeId(a.authUserId) === targetNorm ||
-      normalizeId(a.email) === targetNorm
-  );
-  return found?.name || null;
+  const res = await resolveStoreAgentNamesMap(supabaseAdmin, storeId, candidateStoreIds);
+  return res.namesById.get(targetNorm) || null;
 }
 
 // ============================================================================
@@ -931,6 +1395,14 @@ async function fetchStoreConversation(
 
   if (error || !conv) {
     return { status: 404, error: "Conversa não encontrada." };
+  }
+
+  // Restaura assigned_user_id de bot_handoff_reason (ASSIGNED:, TAKEOVER:, TRANSFERRED:) caso nulo no banco
+  if (!conv.assigned_user_id && conv.bot_handoff_reason) {
+    const extracted = extractAssignedUserIdFromHandoffReason(conv.bot_handoff_reason);
+    if (extracted) {
+      conv.assigned_user_id = extracted;
+    }
   }
 
   if (isSuperAdmin) {
@@ -1039,9 +1511,27 @@ export async function insertInternalChatEvent(
 }
 
 function isAssignedToActor(conv: any, actor: AuthenticatedChatActor): boolean {
-  const assigned = normalizeId(conv?.assigned_user_id);
+  const rawAssigned =
+    conv?.assigned_user_id ||
+    conv?.assigned_to ||
+    extractAssignedUserIdFromHandoffReason(conv?.bot_handoff_reason);
+  const assigned = normalizeId(rawAssigned);
   if (!assigned) return false;
   return actor.identifiers.some((id) => normalizeId(id) === assigned);
+}
+
+function overlayMatchesAssignedUser(
+  overlay: ChatAssignmentOverlay | undefined | null,
+  assignedId?: string | null
+): boolean {
+  if (!overlay || !assignedId) return false;
+  const target = normalizeId(assignedId);
+  if (!target) return false;
+  if (normalizeId(overlay.assigned_user_id) === target) return true;
+  if (Array.isArray(overlay.assigned_user_ids)) {
+    return overlay.assigned_user_ids.some((id) => normalizeId(id) === target);
+  }
+  return false;
 }
 
 async function resolveAssignedNameForConv(
@@ -1050,34 +1540,74 @@ async function resolveAssignedNameForConv(
   storeId: string,
   candidateStoreIds: string[]
 ): Promise<string> {
-  const overlay = assignmentOverlayByConversationId.get(String(conv?.id || ""));
-  if (conv?.assigned_user_name && String(conv.assigned_user_name).trim()) {
-    return String(conv.assigned_user_name).trim();
-  }
-  if (overlay?.assigned_user_name && normalizeId(overlay.assigned_user_id) === normalizeId(conv?.assigned_user_id)) {
-    return overlay.assigned_user_name;
-  }
+  const effectiveAssignedId =
+    conv?.assigned_user_id ||
+    conv?.assigned_to ||
+    (conv as any)?.agent_id ||
+    extractAssignedUserIdFromHandoffReason(conv?.bot_handoff_reason);
+
   const lookedUp = await resolveAgentDisplayNameById(
     supabaseAdmin,
     storeId,
     candidateStoreIds,
-    conv?.assigned_user_id
+    effectiveAssignedId
   );
-  return lookedUp || "outro colaborador";
+  if (lookedUp && !isGenericAgentPlaceholderName(lookedUp)) {
+    return lookedUp;
+  }
+
+  if (
+    conv?.assigned_user_name &&
+    String(conv.assigned_user_name).trim() &&
+    !isGenericAgentPlaceholderName(conv.assigned_user_name)
+  ) {
+    return String(conv.assigned_user_name).trim();
+  }
+
+  const overlay = assignmentOverlayByConversationId.get(String(conv?.id || ""));
+  if (
+    overlay?.assigned_user_name &&
+    !isGenericAgentPlaceholderName(overlay.assigned_user_name) &&
+    overlayMatchesAssignedUser(overlay, effectiveAssignedId)
+  ) {
+    return overlay.assigned_user_name;
+  }
+
+  return lookedUp || "Colaborador";
 }
 
 function hydrateConversationOutput(conv: any, overlay?: ChatAssignmentOverlay | null): any {
   if (!conv) return conv;
   const ov = overlay || assignmentOverlayByConversationId.get(String(conv.id || ""));
-  if (!ov) return conv;
-  if (normalizeId(ov.assigned_user_id) === normalizeId(conv.assigned_user_id)) {
-    return {
-      ...conv,
-      assigned_user_name: conv.assigned_user_name || ov.assigned_user_name,
-      assigned_at: conv.assigned_at || ov.assigned_at,
-    };
-  }
-  return conv;
+  const effectiveId =
+    conv.assigned_user_id ||
+    conv.assigned_to ||
+    extractAssignedUserIdFromHandoffReason(conv.bot_handoff_reason) ||
+    ov?.assigned_user_id ||
+    null;
+
+  if (!effectiveId) return conv;
+
+  const currentName =
+    conv.assigned_user_name && !isGenericAgentPlaceholderName(conv.assigned_user_name)
+      ? String(conv.assigned_user_name).trim()
+      : null;
+
+  const ovName =
+    ov &&
+    (overlayMatchesAssignedUser(ov, effectiveId) || !conv.assigned_user_id) &&
+    ov.assigned_user_name &&
+    !isGenericAgentPlaceholderName(ov.assigned_user_name)
+      ? ov.assigned_user_name
+      : null;
+
+  return {
+    ...conv,
+    assigned_user_id: effectiveId,
+    assigned_to: effectiveId,
+    assigned_user_name: currentName || ovName || conv.assigned_user_name || null,
+    assigned_at: conv.assigned_at || ov?.assigned_at || conv.updated_at || null,
+  };
 }
 
 // ============================================================================
@@ -1105,10 +1635,14 @@ export async function claimConversation(
 
   // Já atribuída ao próprio usuário -> idempotente 200
   if (isAssignedToActor(current, actor)) {
-    const resolvedName = current.assigned_user_name || actor.name;
+    const resolvedName =
+      current.assigned_user_name && !isGenericAgentPlaceholderName(current.assigned_user_name)
+        ? String(current.assigned_user_name).trim()
+        : actor.name;
     const resolvedAt = current.assigned_at || current.updated_at || nowIso;
     const overlay: ChatAssignmentOverlay = {
-      assigned_user_id: current.assigned_user_id,
+      assigned_user_id: current.assigned_user_id || actor.userId,
+      assigned_user_ids: actor.identifiers,
       assigned_user_name: resolvedName,
       assigned_at: resolvedAt,
       updated_at: nowIso,
@@ -1151,6 +1685,8 @@ export async function claimConversation(
     assigned_user_id: actor.userId,
     assigned_user_name: actor.name,
     assigned_at: nowIso,
+    last_assigned_user_id: actor.userId,
+    last_assigned_user_name: actor.name,
     is_human_controlled: true,
     is_bot_active: false,
     status: "human_takeover",
@@ -1174,9 +1710,15 @@ export async function claimConversation(
     updateErr = res.error;
   }
 
-  // Fallback seguro se a migration SQL ainda não adicionou assigned_user_name / assigned_at
+  // Fallback 1: se a migration SQL ainda não adicionou assigned_user_name / assigned_at / last_assigned_*
   if (updateErr && isMissingColumnError(updateErr)) {
-    const { assigned_user_name: _n, assigned_at: _a, ...fallbackUpdate } = fullUpdate;
+    const {
+      assigned_user_name: _n,
+      assigned_at: _a,
+      last_assigned_user_id: _li,
+      last_assigned_user_name: _ln,
+      ...fallbackUpdate
+    } = fullUpdate;
     const res = await supabaseAdmin
       .from("chat_conversations")
       .update(fallbackUpdate)
@@ -1186,6 +1728,34 @@ export async function claimConversation(
       .maybeSingle();
     updatedRow = res.data;
     updateErr = res.error;
+  }
+
+  // Fallback 2: se assigned_user_id bater em FK constraint (ex: colaborador apenas em tenant_users sem auth.users)
+  if (updateErr) {
+    const {
+      assigned_user_id: _id,
+      assigned_user_name: _n,
+      assigned_at: _a,
+      last_assigned_user_id: _li,
+      last_assigned_user_name: _ln,
+      ...fkSafeUpdate
+    } = fullUpdate;
+    const res = await supabaseAdmin
+      .from("chat_conversations")
+      .update(fkSafeUpdate)
+      .eq("id", conversationId)
+      .is("assigned_user_id", null)
+      .select("*")
+      .maybeSingle();
+    if (!res.error && res.data) {
+      updatedRow = {
+        ...res.data,
+        assigned_user_id: actor.userId,
+        assigned_user_name: actor.name,
+        assigned_at: nowIso,
+      };
+      updateErr = null;
+    }
   }
 
   if (updateErr) {
@@ -1221,7 +1791,10 @@ export async function claimConversation(
         success: false,
         error: "already_claimed",
         message: `${assignedUserName} acabou de assumir este atendimento.`,
-        assignedUserId: latest?.assigned_user_id || null,
+        assignedUserId:
+          latest?.assigned_user_id ||
+          extractAssignedUserIdFromHandoffReason(latest?.bot_handoff_reason) ||
+          null,
         assignedUserName,
         assignedAt: latest?.assigned_at || overlay?.assigned_at || latest?.updated_at || nowIso,
       },
@@ -1230,6 +1803,7 @@ export async function claimConversation(
 
   const overlay: ChatAssignmentOverlay = {
     assigned_user_id: actor.userId,
+    assigned_user_ids: actor.identifiers,
     assigned_user_name: actor.name,
     assigned_at: nowIso,
     updated_at: nowIso,
@@ -1304,9 +1878,14 @@ export async function takeoverConversation(
     : null;
 
   if (isAssignedToActor(current, actor)) {
+    const resolvedName =
+      current.assigned_user_name && !isGenericAgentPlaceholderName(current.assigned_user_name)
+        ? String(current.assigned_user_name).trim()
+        : actor.name;
     const overlay: ChatAssignmentOverlay = {
       assigned_user_id: actor.userId,
-      assigned_user_name: current.assigned_user_name || actor.name,
+      assigned_user_ids: actor.identifiers,
+      assigned_user_name: resolvedName,
       assigned_at: current.assigned_at || nowIso,
       updated_at: nowIso,
     };
@@ -1321,6 +1900,8 @@ export async function takeoverConversation(
     assigned_user_id: actor.userId,
     assigned_user_name: actor.name,
     assigned_at: nowIso,
+    last_assigned_user_id: actor.userId,
+    last_assigned_user_name: actor.name,
     is_human_controlled: true,
     is_bot_active: false,
     status: "human_takeover",
@@ -1344,7 +1925,13 @@ export async function takeoverConversation(
   }
 
   if (updateErr && isMissingColumnError(updateErr)) {
-    const { assigned_user_name: _n, assigned_at: _a, ...fallbackUpdate } = fullUpdate;
+    const {
+      assigned_user_name: _n,
+      assigned_at: _a,
+      last_assigned_user_id: _li,
+      last_assigned_user_name: _ln,
+      ...fallbackUpdate
+    } = fullUpdate;
     const res = await supabaseAdmin
       .from("chat_conversations")
       .update(fallbackUpdate)
@@ -1353,6 +1940,32 @@ export async function takeoverConversation(
       .maybeSingle();
     updatedRow = res.data;
     updateErr = res.error;
+  }
+
+  if (updateErr) {
+    const {
+      assigned_user_id: _id,
+      assigned_user_name: _n,
+      assigned_at: _a,
+      last_assigned_user_id: _li,
+      last_assigned_user_name: _ln,
+      ...fkSafeUpdate
+    } = fullUpdate;
+    const res = await supabaseAdmin
+      .from("chat_conversations")
+      .update(fkSafeUpdate)
+      .eq("id", conversationId)
+      .select("*")
+      .maybeSingle();
+    if (!res.error && res.data) {
+      updatedRow = {
+        ...res.data,
+        assigned_user_id: actor.userId,
+        assigned_user_name: actor.name,
+        assigned_at: nowIso,
+      };
+      updateErr = null;
+    }
   }
 
   if (updateErr || !updatedRow) {
@@ -1364,6 +1977,7 @@ export async function takeoverConversation(
 
   const overlay: ChatAssignmentOverlay = {
     assigned_user_id: actor.userId,
+    assigned_user_ids: actor.identifiers,
     assigned_user_name: actor.name,
     assigned_at: nowIso,
     updated_at: nowIso,
@@ -1492,6 +2106,7 @@ export async function transferConversationToAgentOrQueue(
 
     const overlay: ChatAssignmentOverlay = {
       assigned_user_id: null,
+      assigned_user_ids: [],
       assigned_user_name: null,
       assigned_at: null,
       updated_at: nowIso,
@@ -1554,7 +2169,9 @@ export async function transferConversationToAgentOrQueue(
     (a) =>
       normalizeId(a.id) === targetNorm ||
       normalizeId(a.authUserId) === targetNorm ||
-      normalizeId(a.email) === targetNorm
+      normalizeId(a.tenantUserId) === targetNorm ||
+      normalizeId(a.email) === targetNorm ||
+      (Array.isArray(a.identifiers) && a.identifiers.some((id) => normalizeId(id) === targetNorm))
   );
 
   if (!targetAgent) {
@@ -1577,15 +2194,18 @@ export async function transferConversationToAgentOrQueue(
     };
   }
 
+  const canonicalTargetId = targetAgent.authUserId || targetAgent.id;
   const fullUpdate: Record<string, any> = {
-    assigned_user_id: targetAgent.id,
+    assigned_user_id: canonicalTargetId,
     assigned_user_name: targetAgent.name,
     assigned_at: nowIso,
+    last_assigned_user_id: canonicalTargetId,
+    last_assigned_user_name: targetAgent.name,
     is_human_controlled: true,
     is_bot_active: false,
     status: "human_takeover",
     kanban_stage: "em_atendimento",
-    bot_handoff_reason: `TRANSFERRED:${targetAgent.id}`,
+    bot_handoff_reason: `TRANSFERRED:${canonicalTargetId}`,
     updated_at: nowIso,
   };
 
@@ -1604,7 +2224,13 @@ export async function transferConversationToAgentOrQueue(
   }
 
   if (updateErr && isMissingColumnError(updateErr)) {
-    const { assigned_user_name: _n, assigned_at: _a, ...fallbackUpdate } = fullUpdate;
+    const {
+      assigned_user_name: _n,
+      assigned_at: _a,
+      last_assigned_user_id: _li,
+      last_assigned_user_name: _ln,
+      ...fallbackUpdate
+    } = fullUpdate;
     const res = await supabaseAdmin
       .from("chat_conversations")
       .update(fallbackUpdate)
@@ -1615,6 +2241,32 @@ export async function transferConversationToAgentOrQueue(
     updateErr = res.error;
   }
 
+  if (updateErr) {
+    const {
+      assigned_user_id: _id,
+      assigned_user_name: _n,
+      assigned_at: _a,
+      last_assigned_user_id: _li,
+      last_assigned_user_name: _ln,
+      ...fkSafeUpdate
+    } = fullUpdate;
+    const res = await supabaseAdmin
+      .from("chat_conversations")
+      .update(fkSafeUpdate)
+      .eq("id", conversationId)
+      .select("*")
+      .maybeSingle();
+    if (!res.error && res.data) {
+      updatedRow = {
+        ...res.data,
+        assigned_user_id: canonicalTargetId,
+        assigned_user_name: targetAgent.name,
+        assigned_at: nowIso,
+      };
+      updateErr = null;
+    }
+  }
+
   if (updateErr || !updatedRow) {
     return {
       status: 500,
@@ -1622,15 +2274,31 @@ export async function transferConversationToAgentOrQueue(
     };
   }
 
+  const targetIds = Array.from(
+    new Set(
+      [
+        canonicalTargetId,
+        targetAgent.id,
+        targetAgent.authUserId,
+        targetAgent.tenantUserId,
+        targetAgent.email,
+        ...(targetAgent.identifiers || []),
+      ]
+        .filter(Boolean)
+        .map((x) => String(x))
+    )
+  );
+
   const overlay: ChatAssignmentOverlay = {
-    assigned_user_id: targetAgent.id,
+    assigned_user_id: canonicalTargetId,
+    assigned_user_ids: targetIds,
     assigned_user_name: targetAgent.name,
     assigned_at: nowIso,
     updated_at: nowIso,
   };
   setAssignmentOverlay(conversationId, overlay);
   lastAttendantByConversationId.set(String(conversationId), {
-    userId: targetAgent.id,
+    userId: canonicalTargetId,
     userName: targetAgent.name,
   });
 
@@ -1647,7 +2315,7 @@ export async function transferConversationToAgentOrQueue(
     type: "transfer",
     conversationId,
     storeId: actor.storeId,
-    assignedUserId: targetAgent.id,
+    assignedUserId: canonicalTargetId,
     assignedUserName: targetAgent.name,
     assignedAt: nowIso,
     previousAssignedUserId: prevUserId,
@@ -1688,6 +2356,7 @@ export async function verifySendAssignmentGuard(
   status?: number;
   body?: any;
   autoClaimedActor?: AuthenticatedChatActor;
+  senderActor?: AuthenticatedChatActor;
 }> {
   const authResult = await authenticateChatAssignmentUser(
     supabaseAdmin,
@@ -1696,8 +2365,6 @@ export async function verifySendAssignmentGuard(
     storeId
   );
 
-  // Se o token JWT não veio ou é inválido mas a rota legada foi chamada sem JWT:
-  // valida courier/acesso quando JWT presente; se presente e courier -> bloqueia 403.
   if (authResult.status === 403) {
     return {
       blocked: true,
@@ -1716,7 +2383,7 @@ export async function verifySendAssignmentGuard(
     .maybeSingle();
 
   if (!conv) {
-    return { blocked: false };
+    return { blocked: false, senderActor: actor };
   }
 
   // Determina identificadores do remetente atual (JWT prioritário, fallback x-user-id)
@@ -1728,25 +2395,56 @@ export async function verifySendAssignmentGuard(
     if (rawFallbackUserId) senderIdentifiers.add(normalizeId(rawFallbackUserId));
   }
 
-  const assignedId = conv.assigned_user_id ? String(conv.assigned_user_id).trim() : null;
+  const rawAssignedId =
+    conv.assigned_user_id ||
+    conv.assigned_to ||
+    extractAssignedUserIdFromHandoffReason(conv.bot_handoff_reason);
+  const assignedId = rawAssignedId ? String(rawAssignedId).trim() : null;
 
-  // Caso 1: conversa atribuída a OUTRO usuário -> 409 Conflict obrigatório
+  // Caso 1: conversa já atribuída -> valida se pertence ao próprio remetente ou a OUTRO colaborador
   if (assignedId) {
     const assignedNorm = normalizeId(assignedId);
-    const isOwner = senderIdentifiers.has(assignedNorm);
+    let sameAgent = senderIdentifiers.has(assignedNorm);
 
-    // Também verifica se o assigned_user_id bate com outro identificador do mesmo agente
-    let sameAgent = isOwner;
+    if (!sameAgent) {
+      try {
+        const storeMap = await resolveStoreAgentNamesMap(
+          supabaseAdmin,
+          storeId,
+          candidateStoreIds
+        );
+        const mappedAgentIds = storeMap.identifiersByAgentId.get(assignedNorm);
+        if (mappedAgentIds) {
+          for (const id of mappedAgentIds) {
+            if (senderIdentifiers.has(normalizeId(id))) {
+              sameAgent = true;
+              break;
+            }
+          }
+        }
+      } catch {
+        // Fallback para listEligibleChatAgents
+      }
+    }
+
     if (!sameAgent && actor) {
       const agents = await listEligibleChatAgents(supabaseAdmin, storeId, candidateStoreIds);
       const matchedAgent = agents.find(
         (a) =>
           normalizeId(a.id) === assignedNorm ||
           normalizeId(a.authUserId) === assignedNorm ||
-          normalizeId(a.email) === assignedNorm
+          normalizeId(a.tenantUserId) === assignedNorm ||
+          normalizeId(a.email) === assignedNorm ||
+          (Array.isArray(a.identifiers) && a.identifiers.some((id) => normalizeId(id) === assignedNorm))
       );
       if (matchedAgent) {
-        const agentIds = [matchedAgent.id, matchedAgent.authUserId, matchedAgent.email]
+        const agentIds = [
+          matchedAgent.id,
+          matchedAgent.authUserId,
+          matchedAgent.tenantUserId,
+          matchedAgent.email,
+          ...(matchedAgent.identifiers || []),
+        ]
           .filter(Boolean)
           .map((v) => normalizeId(v));
         sameAgent = agentIds.some((id) => senderIdentifiers.has(id));
@@ -1775,7 +2473,19 @@ export async function verifySendAssignmentGuard(
       };
     }
 
-    return { blocked: false };
+    // É o próprio dono da conversa enviando mensagem: garante que o overlay tenha o nome real atualizado
+    if (actor) {
+      const existingOverlay = assignmentOverlayByConversationId.get(String(conversationId));
+      setAssignmentOverlay(conversationId, {
+        assigned_user_id: actor.userId,
+        assigned_user_ids: actor.identifiers,
+        assigned_user_name: actor.name,
+        assigned_at: conv.assigned_at || existingOverlay?.assigned_at || conv.updated_at || new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      });
+    }
+
+    return { blocked: false, senderActor: actor };
   }
 
   // Caso 2: conversa SEM dono (assigned_user_id IS NULL) -> atribui automaticamente ao remetente como rede de segurança
@@ -1801,7 +2511,7 @@ export async function verifySendAssignmentGuard(
         },
       };
     }
-    return { blocked: false, autoClaimedActor: actor };
+    return { blocked: false, autoClaimedActor: actor, senderActor: actor };
   }
 
   return { blocked: false };
@@ -1818,28 +2528,44 @@ export async function enrichConversationsWithAssignmentMetadata(
 ): Promise<any[]> {
   if (!Array.isArray(conversations) || conversations.length === 0) return conversations;
 
-  const needsAgentLookup = conversations.some(
-    (c) => c?.assigned_user_id && !c?.assigned_user_name
-  );
+  // Verifica se há qualquer conversa com atribuição (por coluna, handoff_reason ou overlay)
+  const hasAnyAssignedConversation = conversations.some((c) => {
+    if (!c) return false;
+    if (c.assigned_user_id || c.assigned_to || (c as any).agent_id) return true;
+    if (extractAssignedUserIdFromHandoffReason(c.bot_handoff_reason)) return true;
+    const ov = c.id ? assignmentOverlayByConversationId.get(String(c.id)) : null;
+    return Boolean(ov?.assigned_user_id && c.is_human_controlled);
+  });
 
+  // 1 única consulta de mapa em cache por loja (TTL 45s) — ZERO queries dentro de loop (Zero N+1)
   let agentLookup = new Map<string, string>();
-  if (needsAgentLookup) {
+  if (hasAnyAssignedConversation) {
     try {
-      const agents = await listEligibleChatAgents(supabaseAdmin, storeId, candidateStoreIds);
-      for (const a of agents) {
-        if (a.id) agentLookup.set(normalizeId(a.id), a.name);
-        if (a.authUserId) agentLookup.set(normalizeId(a.authUserId), a.name);
-        if (a.email) agentLookup.set(normalizeId(a.email), a.name);
-      }
+      const storeMap = await resolveStoreAgentNamesMap(
+        supabaseAdmin,
+        storeId,
+        candidateStoreIds
+      );
+      agentLookup = storeMap.namesById;
     } catch {
-      // Non-blocking
+      // Non-blocking fallback
     }
   }
 
   return conversations.map((conv) => {
     if (!conv?.id) return conv;
-    const overlay = assignmentOverlayByConversationId.get(String(conv.id));
-    const assignedId = conv.assigned_user_id ? String(conv.assigned_user_id) : null;
+    const convIdStr = String(conv.id);
+    const overlay = assignmentOverlayByConversationId.get(convIdStr);
+
+    const extractedHandoffId = extractAssignedUserIdFromHandoffReason(conv.bot_handoff_reason);
+    const rawAssignedId =
+      conv.assigned_user_id ||
+      conv.assigned_to ||
+      (conv as any).agent_id ||
+      extractedHandoffId ||
+      (conv.is_human_controlled && overlay?.assigned_user_id ? overlay.assigned_user_id : null);
+
+    const assignedId = rawAssignedId ? String(rawAssignedId).trim() : null;
 
     if (!assignedId) {
       return {
@@ -1850,11 +2576,51 @@ export async function enrichConversationsWithAssignmentMetadata(
       };
     }
 
-    const overlayMatches = overlay && normalizeId(overlay.assigned_user_id) === normalizeId(assignedId);
+    const assignedNorm = normalizeId(assignedId);
+    const overlayMatches = overlayMatchesAssignedUser(overlay, assignedId);
+
+    // 1. Prioridade máxima: Mapa canônico da loja (resolve tenant_users + profiles + users + auth.users + owner real, eliminando placeholders como "Proprietário" ou "Outro colaborador")
+    const mapResolvedName = agentLookup.get(assignedNorm) || null;
+
+    // 2. Overlay em memória recente (se for nome real não-genérico)
+    const overlayName =
+      overlayMatches &&
+      overlay?.assigned_user_name &&
+      !isGenericAgentPlaceholderName(overlay.assigned_user_name)
+        ? String(overlay.assigned_user_name).trim()
+        : null;
+
+    // 3. Coluna assigned_user_name do banco (somente se não for placeholder genérico)
+    const dbAssignedName =
+      conv.assigned_user_name &&
+      String(conv.assigned_user_name).trim() &&
+      !isGenericAgentPlaceholderName(conv.assigned_user_name)
+        ? String(conv.assigned_user_name).trim()
+        : null;
+
+    // 4. Coluna last_assigned_user_name ou memória CSAT da conversa (se corresponder ao mesmo atendente)
+    const lastDbName =
+      conv.last_assigned_user_name &&
+      !isGenericAgentPlaceholderName(conv.last_assigned_user_name) &&
+      (!conv.last_assigned_user_id ||
+        normalizeId(conv.last_assigned_user_id) === assignedNorm)
+        ? String(conv.last_assigned_user_name).trim()
+        : null;
+
+    const lastMem = lastAttendantByConversationId.get(convIdStr);
+    const lastMemName =
+      lastMem?.userName &&
+      !isGenericAgentPlaceholderName(lastMem.userName) &&
+      (!lastMem.userId || normalizeId(lastMem.userId) === assignedNorm)
+        ? lastMem.userName
+        : null;
+
     const resolvedName =
-      (conv.assigned_user_name && String(conv.assigned_user_name).trim()) ||
-      (overlayMatches ? overlay?.assigned_user_name : null) ||
-      agentLookup.get(normalizeId(assignedId)) ||
+      mapResolvedName ||
+      overlayName ||
+      dbAssignedName ||
+      lastDbName ||
+      lastMemName ||
       null;
 
     const resolvedAt =
@@ -1863,8 +2629,21 @@ export async function enrichConversationsWithAssignmentMetadata(
       conv.updated_at ||
       null;
 
+    // Atualiza o overlay em memória para manter o nome real aquecido nas próximas leituras
+    if (resolvedName && (!overlay || !overlay.assigned_user_name || isGenericAgentPlaceholderName(overlay.assigned_user_name))) {
+      setAssignmentOverlay(convIdStr, {
+        assigned_user_id: assignedId,
+        assigned_user_ids: overlay?.assigned_user_ids || [assignedId],
+        assigned_user_name: resolvedName,
+        assigned_at: resolvedAt || new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      });
+    }
+
     return {
       ...conv,
+      assigned_user_id: assignedId,
+      assigned_to: conv.assigned_to || assignedId,
       assigned_user_name: resolvedName,
       assigned_at: resolvedAt,
     };

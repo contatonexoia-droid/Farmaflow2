@@ -47,6 +47,10 @@ import {
   clearAssignmentOnFinalize,
   clearAssignmentOnReopen,
   attachLastAttendantToLatestCsat,
+  extractAssignedUserIdFromHandoffReason,
+  resolveStoreAgentNamesMap,
+  setAssignmentOverlay,
+  isGenericAgentPlaceholderName,
 } from "./services/chatAssignmentService.js";
 import {
   getChatAnalyticsSettings,
@@ -21806,7 +21810,7 @@ async function getStoreChatLabelsMapCached(storeId: string): Promise<Map<string,
 }
 
 const CONVERSATION_LIST_LIGHT_COLUMNS =
-  "id, store_id, contact_id, inbox_id, team_id, assigned_user_id, assigned_user_name, assigned_at, is_human_controlled, status, kanban_stage, last_message_at, last_message_content, unread_count, is_bot_active, bot_handoff_reason, created_at, updated_at, contact:chat_contacts(id, name, phone_number)";
+  "id, store_id, contact_id, inbox_id, team_id, assigned_user_id, assigned_user_name, assigned_at, last_assigned_user_id, last_assigned_user_name, is_human_controlled, status, kanban_stage, last_message_at, last_message_content, unread_count, is_bot_active, bot_handoff_reason, created_at, updated_at, contact:chat_contacts(id, name, phone_number)";
 
 const CONVERSATION_LIST_FALLBACK_COLUMNS =
   "id, store_id, contact_id, inbox_id, team_id, assigned_user_id, is_human_controlled, status, kanban_stage, last_message_at, last_message_content, unread_count, is_bot_active, bot_handoff_reason, created_at, updated_at, contact:chat_contacts(id, name, phone_number)";
@@ -21928,9 +21932,7 @@ app.get("/api/v1/chat/conversations", async (req, res) => {
       const assignedCandidates = [
         conv.assigned_user_id,
         conv.assigned_to,
-        typeof conv.bot_handoff_reason === "string" && conv.bot_handoff_reason.startsWith("ASSIGNED:")
-          ? conv.bot_handoff_reason.slice("ASSIGNED:".length).trim()
-          : null,
+        extractAssignedUserIdFromHandoffReason(conv.bot_handoff_reason),
       ]
         .filter(Boolean)
         .map((v) => String(v).trim().toLowerCase());
@@ -21968,12 +21970,8 @@ app.get("/api/v1/chat/conversations", async (req, res) => {
     if (!convResult.error && Array.isArray(convResult.data)) {
       const rawConversations = convResult.data as any[];
       for (const conv of rawConversations) {
-        if (
-          !conv.assigned_user_id &&
-          typeof conv.bot_handoff_reason === "string" &&
-          conv.bot_handoff_reason.startsWith("ASSIGNED:")
-        ) {
-          const extractedUser = conv.bot_handoff_reason.slice("ASSIGNED:".length).trim();
+        if (!conv.assigned_user_id && conv.bot_handoff_reason) {
+          const extractedUser = extractAssignedUserIdFromHandoffReason(conv.bot_handoff_reason);
           if (extractedUser) {
             conv.assigned_user_id = extractedUser;
             conv.assigned_to = extractedUser;
@@ -22757,6 +22755,7 @@ app.post("/api/v1/chat/send", requireChatEnabled, async (req, res) => {
     // Guarda de colisão de atendimento para mensagens humanas enviadas ao WhatsApp:
     // - Se atribuída a outro colaborador -> 409 Conflict
     // - Se livre (assigned_user_id IS NULL) -> atribui automaticamente ao remetente como rede de segurança
+    let activeSenderActor: any = null;
     if (!is_private && sender_type !== "BOT" && sender_type !== "SYSTEM") {
       const sendGuard = await verifySendAssignmentGuard(
         supabaseAdmin,
@@ -22768,6 +22767,7 @@ app.post("/api/v1/chat/send", requireChatEnabled, async (req, res) => {
       if (sendGuard.blocked) {
         return res.status(sendGuard.status || 409).json(sendGuard.body);
       }
+      activeSenderActor = sendGuard.senderActor || sendGuard.autoClaimedActor || null;
     }
 
     // Resolução blindada da instância CONNECTED para mensagens enviadas ao cliente:
@@ -22795,7 +22795,8 @@ app.post("/api/v1/chat/send", requireChatEnabled, async (req, res) => {
     }
 
     // Persistir mensagem e despachar via Evolution API com validação síncrona de entrega (strictDelivery)
-    const senderUserId = userId || (req.headers["x-user-id"] as string) || undefined;
+    const senderUserId =
+      activeSenderActor?.userId || userId || (req.headers["x-user-id"] as string) || undefined;
     const { message, conversation, deduplicated } = await chatStore.addMessage(
       storeId,
       conversation_id,
@@ -22812,6 +22813,52 @@ app.post("/api/v1/chat/send", requireChatEnabled, async (req, res) => {
 
     if (!is_private && sender_type !== "BOT" && sender_type !== "SYSTEM") {
       void recordFirstHumanResponseIfEmpty(supabaseAdmin, conversation_id);
+
+      // Garante que o objeto conversation retornado e transmitido via SSE contenha o nome real do atendente
+      if (conversation) {
+        const effId =
+          conversation.assigned_user_id ||
+          extractAssignedUserIdFromHandoffReason(conversation.bot_handoff_reason) ||
+          activeSenderActor?.userId ||
+          senderUserId ||
+          null;
+        const convAny = conversation as any;
+        let effName =
+          activeSenderActor?.name ||
+          (convAny.assigned_user_name &&
+          !isGenericAgentPlaceholderName(convAny.assigned_user_name)
+            ? convAny.assigned_user_name
+            : null);
+
+        if (!effName && effId) {
+          try {
+            const candidateIds = await resolveStoreCandidateIdsCached(storeId);
+            const storeMap = await resolveStoreAgentNamesMap(
+              supabaseAdmin,
+              storeId,
+              candidateIds
+            );
+            effName = storeMap.namesById.get(String(effId).trim().toLowerCase()) || null;
+          } catch (_) {}
+        }
+
+        if (effId) {
+          conversation.assigned_user_id = effId;
+          (conversation as any).assigned_to = effId;
+        }
+        if (effName) {
+          (conversation as any).assigned_user_name = effName;
+          (conversation as any).assigned_at =
+            (conversation as any).assigned_at || conversation.updated_at || new Date().toISOString();
+          setAssignmentOverlay(String(conversation_id), {
+            assigned_user_id: effId,
+            assigned_user_ids: activeSenderActor?.identifiers || (effId ? [String(effId)] : []),
+            assigned_user_name: effName,
+            assigned_at: (conversation as any).assigned_at,
+            updated_at: new Date().toISOString(),
+          });
+        }
+      }
     }
 
     // Transmitir via SSE (evitando re-broadcast duplicado se webhook já registrou a mensagem)
@@ -26935,6 +26982,46 @@ const handleTransferConversation = async (req: express.Request, res: express.Res
     });
 
     const updated = result.conversation;
+    let resolvedTargetUserName: string | null = null;
+    if (userId) {
+      try {
+        const storeMap = await resolveStoreAgentNamesMap(
+          supabaseAdmin,
+          storeId,
+          candidateStoreIds
+        );
+        resolvedTargetUserName = storeMap.namesById.get(String(userId).trim().toLowerCase()) || null;
+      } catch (_) {}
+    }
+
+    if (updated) {
+      if (userId) {
+        updated.assigned_user_id = updated.assigned_user_id || userId;
+        (updated as any).assigned_to = updated.assigned_user_id;
+        (updated as any).assigned_user_name =
+          resolvedTargetUserName || (updated as any).assigned_user_name || null;
+        (updated as any).assigned_at =
+          (updated as any).assigned_at || updated.updated_at || new Date().toISOString();
+        setAssignmentOverlay(String(conversationId), {
+          assigned_user_id: updated.assigned_user_id,
+          assigned_user_ids: [String(updated.assigned_user_id), String(userId)],
+          assigned_user_name: (updated as any).assigned_user_name,
+          assigned_at: (updated as any).assigned_at,
+          updated_at: new Date().toISOString(),
+        });
+      } else {
+        updated.assigned_user_id = null;
+        (updated as any).assigned_user_name = null;
+        (updated as any).assigned_at = null;
+        setAssignmentOverlay(String(conversationId), {
+          assigned_user_id: null,
+          assigned_user_ids: [],
+          assigned_user_name: null,
+          assigned_at: null,
+          updated_at: new Date().toISOString(),
+        });
+      }
+    }
 
     // Disparar broadcast em tempo real para sincronização instantânea
     realtimeHub.broadcastToStore(storeId, "conversation_transferred", {
@@ -26943,7 +27030,9 @@ const handleTransferConversation = async (req: express.Request, res: express.Res
       inboxId: updated?.inbox_id || inboxId,
       teamId: (updated as any)?.team_id || teamId,
       department: (updated as any)?.department || departmentName,
-      assignedUserId: updated?.assigned_user_id || userId,
+      assignedUserId: updated?.assigned_user_id || userId || null,
+      assignedUserName: (updated as any)?.assigned_user_name || resolvedTargetUserName || null,
+      assignedAt: (updated as any)?.assigned_at || null,
       status: updated?.status,
       kanban_stage: updated?.kanban_stage || (userId ? "em_atendimento" : "novos_triagem"),
       is_human_controlled: updated?.is_human_controlled,
@@ -26958,7 +27047,9 @@ const handleTransferConversation = async (req: express.Request, res: express.Res
       status: updated?.status,
       is_bot_active: updated?.is_bot_active,
       is_human_controlled: updated?.is_human_controlled,
-      assigned_user_id: updated?.assigned_user_id,
+      assigned_user_id: updated?.assigned_user_id || null,
+      assigned_user_name: (updated as any)?.assigned_user_name || resolvedTargetUserName || null,
+      assigned_at: (updated as any)?.assigned_at || null,
       updated_at: updated?.updated_at || new Date().toISOString()
     });
 
