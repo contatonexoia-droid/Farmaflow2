@@ -28079,13 +28079,29 @@ app.post("/api/v1/chat/conversations/:id/trigger-handoff", async (req, res) => {
   }
 });
 
-// Endpoint para movimentação de estágio no Kanban (Drag-and-Drop) e Automação de Estágio
+// Endpoint para movimentação de estágio no Kanban (Drag-and-Drop) e Finalização de Conversa
 const handleStageUpdate = async (req: express.Request, res: express.Response) => {
   try {
-    const conversationId = req.params.id || req.body.conversationId || req.body.id;
-    const storeId = (req.body?.storeId || req.query?.storeId || req.headers["x-tenant-id"] || "default") as string;
-    const { stage, kanban_stage, assignedUserId, manual, is_manual_move } = req.body;
+    const conversationId = req.params.id || req.body?.conversationId || req.body?.id;
+    const storeId = (req.body?.storeId || req.body?.tenantId || req.query?.storeId || req.headers["x-tenant-id"] || "default") as string;
+    const { stage, kanban_stage, assignedUserId, manual, is_manual_move } = req.body || {};
     const targetStageInput = stage || kanban_stage;
+
+    const rawReqRole = String(
+      req.headers["x-user-role"] || req.body?.role || req.query?.role || ""
+    )
+      .trim()
+      .toLowerCase();
+    if (
+      rawReqRole.includes("courier") ||
+      rawReqRole.includes("entregador") ||
+      rawReqRole.includes("motoboy")
+    ) {
+      return res.status(403).json({
+        success: false,
+        error: "Perfil de entregador não possui acesso à Central de Chat.",
+      });
+    }
 
     if (!conversationId || !targetStageInput) {
       return res.status(400).json({ error: "conversationId e stage são obrigatórios." });
@@ -28101,6 +28117,36 @@ const handleStageUpdate = async (req: express.Request, res: express.Response) =>
     ];
     if (!validStages.includes(targetStageInput)) {
       return res.status(400).json({ error: `Estágio inválido: ${targetStageInput}. Válidos: ${validStages.join(", ")}` });
+    }
+
+    const reqUserId =
+      (req.body?.userId as string) ||
+      (req.body?.fromUserId as string) ||
+      (req.headers["x-user-id"] as string) ||
+      undefined;
+    const reqUserRole =
+      (req.body?.role as string) ||
+      (req.headers["x-user-role"] as string) ||
+      undefined;
+    const authHeader = req.headers["authorization"] as string | undefined;
+
+    if (authHeader || reqUserId || reqUserRole) {
+      const accessCheck = await verifyOperatorConversationAccess({
+        storeId,
+        conversationId: String(conversationId),
+        userId: reqUserId,
+        userRole: reqUserRole,
+        authHeader,
+        headerUserId: req.headers["x-user-id"] as string | undefined,
+        headerUserRole: req.headers["x-user-role"] as string | undefined,
+        deniedErrorMessage: "Sem permissão para alterar ou finalizar esta conversa.",
+      });
+      if (!accessCheck.allowed) {
+        return res.status(accessCheck.status || 403).json({
+          success: false,
+          error: accessCheck.error || "Sem permissão para alterar ou finalizar esta conversa.",
+        });
+      }
     }
 
     // Captura estado anterior da conversa antes de finalizar para preservar atendente em CSAT/métricas
@@ -28137,13 +28183,20 @@ const handleStageUpdate = async (req: express.Request, res: express.Response) =>
     }
 
     const updated = await chatStore.updateConversationStage(
-      conversationId, 
-      storeId, 
-      targetStageInput, 
+      conversationId,
+      storeId,
+      targetStageInput,
       assignedUserId,
       isManual
     );
-    
+
+    if (isFinalizingRequest && !updated && !previousConvSnapshot) {
+      return res.status(404).json({
+        success: false,
+        error: "Conversa não encontrada ou já removida.",
+      });
+    }
+
     // Broadcast em tempo real para todos os atendentes conectados no Kanban
     const finalStage = updated?.kanban_stage || targetStageInput;
 
@@ -28152,9 +28205,10 @@ const handleStageUpdate = async (req: express.Request, res: express.Response) =>
         const finalizeCandidates = storeId && storeId !== "default"
           ? await resolveStoreCandidateIds(storeId)
           : [];
-        const finalizeAuth = req.headers["authorization"]
-          ? await authenticateChatAssignmentUser(supabaseAdmin, req, resolveStoreCandidateIds, storeId)
-          : {};
+        const finalizeAuth =
+          authHeader || reqUserId
+            ? await authenticateChatAssignmentUser(supabaseAdmin, req, resolveStoreCandidateIds, storeId)
+            : {};
         await clearAssignmentOnFinalize(
           supabaseAdmin,
           storeId,
@@ -28163,14 +28217,22 @@ const handleStageUpdate = async (req: express.Request, res: express.Response) =>
           previousConvSnapshot,
           finalizeAuth.actor || null
         );
-        void handleConversationFinalizedAnalytics(supabaseAdmin, {
-          storeId,
-          candidateStoreIds: finalizeCandidates,
-          conversationId,
-          closeReason: requestedCloseReason,
-          previousConvSnapshot,
-          actor: finalizeAuth.actor || null,
-        });
+        try {
+          void Promise.resolve(
+            handleConversationFinalizedAnalytics(supabaseAdmin, {
+              storeId,
+              candidateStoreIds: finalizeCandidates,
+              conversationId,
+              closeReason: requestedCloseReason,
+              previousConvSnapshot,
+              actor: finalizeAuth.actor || null,
+            })
+          ).catch((csatErr: any) => {
+            console.warn("[Stage Finalize CSAT/Analytics Warning]:", csatErr?.message || csatErr);
+          });
+        } catch (csatSyncErr: any) {
+          console.warn("[Stage Finalize CSAT/Analytics Sync Warning]:", csatSyncErr?.message || csatSyncErr);
+        }
         if (updated) {
           updated.assigned_user_id = null;
           (updated as any).assigned_user_name = null;
@@ -28207,6 +28269,10 @@ const handleStageUpdate = async (req: express.Request, res: express.Response) =>
 };
 
 app.all("/api/v1/chat/conversations/:id/stage", handleStageUpdate);
+app.all("/api/v1/chat/conversations/:id/finalize", (req, res) => {
+  req.body = { ...(req.body || {}), stage: "finalizado", kanban_stage: "finalizado" };
+  return handleStageUpdate(req, res);
+});
 app.all("/api/v1/automation/stage", handleStageUpdate);
 app.all("/api/v1/chat/conversations/stage", handleStageUpdate);
 
