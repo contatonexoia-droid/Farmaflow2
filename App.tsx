@@ -5901,6 +5901,16 @@ const App: React.FC = () => {
                     orders={uniqueOrders}
                     tenantId={currentTenant.id}
                     tenant={currentTenant}
+                    isMatrixAdmin={isMatrixAdmin}
+                    networkTenants={networkTenants}
+                    currentUser={session?.user}
+                    userRole={session?.role || (session?.type === "SUPER_ADMIN" ? "super_admin" : "")}
+                    accessToken={session?.access_token}
+                    masterTenantId={
+                      session?.masterTenantId ||
+                      (currentTenant?.isNetworkMaster ? currentTenant.id : currentTenant?.networkId) ||
+                      undefined
+                    }
                     onNavigateToStore={() => handleViewChange(ViewMode.CATALOG)}
                     onNavigateToProducts={() => setAdminTab("products")}
                     onNavigateToOrders={() => setAdminTab("orders")}

@@ -1906,20 +1906,36 @@ export const deleteProducts = async (productIds: string[]) => {
   }
 };
 
-export const getOrdersByTenant = async (tenantId: string, limit?: number): Promise<Order[]> => {
+export const getOrdersByTenant = async (
+  tenantId: string,
+  limit?: number,
+  signal?: AbortSignal,
+): Promise<Order[]> => {
   if (!tenantId || tenantId === "undefined" || tenantId === "null" || !String(tenantId).trim()) {
     return [];
   }
-  const safeLimit = Number.isFinite(Number(limit)) && Number(limit) > 0 ? Math.min(Math.floor(Number(limit)), 200) : undefined;
+  const safeLimit =
+    Number.isFinite(Number(limit)) && Number(limit) > 0
+      ? Math.min(Math.floor(Number(limit)), 200)
+      : undefined;
   try {
     const query = safeLimit ? `?limit=${safeLimit}&t=${Date.now()}` : `?t=${Date.now()}`;
-    const res = await fetch(`/api/v1/tenants/${encodeURIComponent(tenantId)}/orders${query}`);
+    const res = await fetch(`/api/v1/tenants/${encodeURIComponent(tenantId)}/orders${query}`, {
+      ...(signal ? { signal } : {}),
+    });
     if (res.ok) {
       const json = await res.json();
       return (json || []).map(mapDbOrderToApp);
     }
-  } catch (apiError) {
+  } catch (apiError: any) {
+    if (apiError?.name === "AbortError") {
+      throw apiError;
+    }
     console.warn("API fallback failed for orders:", apiError);
+  }
+
+  if (signal?.aborted) {
+    throw new DOMException("Aborted", "AbortError");
   }
 
   try {
@@ -1937,9 +1953,71 @@ export const getOrdersByTenant = async (tenantId: string, limit?: number): Promi
       return (data || []).map(mapDbOrderToApp);
     });
   } catch (e: any) {
+    if (e?.name === "AbortError") throw e;
     if (e.message !== "CONFIG_MISSING") handleNetworkError(e, "Pedidos");
     return [];
   }
+};
+
+export interface DashboardBatchStoreOption {
+  id: string;
+  slug?: string;
+  name: string;
+  isMatrix?: boolean;
+}
+
+export interface DashboardOrdersBatchResult {
+  orders: Order[];
+  availableStores?: DashboardBatchStoreOption[];
+  isNetworkCapable?: boolean;
+  isConsolidatedView?: boolean;
+}
+
+export const getDashboardOrdersBatch = async (params: {
+  baseStoreId: string;
+  storeId: string;
+  headers?: Record<string, string>;
+  signal?: AbortSignal;
+  limit?: number;
+}): Promise<DashboardOrdersBatchResult> => {
+  const { baseStoreId, storeId, headers = {}, signal, limit } = params;
+  const isConsolidated =
+    storeId === "ALL_NETWORK" || storeId.toUpperCase() === "ALL";
+
+  const qs = new URLSearchParams({
+    baseStoreId,
+    tenantId: isConsolidated ? baseStoreId : storeId,
+    storeId: isConsolidated ? "ALL" : storeId,
+    scope: isConsolidated ? "network" : "unit",
+    t: String(Date.now()),
+  });
+  if (limit && Number.isFinite(limit) && limit > 0) {
+    qs.set("limit", String(Math.floor(limit)));
+  }
+
+  const res = await fetch(`/api/v1/dashboard/orders?${qs.toString()}`, {
+    method: "GET",
+    headers,
+    ...(signal ? { signal } : {}),
+  });
+
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const err: any = new Error(json?.error || `Erro ao carregar pedidos (${res.status})`);
+    err.status = res.status;
+    throw err;
+  }
+
+  const mappedOrders = Array.isArray(json?.orders)
+    ? json.orders.map(mapDbOrderToApp)
+    : [];
+
+  return {
+    orders: mappedOrders,
+    availableStores: Array.isArray(json?.availableStores) ? json.availableStores : undefined,
+    isNetworkCapable: Boolean(json?.isNetworkCapable),
+    isConsolidatedView: Boolean(json?.isConsolidatedView),
+  };
 };
 
 const isMissingOriginColumnError = (err: any): boolean => {

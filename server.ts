@@ -637,6 +637,115 @@ app.get("/api/v1/tenants/:id/orders", async (req, res) => {
   }
 });
 
+// Endpoint em lote único para Dashboard (Matriz + Filiais vinculadas ou Unidade única)
+// Garante isolamento multi-tenant estrito e elimina N+1 requests no filtro do Dashboard
+app.get("/api/v1/dashboard/orders", async (req, res) => {
+  try {
+    const access = await resolveChatAnalyticsOperatorAccess(req);
+    if (!access.allowed) {
+      return res.status(access.status || 403).json({
+        success: false,
+        error: access.error || "Acesso negado.",
+      });
+    }
+
+    const allCandidateStoreKeys = Array.from(
+      new Set(
+        access.targetStores
+          .flatMap((s) => [s.id, s.slug || "", ...(s.candidateIds || [])])
+          .map((v) => String(v || "").trim())
+          .filter(Boolean)
+      )
+    );
+
+    if (allCandidateStoreKeys.length === 0) {
+      return res.json({
+        success: true,
+        isNetworkCapable: access.isNetworkCapable,
+        isConsolidatedView: access.isConsolidatedView,
+        availableStores: access.availableStores,
+        orders: [],
+      });
+    }
+
+    const requestedLimit = Number(req.query.limit);
+    const defaultBatchLimit = access.isConsolidatedView
+      ? Math.min(Math.max(access.targetStores.length * 200, 200), 600)
+      : 200;
+    const safeLimit =
+      Number.isFinite(requestedLimit) && requestedLimit > 0
+        ? Math.min(Math.floor(requestedLimit), 800)
+        : defaultBatchLimit;
+
+    // Mapeia qualquer chave candidata (UUID, slug, store_*) -> ID canônico da unidade na rede
+    const canonicalByCandidate = new Map<string, string>();
+    for (const store of access.targetStores) {
+      const candidates = [store.id, store.slug || "", ...(store.candidateIds || [])];
+      for (const cand of candidates) {
+        const clean = String(cand || "").trim();
+        if (!clean) continue;
+        canonicalByCandidate.set(clean.toLowerCase(), store.id);
+        canonicalByCandidate.set(normalizeOperatorStoreKey(clean), store.id);
+      }
+    }
+
+    const { data: orderRows, error } = await supabaseAdmin
+      .from("orders")
+      .select("*")
+      .in("tenant_id", allCandidateStoreKeys)
+      .order("created_at", { ascending: false })
+      .limit(safeLimit);
+
+    if (error) throw error;
+
+    const orderIds = (orderRows || []).map((o: any) => o.id).filter(Boolean);
+    let prescriptionsMap: Record<string, string> = {};
+
+    if (orderIds.length > 0) {
+      const { data: prescriptions, error: rxError } = await supabaseAdmin
+        .from("medical_prescriptions")
+        .select("order_id, status")
+        .in("store_id", allCandidateStoreKeys)
+        .in("order_id", orderIds);
+
+      if (!rxError && Array.isArray(prescriptions)) {
+        prescriptionsMap = prescriptions.reduce((acc: Record<string, string>, rx: any) => {
+          if (rx.order_id) acc[rx.order_id] = rx.status;
+          return acc;
+        }, {});
+      }
+    }
+
+    const enhancedData = (orderRows || []).map((order: any) => {
+      const rawTid = String(order.tenant_id || "").trim();
+      const canonicalTid =
+        canonicalByCandidate.get(rawTid.toLowerCase()) ||
+        canonicalByCandidate.get(normalizeOperatorStoreKey(rawTid)) ||
+        rawTid;
+      return {
+        ...order,
+        tenant_id: canonicalTid || order.tenant_id,
+        raw_tenant_id: rawTid || undefined,
+        prescription_status: prescriptionsMap[order.id] || null,
+      };
+    });
+
+    return res.json({
+      success: true,
+      isNetworkCapable: access.isNetworkCapable,
+      isConsolidatedView: access.isConsolidatedView,
+      availableStores: access.availableStores,
+      orders: enhancedData,
+    });
+  } catch (e: any) {
+    console.error("[Dashboard API][ERROR /dashboard/orders]:", e?.message || e);
+    return res.status(500).json({
+      success: false,
+      error: e?.message || "Erro ao carregar pedidos do Dashboard.",
+    });
+  }
+});
+
 app.get(
   ["/api/v1/store/:tenantId/orders/:orderId/status", "/api/store/:tenantId/orders/:orderId/status"],
   async (req, res) => {

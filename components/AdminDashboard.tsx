@@ -1,8 +1,14 @@
-import React, { useState, useMemo, useRef, useEffect } from 'react';
+import React, { useState, useMemo, useRef, useEffect, useCallback } from 'react';
 import { Order, CouponRule, PromotionRule, PharmacyConfig } from '../types';
 import { AreaChart, Area, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Cell } from 'recharts';
 import { Package, CalendarDays, TrendingUp, DollarSign, X, ExternalLink, Copy, CheckCircle, Clock, ShoppingBag, Globe, Info, Tag, Percent, Search, SearchX, Users, Plus, RefreshCw, AlertCircle } from 'lucide-react';
-import { getEmptySearches, isSupabaseConfigured, getTenants, getOrdersByTenant } from '../services/storage';
+import {
+  getEmptySearches,
+  isSupabaseConfigured,
+  getOrdersByTenant,
+  getDashboardOrdersBatch,
+  DashboardBatchStoreOption,
+} from '../services/storage';
 import { getStoreUrl } from '../lib/store';
 import { supabase } from '../services/supabase';
 import { StoreShareCard } from './StoreShareCard';
@@ -11,6 +17,54 @@ import { SalesOriginRoiCard } from './SalesOriginRoiCard';
 const isConfirmedOrder = (status: string): boolean => {
   const s = (status || "").toLowerCase();
   return ["confirmed", "dispatched", "enviado_ao_pdv", "impresso_no_pdv", "concluido_no_pdv", "concluido", "pago"].includes(s);
+};
+
+const normalizeDashboardStoreKey = (val?: string | null): string =>
+  String(val || '')
+    .trim()
+    .replace(/^store_/i, '')
+    .replace(/^tenant_/i, '')
+    .toLowerCase();
+
+const orderBelongsToStore = (
+  order: Order,
+  targetStoreId: string,
+  storeMeta?: { id?: string; slug?: string } | null
+): boolean => {
+  const orderAny = order as any;
+  const orderTid = String(order.tenantId || orderAny.tenant_id || '').trim();
+  const orderRawTid = String(orderAny.raw_tenant_id || '').trim();
+  if (!orderTid && !orderRawTid) return false;
+
+  const aliases = new Set<string>();
+  const addAlias = (val?: string | null) => {
+    const clean = String(val || '').trim();
+    if (!clean) return;
+    aliases.add(clean.toLowerCase());
+    const norm = normalizeDashboardStoreKey(clean);
+    if (norm) aliases.add(norm);
+  };
+
+  addAlias(targetStoreId);
+  addAlias(storeMeta?.id);
+  addAlias(storeMeta?.slug);
+
+  const checkTid = (tid: string) => {
+    if (!tid) return false;
+    return aliases.has(tid.toLowerCase()) || aliases.has(normalizeDashboardStoreKey(tid));
+  };
+
+  return checkTid(orderTid) || checkTid(orderRawTid);
+};
+
+const dedupeOrdersById = (list: Order[]): Order[] => {
+  const uniqueMap = new Map<string, Order>();
+  for (const o of list || []) {
+    if (o && o.id) {
+      uniqueMap.set(o.id, o);
+    }
+  }
+  return Array.from(uniqueMap.values());
 };
 
 const getLocalDateString = (dateStr: string): string => {
@@ -36,6 +90,17 @@ interface AdminDashboardProps {
   orders: Order[];
   tenantId: string;
   tenant?: PharmacyConfig;
+  isMatrixAdmin?: boolean;
+  networkTenants?: PharmacyConfig[];
+  currentUser?: {
+    id?: string;
+    name?: string;
+    role?: string;
+    email?: string;
+  } | null;
+  userRole?: string;
+  accessToken?: string;
+  masterTenantId?: string;
   onNavigateToStore: () => void;
   recentAlerts?: any[];
   coupons?: CouponRule[];
@@ -44,10 +109,21 @@ interface AdminDashboardProps {
   onNavigateToOrders?: () => void;
 }
 
+interface DashboardScopeCacheEntry {
+  orders: Order[];
+  fetchedAt: number;
+}
+
 export const AdminDashboard: React.FC<AdminDashboardProps> = ({ 
   orders, 
   tenantId,
-  tenant, 
+  tenant,
+  isMatrixAdmin = false,
+  networkTenants = [],
+  currentUser,
+  userRole,
+  accessToken,
+  masterTenantId,
   onNavigateToStore, 
   recentAlerts = [],
   coupons = [],
@@ -55,63 +131,412 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   onNavigateToProducts,
   onNavigateToOrders
 }) => {
+  const effectiveAnchorId = String(tenant?.id || tenantId || '').trim();
+  const initialIsMatrixCapable = Boolean(
+    tenant?.isNetworkMaster || (isMatrixAdmin && (networkTenants?.length || 0) > 1)
+  );
+
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
   const [couponSearch, setCouponSearch] = useState('');
   const [promotionSearch, setPromotionSearch] = useState('');
-  const [selectedBranchId, setSelectedBranchId] = useState('ALL_NETWORK');
-  const [branches, setBranches] = useState<PharmacyConfig[]>([]);
+  const [selectedBranchId, setSelectedBranchId] = useState<string>(() =>
+    initialIsMatrixCapable ? 'ALL_NETWORK' : effectiveAnchorId
+  );
+  const [serverAvailableStores, setServerAvailableStores] = useState<DashboardBatchStoreOption[]>([]);
+  const [serverIsNetworkCapable, setServerIsNetworkCapable] = useState<boolean>(initialIsMatrixCapable);
   const [copied, setCopied] = useState(false);
   const [isDarkMode, setIsDarkMode] = useState(false);
   const [emptySearches, setEmptySearches] = useState<{term: string, count: number}[]>([]);
-  const [lastSync, setLastSync] = useState(new Date());
-  const [isSyncing, setIsSyncing] = useState(false);
+  const [lastSync, setLastSync] = useState<Date | null>(null);
+  const [isSyncing, setIsSyncing] = useState(true);
+  const [isInitialScopeLoading, setIsInitialScopeLoading] = useState<boolean>(true);
   const [alertsGlow, setAlertsGlow] = useState(false);
   const [searchGlow, setSearchGlow] = useState(false);
-  const [allOrders, setAllOrders] = useState<Order[]>(orders);
+  const [dashboardOrders, setDashboardOrders] = useState<Order[]>(() => {
+    if (!initialIsMatrixCapable && Array.isArray(orders) && orders.length > 0) {
+      return dedupeOrdersById(
+        orders.filter((o) => orderBelongsToStore(o, effectiveAnchorId, tenant))
+      );
+    }
+    return [];
+  });
+
   const prevAlertsRef = useRef(recentAlerts.length);
   const prevSearchesRef = useRef(emptySearches.length);
 
-  const loadNetworkData = async () => {
-    if (!tenant?.id) return;
-    
-    if (tenant.isNetworkMaster) {
-      const allStores = await getTenants();
-      const networkId = tenant.networkId || tenant.id;
-      const networkStores = allStores.filter(store => store.networkId === networkId || store.id === networkId);
-      
-      const promises = networkStores.map(store => getOrdersByTenant(store.id));
-      const results = await Promise.all(promises);
-      
-      const flatOrders = results.flat();
-      const uniqueOrders = Array.from(new Map(flatOrders.map(o => [o.id, o])).values());
-      setAllOrders(uniqueOrders);
-    } else {
-      const tenantOrders = await getOrdersByTenant(tenant.id);
-      setAllOrders(tenantOrders);
-    }
-  };
+  // Cache isolado por escopo ("anchorId::ALL_NETWORK" ou "anchorId::branchId")
+  const dashboardCacheRef = useRef<Map<string, DashboardScopeCacheEntry>>(new Map());
+  const activeAbortControllerRef = useRef<AbortController | null>(null);
+  const latestRequestIdRef = useRef<number>(0);
+  const inFlightScopeRef = useRef<string | null>(null);
+  const selectedBranchIdRef = useRef<string>(selectedBranchId);
+  const prevAnchorIdRef = useRef<string>(effectiveAnchorId);
 
   useEffect(() => {
-    if (orders && orders.length > 0) {
-      const uniqueMap = new Map<string, Order>();
-      orders.forEach(o => {
-        if (o && o.id) uniqueMap.set(o.id, o);
+    selectedBranchIdRef.current = selectedBranchId;
+  }, [selectedBranchId]);
+
+  const isMatrixCapable = useMemo(
+    () =>
+      Boolean(
+        tenant?.isNetworkMaster ||
+          (isMatrixAdmin && networkTenants.length > 1) ||
+          (serverIsNetworkCapable && serverAvailableStores.length > 1)
+      ),
+    [tenant?.isNetworkMaster, isMatrixAdmin, networkTenants.length, serverIsNetworkCapable, serverAvailableStores.length]
+  );
+
+  const availableStoresList: DashboardBatchStoreOption[] = useMemo(() => {
+    if (serverAvailableStores.length > 0) {
+      return serverAvailableStores;
+    }
+    if (isMatrixCapable && networkTenants.length > 0) {
+      const sorted = [...networkTenants].sort((a, b) => {
+        if (a.isNetworkMaster && !b.isNetworkMaster) return -1;
+        if (!a.isNetworkMaster && b.isNetworkMaster) return 1;
+        return String(a.name || '').localeCompare(String(b.name || ''), 'pt-BR');
       });
-      setAllOrders(Array.from(uniqueMap.values()));
+      return sorted.map((s) => ({
+        id: s.id,
+        slug: s.slug,
+        name: s.name || 'Loja',
+        isMatrix: Boolean(s.isNetworkMaster),
+      }));
     }
-  }, [orders]);
+    if (tenant?.id) {
+      return [
+        {
+          id: tenant.id,
+          slug: tenant.slug,
+          name: tenant.name || 'Loja',
+          isMatrix: Boolean(tenant.isNetworkMaster),
+        },
+      ];
+    }
+    return effectiveAnchorId ? [{ id: effectiveAnchorId, name: 'Loja', isMatrix: false }] : [];
+  }, [serverAvailableStores, isMatrixCapable, networkTenants, tenant?.id, tenant?.slug, tenant?.name, tenant?.isNetworkMaster, effectiveAnchorId]);
+
+  // Se o usuário trocar a loja ativa no topo do app, limpa o cache anterior e ajusta o filtro inicial
+  useEffect(() => {
+    if (prevAnchorIdRef.current === effectiveAnchorId) return;
+    prevAnchorIdRef.current = effectiveAnchorId;
+    dashboardCacheRef.current.clear();
+    setServerAvailableStores([]);
+    setServerIsNetworkCapable(Boolean(tenant?.isNetworkMaster || (isMatrixAdmin && networkTenants.length > 1)));
+    const nextDefault =
+      tenant?.isNetworkMaster || (isMatrixAdmin && networkTenants.length > 1)
+        ? 'ALL_NETWORK'
+        : effectiveAnchorId;
+    selectedBranchIdRef.current = nextDefault;
+    setSelectedBranchId(nextDefault);
+    setDashboardOrders([]);
+    setIsInitialScopeLoading(true);
+    setLastSync(null);
+  }, [effectiveAnchorId, tenant?.isNetworkMaster, isMatrixAdmin, networkTenants.length]);
 
   useEffect(() => {
-    loadNetworkData();
-  }, [tenant]);
+    if (!isMatrixCapable && selectedBranchId === 'ALL_NETWORK' && effectiveAnchorId) {
+      setSelectedBranchId(effectiveAnchorId);
+    }
+  }, [isMatrixCapable, selectedBranchId, effectiveAnchorId]);
 
+  const buildCacheKey = useCallback(
+    (scopeId: string) => `${effectiveAnchorId}::${scopeId || effectiveAnchorId}`,
+    [effectiveAnchorId]
+  );
+
+  const buildAuthHeaders = useCallback(async () => {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'x-tenant-id': effectiveAnchorId || 'default',
+    };
+    const effectiveRole = userRole || currentUser?.role || '';
+    if (currentUser?.id) headers['x-user-id'] = String(currentUser.id);
+    if (currentUser?.email) headers['x-user-email'] = String(currentUser.email);
+    if (effectiveRole) headers['x-user-role'] = String(effectiveRole);
+    if (isMatrixAdmin || tenant?.isNetworkMaster) headers['x-is-matrix-admin'] = 'true';
+    if (masterTenantId) headers['x-master-tenant-id'] = String(masterTenantId);
+    if (tenant?.name) headers['x-tenant-name'] = String(tenant.name);
+
+    try {
+      const { data: sessionData } = await supabase.auth.getSession();
+      const supaSession = sessionData?.session;
+      const token = supaSession?.access_token || accessToken;
+      if (token) {
+        headers['Authorization'] = `Bearer ${token}`;
+      }
+      if (!headers['x-user-id'] && supaSession?.user?.id) {
+        headers['x-user-id'] = String(supaSession.user.id);
+      }
+      if (!headers['x-user-email'] && supaSession?.user?.email) {
+        headers['x-user-email'] = String(supaSession.user.email);
+      }
+    } catch {
+      if (accessToken) {
+        headers['Authorization'] = `Bearer ${accessToken}`;
+      }
+    }
+    return headers;
+  }, [effectiveAnchorId, userRole, currentUser?.id, currentUser?.email, currentUser?.role, isMatrixAdmin, tenant?.isNetworkMaster, tenant?.name, masterTenantId, accessToken]);
+
+  const resolveCachedScope = useCallback(
+    (scopeId: string): DashboardScopeCacheEntry | null => {
+      const direct = dashboardCacheRef.current.get(buildCacheKey(scopeId));
+      if (direct) return direct;
+
+      // Reaproveita imediatamente os pedidos já carregados de "Ver Total da Rede" ao filtrar por filial
+      if (scopeId && scopeId !== 'ALL_NETWORK') {
+        const networkEntry = dashboardCacheRef.current.get(buildCacheKey('ALL_NETWORK'));
+        if (networkEntry) {
+          const branchMeta = availableStoresList.find(
+            (s) =>
+              s.id === scopeId ||
+              normalizeDashboardStoreKey(s.id) === normalizeDashboardStoreKey(scopeId)
+          );
+          const derivedOrders = dedupeOrdersById(
+            networkEntry.orders.filter((o) => orderBelongsToStore(o, scopeId, branchMeta))
+          );
+          const derivedEntry: DashboardScopeCacheEntry = {
+            orders: derivedOrders,
+            fetchedAt: networkEntry.fetchedAt,
+          };
+          dashboardCacheRef.current.set(buildCacheKey(scopeId), derivedEntry);
+          return derivedEntry;
+        }
+      }
+      return null;
+    },
+    [buildCacheKey, availableStoresList]
+  );
+
+  // Atualiza APENAS o cache da loja ativa no topo (currentTenant.id) quando chega Realtime/polling em App.tsx,
+  // NUNCA sobrescrevendo os pedidos de filiais ou de ALL_NETWORK!
   useEffect(() => {
-    if (!tenant) return;
-    getTenants().then(t => setBranches(t.filter(br => 
-      br.networkId === tenant.id && br.id !== tenant.id
-    )));
-  }, [tenant?.networkId, tenant?.id]);
+    if (!effectiveAnchorId || !Array.isArray(orders)) return;
+    const anchorMeta = availableStoresList.find((s) => s.id === effectiveAnchorId) || tenant || null;
+    const anchorOnlyOrders = dedupeOrdersById(
+      orders.filter((o) => orderBelongsToStore(o, effectiveAnchorId, anchorMeta))
+    );
+    if (anchorOnlyOrders.length === 0) return;
+
+    const existingAnchor = dashboardCacheRef.current.get(buildCacheKey(effectiveAnchorId));
+    const mergedAnchorMap = new Map<string, Order>();
+    (existingAnchor?.orders || []).forEach((o) => {
+      if (o && o.id) mergedAnchorMap.set(o.id, o);
+    });
+    anchorOnlyOrders.forEach((o) => {
+      if (o && o.id) mergedAnchorMap.set(o.id, o);
+    });
+    const mergedAnchorOrders = Array.from(mergedAnchorMap.values());
+    const nowTs = Date.now();
+    dashboardCacheRef.current.set(buildCacheKey(effectiveAnchorId), {
+      orders: mergedAnchorOrders,
+      fetchedAt: existingAnchor?.fetchedAt || nowTs,
+    });
+
+    // Se ALL_NETWORK já estiver em cache, atualiza apenas os pedidos da Matriz dentro da rede sem apagar filiais
+    const existingNetwork = dashboardCacheRef.current.get(buildCacheKey('ALL_NETWORK'));
+    if (existingNetwork) {
+      const otherStoresOrders = existingNetwork.orders.filter(
+        (o) => !orderBelongsToStore(o, effectiveAnchorId, anchorMeta)
+      );
+      const updatedNetwork = dedupeOrdersById([...mergedAnchorOrders, ...otherStoresOrders]);
+      dashboardCacheRef.current.set(buildCacheKey('ALL_NETWORK'), {
+        orders: updatedNetwork,
+        fetchedAt: existingNetwork.fetchedAt,
+      });
+      if (selectedBranchIdRef.current === 'ALL_NETWORK') {
+        setDashboardOrders(updatedNetwork);
+        setIsInitialScopeLoading(false);
+      }
+    }
+
+    // Só reflete na tela se o usuário estiver visualizando exatamente a loja do topo (nunca quando estiver vendo uma filial!)
+    if (
+      normalizeDashboardStoreKey(selectedBranchIdRef.current) ===
+      normalizeDashboardStoreKey(effectiveAnchorId)
+    ) {
+      setDashboardOrders(mergedAnchorOrders);
+      setIsInitialScopeLoading(false);
+    }
+  }, [orders, effectiveAnchorId, availableStoresList, tenant, buildCacheKey]);
+
+  const loadDashboardScope = useCallback(
+    async (targetBranchId: string, opts?: { background?: boolean }) => {
+      if (!effectiveAnchorId) return;
+      const cleanScope = targetBranchId || (isMatrixCapable ? 'ALL_NETWORK' : effectiveAnchorId);
+      const isBackground = Boolean(opts?.background);
+
+      if (isBackground && inFlightScopeRef.current === cleanScope) {
+        return;
+      }
+
+      const cached = resolveCachedScope(cleanScope);
+      if (cached) {
+        if (selectedBranchIdRef.current === cleanScope) {
+          setDashboardOrders(cached.orders);
+          setLastSync(new Date(cached.fetchedAt));
+          setIsInitialScopeLoading(false);
+        }
+      } else if (!isBackground && selectedBranchIdRef.current === cleanScope) {
+        setDashboardOrders([]);
+        setIsInitialScopeLoading(true);
+      }
+
+      // Aborta requisição anterior (de outra loja ou filtro anterior) e incrementa requestIdRef
+      if (activeAbortControllerRef.current) {
+        try {
+          activeAbortControllerRef.current.abort();
+        } catch {
+          // Ignore
+        }
+      }
+      const controller = new AbortController();
+      activeAbortControllerRef.current = controller;
+      const reqId = ++latestRequestIdRef.current;
+      inFlightScopeRef.current = cleanScope;
+      setIsSyncing(true);
+
+      try {
+        const headers = await buildAuthHeaders();
+        if (controller.signal.aborted || latestRequestIdRef.current !== reqId) return;
+
+        let fetchedOrders: Order[] = [];
+        let storesFromBatch: DashboardBatchStoreOption[] | undefined;
+        let batchCapableFlag: boolean | undefined;
+
+        try {
+          const batchRes = await getDashboardOrdersBatch({
+            baseStoreId: effectiveAnchorId,
+            storeId: cleanScope,
+            headers,
+            signal: controller.signal,
+          });
+          fetchedOrders = batchRes.orders || [];
+          storesFromBatch = batchRes.availableStores;
+          batchCapableFlag = batchRes.isNetworkCapable;
+        } catch (batchErr: any) {
+          if (batchErr?.name === 'AbortError' || controller.signal.aborted) {
+            return;
+          }
+          // Fallback estritamente para unidade única caso haja sessão legada sem cabeçalhos de auth (nunca vaza ALL_NETWORK)
+          if (cleanScope !== 'ALL_NETWORK' && batchErr?.status !== 403) {
+            fetchedOrders = await getOrdersByTenant(cleanScope, 200, controller.signal);
+          } else {
+            throw batchErr;
+          }
+        }
+
+        if (controller.signal.aborted || latestRequestIdRef.current !== reqId) {
+          return;
+        }
+
+        const deduped = dedupeOrdersById(fetchedOrders);
+        const nowTs = Date.now();
+
+        if (Array.isArray(storesFromBatch) && storesFromBatch.length > 0) {
+          setServerAvailableStores(storesFromBatch);
+        }
+        if (typeof batchCapableFlag === 'boolean') {
+          setServerIsNetworkCapable(batchCapableFlag);
+        }
+
+        dashboardCacheRef.current.set(buildCacheKey(cleanScope), {
+          orders: deduped,
+          fetchedAt: nowTs,
+        });
+
+        // Se carregou ALL_NETWORK em lote único, popula o cache de todas as filiais de uma só vez
+        if (cleanScope === 'ALL_NETWORK') {
+          const storesToPartition =
+            storesFromBatch && storesFromBatch.length > 0
+              ? storesFromBatch
+              : availableStoresList;
+          for (const st of storesToPartition) {
+            const stOrders = deduped.filter((o) => orderBelongsToStore(o, st.id, st));
+            dashboardCacheRef.current.set(buildCacheKey(st.id), {
+              orders: stOrders,
+              fetchedAt: nowTs,
+            });
+          }
+        } else {
+          // Atualiza a fatia da unidade dentro de ALL_NETWORK caso já exista em cache
+          const networkEntry = dashboardCacheRef.current.get(buildCacheKey('ALL_NETWORK'));
+          if (networkEntry) {
+            const storesPool =
+              storesFromBatch && storesFromBatch.length > 0
+                ? storesFromBatch
+                : availableStoresList;
+            const branchMeta = storesPool.find((s) => s.id === cleanScope);
+            const otherOrders = networkEntry.orders.filter(
+              (o) => !orderBelongsToStore(o, cleanScope, branchMeta)
+            );
+            dashboardCacheRef.current.set(buildCacheKey('ALL_NETWORK'), {
+              orders: dedupeOrdersById([...deduped, ...otherOrders]),
+              fetchedAt: nowTs,
+            });
+          }
+        }
+
+        if (selectedBranchIdRef.current === cleanScope) {
+          setDashboardOrders(deduped);
+          setLastSync(new Date(nowTs));
+          setIsInitialScopeLoading(false);
+        }
+      } catch (err: any) {
+        if (err?.name === 'AbortError' || controller.signal.aborted) {
+          return;
+        }
+        console.warn('[AdminDashboard] Falha ao sincronizar pedidos:', err?.message || err);
+        if (latestRequestIdRef.current === reqId) {
+          setIsInitialScopeLoading(false);
+        }
+      } finally {
+        if (latestRequestIdRef.current === reqId) {
+          inFlightScopeRef.current = null;
+          setIsSyncing(false);
+          setIsInitialScopeLoading(false);
+        }
+      }
+    },
+    [
+      effectiveAnchorId,
+      isMatrixCapable,
+      resolveCachedScope,
+      buildAuthHeaders,
+      buildCacheKey,
+      availableStoresList,
+    ]
+  );
+
+  // Disparo imediato ao trocar filtro de loja ou período (sem aguardar polling de 30s)
+  useEffect(() => {
+    void loadDashboardScope(selectedBranchId);
+    return () => {
+      if (activeAbortControllerRef.current) {
+        try {
+          activeAbortControllerRef.current.abort();
+        } catch {
+          // Ignore
+        }
+      }
+    };
+  }, [effectiveAnchorId, selectedBranchId, startDate, endDate]);
+
+  const handleSelectBranch = (nextBranchId: string) => {
+    selectedBranchIdRef.current = nextBranchId;
+    const cached = resolveCachedScope(nextBranchId);
+    if (cached) {
+      setDashboardOrders(cached.orders);
+      setLastSync(new Date(cached.fetchedAt));
+      setIsInitialScopeLoading(false);
+    } else {
+      setDashboardOrders([]);
+      setIsInitialScopeLoading(true);
+    }
+    setSelectedBranchId(nextBranchId);
+  };
 
   const storeUrl = useMemo(() => {
     return getStoreUrl(tenant || { id: tenantId });
@@ -123,25 +548,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   };
   
   const handleSync = async () => {
-    if (isSyncing) return;
-    setIsSyncing(true);
-    try {
-        await fetchSearches();
-        await loadNetworkData();
-    } catch(e) {
-        // ignore errors
-    } finally {
-        setLastSync(new Date());
-        setIsSyncing(false);
-    }
+    await Promise.all([
+      fetchSearches(),
+      loadDashboardScope(selectedBranchIdRef.current),
+    ]);
   };
 
   useEffect(() => {
     fetchSearches();
     
-    // Polling a cada 30 segundos (fallback + keep-alive)
+    // Polling a cada 30 segundos (fallback + keep-alive), respeitando a loja selecionada no filtro do Dashboard
     const interval = setInterval(() => {
-        handleSync();
+        void fetchSearches();
+        void loadDashboardScope(selectedBranchIdRef.current, { background: true });
     }, 30000);
 
     let channel: any;
@@ -171,7 +590,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         clearInterval(interval);
         if (channel) supabase.removeChannel(channel);
     };
-  }, [tenantId]);
+  }, [tenantId, loadDashboardScope]);
 
   useEffect(() => {
       if (recentAlerts.length > prevAlertsRef.current) {
@@ -216,18 +635,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   };
 
   const networkScopedOrders = useMemo(() => {
-    const uniqueMap = new Map<string, Order>();
-    (allOrders || []).forEach((o) => {
-      if (o && o.id) {
-        uniqueMap.set(o.id, o);
-      }
-    });
-    const uniqueBaseOrders = Array.from(uniqueMap.values());
+    const uniqueBaseOrders = dedupeOrdersById(dashboardOrders);
     if (selectedBranchId === 'ALL_NETWORK') {
       return uniqueBaseOrders;
     }
-    return uniqueBaseOrders.filter((o) => o.tenantId === selectedBranchId);
-  }, [allOrders, selectedBranchId]);
+    const branchMeta = availableStoresList.find((s) => s.id === selectedBranchId);
+    return uniqueBaseOrders.filter((o) => orderBelongsToStore(o, selectedBranchId, branchMeta));
+  }, [dashboardOrders, selectedBranchId, availableStoresList]);
 
   const filteredOrders = useMemo(() => {
     return networkScopedOrders.filter(o => {
@@ -248,7 +662,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     const pendingValue = pendingOrders.reduce((acc, curr) => acc + curr.total, 0);
     const averageTicket = confirmedOrders.length > 0 ? totalRevenue / confirmedOrders.length : 0;
     
-    const previousOrders = allOrders.filter(o => {
+    const previousOrders = networkScopedOrders.filter(o => {
       if (!startDate) return false;
       const orderDate = getLocalDateString(o.date);
       return orderDate < startDate;
@@ -270,7 +684,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       avgTicket: averageTicket,
       newClients
     };
-  }, [filteredOrders, allOrders, startDate]);
+  }, [filteredOrders, networkScopedOrders, startDate]);
 
   const recentOrdersList = useMemo(() => {
     return [...filteredOrders].sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime()).slice(0, 5);
@@ -450,26 +864,31 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             <button 
               onClick={handleSync}
               disabled={isSyncing}
-              className="flex items-center gap-1.5 text-xs font-bold text-gray-400 hover:text-brand transition-colors"
+              className="flex items-center gap-1.5 text-xs font-bold text-gray-400 hover:text-brand transition-colors cursor-pointer"
             >
                 <RefreshCw size={12} className={isSyncing ? "animate-spin" : ""} />
-                {isSyncing ? "Sincronizando..." : `Atualizado ás ${lastSync.toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'})}`}
+                {isSyncing
+                  ? "Sincronizando..."
+                  : lastSync
+                    ? `Atualizado às ${lastSync.toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'})}`
+                    : "Aguardando sincronização..."}
             </button>
           </div>
         </div>
         
         <div className="flex flex-wrap gap-2 items-center">
-            {tenant?.isNetworkMaster && (
+            {isMatrixCapable && availableStoresList.length > 1 && (
                 <div className={`p-1 rounded-xl border ${theme.filterBg} ${theme.filterBorder}`}>
                     <select 
                         value={selectedBranchId}
-                        onChange={(e) => setSelectedBranchId(e.target.value)}
-                        className={`px-3 py-1.5 rounded-lg text-xs font-bold ${theme.filterBg} ${theme.textPrimary} outline-none`}
+                        onChange={(e) => handleSelectBranch(e.target.value)}
+                        className={`px-3 py-1.5 rounded-lg text-xs font-bold ${theme.filterBg} ${theme.textPrimary} outline-none cursor-pointer`}
                     >
                         <option value="ALL_NETWORK">Ver Total da Rede</option>
-                        {tenant && <option value={tenant.id}>{tenant.name} (Matriz)</option>}
-                        {branches.map(b => (
-                            <option key={b.id} value={b.id}>{b.name}</option>
+                        {availableStoresList.map((store) => (
+                            <option key={store.id} value={store.id}>
+                                {store.isMatrix ? `${store.name} (Matriz)` : store.name}
+                            </option>
                         ))}
                     </select>
                 </div>
@@ -516,8 +935,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <span className={`text-xs font-black px-2 py-1 rounded-md ${isDarkMode ? 'bg-emerald-900/30 text-emerald-400' : 'bg-emerald-50 text-emerald-600'}`}>Vendas Hoje</span>
               <DollarSign size={18} className={isDarkMode ? 'text-emerald-500' : 'text-emerald-400'}/>
           </div>
-          <p className={`text-2xl font-black tracking-tight ${theme.textPrimary}`}>R$ {stats.revenue.toFixed(2)}</p>
-          <p className={`text-[11px] font-bold mt-1 ${theme.textSecondary}`}>{stats.count} pedidos confirmados</p>
+          {isInitialScopeLoading ? (
+            <>
+              <div className={`h-8 w-28 rounded-lg animate-pulse mb-1 ${isDarkMode ? 'bg-gray-700' : 'bg-gray-200'}`} />
+              <p className={`text-[11px] font-bold mt-1 ${theme.textSecondary}`}>Sincronizando...</p>
+            </>
+          ) : (
+            <>
+              <p className={`text-2xl font-black tracking-tight ${theme.textPrimary}`}>R$ {stats.revenue.toFixed(2)}</p>
+              <p className={`text-[11px] font-bold mt-1 ${theme.textSecondary}`}>{stats.count} pedidos confirmados</p>
+            </>
+          )}
         </div>
 
         <div className={`p-5 rounded-2xl border shadow-sm group ${theme.cardBg} ${theme.cardBorder}`}>
@@ -525,8 +953,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <span className={`text-xs font-black px-2 py-1 rounded-md ${isDarkMode ? 'bg-amber-900/30 text-amber-400' : 'bg-amber-50 text-amber-600'}`}>Pendentes</span>
               <Clock size={18} className={isDarkMode ? 'text-amber-500' : 'text-amber-400'}/>
           </div>
-          <p className={`text-2xl font-black tracking-tight ${theme.textPrimary}`}>R$ {stats.pendingValue.toFixed(2)}</p>
-          <p className={`text-[11px] font-bold mt-1 ${theme.textSecondary}`}>Aguardando aprovação ({stats.pending} pedidos)</p>
+          {isInitialScopeLoading ? (
+            <>
+              <div className={`h-8 w-28 rounded-lg animate-pulse mb-1 ${isDarkMode ? 'bg-gray-700' : 'bg-gray-200'}`} />
+              <p className={`text-[11px] font-bold mt-1 ${theme.textSecondary}`}>Sincronizando...</p>
+            </>
+          ) : (
+            <>
+              <p className={`text-2xl font-black tracking-tight ${theme.textPrimary}`}>R$ {stats.pendingValue.toFixed(2)}</p>
+              <p className={`text-[11px] font-bold mt-1 ${theme.textSecondary}`}>Aguardando aprovação ({stats.pending} pedidos)</p>
+            </>
+          )}
         </div>
 
         <div className={`p-5 rounded-2xl border shadow-sm group ${theme.cardBg} ${theme.cardBorder}`}>
@@ -534,8 +971,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <span className={`text-xs font-black px-2 py-1 rounded-md ${isDarkMode ? 'bg-purple-900/30 text-purple-400' : 'bg-purple-50 text-purple-600'}`}>Ticket Médio</span>
               <TrendingUp size={18} className={isDarkMode ? 'text-purple-500' : 'text-purple-400'}/>
           </div>
-          <p className={`text-2xl font-black tracking-tight ${theme.textPrimary}`}>R$ {stats.avgTicket.toFixed(2)}</p>
-          <p className={`text-[11px] font-bold mt-1 ${theme.textSecondary}`}>Por pedido aprovado</p>
+          {isInitialScopeLoading ? (
+            <>
+              <div className={`h-8 w-28 rounded-lg animate-pulse mb-1 ${isDarkMode ? 'bg-gray-700' : 'bg-gray-200'}`} />
+              <p className={`text-[11px] font-bold mt-1 ${theme.textSecondary}`}>Sincronizando...</p>
+            </>
+          ) : (
+            <>
+              <p className={`text-2xl font-black tracking-tight ${theme.textPrimary}`}>R$ {stats.avgTicket.toFixed(2)}</p>
+              <p className={`text-[11px] font-bold mt-1 ${theme.textSecondary}`}>Por pedido aprovado</p>
+            </>
+          )}
         </div>
 
         <div className={`p-5 rounded-2xl border shadow-sm group ${theme.cardBg} ${theme.cardBorder}`}>
@@ -543,8 +989,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <span className={`text-xs font-black px-2 py-1 rounded-md ${isDarkMode ? 'bg-blue-900/30 text-blue-400' : 'bg-blue-50 text-blue-600'}`}>Novos Clientes</span>
                 <Users size={18} className={isDarkMode ? 'text-blue-500' : 'text-blue-400'}/>
             </div>
-            <p className={`text-2xl font-black tracking-tight ${theme.textPrimary}`}>{stats.newClients}</p>
-            <p className={`text-[11px] font-bold mt-1 ${theme.textSecondary}`}>No período selecionado</p>
+            {isInitialScopeLoading ? (
+              <>
+                <div className={`h-8 w-20 rounded-lg animate-pulse mb-1 ${isDarkMode ? 'bg-gray-700' : 'bg-gray-200'}`} />
+                <p className={`text-[11px] font-bold mt-1 ${theme.textSecondary}`}>Sincronizando...</p>
+              </>
+            ) : (
+              <>
+                <p className={`text-2xl font-black tracking-tight ${theme.textPrimary}`}>{stats.newClients}</p>
+                <p className={`text-[11px] font-bold mt-1 ${theme.textSecondary}`}>No período selecionado</p>
+              </>
+            )}
         </div>
       </div>
 
