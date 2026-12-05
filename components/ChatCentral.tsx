@@ -277,9 +277,12 @@ export const ChatCentral = ({
   userRole,
   tenantId = DEMO_TENANT_ID,
   tenant = null,
+  initialConversationRequest = null,
+  onInitialConversationHandled,
   onOrderCreatedLocally,
 }: any) => {
   const [conversations, setConversations] = useState<any[]>([]);
+  const conversationsRef = useRef<any[]>([]);
   const [selectedConversation, setSelectedConversation] = useState<any>(null);
   const [messages, setMessages] = useState<any[]>([]);
   const [messageInput, setMessageInput] = useState('');
@@ -326,7 +329,13 @@ export const ChatCentral = ({
     });
   };
   const [orderDraftsByConv, setOrderDraftsByConv] = useState<Record<string, ChatOrderDraft>>({});
-  const [chatDisplayMode, setChatDisplayMode] = useState<'SPLIT' | 'KANBAN'>('KANBAN');
+  const [chatDisplayMode, setChatDisplayMode] = useState<'SPLIT' | 'KANBAN'>(() =>
+    initialConversationRequest?.conversationId ? 'SPLIT' : 'KANBAN'
+  );
+  const lastHandledDeepLinkKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    conversationsRef.current = conversations;
+  }, [conversations]);
   const [isLoadingMessages, setIsLoadingMessages] = useState(false);
   const [isPushInviteOpen, setIsPushInviteOpen] = useState(false);
   const [isSendingPushInvite, setIsSendingPushInvite] = useState(false);
@@ -1927,7 +1936,16 @@ export const ChatCentral = ({
           const list = json.data.map(normalizeConvRecord);
 
           if (list.length > 0) {
-            setConversations(list);
+            setConversations((prev) => {
+              const activeId = selectedChatIdRef.current;
+              if (activeId && !userClosedChatRef.current && !list.some((c: any) => String(c.id) === String(activeId))) {
+                const pinnedFromPrev = prev.find((c: any) => String(c.id) === String(activeId));
+                if (pinnedFromPrev) {
+                  return [pinnedFromPrev, ...list];
+                }
+              }
+              return list;
+            });
             syncSelectedConversationSafely(list);
             try {
               localStorage.setItem(`chat_conversations_${currentTenantId || tenantId}`, JSON.stringify(list));
@@ -3376,25 +3394,216 @@ export const ChatCentral = ({
     setIsCloseReasonPopoverOpen(false);
   }, [selectedConversation?.id]);
 
-  // Suporte para abrir conversa diretamente a partir do alerta de avaliação baixa em Indicadores Chat
+  // Deep-Link Direto: abre imediatamente a conversa no modo Chat em Lista (mesmo fora das 100 mais recentes)
   useEffect(() => {
-    try {
-      const targetConvId = sessionStorage.getItem('ff_open_chat_conv_id');
-      if (!targetConvId || conversations.length === 0) return;
-      const matched = conversations.find((c) => String(c.id) === String(targetConvId));
-      if (matched) {
-        sessionStorage.removeItem('ff_open_chat_conv_id');
-        const isClosedConv =
-          String(matched.status || '').toUpperCase() === 'CLOSED' ||
-          String(matched.kanban_stage || '').toLowerCase() === 'finalizado';
-        setFilter(isClosedConv ? 'finalizadas' : 'todos');
-        setSelectedConversation(matched);
-        setActiveView('CHAT');
+    let targetConvId = String(initialConversationRequest?.conversationId || '').trim();
+    let targetStoreId = String(initialConversationRequest?.storeId || '').trim();
+    let requestedAt = Number(initialConversationRequest?.requestedAt || 0);
+
+    if (!targetConvId) {
+      try {
+        const rawStoredDeepLink = sessionStorage.getItem('ff_open_chat_deep_link');
+        if (rawStoredDeepLink) {
+          const parsed = JSON.parse(rawStoredDeepLink);
+          if (parsed?.conversationId) {
+            targetConvId = String(parsed.conversationId).trim();
+            targetStoreId = String(parsed.storeId || '').trim();
+            requestedAt = Number(parsed.requestedAt || 1);
+          }
+        } else {
+          const legacyId = sessionStorage.getItem('ff_open_chat_conv_id');
+          if (legacyId) {
+            targetConvId = String(legacyId).trim();
+            requestedAt = 1;
+          }
+        }
+      } catch {
+        // Ignore
       }
-    } catch {
-      // Non-blocking
     }
-  }, [conversations]);
+
+    if (!targetConvId) return;
+
+    const requestKey = `${targetConvId}::${requestedAt}`;
+    if (lastHandledDeepLinkKeyRef.current === requestKey) return;
+    lastHandledDeepLinkKeyRef.current = requestKey;
+
+    const clearDeepLinkTrigger = () => {
+      try {
+        sessionStorage.removeItem('ff_open_chat_conv_id');
+        sessionStorage.removeItem('ff_open_chat_deep_link');
+      } catch {
+        // Ignore
+      }
+      if (typeof onInitialConversationHandled === 'function') {
+        onInitialConversationHandled();
+      }
+    };
+
+    // 1. Força imediatamente o modo Chat em Lista ('SPLIT') e limpa buscas que esconderiam a conversa
+    userClosedChatRef.current = false;
+    setChatDisplayMode('SPLIT');
+    setActiveView('CHAT');
+    setSearchQuery('');
+    setSelectedInboxId('all');
+    setSelectedTeamId('all');
+    setSelectedTagId('all');
+
+    const normalizeDeepLinkConversation = (raw: any) => {
+      const c = { ...raw };
+      const extractedHandoffUser = extractAssignedIdFromHandoff(c.bot_handoff_reason);
+      if (!c.assigned_user_id && extractedHandoffUser) {
+        c.assigned_user_id = extractedHandoffUser;
+        c.assigned_to = extractedHandoffUser;
+      }
+      const effectiveAssignedId = extractAssignedIdFromConv(c);
+      if (effectiveAssignedId) {
+        c.assigned_user_id = effectiveAssignedId;
+        c.assigned_to = c.assigned_to || effectiveAssignedId;
+        const mappedAgentName =
+          agentNamesMapRef.current.get(effectiveAssignedId.toLowerCase()) || null;
+        if (
+          mappedAgentName &&
+          (!c.assigned_user_name || isGenericPlaceholderAgentName(c.assigned_user_name))
+        ) {
+          c.assigned_user_name = mappedAgentName;
+        }
+      }
+      const isClosed =
+        String(c.status || '').toUpperCase() === 'CLOSED' ||
+        String(c.status || '').toLowerCase() === 'finalizado' ||
+        String(c.kanban_stage || '').toLowerCase() === 'finalizado' ||
+        String(c.kanban_stage || '').toUpperCase() === 'CLOSED';
+      const isHuman =
+        !isClosed &&
+        (c.is_human_controlled === true ||
+          Boolean(c.assigned_user_id) ||
+          Boolean(c.assigned_to) ||
+          c.status === 'human_takeover' ||
+          c.status === 'HUMAN');
+      const stage = isClosed
+        ? 'finalizado'
+        : c.kanban_stage || c.stage || (isHuman ? 'em_atendimento' : 'ia_atendendo');
+
+      return {
+        ...c,
+        contact: c.contact || { name: 'Cliente sem nome', phone_number: '' },
+        is_human_controlled: isHuman,
+        is_bot_active: !isClosed && !isHuman && c.is_bot_active !== false,
+        kanban_stage: stage,
+        stage,
+      };
+    };
+
+    const openTargetConversationNow = (convRecord: any) => {
+      const normalized = normalizeDeepLinkConversation(convRecord);
+      const isClosedConv =
+        String(normalized.status || '').toUpperCase() === 'CLOSED' ||
+        String(normalized.status || '').toLowerCase() === 'finalizado' ||
+        String(normalized.kanban_stage || '').toLowerCase() === 'finalizado' ||
+        String(normalized.kanban_stage || '').toUpperCase() === 'CLOSED';
+
+      // 3. Ajusta a aba da lista lateral automaticamente ('finalizadas' ou 'todos')
+      setFilter(isClosedConv ? 'finalizadas' : 'todos');
+
+      // Insere/mescla a conversa no topo de conversations sem duplicar
+      setConversations((prev) => [
+        normalized,
+        ...prev.filter((item) => String(item.id) !== String(normalized.id)),
+      ]);
+
+      // 4. Seleciona a conversa e dispara o carregamento imediato do histórico de mensagens
+      userClosedChatRef.current = false;
+      selectedChatIdRef.current = String(normalized.id);
+      prepareConversationTransition(normalized);
+      setSelectedConversation(normalized);
+      setChatDisplayMode('SPLIT');
+      setActiveView('CHAT');
+      void fetchMessagesRef.current(String(normalized.id), { background: false });
+
+      // 5. Limpa o gatilho para não prender a navegação futura
+      clearDeepLinkTrigger();
+    };
+
+    // 2. Verifica primeiro se a conversa já existe em memória
+    const existingLocal = conversationsRef.current.find(
+      (c) => String(c?.id) === targetConvId
+    );
+    if (existingLocal) {
+      openTargetConversationNow(existingLocal);
+      return;
+    }
+
+    // Se não existir localmente (ex.: conversa antiga fora do .limit(100)), busca direto pelo endpoint leve GET /api/v1/chat/conversations/:id
+    let isCancelled = false;
+    (async () => {
+      try {
+        const effectiveStoreId =
+          targetStoreId ||
+          tenantId ||
+          localUser?.tenant_id ||
+          currentUser?.tenant_id ||
+          localStorage.getItem('ff_tenant_id') ||
+          'default';
+
+        const headers: Record<string, string> = {
+          'x-tenant-id': effectiveStoreId,
+        };
+        if (userId) headers['x-user-id'] = String(userId);
+        if (cleanRole) headers['x-user-role'] = String(cleanRole);
+
+        try {
+          const { data: sessionData } = await supabase.auth.getSession();
+          if (sessionData?.session?.access_token) {
+            headers['authorization'] = `Bearer ${sessionData.session.access_token}`;
+          }
+        } catch (_) {}
+
+        const qs = new URLSearchParams({
+          tenantId: effectiveStoreId,
+          storeId: effectiveStoreId,
+        });
+        if (userId) qs.set('userId', String(userId));
+        if (cleanRole) qs.set('role', String(cleanRole));
+
+        const res = await fetch(
+          `/api/v1/chat/conversations/${encodeURIComponent(targetConvId)}?${qs.toString()}`,
+          { headers }
+        );
+
+        if (isCancelled) return;
+
+        if (res.status === 404) {
+          toast.error('Conversa não encontrada ou removida.');
+          clearDeepLinkTrigger();
+          return;
+        }
+
+        const json = await res.json().catch(() => ({}));
+        if (!res.ok || !json?.data?.id) {
+          toast.error(json?.error || 'Conversa não encontrada ou removida.');
+          clearDeepLinkTrigger();
+          return;
+        }
+
+        openTargetConversationNow(json.data);
+      } catch {
+        if (!isCancelled) {
+          toast.error('Não foi possível abrir a conversa selecionada.');
+          clearDeepLinkTrigger();
+        }
+      }
+    })();
+
+    return () => {
+      isCancelled = true;
+    };
+  }, [
+    initialConversationRequest?.conversationId,
+    initialConversationRequest?.requestedAt,
+    initialConversationRequest?.storeId,
+    tenantId,
+  ]);
 
   const hasOrderInCurrentConversation = (): boolean => {
     if (!selectedConversation?.id) return false;

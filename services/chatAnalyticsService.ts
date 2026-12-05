@@ -78,16 +78,23 @@ export interface ChatAnalyticsStoreComparisonItem {
   isMatrix?: boolean;
   totalConversations: number;
   closedConversations: number;
+  openConversations: number;
   convertedOrders: number;
+  convertedCount: number;
   conversionRate: number;
   chatRevenue: number;
+  revenueGenerated: number;
   avgFirstResponseMinutes: number | null;
   avgFirstResponseSeconds: number | null;
   abandonedCount: number;
   abandonRate: number;
+  abandonmentRate: number;
   storePickupCount: number;
+  pickupInStoreCount: number;
   csatAverage: number | null;
   csatCount: number;
+  csatTotalAnswered: number;
+  csatEnabled: boolean;
 }
 
 export interface ChatAnalyticsOverviewResponse {
@@ -1287,17 +1294,23 @@ export async function getChatAnalyticsOverview(
     }
   }
 
-  // 4. Resolver mapa de nomes reais de colaboradores em lote único para as lojas alvo (Zero N+1)
+  // 4. Resolver mapa de nomes reais de colaboradores em lote para as lojas alvo via resolveStoreAgentNamesMap
   const userNamesById = new Map<string, string>();
   try {
-    const storeMap = await resolveStoreAgentNamesMap(
-      supabaseAdmin,
-      defaultCanonicalStore.id,
-      storeVariants
+    const storeMaps = await Promise.all(
+      resolvedTargetStores.map((st) =>
+        resolveStoreAgentNamesMap(
+          supabaseAdmin,
+          st.id,
+          buildStoreKeyVariants(st.id, st.slug, st.candidateIds || [])
+        )
+      )
     );
-    for (const [k, v] of storeMap.namesById.entries()) {
-      if (v && !isGenericAgentPlaceholderName(v)) {
-        userNamesById.set(k.toLowerCase(), v);
+    for (const storeMap of storeMaps) {
+      for (const [k, v] of storeMap.namesById.entries()) {
+        if (v && !isGenericAgentPlaceholderName(v)) {
+          userNamesById.set(k.toLowerCase(), v);
+        }
       }
     }
   } catch {
@@ -1559,6 +1572,10 @@ export async function getChatAnalyticsOverview(
 
   const convCloseReasonById = new Map<string, string | null>();
   const convCanonicalStoreById = new Map<string, { id: string; name: string }>();
+  const convResponsibleAgentById = new Map<
+    string,
+    { userId: string | null; userName: string | null }
+  >();
 
   for (const conv of conversations) {
     const convId = String(conv.id);
@@ -1614,6 +1631,11 @@ export async function getChatAnalyticsOverview(
         : null) ||
       (!isGenericAgentPlaceholderName(rawRespName) ? rawRespName : null) ||
       null;
+
+    convResponsibleAgentById.set(convId, {
+      userId: responsibleUserId ? String(responsibleUserId).trim() : null,
+      userName: responsibleUserName ? String(responsibleUserName).trim() : null,
+    });
 
     const hadHumanAttendance =
       humanMsgs.length > 0 ||
@@ -1773,9 +1795,16 @@ export async function getChatAnalyticsOverview(
       const stAcc = getStoreAcc(surveyStore.id);
       stAcc.csatRatings.push(r);
 
+      const fallbackConvAgent = convResponsibleAgentById.get(String(survey.conversation_id));
+      const effectiveSurveyAgentId = survey.agent_user_id || fallbackConvAgent?.userId || null;
+      const effectiveSurveyAgentName =
+        (survey.agent_name && !isGenericAgentPlaceholderName(survey.agent_name)
+          ? survey.agent_name
+          : fallbackConvAgent?.userName) || null;
+
       const agentAcc = getOrCreateAgentAcc(
-        survey.agent_user_id,
-        survey.agent_name,
+        effectiveSurveyAgentId,
+        effectiveSurveyAgentName,
         surveyStore
       );
       if (agentAcc) {
@@ -1917,6 +1946,8 @@ export async function getChatAnalyticsOverview(
         acc.totalConversations > 0
           ? Number(((acc.abandonedCount / acc.totalConversations) * 100).toFixed(1))
           : 0;
+      const formattedRev = Number(acc.chatRevenue.toFixed(2));
+      const openConvs = Math.max(0, acc.totalConversations - acc.closedConversations);
 
       return {
         storeId: acc.storeId,
@@ -1924,21 +1955,28 @@ export async function getChatAnalyticsOverview(
         isMatrix: acc.isMatrix,
         totalConversations: acc.totalConversations,
         closedConversations: acc.closedConversations,
+        openConversations: openConvs,
         convertedOrders: acc.convertedOrders,
+        convertedCount: acc.convertedOrders,
         conversionRate: storeConvRate,
-        chatRevenue: Number(acc.chatRevenue.toFixed(2)),
+        chatRevenue: formattedRev,
+        revenueGenerated: formattedRev,
         avgFirstResponseMinutes: avgMin,
         avgFirstResponseSeconds: avgSec,
         abandonedCount: acc.abandonedCount,
         abandonRate: storeAbandonRate,
+        abandonmentRate: storeAbandonRate,
         storePickupCount: acc.storePickupCount,
+        pickupInStoreCount: acc.storePickupCount,
         csatAverage: storeCsatAvg,
         csatCount: acc.csatRatings.length,
+        csatTotalAnswered: acc.csatRatings.length,
+        csatEnabled: Boolean(csatByStoreId[acc.storeId]),
       };
     });
   }
 
-  // Ranking por Atendente (com storeId e storeName)
+  // Ranking por Atendente (com storeId e storeName, resolvendo nomes reais via resolveStoreAgentNamesMap)
   const agentsRanking = Array.from(agentStatsMap.values())
     .map((acc) => {
       const avgResp =
@@ -1961,9 +1999,12 @@ export async function getChatAnalyticsOverview(
         acc.attendedCount > 0
           ? Number(((acc.salesCount / acc.attendedCount) * 100).toFixed(1))
           : 0;
+      const resolvedRealAgentName =
+        (acc.agentId ? userNamesById.get(acc.agentId.toLowerCase()) : undefined) ||
+        (!isGenericAgentPlaceholderName(acc.agentName) ? acc.agentName : "Atendente");
       return {
         agentId: acc.agentId,
-        agentName: acc.agentName,
+        agentName: resolvedRealAgentName,
         storeId: acc.storeId,
         storeName: acc.storeName,
         attendedCount: acc.attendedCount,
@@ -1981,7 +2022,7 @@ export async function getChatAnalyticsOverview(
       return b.attendedCount - a.attendedCount;
     });
 
-  // Alertas de Avaliações Baixas (Nota <= 3) com storeId e storeName
+  // Alertas de Avaliações Baixas (Nota <= 3) com conversationId, storeId e nome real do atendente
   const lowRatings = answeredCsatList
     .filter((s) => Number(s.rating) <= 3)
     .sort((a, b) =>
@@ -1989,18 +2030,25 @@ export async function getChatAnalyticsOverview(
     )
     .slice(0, 30)
     .map((s) => {
+      const convIdStr = String(s.conversation_id || "").trim();
       const surveyStore =
-        convCanonicalStoreById.get(String(s.conversation_id)) ||
+        convCanonicalStoreById.get(convIdStr) ||
         resolveCanonicalStore(s.store_id);
-      const rawAgentName = s.agent_name && !isGenericAgentPlaceholderName(s.agent_name)
-        ? String(s.agent_name).trim()
-        : "";
-      const mappedAgentName = s.agent_user_id
-        ? userNamesById.get(String(s.agent_user_id).trim().toLowerCase())
+      const fallbackConvAgent = convResponsibleAgentById.get(convIdStr);
+      const effectiveAgentUserId =
+        String(s.agent_user_id || fallbackConvAgent?.userId || "").trim();
+      const rawAgentName =
+        s.agent_name && !isGenericAgentPlaceholderName(s.agent_name)
+          ? String(s.agent_name).trim()
+          : fallbackConvAgent?.userName && !isGenericAgentPlaceholderName(fallbackConvAgent.userName)
+            ? fallbackConvAgent.userName
+            : "";
+      const mappedAgentName = effectiveAgentUserId
+        ? userNamesById.get(effectiveAgentUserId.toLowerCase())
         : undefined;
       return {
         id: String(s.id),
-        conversationId: String(s.conversation_id),
+        conversationId: convIdStr,
         storeId: surveyStore.id,
         storeName: surveyStore.name,
         customerName: String(s.customer_name || "Cliente"),
@@ -2009,7 +2057,7 @@ export async function getChatAnalyticsOverview(
         rating: Number(s.rating),
         rawReply: String(s.raw_reply || s.rating || ""),
         answeredAt: String(s.answered_at || s.sent_at),
-        closeReason: convCloseReasonById.get(String(s.conversation_id)) || null,
+        closeReason: convCloseReasonById.get(convIdStr) || null,
       };
     });
 

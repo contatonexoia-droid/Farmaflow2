@@ -29,6 +29,12 @@ interface NetworkTenantOption {
   networkId?: string;
 }
 
+export interface ChatAnalyticsDeepLinkRequest {
+  conversationId: string;
+  storeId?: string;
+  requestedAt: number;
+}
+
 interface ChatAnalyticsDashboardProps {
   tenantId: string;
   tenantName?: string;
@@ -41,7 +47,7 @@ interface ChatAnalyticsDashboardProps {
   userRole?: string;
   isMatrixAdmin?: boolean;
   networkTenants?: NetworkTenantOption[];
-  onOpenConversation?: (conversationId: string) => void;
+  onOpenConversation?: (request: ChatAnalyticsDeepLinkRequest) => void;
 }
 
 type PeriodPreset = 'today' | 'yesterday' | '7d' | '30d' | 'custom';
@@ -460,15 +466,24 @@ export const ChatAnalyticsDashboard: React.FC<ChatAnalyticsDashboardProps> = ({
     }
   };
 
-  const handleJumpToConversation = (conversationId: string) => {
-    if (!conversationId) return;
+  const handleJumpToConversation = (conversationId: string, itemStoreId?: string) => {
+    const cleanConvId = String(conversationId || '').trim();
+    if (!cleanConvId) return;
+    const resolvedStoreId =
+      itemStoreId || (selectedStoreFilter !== 'ALL' ? selectedStoreFilter : tenantId);
+    const payload: ChatAnalyticsDeepLinkRequest = {
+      conversationId: cleanConvId,
+      storeId: resolvedStoreId,
+      requestedAt: Date.now(),
+    };
     try {
-      sessionStorage.setItem('ff_open_chat_conv_id', conversationId);
+      sessionStorage.setItem('ff_open_chat_conv_id', cleanConvId);
+      sessionStorage.setItem('ff_open_chat_deep_link', JSON.stringify(payload));
     } catch {
       // Ignore
     }
     if (onOpenConversation) {
-      onOpenConversation(conversationId);
+      onOpenConversation(payload);
     }
   };
 
@@ -1168,7 +1183,7 @@ export const ChatAnalyticsDashboard: React.FC<ChatAnalyticsDashboardProps> = ({
 
                 <button
                   type="button"
-                  onClick={() => handleJumpToConversation(item.conversationId)}
+                  onClick={() => handleJumpToConversation(item.conversationId, item.storeId)}
                   className="px-3 py-2 rounded-xl bg-white hover:bg-slate-100 text-slate-800 border border-slate-300 text-xs font-bold flex items-center gap-1.5 shrink-0 transition-colors cursor-pointer shadow-2xs"
                 >
                   <span>Abrir conversa</span>

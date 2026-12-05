@@ -778,6 +778,11 @@ const App: React.FC = () => {
 
   const [networkTenants, setNetworkTenants] = useState<PharmacyConfig[]>([]);
   const [isSwitchingTenant, setIsSwitchingTenant] = useState(false);
+  const [pendingChatDeepLink, setPendingChatDeepLink] = useState<{
+    conversationId: string;
+    storeId?: string;
+    requestedAt: number;
+  } | null>(null);
 
   // Determina se a sessão atual possui privilégios de gestão da Matriz / Rede de forma persistente
   const isMatrixAdmin = useMemo(() => {
@@ -6084,6 +6089,8 @@ const App: React.FC = () => {
                       userRole={session?.role}
                       tenantId={currentTenant?.id}
                       tenant={currentTenant}
+                      initialConversationRequest={pendingChatDeepLink}
+                      onInitialConversationHandled={() => setPendingChatDeepLink(null)}
                       onOrderCreatedLocally={(createdOrder: Order) => {
                         if (!createdOrder?.id) return;
                         knownOrderIdsRef.current.add(createdOrder.id);
@@ -6137,7 +6144,36 @@ const App: React.FC = () => {
                         userRole={session?.role}
                         isMatrixAdmin={isMatrixAdmin}
                         networkTenants={networkTenants}
-                        onOpenConversation={() => setAdminTab("chat")}
+                        onOpenConversation={(req) => {
+                          if (!req?.conversationId) return;
+                          const targetStoreId = req.storeId ? String(req.storeId).trim() : "";
+                          if (
+                            targetStoreId &&
+                            currentTenant?.id &&
+                            targetStoreId !== currentTenant.id &&
+                            isMatrixAdmin &&
+                            Array.isArray(networkTenants)
+                          ) {
+                            const matchedTenant = networkTenants.find((t) => {
+                              const cleanTarget = targetStoreId.replace(/^store_/i, "");
+                              const cleanTid = String(t.id || "").replace(/^store_/i, "");
+                              return (
+                                t.id === targetStoreId ||
+                                cleanTid === cleanTarget ||
+                                (t.slug && t.slug.toLowerCase() === targetStoreId.toLowerCase())
+                              );
+                            });
+                            if (matchedTenant && matchedTenant.id !== currentTenant.id) {
+                              void handleSelectTenant(matchedTenant);
+                            }
+                          }
+                          setPendingChatDeepLink({
+                            conversationId: req.conversationId,
+                            storeId: targetStoreId || currentTenant?.id,
+                            requestedAt: req.requestedAt || Date.now(),
+                          });
+                          setAdminTab("chat");
+                        }}
                       />
                     </React.Suspense>
                   )}

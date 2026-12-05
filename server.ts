@@ -22106,6 +22106,276 @@ app.get("/api/v1/chat/conversations", async (req, res) => {
   }
 });
 
+// Busca direta e leve de conversa por ID (Deep-Link para conversas antigas fora do .limit(100))
+app.get("/api/v1/chat/conversations/:id", async (req, res, next) => {
+  try {
+    const conversationId = String(req.params.id || "").trim();
+    if (!conversationId || conversationId === "stage") {
+      return next();
+    }
+
+    const rawRole = String(
+      (req.query.role as string) || (req.headers["x-user-role"] as string) || ""
+    )
+      .trim()
+      .toLowerCase();
+    if (
+      rawRole.includes("courier") ||
+      rawRole.includes("entregador") ||
+      rawRole.includes("motoboy")
+    ) {
+      return res.status(403).json({
+        success: false,
+        error: "Perfil de entregador não possui acesso à Central de Chat.",
+      });
+    }
+
+    const requestedStoreId = String(
+      (req.query.tenantId as string) ||
+        (req.query.storeId as string) ||
+        (req.headers["x-tenant-id"] as string) ||
+        "default"
+    ).trim();
+    const userId =
+      (req.query.userId as string) ||
+      (req.headers["x-user-id"] as string) ||
+      undefined;
+    const authHeader = req.headers["authorization"] as string | undefined;
+
+    // 1. Busca a conversa pelo ID usando a mesma projeção leve (sem avatar_url ou blobs pesados)
+    const runSingleConvQuery = async (cols: string) =>
+      supabaseAdmin
+        .from("chat_conversations")
+        .select(cols)
+        .eq("id", conversationId)
+        .limit(1)
+        .maybeSingle();
+
+    let convResult = await runSingleConvQuery(CONVERSATION_LIST_LIGHT_COLUMNS);
+    if (convResult.error) {
+      convResult = await runSingleConvQuery(CONVERSATION_LIST_FALLBACK_COLUMNS);
+    }
+
+    if (convResult.error || !convResult.data) {
+      return res.status(404).json({
+        success: false,
+        error: "Conversa não encontrada ou removida.",
+      });
+    }
+
+    const conv: any = { ...(convResult.data as any) };
+    const convStoreId = String(conv.store_id || requestedStoreId || "default").trim();
+
+    // 2. Valida acesso do operador e vínculo da loja/rede via resolveOperatorAccessContext
+    const [opCtx, requestedStoreCandidates, convStoreCandidates] = await Promise.all([
+      resolveOperatorAccessContext(
+        convStoreId,
+        userId,
+        rawRole || undefined,
+        authHeader,
+        req.headers["x-user-id"] as string,
+        req.headers["x-user-role"] as string
+      ),
+      requestedStoreId && requestedStoreId !== "default"
+        ? resolveStoreCandidateIdsCached(requestedStoreId)
+        : Promise.resolve([] as string[]),
+      convStoreId && convStoreId !== "default"
+        ? resolveStoreCandidateIdsCached(convStoreId)
+        : Promise.resolve([] as string[]),
+    ]);
+
+    const effectiveStoreIds = Array.from(
+      new Set([convStoreId, ...convStoreCandidates, ...requestedStoreCandidates].filter(Boolean))
+    );
+
+    // Verifica isolamento multi-tenant caso o storeId solicitado não coincida diretamente com conv.store_id
+    if (
+      requestedStoreId &&
+      requestedStoreId !== "default" &&
+      requestedStoreId.toUpperCase() !== "ALL" &&
+      convStoreId !== requestedStoreId
+    ) {
+      const reqSet = new Set(
+        [requestedStoreId, ...requestedStoreCandidates].map((s) => s.toLowerCase())
+      );
+      const convSet = [convStoreId, ...convStoreCandidates].map((s) => s.toLowerCase());
+      const sameStoreVariant = convSet.some((c) => reqSet.has(c));
+
+      if (!sameStoreVariant) {
+        // Verifica se pertencem à mesma rede (Matriz + Filial)
+        const { data: tenantPair } = await supabaseAdmin
+          .from("tenants")
+          .select("id, network_id, is_network_master")
+          .in("id", Array.from(new Set([...requestedStoreCandidates, ...convStoreCandidates, requestedStoreId, convStoreId])));
+
+        let sameNetwork = false;
+        if (Array.isArray(tenantPair) && tenantPair.length >= 2) {
+          const masterIds = new Set(
+            tenantPair
+              .map((t: any) =>
+                t.network_id
+                  ? String(t.network_id).trim()
+                  : t.is_network_master
+                    ? String(t.id).trim()
+                    : null
+              )
+              .filter(Boolean)
+          );
+          sameNetwork = masterIds.size === 1;
+        }
+
+        if (!sameNetwork && rawRole !== "super_admin") {
+          return res.status(403).json({
+            success: false,
+            error: "Acesso negado: esta conversa pertence a outra unidade fora da sua rede.",
+          });
+        }
+      }
+    }
+
+    if (opCtx.isOperator) {
+      const validAllowedInboxes = new Set(opCtx.allowedInboxIds.filter(Boolean));
+      const validAllowedTeams = new Set(opCtx.allowedTeamIds.filter(Boolean));
+      const validAllowedDepts = new Set(
+        opCtx.allowedDepartmentNames.map(normalizeDepartmentText).filter(Boolean)
+      );
+      const opIds = opCtx.operatorIdentifiers
+        .map((v) => String(v).trim().toLowerCase())
+        .filter(Boolean);
+
+      const hasExplicitRestriction =
+        validAllowedInboxes.size > 0 ||
+        validAllowedTeams.size > 0 ||
+        validAllowedDepts.size > 0;
+
+      if (hasExplicitRestriction) {
+        const assignedCandidates = [
+          conv.assigned_user_id,
+          conv.assigned_to,
+          extractAssignedUserIdFromHandoffReason(conv.bot_handoff_reason),
+        ]
+          .filter(Boolean)
+          .map((v) => String(v).trim().toLowerCase());
+
+        const canSee =
+          (opIds.length > 0 && assignedCandidates.some((id) => opIds.includes(id))) ||
+          (conv.inbox_id && validAllowedInboxes.has(conv.inbox_id)) ||
+          (conv.team_id && validAllowedTeams.has(conv.team_id)) ||
+          (conv.department && validAllowedDepts.has(normalizeDepartmentText(conv.department)));
+
+        if (!canSee) {
+          return res.status(403).json({
+            success: false,
+            error: "Acesso negado a esta conversa.",
+          });
+        }
+      }
+    }
+
+    // 3. Normalização de atribuição, etapa do Kanban e status (idêntica a GET /api/v1/chat/conversations)
+    if (!conv.assigned_user_id && conv.bot_handoff_reason) {
+      const extractedUser = extractAssignedUserIdFromHandoffReason(conv.bot_handoff_reason);
+      if (extractedUser) {
+        conv.assigned_user_id = extractedUser;
+        conv.assigned_to = extractedUser;
+      }
+    }
+
+    if (typeof conv.last_message_content === "string" && conv.last_message_content.length > 400) {
+      conv.last_message_content = conv.last_message_content.startsWith("data:")
+        ? "[Mídia]"
+        : `${conv.last_message_content.slice(0, 400)}...`;
+    }
+
+    const resolvedStage = resolveConversationKanbanStage(conv);
+    conv.kanban_stage = resolvedStage;
+    conv.stage = resolvedStage;
+
+    if (resolvedStage === "finalizado") {
+      conv.is_bot_active = false;
+      conv.status = "CLOSED";
+    } else if (resolvedStage === "saiu_entrega") {
+      conv.is_bot_active = false;
+      if (!conv.status || conv.status === "CLOSED") conv.status = "OPEN";
+    } else if (resolvedStage === "aguardando_pagamento") {
+      if (!conv.status || conv.status === "CLOSED") conv.status = "PENDING";
+    } else if (resolvedStage === "ia_atendendo") {
+      conv.is_human_controlled = false;
+      conv.is_bot_active = true;
+      conv.assigned_user_id = null;
+      conv.assigned_to = null;
+      if (!conv.status || conv.status === "OPEN" || conv.status === "human_takeover") {
+        conv.status = "bot";
+      }
+    } else if (resolvedStage === "novos_triagem") {
+      conv.is_bot_active = false;
+      conv.is_human_controlled = false;
+      conv.assigned_user_id = null;
+      conv.assigned_to = null;
+      if (!conv.status || conv.status === "CLOSED") conv.status = "OPEN";
+    } else {
+      const isHumanControlled =
+        conv.is_human_controlled === true ||
+        Boolean(conv.assigned_user_id) ||
+        Boolean(conv.assigned_to) ||
+        conv.status === "human_takeover" ||
+        conv.status === "em_atendimento" ||
+        resolvedStage === "em_atendimento";
+
+      if (isHumanControlled) {
+        conv.is_human_controlled = true;
+        conv.is_bot_active = false;
+        if (
+          conv.status === "bot" ||
+          conv.status === "BOT" ||
+          !conv.status ||
+          conv.status === "CLOSED"
+        ) {
+          conv.status = "human_takeover";
+        }
+      }
+    }
+
+    // 4. Carrega etiquetas vinculadas à conversa
+    conv.labels = [];
+    try {
+      const [relRes, labelById] = await Promise.all([
+        supabaseAdmin
+          .from("chat_conversation_labels")
+          .select("conversation_id, label_id")
+          .eq("conversation_id", conv.id),
+        getStoreChatLabelsMapCached(convStoreId),
+      ]);
+      if (Array.isArray(relRes.data)) {
+        const labelsArr: any[] = [];
+        for (const row of relRes.data) {
+          const lbl = labelById.get(String(row.label_id));
+          if (lbl && !labelsArr.some((x) => x.id === lbl.id)) {
+            labelsArr.push(lbl);
+          }
+        }
+        conv.labels = labelsArr;
+      }
+    } catch (_) {}
+
+    // 5. Enriquecimento com nome real do atendente via resolveStoreAgentNamesMap
+    const [enrichedConv] = await enrichConversationsWithAssignmentMetadata(
+      supabaseAdmin,
+      convStoreId,
+      effectiveStoreIds,
+      [conv]
+    );
+
+    return res.json({ success: true, data: enrichedConv || conv });
+  } catch (err: any) {
+    console.error("[Chat API][ERROR /conversations/:id]:", err?.message || err);
+    return res.status(500).json({
+      success: false,
+      error: err?.message || "Erro ao carregar conversa.",
+    });
+  }
+});
+
 // ============================================================================
 // TRAVA VISUAL DE ATENDIMENTO POR COLABORADOR (SSE, AGENTES, CLAIM, TAKEOVER)
 // ============================================================================
