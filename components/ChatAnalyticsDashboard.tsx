@@ -1,0 +1,1009 @@
+import React, { useState, useEffect, useCallback } from 'react';
+import {
+  BarChart3,
+  Clock,
+  TrendingUp,
+  AlertTriangle,
+  Bot,
+  Star,
+  RefreshCw,
+  Settings,
+  MessageSquare,
+  ShoppingBag,
+  Users,
+  ExternalLink,
+  CheckCircle2,
+  X,
+  Calendar,
+  Award,
+  Sparkles,
+} from 'lucide-react';
+import { toast } from 'sonner';
+import { supabase } from '../services/supabase';
+
+interface ChatAnalyticsDashboardProps {
+  tenantId: string;
+  tenantName?: string;
+  currentUser?: {
+    id?: string;
+    name?: string;
+    role?: string;
+    email?: string;
+  } | null;
+  onOpenConversation?: (conversationId: string) => void;
+}
+
+type PeriodPreset = 'today' | 'yesterday' | '7d' | '30d' | 'custom';
+
+interface OverviewData {
+  period: {
+    from: string;
+    to: string;
+    abandonHours: number;
+  };
+  kpis: {
+    totalConversations: number;
+    closedConversations: number;
+    openConversations: number;
+    avgFirstResponseSeconds: number | null;
+    conversionRate: number;
+    convertedCount: number;
+    revenueGenerated: number;
+    abandonmentRate: number;
+    abandonedCount: number;
+    botAloneRate: number;
+    botAloneCount: number;
+    humanHandoffRate: number;
+    humanHandoffCount: number;
+    csatAverage: number | null;
+    csatTotalAnswered: number;
+    csatTotalSent: number;
+    csatResponseRate: number;
+    csatDistribution: {
+      rating1: number;
+      rating2: number;
+      rating3: number;
+      rating4: number;
+      rating5: number;
+    };
+  };
+  closeReasons: Array<{
+    reason: string;
+    label: string;
+    count: number;
+    percentage: number;
+  }>;
+  hourlyDistribution: Array<{
+    hour: number;
+    label: string;
+    count: number;
+  }>;
+  peakHoursLabel: string;
+  agentsRanking: Array<{
+    agentId: string;
+    agentName: string;
+    attendedCount: number;
+    closedCount: number;
+    salesCount: number;
+    conversionRate: number;
+    avgFirstResponseSeconds: number | null;
+    csatAverage: number | null;
+    csatCount: number;
+  }>;
+  lowRatings: Array<{
+    id: string;
+    conversationId: string;
+    customerName: string;
+    customerPhone: string;
+    agentName: string;
+    rating: number;
+    rawReply: string;
+    answeredAt: string;
+    closeReason: string | null;
+  }>;
+}
+
+interface CsatSettingsData {
+  store_id: string;
+  csat_enabled: boolean;
+  csat_message: string;
+  csat_cooldown_days: number;
+  csat_expire_hours: number;
+  abandon_hours: number;
+}
+
+const DEFAULT_CSAT_TEMPLATE =
+  'Olá! Você foi atendido(a) por *{{atendente}}* na *{{loja}}*. De 1 a 5, como foi seu atendimento hoje? (Responda apenas com o número)';
+
+function formatDurationSeconds(seconds: number | null | undefined): string {
+  if (seconds === null || seconds === undefined || !Number.isFinite(seconds) || seconds <= 0) {
+    return '—';
+  }
+  const rounded = Math.round(seconds);
+  if (rounded < 60) {
+    return `${rounded}s`;
+  }
+  const mins = Math.floor(rounded / 60);
+  const remSec = rounded % 60;
+  if (mins < 60) {
+    return remSec > 0 ? `${mins}m ${remSec}s` : `${mins}m`;
+  }
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return `${hours}h ${remMins}m`;
+}
+
+function formatCurrencyBRL(value: number | null | undefined): string {
+  const num = Number(value) || 0;
+  return num.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+}
+
+export const ChatAnalyticsDashboard: React.FC<ChatAnalyticsDashboardProps> = ({
+  tenantId,
+  tenantName,
+  currentUser,
+  onOpenConversation,
+}) => {
+  const [periodPreset, setPeriodPreset] = useState<PeriodPreset>('7d');
+  const [customFrom, setCustomFrom] = useState<string>(() => {
+    const d = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
+    return d.toISOString().slice(0, 10);
+  });
+  const [customTo, setCustomTo] = useState<string>(() => new Date().toISOString().slice(0, 10));
+
+  const [overview, setOverview] = useState<OverviewData | null>(null);
+  const [isLoading, setIsLoading] = useState<boolean>(true);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const [isSettingsOpen, setIsSettingsOpen] = useState<boolean>(false);
+  const [settings, setSettings] = useState<CsatSettingsData>({
+    store_id: tenantId,
+    csat_enabled: false,
+    csat_message: DEFAULT_CSAT_TEMPLATE,
+    csat_cooldown_days: 7,
+    csat_expire_hours: 12,
+    abandon_hours: 4,
+  });
+  const [isSavingSettings, setIsSavingSettings] = useState<boolean>(false);
+
+  const buildAuthHeaders = useCallback(async () => {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'x-tenant-id': tenantId || 'default',
+    };
+    if (currentUser?.id) headers['x-user-id'] = String(currentUser.id);
+    if (currentUser?.role) headers['x-user-role'] = String(currentUser.role);
+
+    try {
+      const { data: sessionData } = await supabase.auth.getSession();
+      const token = sessionData?.session?.access_token;
+      if (token) {
+        headers['Authorization'] = `Bearer ${token}`;
+      }
+    } catch {
+      // Ignore
+    }
+    return headers;
+  }, [tenantId, currentUser?.id, currentUser?.role]);
+
+  const computeDateRangeIso = useCallback((): { fromIso: string; toIso: string } => {
+    const now = new Date();
+    const start = new Date(now);
+    const end = new Date(now);
+
+    if (periodPreset === 'today') {
+      start.setHours(0, 0, 0, 0);
+      return { fromIso: start.toISOString(), toIso: end.toISOString() };
+    }
+    if (periodPreset === 'yesterday') {
+      start.setDate(start.getDate() - 1);
+      start.setHours(0, 0, 0, 0);
+      end.setDate(end.getDate() - 1);
+      end.setHours(23, 59, 59, 999);
+      return { fromIso: start.toISOString(), toIso: end.toISOString() };
+    }
+    if (periodPreset === '30d') {
+      start.setDate(start.getDate() - 30);
+      start.setHours(0, 0, 0, 0);
+      return { fromIso: start.toISOString(), toIso: end.toISOString() };
+    }
+    if (periodPreset === 'custom' && customFrom && customTo) {
+      const f = new Date(`${customFrom}T00:00:00`);
+      const t = new Date(`${customTo}T23:59:59.999`);
+      if (!Number.isNaN(f.getTime()) && !Number.isNaN(t.getTime())) {
+        return { fromIso: f.toISOString(), toIso: t.toISOString() };
+      }
+    }
+    // Padrão: últimos 7 dias
+    start.setDate(start.getDate() - 7);
+    start.setHours(0, 0, 0, 0);
+    return { fromIso: start.toISOString(), toIso: end.toISOString() };
+  }, [periodPreset, customFrom, customTo]);
+
+  const fetchDashboardData = useCallback(async () => {
+    if (!tenantId) return;
+    setIsLoading(true);
+    setErrorMsg(null);
+    try {
+      const headers = await buildAuthHeaders();
+      const { fromIso, toIso } = computeDateRangeIso();
+      const qs = new URLSearchParams({
+        storeId: tenantId,
+        from: fromIso,
+        to: toIso,
+      });
+
+      const [overviewRes, settingsRes] = await Promise.all([
+        fetch(`/api/v1/chat-analytics/overview?${qs.toString()}`, { headers }),
+        fetch(`/api/v1/chat-analytics/settings?storeId=${encodeURIComponent(tenantId)}`, {
+          headers,
+        }),
+      ]);
+
+      const overviewJson = await overviewRes.json().catch(() => ({}));
+      if (!overviewRes.ok || !overviewJson?.data) {
+        throw new Error(overviewJson?.error || 'Não foi possível carregar os indicadores do chat.');
+      }
+      setOverview(overviewJson.data);
+
+      if (settingsRes.ok) {
+        const settingsJson = await settingsRes.json().catch(() => ({}));
+        if (settingsJson?.data) {
+          setSettings(settingsJson.data);
+        }
+      }
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Erro ao carregar indicadores.');
+    } finally {
+      setIsLoading(false);
+    }
+  }, [tenantId, buildAuthHeaders, computeDateRangeIso]);
+
+  useEffect(() => {
+    void fetchDashboardData();
+  }, [fetchDashboardData]);
+
+  const handleSaveSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setIsSavingSettings(true);
+    try {
+      const headers = await buildAuthHeaders();
+      const res = await fetch('/api/v1/chat-analytics/settings', {
+        method: 'PUT',
+        headers,
+        body: JSON.stringify({
+          storeId: tenantId,
+          ...settings,
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(json?.error || 'Erro ao salvar configurações.');
+      }
+      if (json?.data) {
+        setSettings(json.data);
+      }
+      toast.success('Configurações de pesquisa CSAT salvas com sucesso!');
+      setIsSettingsOpen(false);
+      void fetchDashboardData();
+    } catch (err: any) {
+      toast.error(err?.message || 'Falha ao salvar configurações de CSAT.');
+    } finally {
+      setIsSavingSettings(false);
+    }
+  };
+
+  const handleJumpToConversation = (conversationId: string) => {
+    if (!conversationId) return;
+    try {
+      sessionStorage.setItem('ff_open_chat_conv_id', conversationId);
+    } catch {
+      // Ignore
+    }
+    if (onOpenConversation) {
+      onOpenConversation(conversationId);
+    }
+  };
+
+  const kpis = overview?.kpis;
+  const maxHourlyCount = Math.max(
+    1,
+    ...(overview?.hourlyDistribution?.map((h) => h.count) || [1])
+  );
+
+  const reasonColorClass = (reason: string): string => {
+    switch (reason) {
+      case 'venda_fechada':
+        return 'bg-emerald-500';
+      case 'retirada_loja':
+        return 'bg-teal-500';
+      case 'cliente_parou_responder':
+        return 'bg-amber-500';
+      case 'falta_estoque':
+        return 'bg-rose-500';
+      case 'preco_frete':
+        return 'bg-orange-500';
+      case 'duvida_informacao':
+        return 'bg-blue-500';
+      default:
+        return 'bg-slate-400';
+    }
+  };
+
+  return (
+    <div className="space-y-6 pb-10">
+      {/* Cabeçalho e Filtros */}
+      <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+        <div>
+          <div className="flex items-center gap-2.5">
+            <div className="w-10 h-10 rounded-xl bg-emerald-50 border border-emerald-100 flex items-center justify-center text-emerald-600">
+              <BarChart3 className="w-5 h-5" />
+            </div>
+            <div>
+              <h1 className="text-xl font-black text-slate-900 tracking-tight">
+                Indicadores da Central de Chat
+              </h1>
+              <p className="text-xs text-slate-500">
+                Desempenho de atendimento, conversão em vendas, motivos de perda e satisfação CSAT
+                {tenantName ? ` • ${tenantName}` : ''}
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {/* Seletor de Período */}
+          <div className="inline-flex items-center bg-slate-100 p-1 rounded-xl border border-slate-200">
+            {(
+              [
+                { id: 'today', label: 'Hoje' },
+                { id: 'yesterday', label: 'Ontem' },
+                { id: '7d', label: '7 dias' },
+                { id: '30d', label: '30 dias' },
+                { id: 'custom', label: 'Personalizado' },
+              ] as Array<{ id: PeriodPreset; label: string }>
+            ).map((p) => (
+              <button
+                key={p.id}
+                type="button"
+                onClick={() => setPeriodPreset(p.id)}
+                className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                  periodPreset === p.id
+                    ? 'bg-white text-emerald-700 shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                {p.label}
+              </button>
+            ))}
+          </div>
+
+          {periodPreset === 'custom' && (
+            <div className="flex items-center gap-1.5 bg-slate-50 border border-slate-200 rounded-xl px-2.5 py-1">
+              <Calendar className="w-3.5 h-3.5 text-slate-400" />
+              <input
+                type="date"
+                value={customFrom}
+                onChange={(e) => setCustomFrom(e.target.value)}
+                className="text-xs font-semibold text-slate-700 bg-transparent focus:outline-none"
+              />
+              <span className="text-xs text-slate-400">até</span>
+              <input
+                type="date"
+                value={customTo}
+                onChange={(e) => setCustomTo(e.target.value)}
+                className="text-xs font-semibold text-slate-700 bg-transparent focus:outline-none"
+              />
+            </div>
+          )}
+
+          <button
+            type="button"
+            onClick={() => void fetchDashboardData()}
+            disabled={isLoading}
+            className="px-3 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
+            <span>Atualizar</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setIsSettingsOpen(true)}
+            className="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold flex items-center gap-2 transition-colors cursor-pointer shadow-2xs"
+          >
+            <Settings className="w-3.5 h-3.5" />
+            <span>Configurar CSAT</span>
+            <span
+              className={`px-1.5 py-0.5 rounded-full text-[10px] font-black uppercase ${
+                settings.csat_enabled
+                  ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/30'
+                  : 'bg-slate-700 text-slate-300'
+              }`}
+            >
+              {settings.csat_enabled ? 'Ativo' : 'Inativo'}
+            </span>
+          </button>
+        </div>
+      </div>
+
+      {errorMsg && (
+        <div className="bg-rose-50 border border-rose-200 text-rose-700 rounded-2xl p-4 flex items-center justify-between">
+          <div className="flex items-center gap-2 text-sm font-bold">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            <span>{errorMsg}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => void fetchDashboardData()}
+            className="px-3 py-1.5 rounded-lg bg-rose-600 text-white text-xs font-bold hover:bg-rose-700 cursor-pointer"
+          >
+            Tentar novamente
+          </button>
+        </div>
+      )}
+
+      {/* 6 Cards Principais de KPIs */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-4">
+        {/* KPI 1: Volume de Conversas */}
+        <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs">
+          <div className="flex items-center justify-between mb-3">
+            <span className="text-xs font-bold uppercase tracking-wider text-slate-400">
+              Volume de Conversas
+            </span>
+            <div className="w-9 h-9 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center">
+              <MessageSquare className="w-4 h-4" />
+            </div>
+          </div>
+          <div className="text-3xl font-black text-slate-900">
+            {isLoading ? '...' : kpis?.totalConversations ?? 0}
+          </div>
+          <div className="mt-2 flex items-center gap-3 text-xs font-semibold text-slate-500">
+            <span className="text-emerald-600 font-bold">
+              {kpis?.closedConversations ?? 0} finalizadas
+            </span>
+            <span>•</span>
+            <span className="text-amber-600 font-bold">
+              {kpis?.openConversations ?? 0} em aberto
+            </span>
+          </div>
+        </div>
+
+        {/* KPI 2: Tempo de 1ª Resposta Humana */}
+        <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs">
+          <div className="flex items-center justify-between mb-3">
+            <span className="text-xs font-bold uppercase tracking-wider text-slate-400">
+              1ª Resposta Humana
+            </span>
+            <div className="w-9 h-9 rounded-xl bg-indigo-50 text-indigo-600 flex items-center justify-center">
+              <Clock className="w-4 h-4" />
+            </div>
+          </div>
+          <div className="text-3xl font-black text-slate-900">
+            {isLoading ? '...' : formatDurationSeconds(kpis?.avgFirstResponseSeconds)}
+          </div>
+          <p className="mt-2 text-xs text-slate-500">
+            Tempo médio real até o balconista responder (ignora mensagens da IA)
+          </p>
+        </div>
+
+        {/* KPI 3: Taxa de Conversão e Receita */}
+        <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs">
+          <div className="flex items-center justify-between mb-3">
+            <span className="text-xs font-bold uppercase tracking-wider text-slate-400">
+              Conversão & Receita no Chat
+            </span>
+            <div className="w-9 h-9 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center">
+              <ShoppingBag className="w-4 h-4" />
+            </div>
+          </div>
+          <div className="flex items-baseline gap-2.5">
+            <span className="text-3xl font-black text-emerald-600">
+              {isLoading ? '...' : `${kpis?.conversionRate ?? 0}%`}
+            </span>
+            <span className="text-sm font-extrabold text-slate-700">
+              {isLoading ? '' : formatCurrencyBRL(kpis?.revenueGenerated)}
+            </span>
+          </div>
+          <p className="mt-2 text-xs text-slate-500">
+            <strong className="text-slate-700">{kpis?.convertedCount ?? 0}</strong> conversas
+            convertidas em venda no período
+          </p>
+        </div>
+
+        {/* KPI 4: Taxa de Abandono */}
+        <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs">
+          <div className="flex items-center justify-between mb-3">
+            <span className="text-xs font-bold uppercase tracking-wider text-slate-400">
+              Taxa de Abandono
+            </span>
+            <div className="w-9 h-9 rounded-xl bg-amber-50 text-amber-600 flex items-center justify-center">
+              <AlertTriangle className="w-4 h-4" />
+            </div>
+          </div>
+          <div className="text-3xl font-black text-amber-600">
+            {isLoading ? '...' : `${kpis?.abandonmentRate ?? 0}%`}
+          </div>
+          <p className="mt-2 text-xs text-slate-500">
+            <strong className="text-slate-700">{kpis?.abandonedCount ?? 0}</strong> clientes pararam
+            de responder ou sem retorno &gt;{overview?.period?.abandonHours ?? 4}h
+          </p>
+        </div>
+
+        {/* KPI 5: Eficiência IA vs Humano */}
+        <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs">
+          <div className="flex items-center justify-between mb-3">
+            <span className="text-xs font-bold uppercase tracking-wider text-slate-400">
+              Atendimento IA vs. Humano
+            </span>
+            <div className="w-9 h-9 rounded-xl bg-purple-50 text-purple-600 flex items-center justify-center">
+              <Bot className="w-4 h-4" />
+            </div>
+          </div>
+          <div className="flex items-baseline gap-2">
+            <span className="text-2xl font-black text-slate-900">
+              {isLoading ? '...' : `${kpis?.humanHandoffRate ?? 0}% Humano`}
+            </span>
+            <span className="text-xs font-bold text-purple-600">
+              • {kpis?.botAloneRate ?? 0}% só IA
+            </span>
+          </div>
+          <div className="mt-2.5 w-full h-2 rounded-full bg-slate-100 overflow-hidden flex">
+            <div
+              className="bg-emerald-500 h-full transition-all"
+              style={{ width: `${Math.min(100, kpis?.humanHandoffRate ?? 0)}%` }}
+            />
+            <div
+              className="bg-purple-500 h-full transition-all"
+              style={{ width: `${Math.min(100, kpis?.botAloneRate ?? 0)}%` }}
+            />
+          </div>
+        </div>
+
+        {/* KPI 6: Nota Média CSAT */}
+        <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs">
+          <div className="flex items-center justify-between mb-3">
+            <span className="text-xs font-bold uppercase tracking-wider text-slate-400">
+              Satisfação CSAT (1 a 5)
+            </span>
+            <div className="w-9 h-9 rounded-xl bg-yellow-50 text-yellow-600 flex items-center justify-center">
+              <Star className="w-4 h-4 fill-yellow-400" />
+            </div>
+          </div>
+          <div className="flex items-baseline gap-2">
+            <span className="text-3xl font-black text-slate-900">
+              {isLoading
+                ? '...'
+                : kpis?.csatAverage !== null && kpis?.csatAverage !== undefined
+                  ? `${kpis.csatAverage.toFixed(2)} ★`
+                  : 'Sem notas'}
+            </span>
+            {(kpis?.csatTotalAnswered ?? 0) > 0 && (
+              <span className="text-xs font-bold text-slate-500">
+                ({kpis?.csatTotalAnswered} avaliações)
+              </span>
+            )}
+          </div>
+          <p className="mt-2 text-xs text-slate-500">
+            {kpis?.csatTotalSent ?? 0} pesquisas enviadas • {kpis?.csatResponseRate ?? 0}% respondidas
+          </p>
+        </div>
+      </div>
+
+      {/* Gráficos: Motivos de Encerramento + Pico de Horário (00h..23h) */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        {/* Motivos de Encerramento */}
+        <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs">
+          <div className="flex items-center justify-between mb-4">
+            <div>
+              <h2 className="text-base font-black text-slate-900">
+                Motivos de Encerramento
+              </h2>
+              <p className="text-xs text-slate-500">
+                Por que as conversas foram finalizadas na Central de Chat
+              </p>
+            </div>
+            <span className="px-2.5 py-1 rounded-lg bg-slate-100 text-slate-700 text-xs font-bold">
+              {kpis?.closedConversations ?? 0} encerradas
+            </span>
+          </div>
+
+          <div className="space-y-3">
+            {(overview?.closeReasons || []).map((item) => (
+              <div key={item.reason} className="space-y-1">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-bold text-slate-700">{item.label}</span>
+                  <span className="font-extrabold text-slate-900">
+                    {item.count} ({item.percentage}%)
+                  </span>
+                </div>
+                <div className="w-full h-2.5 bg-slate-100 rounded-full overflow-hidden">
+                  <div
+                    className={`h-full rounded-full transition-all ${reasonColorClass(item.reason)}`}
+                    style={{ width: `${Math.max(item.count > 0 ? 4 : 0, item.percentage)}%` }}
+                  />
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        {/* Pico de Horário (00h às 23h) */}
+        <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs flex flex-col justify-between">
+          <div className="flex items-center justify-between mb-4">
+            <div>
+              <h2 className="text-base font-black text-slate-900">
+                Pico de Horário no WhatsApp
+              </h2>
+              <p className="text-xs text-slate-500">
+                Distribuição de conversas por hora do dia (Horário de Brasília)
+              </p>
+            </div>
+            <span className="px-2.5 py-1 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-700 text-xs font-black flex items-center gap-1">
+              <TrendingUp className="w-3.5 h-3.5" />
+              Pico: {overview?.peakHoursLabel || '—'}
+            </span>
+          </div>
+
+          <div className="h-44 flex items-end gap-1 pt-4 pb-1 border-b border-slate-100">
+            {(overview?.hourlyDistribution || []).map((slot) => {
+              const heightPct =
+                slot.count > 0 ? Math.max(10, Math.round((slot.count / maxHourlyCount) * 100)) : 4;
+              return (
+                <div
+                  key={slot.hour}
+                  className="flex-1 flex flex-col items-center justify-end h-full group relative"
+                  title={`${slot.label}: ${slot.count} conversas`}
+                >
+                  <div
+                    className={`w-full rounded-t-md transition-all ${
+                      slot.count > 0
+                        ? 'bg-emerald-500 group-hover:bg-emerald-600'
+                        : 'bg-slate-100'
+                    }`}
+                    style={{ height: `${heightPct}%` }}
+                  />
+                </div>
+              );
+            })}
+          </div>
+
+          <div className="flex justify-between text-[10px] font-bold text-slate-400 pt-2">
+            <span>00h</span>
+            <span>06h</span>
+            <span>12h</span>
+            <span>18h</span>
+            <span>23h</span>
+          </div>
+        </div>
+      </div>
+
+      {/* Ranking por Atendente */}
+      <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs">
+        <div className="flex items-center justify-between mb-4">
+          <div className="flex items-center gap-2">
+            <Award className="w-5 h-5 text-emerald-600" />
+            <div>
+              <h2 className="text-base font-black text-slate-900">
+                Ranking de Desempenho por Atendente
+              </h2>
+              <p className="text-xs text-slate-500">
+                Produtividade, vendas convertidas, agilidade de resposta e avaliação dos clientes
+              </p>
+            </div>
+          </div>
+          <span className="text-xs font-bold text-slate-500 flex items-center gap-1">
+            <Users className="w-3.5 h-3.5" />
+            {overview?.agentsRanking?.length ?? 0} colaboradores com atendimentos
+          </span>
+        </div>
+
+        {(overview?.agentsRanking?.length ?? 0) === 0 ? (
+          <div className="py-10 text-center text-slate-400 text-sm">
+            Nenhum atendimento humano registrado no período selecionado.
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="border-b border-slate-200 text-[11px] font-black uppercase tracking-wider text-slate-400">
+                  <th className="py-3 px-3">#</th>
+                  <th className="py-3 px-3">Atendente</th>
+                  <th className="py-3 px-3 text-center">Atendidas / Finalizadas</th>
+                  <th className="py-3 px-3 text-center">Vendas Convertidas</th>
+                  <th className="py-3 px-3 text-center">Tempo 1ª Resposta</th>
+                  <th className="py-3 px-3 text-center">Nota CSAT</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 text-xs">
+                {overview!.agentsRanking.map((ag, idx) => (
+                  <tr key={ag.agentId} className="hover:bg-slate-50/80 transition-colors">
+                    <td className="py-3 px-3 font-black text-slate-500">
+                      {idx === 0 ? '🥇' : idx === 1 ? '🥈' : idx === 2 ? '🥉' : `${idx + 1}º`}
+                    </td>
+                    <td className="py-3 px-3">
+                      <div className="flex items-center gap-2.5">
+                        <div className="w-8 h-8 rounded-full bg-emerald-100 text-emerald-800 font-black flex items-center justify-center text-xs">
+                          {ag.agentName.slice(0, 2).toUpperCase()}
+                        </div>
+                        <span className="font-bold text-slate-900">{ag.agentName}</span>
+                      </div>
+                    </td>
+                    <td className="py-3 px-3 text-center font-semibold text-slate-700">
+                      <span className="font-black text-slate-900">{ag.attendedCount}</span>
+                      <span className="text-slate-400"> ({ag.closedCount} fin.)</span>
+                    </td>
+                    <td className="py-3 px-3 text-center">
+                      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-700 font-black">
+                        {ag.salesCount} vendas ({ag.conversionRate}%)
+                      </span>
+                    </td>
+                    <td className="py-3 px-3 text-center font-bold text-slate-700">
+                      {formatDurationSeconds(ag.avgFirstResponseSeconds)}
+                    </td>
+                    <td className="py-3 px-3 text-center">
+                      {ag.csatAverage !== null ? (
+                        <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-50 text-amber-800 font-black">
+                          {ag.csatAverage.toFixed(2)} ★
+                          <span className="text-[10px] font-semibold text-amber-600">
+                            ({ag.csatCount})
+                          </span>
+                        </span>
+                      ) : (
+                        <span className="text-slate-400">—</span>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {/* Card de Alerta: Avaliações Baixas (Nota <= 3) */}
+      <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs">
+        <div className="flex items-center justify-between mb-4">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-5 h-5 text-rose-600" />
+            <div>
+              <h2 className="text-base font-black text-slate-900">
+                Alerta de Avaliações Baixas (Nota ≤ 3)
+              </h2>
+              <p className="text-xs text-slate-500">
+                Clientes insatisfeitos para auditoria rápida da conversa pelo gestor
+              </p>
+            </div>
+          </div>
+          <span
+            className={`px-2.5 py-1 rounded-lg text-xs font-black ${
+              (overview?.lowRatings?.length ?? 0) > 0
+                ? 'bg-rose-100 text-rose-700'
+                : 'bg-emerald-50 text-emerald-700'
+            }`}
+          >
+            {overview?.lowRatings?.length ?? 0} alertas no período
+          </span>
+        </div>
+
+        {(overview?.lowRatings?.length ?? 0) === 0 ? (
+          <div className="py-6 text-center text-slate-500 text-xs font-semibold bg-slate-50 rounded-xl border border-slate-100 flex items-center justify-center gap-2">
+            <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+            <span>Nenhuma avaliação baixa (nota 1, 2 ou 3) registrada neste período!</span>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            {overview!.lowRatings.map((item) => (
+              <div
+                key={item.id}
+                className="p-4 rounded-xl border border-rose-200 bg-rose-50/40 flex items-center justify-between gap-3"
+              >
+                <div className="min-w-0 space-y-1">
+                  <div className="flex items-center gap-2">
+                    <span className="px-2 py-0.5 rounded-md bg-rose-600 text-white text-xs font-black">
+                      Nota {item.rating} ★
+                    </span>
+                    <span className="font-bold text-slate-900 text-sm truncate">
+                      {item.customerName}
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-600">
+                    Atendido por: <strong className="text-slate-800">{item.agentName}</strong> •{' '}
+                    {new Date(item.answeredAt).toLocaleString('pt-BR')}
+                  </p>
+                  {item.rawReply && (
+                    <p className="text-xs text-slate-500 italic truncate">
+                      Resposta: &ldquo;{item.rawReply}&rdquo;
+                    </p>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => handleJumpToConversation(item.conversationId)}
+                  className="px-3 py-2 rounded-xl bg-white hover:bg-slate-100 text-slate-800 border border-slate-300 text-xs font-bold flex items-center gap-1.5 shrink-0 transition-colors cursor-pointer shadow-2xs"
+                >
+                  <span>Abrir conversa</span>
+                  <ExternalLink className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Modal de Configuração de CSAT por Loja */}
+      {isSettingsOpen && (
+        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-lg w-full overflow-hidden animate-in zoom-in-95 duration-150">
+            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between bg-slate-50">
+              <div className="flex items-center gap-2">
+                <Sparkles className="w-5 h-5 text-emerald-600" />
+                <h3 className="font-black text-slate-900 text-base">
+                  Configurar Pesquisa de Satisfação (CSAT)
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsSettingsOpen(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200/60 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveSettings} className="p-5 space-y-4">
+              <div className="flex items-center justify-between p-3.5 rounded-xl bg-slate-50 border border-slate-200">
+                <div>
+                  <p className="text-sm font-bold text-slate-900">
+                    Disparar pesquisa CSAT ao finalizar conversa
+                  </p>
+                  <p className="text-xs text-slate-500">
+                    Envia pergunta de 1 a 5 no WhatsApp com o nome real do atendente
+                  </p>
+                </div>
+                <label className="relative inline-flex items-center cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={settings.csat_enabled}
+                    onChange={(e) =>
+                      setSettings((prev) => ({ ...prev, csat_enabled: e.target.checked }))
+                    }
+                    className="sr-only peer"
+                  />
+                  <div className="w-11 h-6 bg-slate-300 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-emerald-600" />
+                </label>
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block text-xs font-bold text-slate-700">
+                    Mensagem de Avaliação no WhatsApp
+                  </label>
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setSettings((prev) => ({
+                          ...prev,
+                          csat_message: `${prev.csat_message} {{atendente}}`,
+                        }))
+                      }
+                      className="px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 text-[10px] font-bold border border-emerald-200 hover:bg-emerald-100 cursor-pointer"
+                    >
+                      + {'{{atendente}}'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setSettings((prev) => ({
+                          ...prev,
+                          csat_message: `${prev.csat_message} {{loja}}`,
+                        }))
+                      }
+                      className="px-2 py-0.5 rounded bg-blue-50 text-blue-700 text-[10px] font-bold border border-blue-200 hover:bg-blue-100 cursor-pointer"
+                    >
+                      + {'{{loja}}'}
+                    </button>
+                  </div>
+                </div>
+                <textarea
+                  rows={3}
+                  value={settings.csat_message}
+                  onChange={(e) =>
+                    setSettings((prev) => ({ ...prev, csat_message: e.target.value }))
+                  }
+                  className="w-full rounded-xl border border-slate-300 p-3 text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  placeholder={DEFAULT_CSAT_TEMPLATE}
+                />
+                <p className="text-[11px] text-slate-400 mt-1">
+                  As respostas de 1 a 5 são capturadas silenciosamente sem reabrir a conversa na fila.
+                </p>
+              </div>
+
+              <div className="grid grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                    Cooldown (dias)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={90}
+                    value={settings.csat_cooldown_days}
+                    onChange={(e) =>
+                      setSettings((prev) => ({
+                        ...prev,
+                        csat_cooldown_days: Number(e.target.value) || 0,
+                      }))
+                    }
+                    className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs font-bold text-slate-800"
+                  />
+                  <span className="text-[10px] text-slate-400">Evita spam ao mesmo cliente</span>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                    Validade CSAT (h)
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={72}
+                    value={settings.csat_expire_hours}
+                    onChange={(e) =>
+                      setSettings((prev) => ({
+                        ...prev,
+                        csat_expire_hours: Number(e.target.value) || 12,
+                      }))
+                    }
+                    className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs font-bold text-slate-800"
+                  />
+                  <span className="text-[10px] text-slate-400">Janela p/ capturar nota</span>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                    Alerta abandono (h)
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={72}
+                    value={settings.abandon_hours}
+                    onChange={(e) =>
+                      setSettings((prev) => ({
+                        ...prev,
+                        abandon_hours: Number(e.target.value) || 4,
+                      }))
+                    }
+                    className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs font-bold text-slate-800"
+                  />
+                  <span className="text-[10px] text-slate-400">Sem retorno humano</span>
+                </div>
+              </div>
+
+              <div className="pt-2 flex items-center justify-end gap-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setIsSettingsOpen(false)}
+                  className="px-4 py-2 rounded-xl border border-slate-200 text-slate-600 text-xs font-bold hover:bg-slate-50 cursor-pointer"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSavingSettings}
+                  className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer disabled:opacity-50"
+                >
+                  {isSavingSettings ? 'Salvando...' : 'Salvar Configurações'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+export default ChatAnalyticsDashboard;

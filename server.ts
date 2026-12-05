@@ -48,6 +48,14 @@ import {
   clearAssignmentOnReopen,
   attachLastAttendantToLatestCsat,
 } from "./services/chatAssignmentService.js";
+import {
+  getChatAnalyticsSettings,
+  upsertChatAnalyticsSettings,
+  recordFirstHumanResponseIfEmpty,
+  handleConversationFinalizedAnalytics,
+  interceptWebhookCsatReplyIfPending,
+  getChatAnalyticsOverview,
+} from "./services/chatAnalyticsService.js";
 import { teamStore } from "./services/teamStore.js";
 import { aiAgentService, DEFAULT_AI_AGENT_PROMPT, DEFAULT_MANIPULACAO_PROMPT, DEFAULT_MANIPULACAO_FORWARD_MESSAGE, isDrugstoreDefaultPrompt, isLegacyManipulacaoV1Prompt, isolateUrlsInText, extractUrlAndCleanText, ensureStoreUrlCacheBuster, formatToWhatsAppMarkdown, cleanSearchInterjections, PHARMA_EXPANSIONS, extractProductSize, productMatchesSize } from "./services/aiAgentService.js";
 import {
@@ -19605,6 +19613,29 @@ app.post("/api/v1/chat/webhook", requireChatEnabled, async (req, res) => {
 
         console.log(`[WEBHOOK] Mensagem de: ${remoteJid} | fromMe: ${fromMe} | isAudio: ${isAudio} | isDocImg: ${isDocumentOrImage} | Texto: "${typeof text === 'string' ? text.slice(0, 50) : ''}"`);
 
+        // Interceptação silenciosa de resposta de avaliação CSAT (1 a 5):
+        // Se houver pesquisa CSAT 'pending' ativa para este cliente/loja e ele responder nota 1..5,
+        // grava a nota, envia agradecimento e encerra o processamento SEM reabrir a conversa e SEM acionar IA.
+        if (!fromMe && !isReactionEvent) {
+          try {
+            const csatIntercept = await interceptWebhookCsatReplyIfPending(supabaseAdmin, {
+              storeId,
+              remoteJid,
+              text: effectiveText,
+              isMedia: isAudio || isDocumentOrImage || Boolean(msg.message?.videoMessage),
+              instanceName,
+            });
+            if (csatIntercept.intercepted) {
+              console.log(
+                `[WEBHOOK][CSAT] Avaliação nota ${csatIntercept.rating} registrada silenciosamente para ${remoteJid} (loja: ${storeId}). Conversa permanece finalizada.`
+              );
+              continue;
+            }
+          } catch (csatHookErr: any) {
+            console.warn("[WEBHOOK][CSAT] Aviso não-bloqueante na checagem CSAT:", csatHookErr?.message || csatHookErr);
+          }
+        }
+
         try {
           // 1. SEMPRE salva primeiro a mensagem no banco de dados e cria/atualiza o contato e a conversa na caixa de entrada
           const result = await chatStore.processWhatsAppMessage(storeId, msg, instanceName);
@@ -22177,6 +22208,145 @@ app.post("/api/v1/chat/conversations/:id/takeover", async (req, res) => {
   }
 });
 
+// ============================================================================
+// INDICADORES GERENCIAIS DA CENTRAL DE CHAT E PESQUISA CSAT
+// ============================================================================
+async function resolveChatAnalyticsOperatorAccess(req: express.Request) {
+  const requestedStoreId = String(
+    req.query?.storeId ||
+      req.query?.tenantId ||
+      req.body?.storeId ||
+      req.body?.tenantId ||
+      req.headers["x-tenant-id"] ||
+      ""
+  ).trim();
+
+  const auth = await authenticateChatAssignmentUser(
+    supabaseAdmin,
+    req,
+    resolveStoreCandidateIdsCached,
+    requestedStoreId || undefined
+  );
+
+  if (auth.actor) {
+    return {
+      allowed: true as const,
+      storeId: auth.actor.storeId,
+      candidateStoreIds: auth.actor.candidateStoreIds,
+      actor: auth.actor,
+    };
+  }
+
+  // Fallback para resolveOperatorAccessContext (suporta fluxos de sessão legados/headers validados)
+  const rawRole = String(req.headers["x-user-role"] || "").trim().toLowerCase();
+  if (rawRole.includes("courier") || rawRole.includes("entregador") || rawRole.includes("motoboy")) {
+    return {
+      allowed: false as const,
+      status: 403,
+      error: "Perfil de entregador não possui acesso aos indicadores da Central de Chat.",
+    };
+  }
+
+  const rawUserId = String(req.headers["x-user-id"] || "").trim();
+  if (requestedStoreId && (rawUserId || req.headers["authorization"])) {
+    const opCtx = await resolveOperatorAccessContext(
+      requestedStoreId,
+      rawUserId || undefined,
+      rawRole || undefined,
+      (req.headers["authorization"] as string) || undefined
+    );
+    if (!opCtx.isOperator || opCtx.operatorTenantIds.length > 0) {
+      const candidates = await resolveStoreCandidateIdsCached(requestedStoreId);
+      return {
+        allowed: true as const,
+        storeId: requestedStoreId,
+        candidateStoreIds: candidates,
+        actor: null,
+      };
+    }
+  }
+
+  return {
+    allowed: false as const,
+    status: auth.status || 401,
+    error: auth.error || "Não autorizado.",
+  };
+}
+
+app.get("/api/v1/chat-analytics/overview", async (req, res) => {
+  try {
+    const access = await resolveChatAnalyticsOperatorAccess(req);
+    if (!access.allowed) {
+      return res.status(access.status).json({ success: false, error: access.error });
+    }
+
+    const from = typeof req.query.from === "string" ? req.query.from : null;
+    const to = typeof req.query.to === "string" ? req.query.to : null;
+
+    const overview = await getChatAnalyticsOverview(supabaseAdmin, {
+      storeId: access.storeId,
+      candidateStoreIds: access.candidateStoreIds,
+      from,
+      to,
+    });
+
+    return res.json({ success: true, data: overview });
+  } catch (err: any) {
+    console.error("[ChatAnalytics] Erro em GET /overview:", err);
+    return res.status(500).json({
+      success: false,
+      error: err?.message || "Erro ao carregar indicadores da Central de Chat.",
+    });
+  }
+});
+
+app.get("/api/v1/chat-analytics/settings", async (req, res) => {
+  try {
+    const access = await resolveChatAnalyticsOperatorAccess(req);
+    if (!access.allowed) {
+      return res.status(access.status).json({ success: false, error: access.error });
+    }
+
+    const settings = await getChatAnalyticsSettings(
+      supabaseAdmin,
+      access.storeId,
+      access.candidateStoreIds
+    );
+    return res.json({ success: true, data: settings });
+  } catch (err: any) {
+    console.error("[ChatAnalytics] Erro em GET /settings:", err);
+    return res.status(500).json({
+      success: false,
+      error: err?.message || "Erro ao carregar configurações de CSAT.",
+    });
+  }
+});
+
+app.put("/api/v1/chat-analytics/settings", async (req, res) => {
+  try {
+    const access = await resolveChatAnalyticsOperatorAccess(req);
+    if (!access.allowed) {
+      return res.status(access.status).json({ success: false, error: access.error });
+    }
+
+    const updated = await upsertChatAnalyticsSettings(supabaseAdmin, access.storeId, {
+      csat_enabled: req.body?.csat_enabled,
+      csat_message: req.body?.csat_message,
+      csat_cooldown_days: req.body?.csat_cooldown_days,
+      csat_expire_hours: req.body?.csat_expire_hours,
+      abandon_hours: req.body?.abandon_hours,
+    });
+
+    return res.json({ success: true, data: updated });
+  } catch (err: any) {
+    console.error("[ChatAnalytics] Erro em PUT /settings:", err);
+    return res.status(500).json({
+      success: false,
+      error: err?.message || "Erro ao salvar configurações de CSAT.",
+    });
+  }
+});
+
 // Cache em memória curto para mídias grandes servidas sob demanda (suporta HTTP Range 206 em vídeos/áudios sem re-consultar o Postgres)
 const MESSAGE_MEDIA_CACHE_TTL_MS = 120_000;
 const messageMediaBinaryCache = new Map<
@@ -22639,6 +22809,10 @@ app.post("/api/v1/chat/send", requireChatEnabled, async (req, res) => {
       senderUserId,
       { strictDelivery: !is_private, senderId: senderUserId || null }
     );
+
+    if (!is_private && sender_type !== "BOT" && sender_type !== "SYSTEM") {
+      void recordFirstHumanResponseIfEmpty(supabaseAdmin, conversation_id);
+    }
 
     // Transmitir via SSE (evitando re-broadcast duplicado se webhook já registrou a mensagem)
     if (!deduplicated) {
@@ -26461,15 +26635,32 @@ const handleStageUpdate = async (req: express.Request, res: express.Response) =>
 
     // Captura estado anterior da conversa antes de finalizar para preservar atendente em CSAT/métricas
     const isFinalizingRequest = targetStageInput === "finalizado" || targetStageInput === "CLOSED";
+    const requestedCloseReason =
+      typeof req.body?.closeReason === "string"
+        ? req.body.closeReason
+        : typeof req.body?.close_reason === "string"
+          ? req.body.close_reason
+          : null;
     let previousConvSnapshot: any = null;
     if (isFinalizingRequest) {
       try {
-        const { data: prevRow } = await supabaseAdmin
+        const { data: prevRow, error: prevErr } = await supabaseAdmin
           .from("chat_conversations")
-          .select("*")
+          .select(
+            "id, store_id, contact_id, status, kanban_stage, assigned_user_id, assigned_user_name, assigned_at, last_assigned_user_id, last_assigned_user_name"
+          )
           .eq("id", conversationId)
           .maybeSingle();
-        previousConvSnapshot = prevRow;
+        if (!prevErr && prevRow) {
+          previousConvSnapshot = prevRow;
+        } else {
+          const { data: fallbackPrev } = await supabaseAdmin
+            .from("chat_conversations")
+            .select("id, store_id, contact_id, status, kanban_stage, assigned_user_id")
+            .eq("id", conversationId)
+            .maybeSingle();
+          previousConvSnapshot = fallbackPrev;
+        }
       } catch {
         // Non-blocking
       }
@@ -26502,6 +26693,14 @@ const handleStageUpdate = async (req: express.Request, res: express.Response) =>
           previousConvSnapshot,
           finalizeAuth.actor || null
         );
+        void handleConversationFinalizedAnalytics(supabaseAdmin, {
+          storeId,
+          candidateStoreIds: finalizeCandidates,
+          conversationId,
+          closeReason: requestedCloseReason,
+          previousConvSnapshot,
+          actor: finalizeAuth.actor || null,
+        });
         if (updated) {
           updated.assigned_user_id = null;
           (updated as any).assigned_user_name = null;

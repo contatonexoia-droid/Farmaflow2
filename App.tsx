@@ -179,7 +179,8 @@ import {
   Smartphone,
   RotateCcw,
   Truck,
-  Bike
+  Bike,
+  BarChart3
 } from "lucide-react";
 
 
@@ -223,6 +224,11 @@ const AdminAnalytics = lazy(() =>
   })),
 );
 const InboxManagement = lazy(() => import("./components/InboxManagement").then((m) => ({ default: m.InboxManagement })));
+const ChatAnalyticsDashboard = lazy(() =>
+  import("./components/ChatAnalyticsDashboard").then((m) => ({
+    default: m.ChatAnalyticsDashboard,
+  })),
+);
 
 const TeamManagement = lazy(() =>
   import("./components/TeamManagement").then((m) => ({
@@ -710,6 +716,7 @@ const App: React.FC = () => {
     | "analytics"
     | "desktop"
     | "chat"
+    | "chat-analytics"
     | "inboxes"
     | "delivery-hub"
     | "delivery-reconciliation"
@@ -4941,7 +4948,7 @@ const App: React.FC = () => {
                         <Laptop size={20} />
                         Aplicativo PC
                       </button>
-                                            <button
+                      <button
                         onClick={() => {
                           setAdminTab("chat");
                           setIsSidebarOpen(false);
@@ -4952,6 +4959,18 @@ const App: React.FC = () => {
                         Central de Chat
                         {!currentTenant?.isChatEnabled && <Lock size={14} className="ml-auto opacity-50" />}
                       </button>
+                      {isFullAccess && Boolean(currentTenant?.isChatEnabled) && (
+                        <button
+                          onClick={() => {
+                            setAdminTab("chat-analytics");
+                            setIsSidebarOpen(false);
+                          }}
+                          className={`w-full flex items-center gap-3 px-6 py-4 rounded-2xl font-bold text-[15px] mb-2 ${adminTab === "chat-analytics" ? "bg-brand text-brand-contrast" : "text-gray-500 hover:bg-gray-50"}`}
+                        >
+                          <BarChart3 size={20} />
+                          Indicadores Chat
+                        </button>
+                      )}
                       <button
                         onClick={() => {
                           setAdminTab("manual");
@@ -5695,6 +5714,31 @@ const App: React.FC = () => {
                         )}
                       </button>
 
+                      {isFullAccess && Boolean(currentTenant?.isChatEnabled) && (
+                        <button
+                          onClick={() => setAdminTab("chat-analytics")}
+                          title={isSidebarCollapsed ? "Indicadores Chat" : undefined}
+                          className={`group relative w-full flex items-center rounded-2xl font-bold text-[14px] transition-all ${
+                            isSidebarCollapsed
+                              ? "justify-center p-3.5"
+                              : "gap-3 px-4 py-3.5"
+                          } ${adminTab === "chat-analytics" ? "bg-brand text-brand-contrast shadow-sm" : "text-gray-600 hover:bg-gray-50 hover:text-gray-900"}`}
+                          style={
+                            adminTab === "chat-analytics"
+                              ? { backgroundColor: currentTenant.primaryColor }
+                              : {}
+                          }
+                        >
+                          <BarChart3 size={19} className="shrink-0" />
+                          {!isSidebarCollapsed && <span className="truncate">Indicadores Chat</span>}
+                          {isSidebarCollapsed && (
+                            <div className="fixed left-24 z-50 pointer-events-none hidden group-hover:flex items-center px-3 py-1.5 bg-gray-900 text-white text-xs font-bold rounded-xl shadow-lg whitespace-nowrap animate-in fade-in zoom-in-95 duration-150">
+                              Indicadores Chat
+                            </div>
+                          )}
+                        </button>
+                      )}
+
                       <button
                         onClick={() => setAdminTab("manual")}
                         title={isSidebarCollapsed ? "Manual de Uso" : undefined}
@@ -6072,6 +6116,28 @@ const App: React.FC = () => {
                     />
                   )
                 )}
+
+                {!isChatOnlyUser &&
+                  !isDeliveryManagerUser &&
+                  !isCourierUser &&
+                  isFullAccess &&
+                  Boolean(currentTenant?.isChatEnabled) &&
+                  adminTab === "chat-analytics" && (
+                    <React.Suspense
+                      fallback={
+                        <div className="p-8 text-center text-gray-400">
+                          Carregando Indicadores da Central de Chat...
+                        </div>
+                      }
+                    >
+                      <ChatAnalyticsDashboard
+                        tenantId={currentTenant.id}
+                        tenantName={currentTenant.name}
+                        currentUser={session?.user}
+                        onOpenConversation={() => setAdminTab("chat")}
+                      />
+                    </React.Suspense>
+                  )}
 
                 {!isChatOnlyUser && !isDeliveryManagerUser && !isCourierUser && adminTab === "manual" && <AdminManual />}
               </div>

@@ -2982,8 +2982,53 @@ export const ChatCentral = ({
     }
   };
 
-  const handleCloseConversation = async () => {
+  const [isCloseReasonPopoverOpen, setIsCloseReasonPopoverOpen] = useState(false);
+  const conversationsWithOrderRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    setIsCloseReasonPopoverOpen(false);
+  }, [selectedConversation?.id]);
+
+  // Suporte para abrir conversa diretamente a partir do alerta de avaliação baixa em Indicadores Chat
+  useEffect(() => {
+    try {
+      const targetConvId = sessionStorage.getItem('ff_open_chat_conv_id');
+      if (!targetConvId || conversations.length === 0) return;
+      const matched = conversations.find((c) => String(c.id) === String(targetConvId));
+      if (matched) {
+        sessionStorage.removeItem('ff_open_chat_conv_id');
+        const isClosedConv =
+          String(matched.status || '').toUpperCase() === 'CLOSED' ||
+          String(matched.kanban_stage || '').toLowerCase() === 'finalizado';
+        setFilter(isClosedConv ? 'finalizadas' : 'todos');
+        setSelectedConversation(matched);
+        setActiveView('CHAT');
+      }
+    } catch {
+      // Non-blocking
+    }
+  }, [conversations]);
+
+  const hasOrderInCurrentConversation = (): boolean => {
+    if (!selectedConversation?.id) return false;
+    if (conversationsWithOrderRef.current.has(String(selectedConversation.id))) {
+      return true;
+    }
+    const recentCutoff = Date.now() - 8 * 60 * 60 * 1000;
+    const hasRecentOrder = customerOrders.some((ord: any) => {
+      const ts = new Date(ord?.created_at || ord?.date || 0).getTime();
+      return Number.isFinite(ts) && ts >= recentCutoff;
+    });
+    if (hasRecentOrder) return true;
+    return messages.some((m: any) => {
+      const txt = String(m?.content || '').toUpperCase();
+      return txt.includes('RESUMO DO PEDIDO') || txt.includes('NOVO PEDIDO RECEBIDO');
+    });
+  };
+
+  const handleCloseConversation = async (closeReason: string = 'sem_motivo') => {
     if (!selectedConversation) return;
+    setIsCloseReasonPopoverOpen(false);
     const convId = selectedConversation.id;
     const currentTenantId = resolveActiveChatTenantId(selectedConversation);
 
@@ -2991,6 +3036,7 @@ export const ChatCentral = ({
       status: 'CLOSED',
       kanban_stage: 'finalizado',
       stage: 'finalizado',
+      close_reason: closeReason,
       is_bot_active: false,
       is_human_controlled: false,
       assigned_user_id: null,
@@ -3026,12 +3072,22 @@ export const ChatCentral = ({
         headers,
         body: JSON.stringify({
           storeId: currentTenantId,
-          stage: 'finalizado'
+          stage: 'finalizado',
+          closeReason,
         })
       });
     } catch (e) {
       console.warn('Erro ao finalizar conversa na API:', e);
     }
+  };
+
+  const handleFinalizarClick = () => {
+    if (!selectedConversation) return;
+    if (hasOrderInCurrentConversation()) {
+      void handleCloseConversation('venda_fechada');
+      return;
+    }
+    setIsCloseReasonPopoverOpen((prev) => !prev);
   };
 
   // Estados de trava visual da conversa selecionada (A = Livre / B = Minha / C = Outro colega)
@@ -3911,19 +3967,70 @@ export const ChatCentral = ({
                           <RotateCcw className="w-3 h-3" />
                           <span className="hidden 2xl:inline">Devolver p/ fila</span>
                         </button>
-                        <button
-                          type="button"
-                          onClick={handleCloseConversation}
-                          title="Finalizar conversa"
-                          className={`flex items-center gap-1 px-2 py-1 text-[11px] font-bold rounded-lg border transition-colors cursor-pointer shrink-0 ${
-                            isDarkTheme
-                              ? 'bg-red-950/50 border-red-800/50 text-red-300 hover:bg-red-900/60'
-                              : 'bg-red-50 hover:bg-red-100 text-red-600 border-red-200'
-                          }`}
-                        >
-                          <CheckCircle2 className="w-3 h-3" />
-                          <span>Finalizar</span>
-                        </button>
+                        <div className="relative shrink-0">
+                          <button
+                            type="button"
+                            onClick={handleFinalizarClick}
+                            title="Finalizar conversa"
+                            className={`flex items-center gap-1 px-2 py-1 text-[11px] font-bold rounded-lg border transition-colors cursor-pointer shrink-0 ${
+                              isDarkTheme
+                                ? 'bg-red-950/50 border-red-800/50 text-red-300 hover:bg-red-900/60'
+                                : 'bg-red-50 hover:bg-red-100 text-red-600 border-red-200'
+                            }`}
+                          >
+                            <CheckCircle2 className="w-3 h-3" />
+                            <span>Finalizar</span>
+                          </button>
+
+                          {isCloseReasonPopoverOpen && (
+                            <>
+                              <div
+                                className="fixed inset-0 z-40"
+                                onClick={() => setIsCloseReasonPopoverOpen(false)}
+                              />
+                              <div
+                                className={`absolute right-0 mt-1.5 w-60 rounded-xl shadow-xl border py-1.5 z-50 ${
+                                  isDarkTheme
+                                    ? 'bg-[#202c33] border-[#2a3942] text-[#e9edef]'
+                                    : 'bg-white border-gray-200 text-gray-800'
+                                }`}
+                              >
+                                <div
+                                  className={`px-3 py-1.5 text-[10px] font-black uppercase tracking-wider border-b ${
+                                    isDarkTheme
+                                      ? 'text-[#8696a0] border-[#2a3942]'
+                                      : 'text-gray-400 border-gray-100'
+                                  }`}
+                                >
+                                  Motivo do encerramento (1 clique)
+                                </div>
+                                {[
+                                  { code: 'venda_fechada', label: 'Venda fechada (Entrega)', badge: 'text-emerald-600' },
+                                  { code: 'retirada_loja', label: 'Vai retirar na loja', badge: 'text-teal-600' },
+                                  { code: 'cliente_parou_responder', label: 'Cliente parou de responder', badge: 'text-amber-600' },
+                                  { code: 'falta_estoque', label: 'Falta de estoque', badge: 'text-red-600' },
+                                  { code: 'preco_frete', label: 'Preço / Frete', badge: 'text-orange-600' },
+                                  { code: 'duvida_informacao', label: 'Apenas dúvida / Informação', badge: 'text-blue-600' },
+                                  { code: 'sem_motivo', label: 'Finalizar sem motivo', badge: 'text-gray-500' },
+                                ].map((opt) => (
+                                  <button
+                                    key={opt.code}
+                                    type="button"
+                                    onClick={() => void handleCloseConversation(opt.code)}
+                                    className={`w-full text-left px-3 py-2 text-xs font-bold flex items-center justify-between transition-colors cursor-pointer ${
+                                      isDarkTheme
+                                        ? 'hover:bg-[#2a3942] text-[#e9edef]'
+                                        : 'hover:bg-gray-50 text-gray-700'
+                                    }`}
+                                  >
+                                    <span>{opt.label}</span>
+                                    <CheckCircle2 className={`w-3.5 h-3.5 shrink-0 ${opt.badge}`} />
+                                  </button>
+                                ))}
+                              </div>
+                            </>
+                          )}
+                        </div>
                       </>
                     ) : selectedIsAssignedToOther ? (
                       <>
@@ -4126,8 +4233,8 @@ export const ChatCentral = ({
                               <button
                                 type="button"
                                 onClick={() => {
-                                  handleCloseConversation();
                                   setIsMenuOpen(false);
+                                  handleFinalizarClick();
                                 }}
                                 className="w-full text-left px-4 py-2.5 text-xs font-bold text-red-600 hover:bg-red-50 flex items-center gap-2"
                               >
@@ -5127,6 +5234,9 @@ export const ChatCentral = ({
                   }}
                   getAuthHeaders={getChatAuthHeaders}
                   onOrderSuccess={(createdOrder, meta) => {
+                    if (selectedConversation?.id) {
+                      conversationsWithOrderRef.current.add(String(selectedConversation.id));
+                    }
                     if (typeof onOrderCreatedLocally === 'function' && createdOrder?.id) {
                       onOrderCreatedLocally(createdOrder);
                     }
