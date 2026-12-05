@@ -22106,7 +22106,10 @@ app.get("/api/v1/chat/conversations", async (req, res) => {
   }
 });
 
-// Busca direta e leve de conversa por ID (Deep-Link para conversas antigas fora do .limit(100))
+const CONVERSATION_SINGLE_SAFE_SCALAR_COLUMNS =
+  "id, store_id, contact_id, inbox_id, assigned_user_id, is_human_controlled, status, kanban_stage, last_message_at, last_message_content, unread_count, is_bot_active, created_at, updated_at";
+
+// Busca direta e leve de conversa por ID (Deep-Link para conversas antigas/finalizadas fora do .limit(100))
 app.get("/api/v1/chat/conversations/:id", async (req, res, next) => {
   try {
     const conversationId = String(req.params.id || "").trim();
@@ -22136,13 +22139,56 @@ app.get("/api/v1/chat/conversations/:id", async (req, res, next) => {
         (req.headers["x-tenant-id"] as string) ||
         "default"
     ).trim();
+    const requestedPhone = String(
+      (req.query.phone as string) || (req.query.customerPhone as string) || ""
+    ).trim();
     const userId =
       (req.query.userId as string) ||
       (req.headers["x-user-id"] as string) ||
       undefined;
     const authHeader = req.headers["authorization"] as string | undefined;
 
-    // 1. Busca a conversa pelo ID usando a mesma projeção leve (sem avatar_url ou blobs pesados)
+    // Resolve se o ator é SUPER_ADMIN de forma segura (header/role, email autorizado ou Bearer token)
+    let isSuperAdminActor =
+      rawRole === "super_admin" ||
+      rawRole === "superadmin" ||
+      (Boolean(userId) && OPERATOR_SUPER_ADMIN_EMAILS.has(String(userId).trim().toLowerCase()));
+
+    let bearerActorEmail = "";
+    const cleanBearer = authHeader ? String(authHeader).replace(/^Bearer\s+/i, "").trim() : "";
+    if (cleanBearer && cleanBearer !== "undefined" && cleanBearer !== "null") {
+      try {
+        const cachedAuth = operatorAuthTokenCache.get(cleanBearer);
+        let authUser = cachedAuth && Date.now() - cachedAuth.ts < OPERATOR_AUTH_TOKEN_CACHE_TTL_MS
+          ? cachedAuth.user
+          : null;
+        if (!authUser) {
+          const { data } = await supabaseAdmin.auth.getUser(cleanBearer);
+          authUser = data?.user || null;
+          if (authUser) {
+            operatorAuthTokenCache.set(cleanBearer, { ts: Date.now(), user: authUser });
+          }
+        }
+        if (authUser) {
+          bearerActorEmail = String(authUser.email || "").trim().toLowerCase();
+          const metaRole = String(
+            authUser.user_metadata?.role || authUser.app_metadata?.role || ""
+          )
+            .trim()
+            .toLowerCase();
+          if (
+            metaRole === "super_admin" ||
+            metaRole === "superadmin" ||
+            (bearerActorEmail && OPERATOR_SUPER_ADMIN_EMAILS.has(bearerActorEmail))
+          ) {
+            isSuperAdminActor = true;
+          }
+        }
+      } catch (_) {}
+    }
+
+    // 1. Busca a conversa pelo ID sem filtrar por status/kanban_stage e sem exigir store_id rígido na query,
+    //    usando cascata de projeções leves (nunca carrega media_url ou avatar_url)
     const runSingleConvQuery = async (cols: string) =>
       supabaseAdmin
         .from("chat_conversations")
@@ -22151,23 +22197,204 @@ app.get("/api/v1/chat/conversations/:id", async (req, res, next) => {
         .limit(1)
         .maybeSingle();
 
+    let lastDbError: any = null;
     let convResult = await runSingleConvQuery(CONVERSATION_LIST_LIGHT_COLUMNS);
     if (convResult.error) {
+      lastDbError = convResult.error;
       convResult = await runSingleConvQuery(CONVERSATION_LIST_FALLBACK_COLUMNS);
     }
+    if (convResult.error) {
+      lastDbError = convResult.error;
+      convResult = await runSingleConvQuery("*, contact:chat_contacts(id, name, phone_number)");
+    }
+    if (convResult.error) {
+      lastDbError = convResult.error;
+      convResult = await runSingleConvQuery(CONVERSATION_SINGLE_SAFE_SCALAR_COLUMNS);
+    }
+    if (convResult.error) {
+      lastDbError = convResult.error;
+      convResult = await runSingleConvQuery("*");
+    }
 
-    if (convResult.error || !convResult.data) {
+    let rawConv: any = !convResult.error && convResult.data ? { ...(convResult.data as any) } : null;
+
+    if (!rawConv) {
+      try {
+        const storeMemConv = await chatStore.getConversationById(conversationId);
+        if (storeMemConv) {
+          rawConv = { ...storeMemConv };
+        }
+      } catch (_) {}
+    }
+
+    const requestedStoreCandidates =
+      requestedStoreId && requestedStoreId !== "default" && requestedStoreId.toUpperCase() !== "ALL"
+        ? await resolveStoreCandidateIdsCached(requestedStoreId)
+        : ([] as string[]);
+
+    // 1b. Fallback por telefone + loja (quando o ID do alerta CSAT aponta para conversa antiga/mesclada ou não foi encontrado diretamente)
+    if (!rawConv) {
+      let phoneHint = requestedPhone;
+      let storeHint = requestedStoreId;
+
+      // Se o front ainda não enviou phone, tenta obter phone/store da própria pesquisa CSAT pelo conversation_id
+      if (!phoneHint) {
+        try {
+          const { data: csatHint } = await supabaseAdmin
+            .from("chat_csat_surveys")
+            .select("customer_phone, store_id")
+            .eq("conversation_id", conversationId)
+            .limit(1)
+            .maybeSingle();
+          if (csatHint?.customer_phone) {
+            phoneHint = String(csatHint.customer_phone).trim();
+          }
+          if ((!storeHint || storeHint === "default" || storeHint.toUpperCase() === "ALL") && csatHint?.store_id) {
+            storeHint = String(csatHint.store_id).trim();
+          }
+        } catch (_) {}
+      }
+
+      const phoneDigits = String(phoneHint || "").replace(/\D/g, "");
+      if (phoneDigits.length >= 8) {
+        try {
+          const allowedPhoneStoreKeys = new Set<string>();
+          if (storeHint && storeHint !== "default" && storeHint.toUpperCase() !== "ALL") {
+            const hintCands = await resolveStoreCandidateIdsCached(storeHint);
+            allowedPhoneStoreKeys.add(storeHint);
+            hintCands.forEach((c) => allowedPhoneStoreKeys.add(c));
+          }
+          if (requestedStoreId && requestedStoreId !== "default" && requestedStoreId.toUpperCase() !== "ALL") {
+            allowedPhoneStoreKeys.add(requestedStoreId);
+            requestedStoreCandidates.forEach((c) => allowedPhoneStoreKeys.add(c));
+
+            // Se requestedStoreId faz parte de rede Matriz, inclui também lojas da mesma rede
+            const reqLookupIds = Array.from(new Set([requestedStoreId, ...requestedStoreCandidates].filter(Boolean)));
+            const reqTenants = await fetchTenantRowsLight((cols) =>
+              supabaseAdmin.from("tenants").select(cols).in("id", reqLookupIds)
+            );
+            const anchorT = reqTenants[0];
+            if (anchorT && (anchorT.is_network_master || anchorT.network_id)) {
+              const masterKey = anchorT.network_id || anchorT.id;
+              const cleanMaster = normalizeOperatorStoreKey(masterKey);
+              const masterVars = Array.from(new Set([masterKey, cleanMaster, cleanMaster ? `store_${cleanMaster}` : ""].filter(Boolean)));
+              const orClause = masterVars.flatMap((mid) => [`id.eq.${mid}`, `network_id.eq.${mid}`]).join(",");
+              const netRows = await fetchTenantRowsLight((cols) =>
+                supabaseAdmin.from("tenants").select(cols).or(orClause)
+              );
+              const netCands = await Promise.all(
+                netRows.map((nt) => resolveStoreCandidateIdsCached(nt.id))
+              );
+              netRows.forEach((nt) => allowedPhoneStoreKeys.add(nt.id));
+              netCands.flat().forEach((c) => allowedPhoneStoreKeys.add(c));
+            }
+          }
+
+          const searchStores = Array.from(allowedPhoneStoreKeys).filter(Boolean);
+          const phoneSuffix = phoneDigits.slice(-8);
+          if (searchStores.length > 0 || isSuperAdminActor) {
+            let contactsQ = supabaseAdmin
+              .from("chat_contacts")
+              .select("id, store_id, name, phone_number")
+              .ilike("phone_number", `%${phoneSuffix}%`)
+              .limit(15);
+            if (searchStores.length > 0) {
+              contactsQ = contactsQ.in("store_id", searchStores);
+            }
+            const { data: matchedContacts } = await contactsQ;
+            const exactContacts = Array.isArray(matchedContacts)
+              ? matchedContacts.filter((c: any) => {
+                  const cd = String(c?.phone_number || "").replace(/\D/g, "");
+                  return cd.length >= 8 && cd.endsWith(phoneSuffix);
+                })
+              : [];
+
+            if (exactContacts.length > 0) {
+              const contactIds = exactContacts.map((c: any) => c.id).filter(Boolean);
+              const runPhoneConvQuery = async (cols: string) => {
+                let q = supabaseAdmin
+                  .from("chat_conversations")
+                  .select(cols)
+                  .in("contact_id", contactIds)
+                  .order("last_message_at", { ascending: false })
+                  .limit(1);
+                if (searchStores.length > 0) {
+                  q = q.in("store_id", searchStores);
+                }
+                return q.maybeSingle();
+              };
+
+              let phoneConvRes = await runPhoneConvQuery(CONVERSATION_LIST_LIGHT_COLUMNS);
+              if (phoneConvRes.error) {
+                phoneConvRes = await runPhoneConvQuery(CONVERSATION_LIST_FALLBACK_COLUMNS);
+              }
+              if (phoneConvRes.error) {
+                phoneConvRes = await runPhoneConvQuery(CONVERSATION_SINGLE_SAFE_SCALAR_COLUMNS);
+              }
+              if (!phoneConvRes.error && phoneConvRes.data) {
+                rawConv = { ...(phoneConvRes.data as any) };
+                if (!rawConv.contact) {
+                  const matchedContact = exactContacts.find((c: any) => String(c.id) === String(rawConv.contact_id)) || exactContacts[0];
+                  if (matchedContact) {
+                    rawConv.contact = {
+                      id: matchedContact.id,
+                      name: matchedContact.name || null,
+                      phone_number: matchedContact.phone_number || "",
+                    };
+                  }
+                }
+              }
+            }
+          }
+        } catch (phoneFallbackErr: any) {
+          console.warn("[Chat API][phone fallback /conversations/:id]:", phoneFallbackErr?.message || phoneFallbackErr);
+        }
+      }
+    }
+
+    if (!rawConv) {
+      console.warn("[Chat API][404 /conversations/:id]", {
+        conversationId,
+        requestedStoreId,
+        requestedPhone: requestedPhone || null,
+        userId: userId || null,
+        lastDbError: lastDbError?.message || lastDbError || null,
+      });
       return res.status(404).json({
         success: false,
         error: "Conversa não encontrada ou removida.",
       });
     }
 
-    const conv: any = { ...(convResult.data as any) };
+    const conv: any = rawConv;
+
+    // Garante contato leve sem avatar_url caso a query tenha usado colunas escalares ou "*"
+    if (conv.contact && typeof conv.contact === "object" && "avatar_url" in conv.contact) {
+      const { avatar_url: _dropAvatar, ...lightContact } = conv.contact;
+      conv.contact = lightContact;
+    }
+    if (!conv.contact && conv.contact_id) {
+      try {
+        const { data: contactRow } = await supabaseAdmin
+          .from("chat_contacts")
+          .select("id, name, phone_number")
+          .eq("id", conv.contact_id)
+          .limit(1)
+          .maybeSingle();
+        if (contactRow) {
+          conv.contact = {
+            id: contactRow.id,
+            name: contactRow.name || null,
+            phone_number: contactRow.phone_number || "",
+          };
+        }
+      } catch (_) {}
+    }
+
     const convStoreId = String(conv.store_id || requestedStoreId || "default").trim();
 
     // 2. Valida acesso do operador e vínculo da loja/rede via resolveOperatorAccessContext
-    const [opCtx, requestedStoreCandidates, convStoreCandidates] = await Promise.all([
+    const [opCtx, convStoreCandidates] = await Promise.all([
       resolveOperatorAccessContext(
         convStoreId,
         userId,
@@ -22176,9 +22403,6 @@ app.get("/api/v1/chat/conversations/:id", async (req, res, next) => {
         req.headers["x-user-id"] as string,
         req.headers["x-user-role"] as string
       ),
-      requestedStoreId && requestedStoreId !== "default"
-        ? resolveStoreCandidateIdsCached(requestedStoreId)
-        : Promise.resolve([] as string[]),
       convStoreId && convStoreId !== "default"
         ? resolveStoreCandidateIdsCached(convStoreId)
         : Promise.resolve([] as string[]),
@@ -22190,41 +22414,108 @@ app.get("/api/v1/chat/conversations/:id", async (req, res, next) => {
 
     // Verifica isolamento multi-tenant caso o storeId solicitado não coincida diretamente com conv.store_id
     if (
+      !isSuperAdminActor &&
       requestedStoreId &&
       requestedStoreId !== "default" &&
-      requestedStoreId.toUpperCase() !== "ALL" &&
       convStoreId !== requestedStoreId
     ) {
-      const reqSet = new Set(
-        [requestedStoreId, ...requestedStoreCandidates].map((s) => s.toLowerCase())
-      );
-      const convSet = [convStoreId, ...convStoreCandidates].map((s) => s.toLowerCase());
-      const sameStoreVariant = convSet.some((c) => reqSet.has(c));
+      const reqSet = new Set<string>();
+      for (const s of [requestedStoreId, ...requestedStoreCandidates]) {
+        if (!s) continue;
+        reqSet.add(s.toLowerCase());
+        reqSet.add(normalizeOperatorStoreKey(s));
+      }
+      const convSet = new Set<string>();
+      for (const s of [convStoreId, ...convStoreCandidates]) {
+        if (!s) continue;
+        convSet.add(s.toLowerCase());
+        convSet.add(normalizeOperatorStoreKey(s));
+      }
+
+      const sameStoreVariant = Array.from(convSet).some((c) => reqSet.has(c));
 
       if (!sameStoreVariant) {
-        // Verifica se pertencem à mesma rede (Matriz + Filial)
-        const { data: tenantPair } = await supabaseAdmin
-          .from("tenants")
-          .select("id, network_id, is_network_master")
-          .in("id", Array.from(new Set([...requestedStoreCandidates, ...convStoreCandidates, requestedStoreId, convStoreId])));
+        let sameNetworkAuthorized = false;
 
-        let sameNetwork = false;
-        if (Array.isArray(tenantPair) && tenantPair.length >= 2) {
-          const masterIds = new Set(
-            tenantPair
-              .map((t: any) =>
-                t.network_id
-                  ? String(t.network_id).trim()
-                  : t.is_network_master
-                    ? String(t.id).trim()
-                    : null
-              )
-              .filter(Boolean)
-          );
-          sameNetwork = masterIds.size === 1;
+        // Se o próprio usuário já tem a unidade da conversa na lista de lojas autorizadas (ex.: tenant_users.allowed_branch_ids / matriz)
+        const opTenantNorms = new Set(
+          (opCtx.operatorTenantIds || []).map((t) => normalizeOperatorStoreKey(t)).filter(Boolean)
+        );
+        if (Array.from(convSet).some((c) => opTenantNorms.has(c))) {
+          sameNetworkAuthorized = true;
         }
 
-        if (!sameNetwork && rawRole !== "super_admin") {
+        if (!sameNetworkAuthorized && requestedStoreId.toUpperCase() !== "ALL") {
+          const allTenantIdsToLookup = Array.from(
+            new Set([...requestedStoreCandidates, ...convStoreCandidates, requestedStoreId, convStoreId].filter(Boolean))
+          );
+
+          let tenantRows = await fetchTenantRowsLight((cols) =>
+            supabaseAdmin.from("tenants").select(cols).in("id", allTenantIdsToLookup)
+          );
+
+          if (tenantRows.length < 2) {
+            try {
+              const slugRows = await fetchTenantRowsLight((cols) =>
+                supabaseAdmin.from("tenants").select(cols).in("slug", allTenantIdsToLookup)
+              );
+              const seenIds = new Set(tenantRows.map((t) => t.id));
+              for (const sr of slugRows) {
+                if (!seenIds.has(sr.id)) {
+                  tenantRows.push(sr);
+                  seenIds.add(sr.id);
+                }
+              }
+            } catch (_) {}
+          }
+
+          const matchesReqTenant = (t: MatrixNetworkStoreRecord) =>
+            reqSet.has(t.id.toLowerCase()) ||
+            reqSet.has(normalizeOperatorStoreKey(t.id)) ||
+            (t.slug ? reqSet.has(t.slug.toLowerCase()) : false);
+
+          const matchesConvTenant = (t: MatrixNetworkStoreRecord) =>
+            convSet.has(t.id.toLowerCase()) ||
+            convSet.has(normalizeOperatorStoreKey(t.id)) ||
+            (t.slug ? convSet.has(t.slug.toLowerCase()) : false);
+
+          const reqTenantRow = tenantRows.find(matchesReqTenant);
+          const convTenantRow = tenantRows.find(matchesConvTenant);
+
+          if (reqTenantRow && convTenantRow) {
+            const reqMasterKey = normalizeOperatorStoreKey(reqTenantRow.network_id || reqTenantRow.id);
+            const convMasterKey = normalizeOperatorStoreKey(convTenantRow.network_id || convTenantRow.id);
+            const sharesNetwork =
+              Boolean(reqMasterKey) &&
+              Boolean(convMasterKey) &&
+              reqMasterKey === convMasterKey;
+
+            const actorMatchesMasterEmail =
+              Boolean(bearerActorEmail) &&
+              (reqTenantRow.admin_email === bearerActorEmail ||
+                convTenantRow.admin_email === bearerActorEmail);
+
+            const isReqMasterOrMatrixAdmin =
+              !opCtx.isOperator &&
+              (reqTenantRow.is_network_master ||
+                normalizeOperatorStoreKey(convTenantRow.network_id || "") ===
+                  normalizeOperatorStoreKey(reqTenantRow.id) ||
+                actorMatchesMasterEmail);
+
+            if (sharesNetwork && isReqMasterOrMatrixAdmin) {
+              sameNetworkAuthorized = true;
+            }
+          }
+        }
+
+        if (!sameNetworkAuthorized) {
+          console.warn("[Chat API][403 /conversations/:id] cross-tenant blocked", {
+            conversationId,
+            requestedStoreId,
+            convStoreId,
+            userId: userId || null,
+            rawRole: rawRole || null,
+          });
           return res.status(403).json({
             success: false,
             error: "Acesso negado: esta conversa pertence a outra unidade fora da sua rede.",
@@ -22264,6 +22555,12 @@ app.get("/api/v1/chat/conversations/:id", async (req, res, next) => {
           (conv.department && validAllowedDepts.has(normalizeDepartmentText(conv.department)));
 
         if (!canSee) {
+          console.warn("[Chat API][403 /conversations/:id] operator scope blocked", {
+            conversationId,
+            convStoreId,
+            userId: userId || null,
+            rawRole: rawRole || null,
+          });
           return res.status(403).json({
             success: false,
             error: "Acesso negado a esta conversa.",

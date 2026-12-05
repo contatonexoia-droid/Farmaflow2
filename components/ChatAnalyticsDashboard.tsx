@@ -32,6 +32,7 @@ interface NetworkTenantOption {
 export interface ChatAnalyticsDeepLinkRequest {
   conversationId: string;
   storeId?: string;
+  customerPhone?: string;
   requestedAt: number;
 }
 
@@ -575,14 +576,20 @@ export const ChatAnalyticsDashboard: React.FC<ChatAnalyticsDashboardProps> = ({
     }
   };
 
-  const handleJumpToConversation = (conversationId: string, itemStoreId?: string) => {
+  const handleJumpToConversation = (
+    conversationId: string,
+    itemStoreId?: string,
+    customerPhone?: string
+  ) => {
     const cleanConvId = String(conversationId || '').trim();
     if (!cleanConvId) return;
     const resolvedStoreId =
       itemStoreId || (selectedStoreFilter !== 'ALL' ? selectedStoreFilter : effectiveStoreId);
+    const cleanPhone = String(customerPhone || '').trim();
     const payload: ChatAnalyticsDeepLinkRequest = {
       conversationId: cleanConvId,
       storeId: resolvedStoreId,
+      ...(cleanPhone ? { customerPhone: cleanPhone } : {}),
       requestedAt: Date.now(),
     };
     try {
@@ -1329,7 +1336,13 @@ export const ChatAnalyticsDashboard: React.FC<ChatAnalyticsDashboardProps> = ({
 
                 <button
                   type="button"
-                  onClick={() => handleJumpToConversation(item.conversationId, item.storeId)}
+                  onClick={() =>
+                    handleJumpToConversation(
+                      item.conversationId,
+                      item.storeId,
+                      item.customerPhone
+                    )
+                  }
                   className="px-3 py-2 rounded-xl bg-white hover:bg-slate-100 text-slate-800 border border-slate-300 text-xs font-bold flex items-center gap-1.5 shrink-0 transition-colors cursor-pointer shadow-2xs"
                 >
                   <span>Abrir conversa</span>

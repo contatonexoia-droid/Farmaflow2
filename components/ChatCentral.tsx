@@ -1703,6 +1703,7 @@ export const ChatCentral = ({
       const assignedToMe = isConversationAssignedToIdentifiers(selectedConversation, operatorIdentifiers);
       if (!assignedToMe && !allowedInboxIds.includes(selectedConversation.inbox_id)) {
         setSelectedConversation(null);
+        setActiveView('LIST');
         toast.error("Acesso negado: Você não tem permissão para visualizar conversas desta caixa de entrada.");
       }
     }
@@ -1952,7 +1953,14 @@ export const ChatCentral = ({
             } catch (_) {}
           } else {
             if (!isOperador || inboxes.length > 0) {
-              setConversations([]);
+              setConversations((prev) => {
+                const activeId = selectedChatIdRef.current;
+                if (activeId && !userClosedChatRef.current) {
+                  const pinnedFromPrev = prev.find((c: any) => String(c.id) === String(activeId));
+                  if (pinnedFromPrev) return [pinnedFromPrev];
+                }
+                return [];
+              });
             }
           }
           return;
@@ -3394,10 +3402,11 @@ export const ChatCentral = ({
     setIsCloseReasonPopoverOpen(false);
   }, [selectedConversation?.id]);
 
-  // Deep-Link Direto: abre imediatamente a conversa no modo Chat em Lista (mesmo fora das 100 mais recentes)
+  // Deep-Link Direto: abre imediatamente a conversa no modo Chat em Lista (mesmo fora das 100 mais recentes / Finalizados)
   useEffect(() => {
     let targetConvId = String(initialConversationRequest?.conversationId || '').trim();
     let targetStoreId = String(initialConversationRequest?.storeId || '').trim();
+    let targetPhone = String(initialConversationRequest?.customerPhone || '').trim();
     let requestedAt = Number(initialConversationRequest?.requestedAt || 0);
 
     if (!targetConvId) {
@@ -3408,6 +3417,7 @@ export const ChatCentral = ({
           if (parsed?.conversationId) {
             targetConvId = String(parsed.conversationId).trim();
             targetStoreId = String(parsed.storeId || '').trim();
+            targetPhone = String(parsed.customerPhone || '').trim();
             requestedAt = Number(parsed.requestedAt || 1);
           }
         } else {
@@ -3424,11 +3434,14 @@ export const ChatCentral = ({
 
     if (!targetConvId) return;
 
-    const requestKey = `${targetConvId}::${requestedAt}`;
+    const requestKey = `${targetConvId}::${requestedAt}::${targetStoreId || tenantId || ''}`;
     if (lastHandledDeepLinkKeyRef.current === requestKey) return;
     lastHandledDeepLinkKeyRef.current = requestKey;
 
+    let completed = false;
+
     const clearDeepLinkTrigger = () => {
+      completed = true;
       try {
         sessionStorage.removeItem('ff_open_chat_conv_id');
         sessionStorage.removeItem('ff_open_chat_deep_link');
@@ -3440,10 +3453,10 @@ export const ChatCentral = ({
       }
     };
 
-    // 1. Força imediatamente o modo Chat em Lista ('SPLIT') e limpa buscas que esconderiam a conversa
+    // 1. Força imediatamente o modo Chat em Lista ('SPLIT') e limpa buscas que esconderiam a conversa.
+    // IMPORTANTE: NÃO muda activeView para 'CHAT' antes de resolver a conversa, evitando tela vazia bege no mobile.
     userClosedChatRef.current = false;
     setChatDisplayMode('SPLIT');
-    setActiveView('CHAT');
     setSearchQuery('');
     setSelectedInboxId('all');
     setSelectedTeamId('all');
@@ -3487,7 +3500,7 @@ export const ChatCentral = ({
 
       return {
         ...c,
-        contact: c.contact || { name: 'Cliente sem nome', phone_number: '' },
+        contact: c.contact || { name: 'Cliente sem nome', phone_number: targetPhone || '' },
         is_human_controlled: isHuman,
         is_bot_active: !isClosed && !isHuman && c.is_bot_active !== false,
         kanban_stage: stage,
@@ -3512,7 +3525,7 @@ export const ChatCentral = ({
         ...prev.filter((item) => String(item.id) !== String(normalized.id)),
       ]);
 
-      // 4. Seleciona a conversa e dispara o carregamento imediato do histórico de mensagens
+      // 4. Seleciona a conversa, só então alterna para 'CHAT' no mobile, e carrega o histórico de mensagens
       userClosedChatRef.current = false;
       selectedChatIdRef.current = String(normalized.id);
       prepareConversationTransition(normalized);
@@ -3534,7 +3547,7 @@ export const ChatCentral = ({
       return;
     }
 
-    // Se não existir localmente (ex.: conversa antiga fora do .limit(100)), busca direto pelo endpoint leve GET /api/v1/chat/conversations/:id
+    // Se não existir localmente (ex.: conversa antiga/finalizada fora do .limit(100)), busca direto pelo endpoint leve GET /api/v1/chat/conversations/:id
     let isCancelled = false;
     (async () => {
       try {
@@ -3545,11 +3558,12 @@ export const ChatCentral = ({
           currentUser?.tenant_id ||
           localStorage.getItem('ff_tenant_id') ||
           'default';
+        const effectiveActorId = String(effectiveUserId || userId || '').trim();
 
         const headers: Record<string, string> = {
           'x-tenant-id': effectiveStoreId,
         };
-        if (userId) headers['x-user-id'] = String(userId);
+        if (effectiveActorId) headers['x-user-id'] = effectiveActorId;
         if (cleanRole) headers['x-user-role'] = String(cleanRole);
 
         try {
@@ -3563,8 +3577,9 @@ export const ChatCentral = ({
           tenantId: effectiveStoreId,
           storeId: effectiveStoreId,
         });
-        if (userId) qs.set('userId', String(userId));
+        if (effectiveActorId) qs.set('userId', effectiveActorId);
         if (cleanRole) qs.set('role', String(cleanRole));
+        if (targetPhone) qs.set('phone', targetPhone);
 
         const res = await fetch(
           `/api/v1/chat/conversations/${encodeURIComponent(targetConvId)}?${qs.toString()}`,
@@ -3573,15 +3588,18 @@ export const ChatCentral = ({
 
         if (isCancelled) return;
 
-        if (res.status === 404) {
-          toast.error('Conversa não encontrada ou removida.');
-          clearDeepLinkTrigger();
-          return;
-        }
-
         const json = await res.json().catch(() => ({}));
+        if (isCancelled) return;
+
         if (!res.ok || !json?.data?.id) {
-          toast.error(json?.error || 'Conversa não encontrada ou removida.');
+          setActiveView('LIST');
+          if (res.status === 403) {
+            toast.error(json?.error || 'Sem permissão para abrir esta conversa.');
+          } else if (res.status === 404) {
+            toast.error(json?.error || 'Conversa não encontrada ou removida.');
+          } else {
+            toast.error(json?.error || 'Erro ao abrir a conversa. Tente novamente.');
+          }
           clearDeepLinkTrigger();
           return;
         }
@@ -3589,7 +3607,8 @@ export const ChatCentral = ({
         openTargetConversationNow(json.data);
       } catch {
         if (!isCancelled) {
-          toast.error('Não foi possível abrir a conversa selecionada.');
+          setActiveView('LIST');
+          toast.error('Erro de conexão ao abrir a conversa selecionada.');
           clearDeepLinkTrigger();
         }
       }
@@ -3597,11 +3616,15 @@ export const ChatCentral = ({
 
     return () => {
       isCancelled = true;
+      if (!completed) {
+        lastHandledDeepLinkKeyRef.current = null;
+      }
     };
   }, [
     initialConversationRequest?.conversationId,
     initialConversationRequest?.requestedAt,
     initialConversationRequest?.storeId,
+    initialConversationRequest?.customerPhone,
     tenantId,
   ]);
 
@@ -5686,7 +5709,7 @@ export const ChatCentral = ({
               </>
             ) : (
               <div
-                className={`flex-1 flex-col items-center justify-center p-8 text-center hidden md:flex border-b-[6px] border-[#00a884] ${
+                className={`flex-1 flex flex-col items-center justify-center p-8 text-center border-b-[6px] border-[#00a884] ${
                   isDarkTheme
                     ? 'bg-[#222e35] text-[#8696a0]'
                     : 'bg-[#f0f2f5] text-[#667781]'
@@ -5703,8 +5726,16 @@ export const ChatCentral = ({
                   Central de Atendimento WhatsApp Web
                 </h3>
                 <p className="text-xs max-w-sm">
-                  Selecione uma conversa à esquerda para visualizar as mensagens, consultar o catálogo ou montar o pedido do cliente.
+                  Selecione uma conversa na lista para visualizar as mensagens, consultar o catálogo ou montar o pedido do cliente.
                 </p>
+                <button
+                  type="button"
+                  onClick={handleBackToList}
+                  className="md:hidden mt-4 px-4 py-2 rounded-xl bg-[#00a884] hover:bg-[#008f6f] text-white text-xs font-bold flex items-center gap-1.5 shadow-sm cursor-pointer"
+                >
+                  <ChevronLeft className="w-4 h-4" />
+                  <span>Voltar para a lista de conversas</span>
+                </button>
               </div>
             )}
           </div>

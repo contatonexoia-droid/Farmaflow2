@@ -781,6 +781,7 @@ const App: React.FC = () => {
   const [pendingChatDeepLink, setPendingChatDeepLink] = useState<{
     conversationId: string;
     storeId?: string;
+    customerPhone?: string;
     requestedAt: number;
   } | null>(null);
 
@@ -6180,6 +6181,9 @@ const App: React.FC = () => {
                           setPendingChatDeepLink({
                             conversationId: req.conversationId,
                             storeId: targetStoreId || currentTenant?.id,
+                            customerPhone: req.customerPhone
+                              ? String(req.customerPhone).trim()
+                              : undefined,
                             requestedAt: req.requestedAt || Date.now(),
                           });
                           setAdminTab("chat");
