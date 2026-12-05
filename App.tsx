@@ -6134,6 +6134,9 @@ const App: React.FC = () => {
                         tenantId={currentTenant.id}
                         tenantName={currentTenant.name}
                         currentUser={session?.user}
+                        userRole={session?.role}
+                        isMatrixAdmin={isMatrixAdmin}
+                        networkTenants={networkTenants}
                         onOpenConversation={() => setAdminTab("chat")}
                       />
                     </React.Suspense>

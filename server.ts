@@ -22210,32 +22210,6 @@ app.post("/api/v1/chat/conversations/:id/takeover", async (req, res) => {
 // INDICADORES GERENCIAIS DA CENTRAL DE CHAT E PESQUISA CSAT
 // ============================================================================
 async function resolveChatAnalyticsOperatorAccess(req: express.Request) {
-  const requestedStoreId = String(
-    req.query?.storeId ||
-      req.query?.tenantId ||
-      req.body?.storeId ||
-      req.body?.tenantId ||
-      req.headers["x-tenant-id"] ||
-      ""
-  ).trim();
-
-  const auth = await authenticateChatAssignmentUser(
-    supabaseAdmin,
-    req,
-    resolveStoreCandidateIdsCached,
-    requestedStoreId || undefined
-  );
-
-  if (auth.actor) {
-    return {
-      allowed: true as const,
-      storeId: auth.actor.storeId,
-      candidateStoreIds: auth.actor.candidateStoreIds,
-      actor: auth.actor,
-    };
-  }
-
-  // Fallback para resolveOperatorAccessContext (suporta fluxos de sessão legados/headers validados)
   const rawRole = String(req.headers["x-user-role"] || "").trim().toLowerCase();
   if (rawRole.includes("courier") || rawRole.includes("entregador") || rawRole.includes("motoboy")) {
     return {
@@ -22245,29 +22219,297 @@ async function resolveChatAnalyticsOperatorAccess(req: express.Request) {
     };
   }
 
+  const requestedStoreId = String(
+    req.query?.storeId ||
+      req.query?.tenantId ||
+      req.body?.storeId ||
+      req.body?.tenantId ||
+      req.headers["x-tenant-id"] ||
+      ""
+  ).trim();
+
+  const baseStoreId = String(
+    req.query?.baseStoreId ||
+      req.body?.baseStoreId ||
+      req.headers["x-tenant-id"] ||
+      ""
+  ).trim();
+
+  const scopeParam = String(req.query?.scope || req.body?.scope || "").trim().toLowerCase();
+  const isRequestedConsolidated =
+    requestedStoreId.toUpperCase() === "ALL" ||
+    scopeParam === "network" ||
+    scopeParam === "all";
+
+  const anchorStoreId =
+    !isRequestedConsolidated && requestedStoreId ? requestedStoreId : baseStoreId;
+
+  if (!anchorStoreId) {
+    return {
+      allowed: false as const,
+      status: 400,
+      error: "Identificador da loja (storeId) é obrigatório.",
+    };
+  }
+
   const rawUserId = String(req.headers["x-user-id"] || "").trim();
-  if (requestedStoreId && (rawUserId || req.headers["authorization"])) {
-    const opCtx = await resolveOperatorAccessContext(
-      requestedStoreId,
+  const authHeader = (req.headers["authorization"] as string) || undefined;
+
+  const [auth, opCtx] = await Promise.all([
+    authenticateChatAssignmentUser(
+      supabaseAdmin,
+      req,
+      resolveStoreCandidateIdsCached,
+      anchorStoreId
+    ),
+    resolveOperatorAccessContext(
+      anchorStoreId,
       rawUserId || undefined,
       rawRole || undefined,
-      (req.headers["authorization"] as string) || undefined
-    );
+      authHeader
+    ),
+  ]);
+
+  let isAuthenticated = false;
+  let actor = auth.actor || null;
+
+  if (actor) {
+    isAuthenticated = true;
+  } else if (rawUserId || authHeader) {
     if (!opCtx.isOperator || opCtx.operatorTenantIds.length > 0) {
-      const candidates = await resolveStoreCandidateIdsCached(requestedStoreId);
-      return {
-        allowed: true as const,
-        storeId: requestedStoreId,
-        candidateStoreIds: candidates,
-        actor: null,
-      };
+      isAuthenticated = true;
     }
   }
 
+  if (!isAuthenticated) {
+    return {
+      allowed: false as const,
+      status: auth.status || 401,
+      error: auth.error || "Não autorizado.",
+    };
+  }
+
+  const effectiveRole = String(actor?.role || rawRole || "").trim().toLowerCase();
+  if (
+    effectiveRole.includes("courier") ||
+    effectiveRole.includes("entregador") ||
+    effectiveRole.includes("motoboy")
+  ) {
+    return {
+      allowed: false as const,
+      status: 403,
+      error: "Perfil de entregador não possui acesso aos indicadores da Central de Chat.",
+    };
+  }
+
+  const anchorCandidates = await resolveStoreCandidateIdsCached(anchorStoreId);
+
+  // Busca dados da loja âncora para identificar se faz parte de uma Rede/Matriz
+  const { data: anchorRows } = await supabaseAdmin
+    .from("tenants")
+    .select("id, name, slug, is_network_master, network_id, admin_email, owner_id")
+    .in("id", anchorCandidates.length > 0 ? anchorCandidates : [anchorStoreId])
+    .limit(1);
+
+  let anchorTenant: any = anchorRows?.[0] || null;
+  if (!anchorTenant) {
+    const { data: bySlugRows } = await supabaseAdmin
+      .from("tenants")
+      .select("id, name, slug, is_network_master, network_id, admin_email, owner_id")
+      .eq("slug", anchorStoreId)
+      .limit(1);
+    anchorTenant = bySlugRows?.[0] || null;
+  }
+
+  const canonicalAnchorId = String(anchorTenant?.id || anchorStoreId).trim();
+  const masterNetworkId = anchorTenant?.network_id
+    ? String(anchorTenant.network_id).trim()
+    : anchorTenant?.is_network_master === true
+      ? String(anchorTenant.id).trim()
+      : null;
+
+  let networkTenants: Array<{
+    id: string;
+    name: string;
+    slug?: string | null;
+    is_network_master?: boolean | null;
+    network_id?: string | null;
+    admin_email?: string | null;
+    owner_id?: string | null;
+  }> = [];
+
+  if (masterNetworkId) {
+    const { data: netRows } = await supabaseAdmin
+      .from("tenants")
+      .select("id, name, slug, is_network_master, network_id, admin_email, owner_id")
+      .or(`id.eq.${masterNetworkId},network_id.eq.${masterNetworkId}`);
+
+    if (Array.isArray(netRows) && netRows.length > 0) {
+      networkTenants = [...netRows].sort((a, b) => {
+        const aIsMaster = a.id === masterNetworkId || a.is_network_master === true;
+        const bIsMaster = b.id === masterNetworkId || b.is_network_master === true;
+        if (aIsMaster && !bIsMaster) return -1;
+        if (!aIsMaster && bIsMaster) return 1;
+        return String(a.name || "").localeCompare(String(b.name || ""), "pt-BR");
+      });
+    }
+  }
+
+  // Verifica se o usuário tem permissão real de Matriz/Rede
+  const restrictedSingleStoreRoles = new Set([
+    "operador",
+    "balconista",
+    "atendente",
+    "chat_agent",
+    "chat_only",
+    "farmaceutico",
+    "farmacêutico",
+    "caixa",
+    "vendedor",
+    "entregador",
+    "delivery_manager",
+    "courier",
+    "gerente",
+  ]);
+  const explicitMatrixRoles = new Set([
+    "matriz",
+    "admin_matriz",
+    "network_admin",
+    "master",
+    "super_admin",
+  ]);
+
+  const isRestrictedOperator =
+    opCtx.isOperator || restrictedSingleStoreRoles.has(effectiveRole);
+
+  const masterTenantRecord =
+    networkTenants.find((t) => t.id === masterNetworkId || t.is_network_master === true) ||
+    anchorTenant;
+
+  const actorUserId = String(actor?.userId || rawUserId || "").trim();
+  const actorEmail = String(actor?.email || "").trim().toLowerCase();
+  const isMasterOwnerOrAdmin =
+    Boolean(masterTenantRecord) &&
+    ((actorUserId && String(masterTenantRecord.owner_id || "").trim() === actorUserId) ||
+      (actorEmail &&
+        String(masterTenantRecord.admin_email || "").trim().toLowerCase() === actorEmail));
+
+  const clientMatrixHeader =
+    String(req.headers["x-is-matrix-admin"] || "").trim().toLowerCase() === "true";
+
+  const isNetworkCapable =
+    !isRestrictedOperator &&
+    Boolean(masterNetworkId) &&
+    networkTenants.length > 1 &&
+    (Boolean(actor?.isSuperAdmin) ||
+      explicitMatrixRoles.has(effectiveRole) ||
+      isMasterOwnerOrAdmin ||
+      ((effectiveRole === "owner" || effectiveRole === "admin" || effectiveRole === "store_admin") &&
+        (anchorTenant?.is_network_master === true || clientMatrixHeader)));
+
+  // Bloqueio estrito Multi-Tenant: filial ou loja avulsa NUNCA pode pedir visão consolidada (ALL)
+  if (isRequestedConsolidated && !isNetworkCapable) {
+    return {
+      allowed: false as const,
+      status: 403,
+      error: "Acesso negado: apenas contas Matriz podem visualizar indicadores consolidados da rede.",
+    };
+  }
+
+  // Se selecionou uma loja específica, valida se pertence à rede (para Matriz) ou à própria loja (para Filial/Avulsa)
+  let targetSingleTenant = anchorTenant || {
+    id: canonicalAnchorId,
+    name: "Unidade",
+    is_network_master: false,
+  };
+
+  if (!isRequestedConsolidated && requestedStoreId) {
+    if (isNetworkCapable) {
+      const matchedInNetwork = networkTenants.find(
+        (t) =>
+          t.id === requestedStoreId ||
+          (t.slug && t.slug.toLowerCase() === requestedStoreId.toLowerCase())
+      );
+      if (!matchedInNetwork) {
+        return {
+          allowed: false as const,
+          status: 403,
+          error: "Acesso negado: a unidade selecionada não pertence à sua rede.",
+        };
+      }
+      targetSingleTenant = matchedInNetwork;
+    } else {
+      const allowedOwnIds = new Set<string>([
+        canonicalAnchorId,
+        baseStoreId,
+        ...anchorCandidates,
+        ...(opCtx.operatorTenantIds || []),
+      ].filter(Boolean));
+
+      if (!allowedOwnIds.has(requestedStoreId)) {
+        return {
+          allowed: false as const,
+          status: 403,
+          error: "Acesso negado: você só pode visualizar os indicadores da sua própria unidade.",
+        };
+      }
+    }
+  }
+
+  const availableStores = isNetworkCapable
+    ? networkTenants.map((t) => ({
+        id: String(t.id),
+        name: String(t.name || "Unidade"),
+        isMatrix: t.id === masterNetworkId || t.is_network_master === true,
+      }))
+    : [
+        {
+          id: String(targetSingleTenant.id || canonicalAnchorId),
+          name: String(targetSingleTenant.name || "Unidade"),
+          isMatrix: Boolean(targetSingleTenant.is_network_master),
+        },
+      ];
+
+  const targetStoresSource = isRequestedConsolidated
+    ? availableStores
+    : [
+        {
+          id: String(targetSingleTenant.id || canonicalAnchorId),
+          name: String(targetSingleTenant.name || "Unidade"),
+          isMatrix:
+            targetSingleTenant.id === masterNetworkId ||
+            Boolean(targetSingleTenant.is_network_master),
+        },
+      ];
+
+  const targetStores = await Promise.all(
+    targetStoresSource.map(async (s) => {
+      const cands = await resolveStoreCandidateIdsCached(s.id);
+      return {
+        id: s.id,
+        name: s.name,
+        isMatrix: s.isMatrix,
+        candidateIds: cands.length > 0 ? cands : [s.id],
+      };
+    })
+  );
+
+  const primaryStore = targetStores[0] || {
+    id: canonicalAnchorId,
+    name: String(targetSingleTenant.name || "Unidade"),
+    isMatrix: false,
+    candidateIds: anchorCandidates.length > 0 ? anchorCandidates : [canonicalAnchorId],
+  };
+
   return {
-    allowed: false as const,
-    status: auth.status || 401,
-    error: auth.error || "Não autorizado.",
+    allowed: true as const,
+    storeId: primaryStore.id,
+    candidateStoreIds: primaryStore.candidateIds,
+    isNetworkCapable,
+    isConsolidatedView: isRequestedConsolidated,
+    availableStores,
+    targetStores,
+    actor,
   };
 }
 
@@ -22286,6 +22528,10 @@ app.get("/api/v1/chat-analytics/overview", async (req, res) => {
       candidateStoreIds: access.candidateStoreIds,
       from,
       to,
+      isNetworkCapable: access.isNetworkCapable,
+      isConsolidatedView: access.isConsolidatedView,
+      availableStores: access.availableStores,
+      targetStores: access.targetStores,
     });
 
     return res.json({ success: true, data: overview });
@@ -22322,9 +22568,24 @@ app.get("/api/v1/chat-analytics/settings", async (req, res) => {
 
 app.put("/api/v1/chat-analytics/settings", async (req, res) => {
   try {
+    const rawTargetStoreId = String(req.body?.storeId || req.query?.storeId || "").trim();
+    if (rawTargetStoreId.toUpperCase() === "ALL") {
+      return res.status(400).json({
+        success: false,
+        error: "Selecione uma unidade específica para salvar as configurações de CSAT.",
+      });
+    }
+
     const access = await resolveChatAnalyticsOperatorAccess(req);
     if (!access.allowed) {
       return res.status(access.status).json({ success: false, error: access.error });
+    }
+
+    if (access.isConsolidatedView) {
+      return res.status(400).json({
+        success: false,
+        error: "Selecione uma unidade específica para salvar as configurações de CSAT.",
+      });
     }
 
     const updated = await upsertChatAnalyticsSettings(supabaseAdmin, access.storeId, {

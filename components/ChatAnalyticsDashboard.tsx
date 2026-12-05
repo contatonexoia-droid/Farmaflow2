@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   BarChart3,
   Clock,
@@ -17,9 +17,17 @@ import {
   Calendar,
   Award,
   Sparkles,
+  Building2,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { supabase } from '../services/supabase';
+
+interface NetworkTenantOption {
+  id: string;
+  name: string;
+  isNetworkMaster?: boolean;
+  networkId?: string;
+}
 
 interface ChatAnalyticsDashboardProps {
   tenantId: string;
@@ -30,12 +38,49 @@ interface ChatAnalyticsDashboardProps {
     role?: string;
     email?: string;
   } | null;
+  userRole?: string;
+  isMatrixAdmin?: boolean;
+  networkTenants?: NetworkTenantOption[];
   onOpenConversation?: (conversationId: string) => void;
 }
 
 type PeriodPreset = 'today' | 'yesterday' | '7d' | '30d' | 'custom';
 
+interface StoreOptionItem {
+  id: string;
+  name: string;
+  isMatrix?: boolean;
+}
+
+interface StoreComparisonItem {
+  storeId: string;
+  storeName: string;
+  isMatrix: boolean;
+  totalConversations: number;
+  closedConversations: number;
+  openConversations: number;
+  avgFirstResponseSeconds: number | null;
+  conversionRate: number;
+  convertedCount: number;
+  revenueGenerated: number;
+  abandonmentRate: number;
+  abandonedCount: number;
+  pickupInStoreCount: number;
+  csatAverage: number | null;
+  csatTotalAnswered: number;
+  csatEnabled: boolean;
+}
+
 interface OverviewData {
+  isNetworkCapable?: boolean;
+  isConsolidatedView?: boolean;
+  availableStores?: StoreOptionItem[];
+  storesComparison?: StoreComparisonItem[];
+  networkCsatSummary?: {
+    activeStoresCount: number;
+    totalStoresCount: number;
+    byStoreId: Record<string, boolean>;
+  };
   period: {
     from: string;
     to: string;
@@ -82,6 +127,8 @@ interface OverviewData {
   agentsRanking: Array<{
     agentId: string;
     agentName: string;
+    storeId?: string;
+    storeName?: string;
     attendedCount: number;
     closedCount: number;
     salesCount: number;
@@ -93,6 +140,8 @@ interface OverviewData {
   lowRatings: Array<{
     id: string;
     conversationId: string;
+    storeId?: string;
+    storeName?: string;
     customerName: string;
     customerPhone: string;
     agentName: string;
@@ -142,8 +191,27 @@ export const ChatAnalyticsDashboard: React.FC<ChatAnalyticsDashboardProps> = ({
   tenantId,
   tenantName,
   currentUser,
+  userRole,
+  isMatrixAdmin = false,
+  networkTenants = [],
   onOpenConversation,
 }) => {
+  const hasMultipleNetworkProps = Boolean(isMatrixAdmin && networkTenants.length > 1);
+  const [selectedStoreFilter, setSelectedStoreFilter] = useState<string>(() =>
+    hasMultipleNetworkProps ? 'ALL' : tenantId
+  );
+  const userChangedFilterRef = useRef<boolean>(false);
+
+  // Sincroniza filtro padrão quando as props de Matriz ou tenantId carregam
+  useEffect(() => {
+    if (!isMatrixAdmin) {
+      setSelectedStoreFilter(tenantId);
+      userChangedFilterRef.current = false;
+    } else if (networkTenants.length > 1 && !userChangedFilterRef.current) {
+      setSelectedStoreFilter('ALL');
+    }
+  }, [isMatrixAdmin, networkTenants.length, tenantId]);
+
   const [periodPreset, setPeriodPreset] = useState<PeriodPreset>('7d');
   const [customFrom, setCustomFrom] = useState<string>(() => {
     const d = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
@@ -156,6 +224,8 @@ export const ChatAnalyticsDashboard: React.FC<ChatAnalyticsDashboardProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const [isSettingsOpen, setIsSettingsOpen] = useState<boolean>(false);
+  const [settingsTargetStoreId, setSettingsTargetStoreId] = useState<string>(tenantId);
+  const [isLoadingUnitSettings, setIsLoadingUnitSettings] = useState<boolean>(false);
   const [settings, setSettings] = useState<CsatSettingsData>({
     store_id: tenantId,
     csat_enabled: false,
@@ -166,13 +236,16 @@ export const ChatAnalyticsDashboard: React.FC<ChatAnalyticsDashboardProps> = ({
   });
   const [isSavingSettings, setIsSavingSettings] = useState<boolean>(false);
 
+  const effectiveRole = userRole || currentUser?.role || '';
+
   const buildAuthHeaders = useCallback(async () => {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       'x-tenant-id': tenantId || 'default',
     };
     if (currentUser?.id) headers['x-user-id'] = String(currentUser.id);
-    if (currentUser?.role) headers['x-user-role'] = String(currentUser.role);
+    if (effectiveRole) headers['x-user-role'] = String(effectiveRole);
+    if (isMatrixAdmin) headers['x-is-matrix-admin'] = 'true';
 
     try {
       const { data: sessionData } = await supabase.auth.getSession();
@@ -184,7 +257,7 @@ export const ChatAnalyticsDashboard: React.FC<ChatAnalyticsDashboardProps> = ({
       // Ignore
     }
     return headers;
-  }, [tenantId, currentUser?.id, currentUser?.role]);
+  }, [tenantId, currentUser?.id, effectiveRole, isMatrixAdmin]);
 
   const computeDateRangeIso = useCallback((): { fromIso: string; toIso: string } => {
     const now = new Date();
@@ -220,6 +293,34 @@ export const ChatAnalyticsDashboard: React.FC<ChatAnalyticsDashboardProps> = ({
     return { fromIso: start.toISOString(), toIso: end.toISOString() };
   }, [periodPreset, customFrom, customTo]);
 
+  const fetchUnitSettings = useCallback(
+    async (unitStoreId: string) => {
+      if (!unitStoreId || unitStoreId === 'ALL') return;
+      setIsLoadingUnitSettings(true);
+      try {
+        const headers = await buildAuthHeaders();
+        const qs = new URLSearchParams({
+          storeId: unitStoreId,
+          baseStoreId: tenantId,
+        });
+        const res = await fetch(`/api/v1/chat-analytics/settings?${qs.toString()}`, {
+          headers,
+        });
+        if (res.ok) {
+          const json = await res.json().catch(() => ({}));
+          if (json?.data) {
+            setSettings(json.data);
+          }
+        }
+      } catch {
+        // Ignore
+      } finally {
+        setIsLoadingUnitSettings(false);
+      }
+    },
+    [tenantId, buildAuthHeaders]
+  );
+
   const fetchDashboardData = useCallback(async () => {
     if (!tenantId) return;
     setIsLoading(true);
@@ -227,21 +328,35 @@ export const ChatAnalyticsDashboard: React.FC<ChatAnalyticsDashboardProps> = ({
     try {
       const headers = await buildAuthHeaders();
       const { fromIso, toIso } = computeDateRangeIso();
+      const targetFilter = selectedStoreFilter || tenantId;
       const qs = new URLSearchParams({
-        storeId: tenantId,
+        storeId: targetFilter,
+        baseStoreId: tenantId,
         from: fromIso,
         to: toIso,
+      });
+      if (targetFilter === 'ALL') {
+        qs.set('scope', 'network');
+      }
+
+      const singleSettingsStoreId = targetFilter !== 'ALL' ? targetFilter : tenantId;
+      const settingsQs = new URLSearchParams({
+        storeId: singleSettingsStoreId,
+        baseStoreId: tenantId,
       });
 
       const [overviewRes, settingsRes] = await Promise.all([
         fetch(`/api/v1/chat-analytics/overview?${qs.toString()}`, { headers }),
-        fetch(`/api/v1/chat-analytics/settings?storeId=${encodeURIComponent(tenantId)}`, {
-          headers,
-        }),
+        fetch(`/api/v1/chat-analytics/settings?${settingsQs.toString()}`, { headers }),
       ]);
 
       const overviewJson = await overviewRes.json().catch(() => ({}));
       if (!overviewRes.ok || !overviewJson?.data) {
+        // Se uma conta sem permissão tentou ALL, faz fallback automático para o próprio tenantId
+        if (overviewRes.status === 403 && targetFilter === 'ALL') {
+          setSelectedStoreFilter(tenantId);
+          return;
+        }
         throw new Error(overviewJson?.error || 'Não foi possível carregar os indicadores do chat.');
       }
       setOverview(overviewJson.data);
@@ -257,14 +372,60 @@ export const ChatAnalyticsDashboard: React.FC<ChatAnalyticsDashboardProps> = ({
     } finally {
       setIsLoading(false);
     }
-  }, [tenantId, buildAuthHeaders, computeDateRangeIso]);
+  }, [tenantId, selectedStoreFilter, buildAuthHeaders, computeDateRangeIso]);
 
   useEffect(() => {
     void fetchDashboardData();
   }, [fetchDashboardData]);
 
+  // Lista de unidades disponíveis para o seletor (exclusivo para Matriz)
+  const effectiveIsNetworkCapable = Boolean(
+    overview?.isNetworkCapable || (isMatrixAdmin && networkTenants.length > 1)
+  );
+
+  const availableStoresList: StoreOptionItem[] = React.useMemo(() => {
+    if (overview?.availableStores && overview.availableStores.length > 0) {
+      return overview.availableStores;
+    }
+    if (isMatrixAdmin && networkTenants.length > 0) {
+      return networkTenants.map((t) => ({
+        id: t.id,
+        name: t.name,
+        isMatrix: Boolean(t.isNetworkMaster),
+      }));
+    }
+    return [{ id: tenantId, name: tenantName || 'Unidade', isMatrix: false }];
+  }, [overview?.availableStores, isMatrixAdmin, networkTenants, tenantId, tenantName]);
+
+  const handleSelectStoreFilter = (newStoreId: string) => {
+    userChangedFilterRef.current = true;
+    setSelectedStoreFilter(newStoreId);
+  };
+
+  const handleOpenSettingsModal = () => {
+    const defaultUnitId =
+      selectedStoreFilter !== 'ALL'
+        ? selectedStoreFilter
+        : availableStoresList[0]?.id || tenantId;
+    setSettingsTargetStoreId(defaultUnitId);
+    setIsSettingsOpen(true);
+    void fetchUnitSettings(defaultUnitId);
+  };
+
+  const handleChangeSettingsTargetStore = (newUnitId: string) => {
+    setSettingsTargetStoreId(newUnitId);
+    void fetchUnitSettings(newUnitId);
+  };
+
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
+    const targetUnit =
+      effectiveIsNetworkCapable && settingsTargetStoreId && settingsTargetStoreId !== 'ALL'
+        ? settingsTargetStoreId
+        : selectedStoreFilter !== 'ALL'
+          ? selectedStoreFilter
+          : tenantId;
+
     setIsSavingSettings(true);
     try {
       const headers = await buildAuthHeaders();
@@ -272,8 +433,9 @@ export const ChatAnalyticsDashboard: React.FC<ChatAnalyticsDashboardProps> = ({
         method: 'PUT',
         headers,
         body: JSON.stringify({
-          storeId: tenantId,
           ...settings,
+          storeId: targetUnit,
+          baseStoreId: tenantId,
         }),
       });
       const json = await res.json().catch(() => ({}));
@@ -283,7 +445,12 @@ export const ChatAnalyticsDashboard: React.FC<ChatAnalyticsDashboardProps> = ({
       if (json?.data) {
         setSettings(json.data);
       }
-      toast.success('Configurações de pesquisa CSAT salvas com sucesso!');
+      const unitObj = availableStoresList.find((s) => s.id === targetUnit);
+      toast.success(
+        unitObj && effectiveIsNetworkCapable
+          ? `Configurações de CSAT salvas para ${unitObj.name}!`
+          : 'Configurações de pesquisa CSAT salvas com sucesso!'
+      );
       setIsSettingsOpen(false);
       void fetchDashboardData();
     } catch (err: any) {
@@ -304,6 +471,15 @@ export const ChatAnalyticsDashboard: React.FC<ChatAnalyticsDashboardProps> = ({
       onOpenConversation(conversationId);
     }
   };
+
+  const isConsolidated = selectedStoreFilter === 'ALL' && effectiveIsNetworkCapable;
+  const selectedUnitName = React.useMemo(() => {
+    if (isConsolidated) {
+      return `Visão consolidada da rede • ${availableStoresList.length} unidades`;
+    }
+    const found = availableStoresList.find((s) => s.id === selectedStoreFilter);
+    return found?.name || tenantName || '';
+  }, [isConsolidated, availableStoresList, selectedStoreFilter, tenantName]);
 
   const kpis = overview?.kpis;
   const maxHourlyCount = Math.max(
@@ -330,6 +506,10 @@ export const ChatAnalyticsDashboard: React.FC<ChatAnalyticsDashboardProps> = ({
     }
   };
 
+  const csatActiveStoresCount = overview?.networkCsatSummary?.activeStoresCount ?? 0;
+  const csatTotalStoresCount =
+    overview?.networkCsatSummary?.totalStoresCount ?? availableStoresList.length;
+
   return (
     <div className="space-y-6 pb-10">
       {/* Cabeçalho e Filtros */}
@@ -340,18 +520,50 @@ export const ChatAnalyticsDashboard: React.FC<ChatAnalyticsDashboardProps> = ({
               <BarChart3 className="w-5 h-5" />
             </div>
             <div>
-              <h1 className="text-xl font-black text-slate-900 tracking-tight">
-                Indicadores da Central de Chat
-              </h1>
+              <div className="flex items-center gap-2 flex-wrap">
+                <h1 className="text-xl font-black text-slate-900 tracking-tight">
+                  Indicadores da Central de Chat
+                </h1>
+                {isConsolidated && (
+                  <span className="px-2 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 text-[11px] font-black uppercase tracking-wide">
+                    Rede Consolidada
+                  </span>
+                )}
+              </div>
               <p className="text-xs text-slate-500">
                 Desempenho de atendimento, conversão em vendas, motivos de perda e satisfação CSAT
-                {tenantName ? ` • ${tenantName}` : ''}
+                {selectedUnitName ? (
+                  <strong className="text-slate-700 font-bold"> • {selectedUnitName}</strong>
+                ) : (
+                  ''
+                )}
               </p>
             </div>
           </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {/* Seletor de Loja / Unidade (Exclusivo para Matriz / Rede) */}
+          {effectiveIsNetworkCapable && availableStoresList.length > 1 && (
+            <div className="relative flex items-center">
+              <Building2 className="w-3.5 h-3.5 text-emerald-600 absolute left-3 pointer-events-none" />
+              <select
+                value={selectedStoreFilter}
+                onChange={(e) => handleSelectStoreFilter(e.target.value)}
+                aria-label="Filtrar por unidade da rede"
+                className="pl-8 pr-7 py-2 rounded-xl border border-emerald-200 bg-emerald-50/60 hover:bg-emerald-50 text-slate-800 text-xs font-extrabold focus:outline-none focus:ring-2 focus:ring-emerald-500 cursor-pointer transition-colors"
+              >
+                <option value="ALL">Todas as lojas da rede (Consolidado)</option>
+                {availableStoresList.map((store) => (
+                  <option key={store.id} value={store.id}>
+                    {store.name}
+                    {store.isMatrix ? ' (Matriz)' : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
           {/* Seletor de Período */}
           <div className="inline-flex items-center bg-slate-100 p-1 rounded-xl border border-slate-200">
             {(
@@ -409,20 +621,32 @@ export const ChatAnalyticsDashboard: React.FC<ChatAnalyticsDashboardProps> = ({
 
           <button
             type="button"
-            onClick={() => setIsSettingsOpen(true)}
+            onClick={handleOpenSettingsModal}
             className="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold flex items-center gap-2 transition-colors cursor-pointer shadow-2xs"
           >
             <Settings className="w-3.5 h-3.5" />
             <span>Configurar CSAT</span>
-            <span
-              className={`px-1.5 py-0.5 rounded-full text-[10px] font-black uppercase ${
-                settings.csat_enabled
-                  ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/30'
-                  : 'bg-slate-700 text-slate-300'
-              }`}
-            >
-              {settings.csat_enabled ? 'Ativo' : 'Inativo'}
-            </span>
+            {isConsolidated ? (
+              <span
+                className={`px-1.5 py-0.5 rounded-full text-[10px] font-black uppercase ${
+                  csatActiveStoresCount > 0
+                    ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/30'
+                    : 'bg-slate-700 text-slate-300'
+                }`}
+              >
+                CSAT: {csatActiveStoresCount}/{csatTotalStoresCount} lojas
+              </span>
+            ) : (
+              <span
+                className={`px-1.5 py-0.5 rounded-full text-[10px] font-black uppercase ${
+                  settings.csat_enabled
+                    ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/30'
+                    : 'bg-slate-700 text-slate-300'
+                }`}
+              >
+                {settings.csat_enabled ? 'Ativo' : 'Inativo'}
+              </span>
+            )}
           </button>
         </div>
       </div>
@@ -590,6 +814,120 @@ export const ChatAnalyticsDashboard: React.FC<ChatAnalyticsDashboardProps> = ({
         </div>
       </div>
 
+      {/* Tabela Comparativa por Unidade (Exibida no modo Consolidado da Rede) */}
+      {isConsolidated && (overview?.storesComparison?.length ?? 0) > 0 && (
+        <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs">
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 mb-4">
+            <div className="flex items-center gap-2">
+              <Building2 className="w-5 h-5 text-emerald-600" />
+              <div>
+                <h2 className="text-base font-black text-slate-900">
+                  Comparativo por Unidade
+                </h2>
+                <p className="text-xs text-slate-500">
+                  Clique em qualquer unidade abaixo para filtrar o painel (drill-down em 1 clique)
+                </p>
+              </div>
+            </div>
+            <span className="px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-bold">
+              {overview!.storesComparison!.length} lojas na rede
+            </span>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="border-b border-slate-200 text-[11px] font-black uppercase tracking-wider text-slate-400">
+                  <th className="py-3 px-3">Unidade</th>
+                  <th className="py-3 px-3 text-center">Conversas</th>
+                  <th className="py-3 px-3 text-center">1ª Resposta</th>
+                  <th className="py-3 px-3 text-center">Conversão / Receita</th>
+                  <th className="py-3 px-3 text-center">Abandono</th>
+                  <th className="py-3 px-3 text-center">Retirada Loja</th>
+                  <th className="py-3 px-3 text-center">CSAT (1–5)</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 text-xs">
+                {overview!.storesComparison!.map((st) => (
+                  <tr
+                    key={st.storeId}
+                    onClick={() => handleSelectStoreFilter(st.storeId)}
+                    title={`Clique para filtrar os indicadores apenas da unidade ${st.storeName}`}
+                    className="hover:bg-emerald-50/50 transition-colors cursor-pointer group"
+                  >
+                    <td className="py-3 px-3">
+                      <div className="flex items-center gap-2">
+                        <span className="font-bold text-slate-900 group-hover:text-emerald-700 transition-colors">
+                          {st.storeName}
+                        </span>
+                        {st.isMatrix && (
+                          <span className="px-1.5 py-0.5 rounded bg-slate-900 text-white text-[10px] font-black uppercase">
+                            Matriz
+                          </span>
+                        )}
+                      </div>
+                    </td>
+                    <td className="py-3 px-3 text-center">
+                      <span className="font-black text-slate-900">{st.totalConversations}</span>
+                      <span className="text-slate-400 text-[11px] ml-1">
+                        ({st.closedConversations} fin. / {st.openConversations} ab.)
+                      </span>
+                    </td>
+                    <td className="py-3 px-3 text-center font-bold text-slate-700">
+                      {formatDurationSeconds(st.avgFirstResponseSeconds)}
+                    </td>
+                    <td className="py-3 px-3 text-center">
+                      <div className="inline-flex flex-col items-center">
+                        <span className="font-black text-emerald-700">
+                          {st.conversionRate}% • {formatCurrencyBRL(st.revenueGenerated)}
+                        </span>
+                        <span className="text-[10px] text-slate-400 font-semibold">
+                          {st.convertedCount} vendas
+                        </span>
+                      </div>
+                    </td>
+                    <td className="py-3 px-3 text-center">
+                      <span
+                        className={`px-2 py-0.5 rounded-md font-bold ${
+                          st.abandonmentRate > 25
+                            ? 'bg-amber-100 text-amber-800'
+                            : 'bg-slate-100 text-slate-700'
+                        }`}
+                      >
+                        {st.abandonmentRate}% ({st.abandonedCount})
+                      </span>
+                    </td>
+                    <td className="py-3 px-3 text-center font-bold text-teal-700">
+                      {st.pickupInStoreCount}
+                    </td>
+                    <td className="py-3 px-3 text-center">
+                      <div className="inline-flex items-center gap-1.5">
+                        {st.csatAverage !== null ? (
+                          <span className="px-2 py-0.5 rounded-md bg-amber-50 text-amber-800 font-black">
+                            {st.csatAverage.toFixed(2)} ★ ({st.csatTotalAnswered})
+                          </span>
+                        ) : (
+                          <span className="text-slate-400">—</span>
+                        )}
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[9px] font-black uppercase ${
+                            st.csatEnabled
+                              ? 'bg-emerald-100 text-emerald-700'
+                              : 'bg-slate-100 text-slate-400'
+                          }`}
+                        >
+                          {st.csatEnabled ? 'CSAT Ativo' : 'Inativo'}
+                        </span>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
       {/* Gráficos: Motivos de Encerramento + Pico de Horário (00h..23h) */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         {/* Motivos de Encerramento */}
@@ -717,16 +1055,21 @@ export const ChatAnalyticsDashboard: React.FC<ChatAnalyticsDashboardProps> = ({
               </thead>
               <tbody className="divide-y divide-slate-100 text-xs">
                 {overview!.agentsRanking.map((ag, idx) => (
-                  <tr key={ag.agentId} className="hover:bg-slate-50/80 transition-colors">
+                  <tr key={`${ag.agentId}_${idx}`} className="hover:bg-slate-50/80 transition-colors">
                     <td className="py-3 px-3 font-black text-slate-500">
                       {idx === 0 ? '🥇' : idx === 1 ? '🥈' : idx === 2 ? '🥉' : `${idx + 1}º`}
                     </td>
                     <td className="py-3 px-3">
-                      <div className="flex items-center gap-2.5">
-                        <div className="w-8 h-8 rounded-full bg-emerald-100 text-emerald-800 font-black flex items-center justify-center text-xs">
+                      <div className="flex items-center gap-2.5 flex-wrap">
+                        <div className="w-8 h-8 rounded-full bg-emerald-100 text-emerald-800 font-black flex items-center justify-center text-xs shrink-0">
                           {ag.agentName.slice(0, 2).toUpperCase()}
                         </div>
                         <span className="font-bold text-slate-900">{ag.agentName}</span>
+                        {isConsolidated && ag.storeName && (
+                          <span className="px-2 py-0.5 rounded-full bg-slate-100 border border-slate-200 text-slate-600 text-[10px] font-bold">
+                            {ag.storeName}
+                          </span>
+                        )}
                       </div>
                     </td>
                     <td className="py-3 px-3 text-center font-semibold text-slate-700">
@@ -799,13 +1142,18 @@ export const ChatAnalyticsDashboard: React.FC<ChatAnalyticsDashboardProps> = ({
                 className="p-4 rounded-xl border border-rose-200 bg-rose-50/40 flex items-center justify-between gap-3"
               >
                 <div className="min-w-0 space-y-1">
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-2 flex-wrap">
                     <span className="px-2 py-0.5 rounded-md bg-rose-600 text-white text-xs font-black">
                       Nota {item.rating} ★
                     </span>
                     <span className="font-bold text-slate-900 text-sm truncate">
                       {item.customerName}
                     </span>
+                    {isConsolidated && item.storeName && (
+                      <span className="px-2 py-0.5 rounded-full bg-white border border-rose-200 text-slate-700 text-[10px] font-bold">
+                        {item.storeName}
+                      </span>
+                    )}
                   </div>
                   <p className="text-xs text-slate-600">
                     Atendido por: <strong className="text-slate-800">{item.agentName}</strong> •{' '}
@@ -853,6 +1201,38 @@ export const ChatAnalyticsDashboard: React.FC<ChatAnalyticsDashboardProps> = ({
             </div>
 
             <form onSubmit={handleSaveSettings} className="p-5 space-y-4">
+              {/* Seletor de Unidade dentro do Modal (Exibido para Matriz) */}
+              {effectiveIsNetworkCapable && availableStoresList.length > 1 && (
+                <div className="p-3.5 rounded-xl bg-emerald-50/60 border border-emerald-200 space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <label className="text-xs font-black text-slate-800 flex items-center gap-1.5">
+                      <Building2 className="w-3.5 h-3.5 text-emerald-600" />
+                      <span>Unidade a configurar</span>
+                    </label>
+                    {isLoadingUnitSettings && (
+                      <span className="text-[11px] font-bold text-emerald-700">
+                        Carregando unidade...
+                      </span>
+                    )}
+                  </div>
+                  <select
+                    value={settingsTargetStoreId}
+                    onChange={(e) => handleChangeSettingsTargetStore(e.target.value)}
+                    className="w-full rounded-xl border border-emerald-300 bg-white px-3 py-2 text-xs font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500 cursor-pointer"
+                  >
+                    {availableStoresList.map((store) => (
+                      <option key={store.id} value={store.id}>
+                        {store.name}
+                        {store.isMatrix ? ' (Matriz)' : ''}
+                      </option>
+                    ))}
+                  </select>
+                  <p className="text-[11px] text-slate-500">
+                    A configuração de CSAT é salva individualmente para a unidade selecionada acima.
+                  </p>
+                </div>
+              )}
+
               <div className="flex items-center justify-between p-3.5 rounded-xl bg-slate-50 border border-slate-200">
                 <div>
                   <p className="text-sm font-bold text-slate-900">
@@ -993,7 +1373,7 @@ export const ChatAnalyticsDashboard: React.FC<ChatAnalyticsDashboardProps> = ({
                 </button>
                 <button
                   type="submit"
-                  disabled={isSavingSettings}
+                  disabled={isSavingSettings || isLoadingUnitSettings}
                   className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer disabled:opacity-50"
                 >
                   {isSavingSettings ? 'Salvando...' : 'Salvar Configurações'}

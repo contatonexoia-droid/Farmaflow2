@@ -2,6 +2,9 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import { evolutionApiService } from "./evolutionApiService.js";
 import {
   getLastAttendantMemory,
+  extractAssignedUserIdFromHandoffReason,
+  resolveStoreAgentNamesMap,
+  isGenericAgentPlaceholderName,
   type AuthenticatedChatActor,
 } from "./chatAssignmentService.js";
 
@@ -61,7 +64,42 @@ export interface ChatCsatSurveyRecord {
   expires_at: string;
 }
 
+export interface ChatAnalyticsStoreOption {
+  id: string;
+  name: string;
+  slug?: string;
+  isMatrix?: boolean;
+  csatEnabled?: boolean;
+}
+
+export interface ChatAnalyticsStoreComparisonItem {
+  storeId: string;
+  storeName: string;
+  isMatrix?: boolean;
+  totalConversations: number;
+  closedConversations: number;
+  convertedOrders: number;
+  conversionRate: number;
+  chatRevenue: number;
+  avgFirstResponseMinutes: number | null;
+  avgFirstResponseSeconds: number | null;
+  abandonedCount: number;
+  abandonRate: number;
+  storePickupCount: number;
+  csatAverage: number | null;
+  csatCount: number;
+}
+
 export interface ChatAnalyticsOverviewResponse {
+  isNetworkCapable: boolean;
+  isConsolidatedView: boolean;
+  availableStores: ChatAnalyticsStoreOption[];
+  storesComparison: ChatAnalyticsStoreComparisonItem[];
+  networkCsatSummary: {
+    activeStoresCount: number;
+    totalStoresCount: number;
+    byStoreId: Record<string, boolean>;
+  };
   period: {
     from: string;
     to: string;
@@ -108,6 +146,8 @@ export interface ChatAnalyticsOverviewResponse {
   agentsRanking: Array<{
     agentId: string;
     agentName: string;
+    storeId: string;
+    storeName: string;
     attendedCount: number;
     closedCount: number;
     salesCount: number;
@@ -119,6 +159,8 @@ export interface ChatAnalyticsOverviewResponse {
   lowRatings: Array<{
     id: string;
     conversationId: string;
+    storeId: string;
+    storeName: string;
     customerName: string;
     customerPhone: string;
     agentName: string;
@@ -910,18 +952,177 @@ function getBrazilHour(isoTimestamp?: string | null): number | null {
   return (d.getUTCHours() + 21) % 24;
 }
 
+export interface ChatAnalyticsTargetStoreMeta {
+  id: string;
+  name: string;
+  slug?: string;
+  isMatrix?: boolean;
+  candidateIds?: string[];
+}
+
+function buildStoreKeyVariants(id?: string | null, slug?: string | null, extraCandidates: string[] = []): string[] {
+  const out = new Set<string>();
+  const addVariant = (raw?: string | null) => {
+    const clean = String(raw || "").trim();
+    if (!clean || clean === "default") return;
+    out.add(clean);
+    const stripped = clean.replace(/^store_/i, "").replace(/^tenant_/i, "");
+    if (stripped) {
+      out.add(stripped);
+      out.add(`store_${stripped}`);
+      out.add(stripped.replace(/_/g, "-"));
+      out.add(stripped.replace(/-/g, "_"));
+    }
+  };
+  addVariant(id);
+  addVariant(slug);
+  for (const c of extraCandidates) addVariant(c);
+  return Array.from(out);
+}
+
 export async function getChatAnalyticsOverview(
   supabaseAdmin: SupabaseClient,
   params: {
     storeId: string;
     candidateStoreIds?: string[];
+    isNetworkCapable?: boolean;
+    isConsolidatedView?: boolean;
+    availableStores?: ChatAnalyticsTargetStoreMeta[];
+    targetStores?: ChatAnalyticsTargetStoreMeta[];
     from?: string | null;
     to?: string | null;
   }
 ): Promise<ChatAnalyticsOverviewResponse> {
-  const { storeId, candidateStoreIds = [] } = params;
-  const storeVariants = Array.from(
-    new Set([storeId, ...candidateStoreIds].map((s) => String(s || "").trim()).filter(Boolean))
+  const {
+    storeId,
+    candidateStoreIds = [],
+    isNetworkCapable = false,
+    isConsolidatedView = false,
+  } = params;
+
+  const fallbackSingleStore: ChatAnalyticsTargetStoreMeta = {
+    id: storeId,
+    name: "Unidade",
+    isMatrix: false,
+    candidateIds: candidateStoreIds,
+  };
+
+  const resolvedAvailableStores: ChatAnalyticsTargetStoreMeta[] =
+    Array.isArray(params.availableStores) && params.availableStores.length > 0
+      ? params.availableStores
+      : [fallbackSingleStore];
+
+  const resolvedTargetStores: ChatAnalyticsTargetStoreMeta[] =
+    Array.isArray(params.targetStores) && params.targetStores.length > 0
+      ? params.targetStores
+      : [
+          resolvedAvailableStores.find((s) => s.id === storeId) || fallbackSingleStore,
+        ];
+
+  // Mapeia cada variante de store_id/slug para a unidade canônica { id, name, isMatrix }
+  const canonicalStoreByVariant = new Map<
+    string,
+    { id: string; name: string; isMatrix?: boolean }
+  >();
+  const allTargetVariantSet = new Set<string>();
+
+  for (const st of resolvedTargetStores) {
+    const variants = buildStoreKeyVariants(st.id, st.slug, st.candidateIds || []);
+    for (const v of variants) {
+      allTargetVariantSet.add(v);
+      canonicalStoreByVariant.set(v.toLowerCase(), {
+        id: st.id,
+        name: st.name,
+        isMatrix: Boolean(st.isMatrix),
+      });
+    }
+  }
+
+  if (allTargetVariantSet.size === 0) {
+    for (const v of buildStoreKeyVariants(storeId, undefined, candidateStoreIds)) {
+      allTargetVariantSet.add(v);
+      canonicalStoreByVariant.set(v.toLowerCase(), {
+        id: storeId,
+        name: resolvedTargetStores[0]?.name || "Unidade",
+        isMatrix: Boolean(resolvedTargetStores[0]?.isMatrix),
+      });
+    }
+  }
+
+  const storeVariants = Array.from(allTargetVariantSet);
+  const defaultCanonicalStore = {
+    id: resolvedTargetStores[0]?.id || storeId,
+    name: resolvedTargetStores[0]?.name || "Unidade",
+    isMatrix: Boolean(resolvedTargetStores[0]?.isMatrix),
+  };
+
+  const resolveCanonicalStore = (rawStoreId?: string | null) => {
+    const clean = String(rawStoreId || "").trim().toLowerCase();
+    if (!clean) return defaultCanonicalStore;
+    const direct = canonicalStoreByVariant.get(clean);
+    if (direct) return direct;
+    const stripped = clean.replace(/^store_/i, "").replace(/^tenant_/i, "");
+    return canonicalStoreByVariant.get(stripped) || defaultCanonicalStore;
+  };
+
+  // Mapeamento de variantes de TODAS as lojas disponíveis na rede para o resumo de CSAT por loja (1 query em lote)
+  const availableVariantToStoreId = new Map<string, string>();
+  const allAvailableVariantsSet = new Set<string>();
+  for (const st of resolvedAvailableStores) {
+    const variants = buildStoreKeyVariants(st.id, st.slug, st.candidateIds || []);
+    for (const v of variants) {
+      allAvailableVariantsSet.add(v);
+      availableVariantToStoreId.set(v.toLowerCase(), st.id);
+    }
+  }
+
+  const csatByStoreId: Record<string, boolean> = {};
+  const abandonHoursByStoreId = new Map<string, number>();
+  for (const st of resolvedAvailableStores) {
+    const memSetting = settingsMemoryByStore.get(st.id);
+    csatByStoreId[st.id] = Boolean(memSetting?.csat_enabled);
+    if (memSetting?.abandon_hours) {
+      abandonHoursByStoreId.set(st.id, Math.max(1, Number(memSetting.abandon_hours)));
+    }
+  }
+
+  if (allAvailableVariantsSet.size > 0) {
+    try {
+      const { data: settingsRows } = await supabaseAdmin
+        .from("chat_analytics_settings")
+        .select("store_id, csat_enabled, abandon_hours")
+        .in("store_id", Array.from(allAvailableVariantsSet));
+      if (Array.isArray(settingsRows)) {
+        for (const row of settingsRows) {
+          const rawSid = String(row.store_id || "").trim().toLowerCase();
+          const canonicalSid =
+            availableVariantToStoreId.get(rawSid) ||
+            availableVariantToStoreId.get(rawSid.replace(/^store_/i, ""));
+          if (canonicalSid) {
+            csatByStoreId[canonicalSid] = Boolean(row.csat_enabled);
+            if (row.abandon_hours !== null && row.abandon_hours !== undefined) {
+              abandonHoursByStoreId.set(
+                canonicalSid,
+                Math.max(1, Number(row.abandon_hours) || 4)
+              );
+            }
+          }
+        }
+      }
+    } catch {
+      // Fallback para memória
+    }
+  }
+
+  const activeCsatStoresCount = Object.values(csatByStoreId).filter(Boolean).length;
+  const enrichedAvailableStores: ChatAnalyticsStoreOption[] = resolvedAvailableStores.map(
+    (s) => ({
+      id: s.id,
+      name: s.name,
+      slug: s.slug,
+      isMatrix: Boolean(s.isMatrix),
+      csatEnabled: Boolean(csatByStoreId[s.id]),
+    })
   );
 
   const now = new Date();
@@ -936,16 +1137,17 @@ export async function getChatAnalyticsOverview(
   const fromIso = fromDate.toISOString();
   const toIso = toDate.toISOString();
 
-  const settings = await getChatAnalyticsSettings(supabaseAdmin, storeId, storeVariants);
-  const abandonHours = Math.max(1, Number(settings.abandon_hours ?? 4));
-  const abandonThresholdMs = abandonHours * 60 * 60 * 1000;
+  const primaryAbandonHours =
+    abandonHoursByStoreId.get(defaultCanonicalStore.id) || 4;
+  const defaultAbandonThresholdMs = primaryAbandonHours * 60 * 60 * 1000;
 
-  // 1. Buscar conversas da loja no período usando projeção leve (SEM SELECT *)
+  // 1. Buscar conversas das lojas alvo no período em LOTE ÚNICO usando projeção leve (SEM SELECT *)
   let rawConversations: any[] = [];
+  const convLimit = isConsolidatedView ? 3000 : 1500;
   const fullConvColumns =
-    "id, store_id, contact_id, status, kanban_stage, assigned_user_id, assigned_user_name, assigned_at, last_assigned_user_id, last_assigned_user_name, close_reason, closed_by_user_id, closed_by_name, closed_at, first_human_response_at, is_bot_active, is_human_controlled, last_message_at, created_at, updated_at";
+    "id, store_id, contact_id, status, kanban_stage, assigned_user_id, assigned_user_name, assigned_at, last_assigned_user_id, last_assigned_user_name, close_reason, closed_by_user_id, closed_by_name, closed_at, first_human_response_at, is_bot_active, is_human_controlled, bot_handoff_reason, last_message_at, created_at, updated_at";
   const baseConvColumns =
-    "id, store_id, contact_id, status, kanban_stage, assigned_user_id, is_bot_active, is_human_controlled, last_message_at, created_at, updated_at";
+    "id, store_id, contact_id, status, kanban_stage, assigned_user_id, is_bot_active, is_human_controlled, bot_handoff_reason, last_message_at, created_at, updated_at";
 
   try {
     const { data, error } = await supabaseAdmin
@@ -954,7 +1156,7 @@ export async function getChatAnalyticsOverview(
       .in("store_id", storeVariants.length > 0 ? storeVariants : [storeId])
       .or(`created_at.gte.${fromIso},last_message_at.gte.${fromIso},updated_at.gte.${fromIso}`)
       .order("last_message_at", { ascending: false })
-      .limit(1500);
+      .limit(convLimit);
 
     if (!error && Array.isArray(data)) {
       rawConversations = data;
@@ -965,7 +1167,7 @@ export async function getChatAnalyticsOverview(
         .in("store_id", storeVariants.length > 0 ? storeVariants : [storeId])
         .or(`created_at.gte.${fromIso},last_message_at.gte.${fromIso},updated_at.gte.${fromIso}`)
         .order("last_message_at", { ascending: false })
-        .limit(1500);
+        .limit(convLimit);
       rawConversations = Array.isArray(fallbackData) ? fallbackData : [];
     }
   } catch (convErr: any) {
@@ -977,14 +1179,17 @@ export async function getChatAnalyticsOverview(
     .map((conv) => {
       const mem = conversationAnalyticsMemory.get(String(conv.id));
       const lastAttMem = getLastAttendantMemory(String(conv.id));
+      const extractedHandoffId = extractAssignedUserIdFromHandoffReason(conv.bot_handoff_reason);
       return {
         ...conv,
+        assigned_user_id: conv.assigned_user_id || extractedHandoffId || null,
         close_reason: conv.close_reason || mem?.close_reason || null,
         closed_by_user_id:
           conv.closed_by_user_id ||
           mem?.closed_by_user_id ||
           conv.last_assigned_user_id ||
           lastAttMem?.userId ||
+          extractedHandoffId ||
           null,
         closed_by_name:
           conv.closed_by_name ||
@@ -1004,7 +1209,7 @@ export async function getChatAnalyticsOverview(
       return refTime >= fromIso && refTime <= toIso;
     });
 
-  // 2. Buscar contatos vinculados (projeção leve: id, name, phone_number — NUNCA avatar_url)
+  // 2. Buscar contatos vinculados em lote (projeção leve: id, name, phone_number — NUNCA avatar_url)
   const contactIds = Array.from(
     new Set(conversations.map((c) => c.contact_id).filter(Boolean))
   );
@@ -1056,7 +1261,7 @@ export async function getChatAnalyticsOverview(
           .gte("created_at", fromIso)
           .lte("created_at", toIso)
           .order("created_at", { ascending: true })
-          .limit(4000);
+          .limit(4500);
 
         if (!msgErr && Array.isArray(msgRows)) {
           for (const m of msgRows) {
@@ -1082,8 +1287,23 @@ export async function getChatAnalyticsOverview(
     }
   }
 
-  // 4. Buscar colaboradores da loja para enriquecer nomes no ranking
+  // 4. Resolver mapa de nomes reais de colaboradores em lote único para as lojas alvo (Zero N+1)
   const userNamesById = new Map<string, string>();
+  try {
+    const storeMap = await resolveStoreAgentNamesMap(
+      supabaseAdmin,
+      defaultCanonicalStore.id,
+      storeVariants
+    );
+    for (const [k, v] of storeMap.namesById.entries()) {
+      if (v && !isGenericAgentPlaceholderName(v)) {
+        userNamesById.set(k.toLowerCase(), v);
+      }
+    }
+  } catch {
+    // Fallback direto para users/tenant_users
+  }
+
   try {
     const { data: userRows } = await supabaseAdmin
       .from("users")
@@ -1091,8 +1311,8 @@ export async function getChatAnalyticsOverview(
       .in("tenant_id", storeVariants.length > 0 ? storeVariants : [storeId]);
     if (Array.isArray(userRows)) {
       for (const u of userRows) {
-        if (u?.id && u?.name) {
-          userNamesById.set(String(u.id), String(u.name).trim());
+        if (u?.id && u?.name && !isGenericAgentPlaceholderName(u.name)) {
+          userNamesById.set(String(u.id).trim().toLowerCase(), String(u.name).trim());
         }
       }
     }
@@ -1100,8 +1320,9 @@ export async function getChatAnalyticsOverview(
     // Ignore
   }
 
-  // 5. Buscar pedidos da loja no período para cálculo de Conversão e Receita Gerada
+  // 5. Buscar pedidos das lojas alvo no período em LOTE ÚNICO para Conversão e Receita Gerada
   let storeOrders: any[] = [];
+  const ordersLimit = isConsolidatedView ? 3000 : 1500;
   try {
     const { data: ordersData, error: ordersErr } = await supabaseAdmin
       .from("orders")
@@ -1109,7 +1330,7 @@ export async function getChatAnalyticsOverview(
       .in("tenant_id", storeVariants.length > 0 ? storeVariants : [storeId])
       .gte("created_at", fromIso)
       .lte("created_at", toIso)
-      .limit(1500);
+      .limit(ordersLimit);
 
     if (!ordersErr && Array.isArray(ordersData)) {
       storeOrders = ordersData;
@@ -1120,7 +1341,7 @@ export async function getChatAnalyticsOverview(
         .in("tenant_id", storeVariants.length > 0 ? storeVariants : [storeId])
         .gte("date", fromIso)
         .lte("date", toIso)
-        .limit(1500);
+        .limit(ordersLimit);
       storeOrders = Array.isArray(fallbackOrders) ? fallbackOrders : [];
     }
   } catch {
@@ -1132,28 +1353,94 @@ export async function getChatAnalyticsOverview(
     return st !== "cancelled" && st !== "canceled" && st !== "cancelado";
   });
 
-  const ordersByPhoneKey = new Map<string, any[]>();
+  // Inicializa acumuladores por loja para storesComparison
+  interface StoreComparisonAccumulator {
+    storeId: string;
+    storeName: string;
+    isMatrix: boolean;
+    totalConversations: number;
+    closedConversations: number;
+    convertedOrders: number;
+    chatRevenue: number;
+    responseSamplesSec: number[];
+    abandonedCount: number;
+    storePickupCount: number;
+    csatRatings: number[];
+  }
+  const storeStatsById = new Map<string, StoreComparisonAccumulator>();
+  for (const st of resolvedTargetStores) {
+    storeStatsById.set(st.id, {
+      storeId: st.id,
+      storeName: st.name,
+      isMatrix: Boolean(st.isMatrix),
+      totalConversations: 0,
+      closedConversations: 0,
+      convertedOrders: 0,
+      chatRevenue: 0,
+      responseSamplesSec: [],
+      abandonedCount: 0,
+      storePickupCount: 0,
+      csatRatings: [],
+    });
+  }
+
+  const getStoreAcc = (rawStoreId?: string | null): StoreComparisonAccumulator => {
+    const canonical = resolveCanonicalStore(rawStoreId);
+    let acc = storeStatsById.get(canonical.id);
+    if (!acc) {
+      acc = {
+        storeId: canonical.id,
+        storeName: canonical.name,
+        isMatrix: Boolean(canonical.isMatrix),
+        totalConversations: 0,
+        closedConversations: 0,
+        convertedOrders: 0,
+        chatRevenue: 0,
+        responseSamplesSec: [],
+        abandonedCount: 0,
+        storePickupCount: 0,
+        csatRatings: [],
+      };
+      storeStatsById.set(canonical.id, acc);
+    }
+    return acc;
+  };
+
+  const ordersByStoreAndPhoneKey = new Map<string, any[]>();
+  const ordersByGlobalPhoneKey = new Map<string, any[]>();
   let directChatOrdersRevenue = 0;
   const countedOrderIdsForRevenue = new Set<string>();
 
   for (const ord of validOrders) {
+    const ordStore = resolveCanonicalStore(ord?.tenant_id);
     const customerObj = ord?.customer || {};
     const phoneKey = getCanonicalPhoneKey(customerObj?.phone || "");
     if (phoneKey) {
-      const list = ordersByPhoneKey.get(phoneKey) || [];
-      list.push(ord);
-      ordersByPhoneKey.set(phoneKey, list);
+      const storePhoneKey = `${ordStore.id}::${phoneKey}`;
+      const spList = ordersByStoreAndPhoneKey.get(storePhoneKey) || [];
+      spList.push(ord);
+      ordersByStoreAndPhoneKey.set(storePhoneKey, spList);
+
+      const gList = ordersByGlobalPhoneKey.get(phoneKey) || [];
+      gList.push(ord);
+      ordersByGlobalPhoneKey.set(phoneKey, gList);
     }
     const isChatOrigin =
       String(customerObj?.orderOrigin || "").toLowerCase() === "chat" ||
       String(ord?.origin || "").toLowerCase() === "chat";
     if (isChatOrigin && ord?.id) {
-      countedOrderIdsForRevenue.add(String(ord.id));
-      directChatOrdersRevenue += Number(ord.total) || 0;
+      const ordIdStr = String(ord.id);
+      if (!countedOrderIdsForRevenue.has(ordIdStr)) {
+        countedOrderIdsForRevenue.add(ordIdStr);
+        const ordTotal = Number(ord.total) || 0;
+        directChatOrdersRevenue += ordTotal;
+        const stAcc = getStoreAcc(ordStore.id);
+        stAcc.chatRevenue += ordTotal;
+      }
     }
   }
 
-  // 6. Buscar pesquisas CSAT do período
+  // 6. Buscar pesquisas CSAT do período em LOTE ÚNICO
   const csatById = new Map<string, ChatCsatSurveyRecord>();
   try {
     const { data: csatRows, error: csatErr } = await supabaseAdmin
@@ -1165,7 +1452,7 @@ export async function getChatAnalyticsOverview(
       .gte("sent_at", fromIso)
       .lte("sent_at", toIso)
       .order("sent_at", { ascending: false })
-      .limit(1000);
+      .limit(isConsolidatedView ? 2000 : 1000);
 
     if (!csatErr && Array.isArray(csatRows)) {
       for (const r of csatRows) {
@@ -1190,7 +1477,7 @@ export async function getChatAnalyticsOverview(
   const allCsatSurveys = Array.from(csatById.values());
 
   // ============================================================================
-  // PROCESSAMENTO DAS MÉTRICAS
+  // PROCESSAMENTO DAS MÉTRICAS (GLOBAL + POR UNIDADE)
   // ============================================================================
   const totalConversations = conversations.length;
   let closedConversations = 0;
@@ -1217,6 +1504,8 @@ export async function getChatAnalyticsOverview(
   interface AgentAccumulator {
     agentId: string;
     agentName: string;
+    storeId: string;
+    storeName: string;
     attendedCount: number;
     closedCount: number;
     salesCount: number;
@@ -1225,20 +1514,32 @@ export async function getChatAnalyticsOverview(
   }
   const agentStatsMap = new Map<string, AgentAccumulator>();
 
-  const getOrCreateAgentAcc = (agentIdRaw?: string | null, agentNameRaw?: string | null): AgentAccumulator | null => {
+  const getOrCreateAgentAcc = (
+    agentIdRaw?: string | null,
+    agentNameRaw?: string | null,
+    canonicalStore: { id: string; name: string } = defaultCanonicalStore
+  ): AgentAccumulator | null => {
     const cleanId = String(agentIdRaw || "").trim();
+    const cleanIdLower = cleanId.toLowerCase();
+    const mappedRealName = cleanIdLower ? userNamesById.get(cleanIdLower) : undefined;
+    const rawCandidateName =
+      agentNameRaw && !isGenericAgentPlaceholderName(agentNameRaw)
+        ? String(agentNameRaw).trim()
+        : "";
     const resolvedName =
-      (cleanId && userNamesById.get(cleanId)) ||
-      String(agentNameRaw || "").trim() ||
-      (cleanId ? "Atendente" : "");
+      mappedRealName || rawCandidateName || (cleanId ? "Atendente" : "");
 
     if (!cleanId && !resolvedName) return null;
-    const key = cleanId || `name:${resolvedName.toLowerCase()}`;
+    const baseKey = cleanIdLower || `name:${resolvedName.toLowerCase()}`;
+    const key = isConsolidatedView ? `${canonicalStore.id}::${baseKey}` : baseKey;
+
     let acc = agentStatsMap.get(key);
     if (!acc) {
       acc = {
-        agentId: cleanId || key,
+        agentId: cleanId || baseKey,
         agentName: resolvedName || "Atendente",
+        storeId: canonicalStore.id,
+        storeName: canonicalStore.name,
         attendedCount: 0,
         closedCount: 0,
         salesCount: 0,
@@ -1246,16 +1547,26 @@ export async function getChatAnalyticsOverview(
         csatRatings: [],
       };
       agentStatsMap.set(key, acc);
-    } else if (acc.agentName === "Atendente" && resolvedName && resolvedName !== "Atendente") {
+    } else if (
+      (acc.agentName === "Atendente" || isGenericAgentPlaceholderName(acc.agentName)) &&
+      resolvedName &&
+      !isGenericAgentPlaceholderName(resolvedName)
+    ) {
       acc.agentName = resolvedName;
     }
     return acc;
   };
 
   const convCloseReasonById = new Map<string, string | null>();
+  const convCanonicalStoreById = new Map<string, { id: string; name: string }>();
 
   for (const conv of conversations) {
     const convId = String(conv.id);
+    const convStore = resolveCanonicalStore(conv.store_id);
+    convCanonicalStoreById.set(convId, convStore);
+    const storeAcc = getStoreAcc(convStore.id);
+    storeAcc.totalConversations++;
+
     const isClosed =
       String(conv.status || "").toUpperCase() === "CLOSED" ||
       String(conv.kanban_stage || "").toLowerCase() === "finalizado" ||
@@ -1263,6 +1574,7 @@ export async function getChatAnalyticsOverview(
 
     if (isClosed) {
       closedConversations++;
+      storeAcc.closedConversations++;
     } else {
       openConversations++;
     }
@@ -1291,11 +1603,16 @@ export async function getChatAnalyticsOverview(
       conv.last_assigned_user_id ||
       humanMsgs.find((m) => m.sender_id)?.sender_id ||
       null;
-    const responsibleUserName =
+    const rawRespName =
       conv.closed_by_name ||
       conv.assigned_user_name ||
       conv.last_assigned_user_name ||
-      (responsibleUserId ? userNamesById.get(String(responsibleUserId)) : null) ||
+      null;
+    const responsibleUserName =
+      (responsibleUserId
+        ? userNamesById.get(String(responsibleUserId).trim().toLowerCase())
+        : null) ||
+      (!isGenericAgentPlaceholderName(rawRespName) ? rawRespName : null) ||
       null;
 
     const hadHumanAttendance =
@@ -1338,14 +1655,20 @@ export async function getChatAnalyticsOverview(
 
     if (firstResponseSec !== null) {
       humanResponseSamplesSec.push(firstResponseSec);
+      storeAcc.responseSamplesSec.push(firstResponseSec);
     }
 
-    // Verifica se houve pedido vinculado por telefone ou motivo venda_fechada
-    const matchingOrders = phoneKey ? ordersByPhoneKey.get(phoneKey) || [] : [];
+    // Verifica se houve pedido vinculado por telefone na mesma unidade (com fallback para global se loja única)
+    const matchingOrders = phoneKey
+      ? ordersByStoreAndPhoneKey.get(`${convStore.id}::${phoneKey}`) ||
+        (!isConsolidatedView ? ordersByGlobalPhoneKey.get(phoneKey) || [] : [])
+      : [];
     for (const mOrd of matchingOrders) {
       if (mOrd?.id && !countedOrderIdsForRevenue.has(String(mOrd.id))) {
         countedOrderIdsForRevenue.add(String(mOrd.id));
-        matchedOrdersRevenue += Number(mOrd.total) || 0;
+        const ordTotal = Number(mOrd.total) || 0;
+        matchedOrdersRevenue += ordTotal;
+        storeAcc.chatRevenue += ordTotal;
       }
     }
 
@@ -1362,6 +1685,9 @@ export async function getChatAnalyticsOverview(
     if (isClosed && effectiveCloseReason) {
       closeReasonCounts[effectiveCloseReason] =
         (closeReasonCounts[effectiveCloseReason] || 0) + 1;
+      if (effectiveCloseReason === "retirada_loja") {
+        storeAcc.storePickupCount++;
+      }
     }
 
     const isConverted =
@@ -1371,11 +1697,14 @@ export async function getChatAnalyticsOverview(
 
     if (isConverted) {
       convertedCount++;
+      storeAcc.convertedOrders++;
     }
 
-    // Verifica Abandono:
-    // 1) Finalizada com motivo 'cliente_parou_responder'
-    // 2) Ou conversa aberta cuja última mensagem é do cliente há mais de X horas sem resposta humana
+    // Verifica Abandono (respeitando abandon_hours da unidade):
+    const storeAbandonHours = abandonHoursByStoreId.get(convStore.id) || primaryAbandonHours;
+    const storeAbandonThresholdMs =
+      storeAbandonHours * 60 * 60 * 1000 || defaultAbandonThresholdMs;
+
     let isAbandoned = effectiveCloseReason === "cliente_parou_responder";
     if (!isAbandoned && !isClosed) {
       const lastMsg = convMsgs.length > 0 ? convMsgs[convMsgs.length - 1] : null;
@@ -1383,7 +1712,8 @@ export async function getChatAnalyticsOverview(
         lastMsg?.created_at || conv.last_message_at || conv.updated_at || conv.created_at
       ).getTime();
       const isOldEnough =
-        Number.isFinite(lastActivityTs) && now.getTime() - lastActivityTs >= abandonThresholdMs;
+        Number.isFinite(lastActivityTs) &&
+        now.getTime() - lastActivityTs >= storeAbandonThresholdMs;
 
       if (isOldEnough) {
         if (lastMsg && lastMsg.sender_type === "CUSTOMER") {
@@ -1396,10 +1726,15 @@ export async function getChatAnalyticsOverview(
 
     if (isAbandoned) {
       abandonedCount++;
+      storeAcc.abandonedCount++;
     }
 
-    // Acumula no Ranking de Atendentes
-    const agentAcc = getOrCreateAgentAcc(responsibleUserId, responsibleUserName);
+    // Acumula no Ranking de Atendentes (identificando a loja do atendimento)
+    const agentAcc = getOrCreateAgentAcc(
+      responsibleUserId,
+      responsibleUserName,
+      convStore
+    );
     if (agentAcc) {
       agentAcc.attendedCount++;
       if (isClosed) agentAcc.closedCount++;
@@ -1410,7 +1745,7 @@ export async function getChatAnalyticsOverview(
     }
   }
 
-  // Processa pesquisas CSAT para KPIs, Ranking por Atendente e Alertas de Nota Baixa
+  // Processa pesquisas CSAT para KPIs, Comparativo por Unidade, Ranking por Atendente e Alertas de Nota Baixa
   const csatDistribution = {
     rating1: 0,
     rating2: 0,
@@ -1421,6 +1756,10 @@ export async function getChatAnalyticsOverview(
   const answeredCsatList: ChatCsatSurveyRecord[] = [];
 
   for (const survey of allCsatSurveys) {
+    const surveyStore =
+      convCanonicalStoreById.get(String(survey.conversation_id)) ||
+      resolveCanonicalStore(survey.store_id);
+
     if (
       survey.status === "answered" &&
       typeof survey.rating === "number" &&
@@ -1431,7 +1770,14 @@ export async function getChatAnalyticsOverview(
       const r = Math.round(survey.rating) as 1 | 2 | 3 | 4 | 5;
       csatDistribution[`rating${r}` as keyof typeof csatDistribution]++;
 
-      const agentAcc = getOrCreateAgentAcc(survey.agent_user_id, survey.agent_name);
+      const stAcc = getStoreAcc(surveyStore.id);
+      stAcc.csatRatings.push(r);
+
+      const agentAcc = getOrCreateAgentAcc(
+        survey.agent_user_id,
+        survey.agent_name,
+        surveyStore
+      );
       if (agentAcc) {
         agentAcc.csatRatings.push(r);
       }
@@ -1528,7 +1874,71 @@ export async function getChatAnalyticsOverview(
       ? `${String(peakStartHour).padStart(2, "0")}h às ${String((peakStartHour + 2) % 24).padStart(2, "0")}h`
       : "Sem volume no período";
 
-  // Ranking por Atendente
+  // Comparativo por Unidade (preenchido na visão consolidada, ordenado por volume de conversas decrescente)
+  const storesComparison: ChatAnalyticsStoreComparisonItem[] = isConsolidatedView
+    ? Array.from(storeStatsMapOrdered(storeStatsById)).sort((a, b) => {
+        if (b.totalConversations !== a.totalConversations) {
+          return b.totalConversations - a.totalConversations;
+        }
+        if (Boolean(a.isMatrix) !== Boolean(b.isMatrix)) {
+          return a.isMatrix ? -1 : 1;
+        }
+        return a.storeName.localeCompare(b.storeName, "pt-BR");
+      })
+    : [];
+
+  function storeStatsMapOrdered(
+    map: Map<string, StoreComparisonAccumulator>
+  ): ChatAnalyticsStoreComparisonItem[] {
+    return Array.from(map.values()).map((acc) => {
+      const avgSec =
+        acc.responseSamplesSec.length > 0
+          ? Math.round(
+              acc.responseSamplesSec.reduce((a, b) => a + b, 0) /
+                acc.responseSamplesSec.length
+            )
+          : null;
+      const avgMin =
+        avgSec !== null ? Number((avgSec / 60).toFixed(1)) : null;
+      const storeCsatAvg =
+        acc.csatRatings.length > 0
+          ? Number(
+              (
+                acc.csatRatings.reduce((a, b) => a + b, 0) /
+                acc.csatRatings.length
+              ).toFixed(2)
+            )
+          : null;
+      const storeConvRate =
+        acc.totalConversations > 0
+          ? Number(((acc.convertedOrders / acc.totalConversations) * 100).toFixed(1))
+          : 0;
+      const storeAbandonRate =
+        acc.totalConversations > 0
+          ? Number(((acc.abandonedCount / acc.totalConversations) * 100).toFixed(1))
+          : 0;
+
+      return {
+        storeId: acc.storeId,
+        storeName: acc.storeName,
+        isMatrix: acc.isMatrix,
+        totalConversations: acc.totalConversations,
+        closedConversations: acc.closedConversations,
+        convertedOrders: acc.convertedOrders,
+        conversionRate: storeConvRate,
+        chatRevenue: Number(acc.chatRevenue.toFixed(2)),
+        avgFirstResponseMinutes: avgMin,
+        avgFirstResponseSeconds: avgSec,
+        abandonedCount: acc.abandonedCount,
+        abandonRate: storeAbandonRate,
+        storePickupCount: acc.storePickupCount,
+        csatAverage: storeCsatAvg,
+        csatCount: acc.csatRatings.length,
+      };
+    });
+  }
+
+  // Ranking por Atendente (com storeId e storeName)
   const agentsRanking = Array.from(agentStatsMap.values())
     .map((acc) => {
       const avgResp =
@@ -1554,6 +1964,8 @@ export async function getChatAnalyticsOverview(
       return {
         agentId: acc.agentId,
         agentName: acc.agentName,
+        storeId: acc.storeId,
+        storeName: acc.storeName,
         attendedCount: acc.attendedCount,
         closedCount: acc.closedCount,
         salesCount: acc.salesCount,
@@ -1569,32 +1981,52 @@ export async function getChatAnalyticsOverview(
       return b.attendedCount - a.attendedCount;
     });
 
-  // Alertas de Avaliações Baixas (Nota <= 3)
+  // Alertas de Avaliações Baixas (Nota <= 3) com storeId e storeName
   const lowRatings = answeredCsatList
     .filter((s) => Number(s.rating) <= 3)
     .sort((a, b) =>
       String(b.answered_at || b.sent_at).localeCompare(String(a.answered_at || a.sent_at))
     )
     .slice(0, 30)
-    .map((s) => ({
-      id: String(s.id),
-      conversationId: String(s.conversation_id),
-      customerName: String(s.customer_name || "Cliente"),
-      customerPhone: String(s.customer_phone || ""),
-      agentName:
-        (s.agent_user_id && userNamesById.get(String(s.agent_user_id))) ||
-        String(s.agent_name || "Equipe"),
-      rating: Number(s.rating),
-      rawReply: String(s.raw_reply || s.rating || ""),
-      answeredAt: String(s.answered_at || s.sent_at),
-      closeReason: convCloseReasonById.get(String(s.conversation_id)) || null,
-    }));
+    .map((s) => {
+      const surveyStore =
+        convCanonicalStoreById.get(String(s.conversation_id)) ||
+        resolveCanonicalStore(s.store_id);
+      const rawAgentName = s.agent_name && !isGenericAgentPlaceholderName(s.agent_name)
+        ? String(s.agent_name).trim()
+        : "";
+      const mappedAgentName = s.agent_user_id
+        ? userNamesById.get(String(s.agent_user_id).trim().toLowerCase())
+        : undefined;
+      return {
+        id: String(s.id),
+        conversationId: String(s.conversation_id),
+        storeId: surveyStore.id,
+        storeName: surveyStore.name,
+        customerName: String(s.customer_name || "Cliente"),
+        customerPhone: String(s.customer_phone || ""),
+        agentName: mappedAgentName || rawAgentName || "Equipe",
+        rating: Number(s.rating),
+        rawReply: String(s.raw_reply || s.rating || ""),
+        answeredAt: String(s.answered_at || s.sent_at),
+        closeReason: convCloseReasonById.get(String(s.conversation_id)) || null,
+      };
+    });
 
   return {
+    isNetworkCapable,
+    isConsolidatedView,
+    availableStores: enrichedAvailableStores,
+    storesComparison,
+    networkCsatSummary: {
+      activeStoresCount: activeCsatStoresCount,
+      totalStoresCount: enrichedAvailableStores.length,
+      byStoreId: csatByStoreId,
+    },
     period: {
       from: fromIso,
       to: toIso,
-      abandonHours,
+      abandonHours: primaryAbandonHours,
     },
     kpis: {
       totalConversations,
