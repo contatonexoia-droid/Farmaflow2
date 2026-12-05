@@ -55,7 +55,9 @@ import {
 import {
   getChatAnalyticsSettings,
   upsertChatAnalyticsSettings,
-  recordFirstHumanResponseIfEmpty,
+  recordCustomerMessageTimestamp,
+  recordHumanAgentMessageTimestamps,
+  overlayConversationSlaTimestamps,
   handleConversationFinalizedAnalytics,
   interceptWebhookCsatReplyIfPending,
   getChatAnalyticsOverview,
@@ -19764,6 +19766,13 @@ app.post("/api/v1/chat/webhook", requireChatEnabled, async (req, res) => {
             const wasReopened = Boolean((conversation as any)._was_reopened);
             const isWeblojaOrder = Boolean((conversation as any)._is_webloja_order);
 
+            if (!fromMe && !isReactionEvent && !result.deduplicated) {
+              const customerMsgAt = result.message?.created_at || new Date().toISOString();
+              (conversation as any).last_customer_message_at = customerMsgAt;
+              (conversation as any).reengaged_at = null;
+              void recordCustomerMessageTimestamp(supabaseAdmin, conversation.id, customerMsgAt);
+            }
+
             // 2. Broadcast IMEDIATO via WebSockets/Realtime (somente quando não for duplicata)
             try {
               if (!result.deduplicated) {
@@ -21922,11 +21931,28 @@ async function getStoreChatLabelsMapCached(storeId: string): Promise<Map<string,
   return labelsById;
 }
 
+const CONVERSATION_LIST_SLA_LIGHT_COLUMNS =
+  "id, store_id, contact_id, inbox_id, team_id, assigned_user_id, assigned_user_name, assigned_at, last_assigned_user_id, last_assigned_user_name, is_human_controlled, status, kanban_stage, last_message_at, last_message_content, unread_count, is_bot_active, bot_handoff_reason, created_at, updated_at, first_human_response_at, last_customer_message_at, last_agent_message_at, reengaged_at, contact:chat_contacts(id, name, phone_number)";
+
 const CONVERSATION_LIST_LIGHT_COLUMNS =
   "id, store_id, contact_id, inbox_id, team_id, assigned_user_id, assigned_user_name, assigned_at, last_assigned_user_id, last_assigned_user_name, is_human_controlled, status, kanban_stage, last_message_at, last_message_content, unread_count, is_bot_active, bot_handoff_reason, created_at, updated_at, contact:chat_contacts(id, name, phone_number)";
 
 const CONVERSATION_LIST_FALLBACK_COLUMNS =
   "id, store_id, contact_id, inbox_id, team_id, assigned_user_id, is_human_controlled, status, kanban_stage, last_message_at, last_message_content, unread_count, is_bot_active, bot_handoff_reason, created_at, updated_at, contact:chat_contacts(id, name, phone_number)";
+
+let slaConvColumnsMissingUntil = 0;
+
+function isMissingConvColumnError(err: any): boolean {
+  const msg = String(err?.message || err?.details || "").toLowerCase();
+  const code = String(err?.code || "");
+  return (
+    code === "42703" ||
+    code === "PGRST204" ||
+    msg.includes("does not exist") ||
+    msg.includes("could not find") ||
+    msg.includes("schema cache")
+  );
+}
 
 app.get("/api/v1/chat/conversations", async (req, res) => {
   const tStart = Date.now();
@@ -22017,12 +22043,19 @@ app.get("/api/v1/chat/conversations", async (req, res) => {
       return q;
     };
 
-    let convResult = await runBoundedConversationsQuery(CONVERSATION_LIST_LIGHT_COLUMNS);
+    let convResult =
+      Date.now() >= slaConvColumnsMissingUntil
+        ? await runBoundedConversationsQuery(CONVERSATION_LIST_SLA_LIGHT_COLUMNS)
+        : ({ error: { message: "cached_missing_sla_cols" }, data: null } as any);
+
     if (convResult.error) {
-      convResult = await runBoundedConversationsQuery(CONVERSATION_LIST_FALLBACK_COLUMNS);
+      if (isMissingConvColumnError(convResult.error)) {
+        slaConvColumnsMissingUntil = Date.now() + 30_000;
+      }
+      convResult = await runBoundedConversationsQuery(CONVERSATION_LIST_LIGHT_COLUMNS);
     }
     if (convResult.error) {
-      convResult = await runBoundedConversationsQuery("*, contact:chat_contacts(id, name, phone_number)");
+      convResult = await runBoundedConversationsQuery(CONVERSATION_LIST_FALLBACK_COLUMNS);
     }
     tDbConvMs = Date.now() - tDbStart;
 
@@ -22200,6 +22233,7 @@ app.get("/api/v1/chat/conversations", async (req, res) => {
       effectiveStoreIds,
       conversations
     );
+    overlayConversationSlaTimestamps(enrichedConversations);
     tEnrichMs = Date.now() - tEnrichStart;
 
     const totalMs = Date.now() - tStart;
@@ -22218,6 +22252,9 @@ app.get("/api/v1/chat/conversations", async (req, res) => {
     }
   }
 });
+
+const CONVERSATION_SINGLE_SLA_SCALAR_COLUMNS =
+  "id, store_id, contact_id, inbox_id, assigned_user_id, is_human_controlled, status, kanban_stage, last_message_at, last_message_content, unread_count, is_bot_active, created_at, updated_at, first_human_response_at, last_customer_message_at, last_agent_message_at, reengaged_at";
 
 const CONVERSATION_SINGLE_SAFE_SCALAR_COLUMNS =
   "id, store_id, contact_id, inbox_id, assigned_user_id, is_human_controlled, status, kanban_stage, last_message_at, last_message_content, unread_count, is_bot_active, created_at, updated_at";
@@ -22311,22 +22348,32 @@ app.get("/api/v1/chat/conversations/:id", async (req, res, next) => {
         .maybeSingle();
 
     let lastDbError: any = null;
-    let convResult = await runSingleConvQuery(CONVERSATION_LIST_LIGHT_COLUMNS);
+    let convResult =
+      Date.now() >= slaConvColumnsMissingUntil
+        ? await runSingleConvQuery(CONVERSATION_LIST_SLA_LIGHT_COLUMNS)
+        : ({ error: { message: "cached_missing_sla_cols" }, data: null } as any);
+    if (convResult.error) {
+      if (isMissingConvColumnError(convResult.error)) {
+        slaConvColumnsMissingUntil = Date.now() + 30_000;
+      }
+      lastDbError = convResult.error;
+      convResult = await runSingleConvQuery(CONVERSATION_LIST_LIGHT_COLUMNS);
+    }
     if (convResult.error) {
       lastDbError = convResult.error;
       convResult = await runSingleConvQuery(CONVERSATION_LIST_FALLBACK_COLUMNS);
     }
     if (convResult.error) {
       lastDbError = convResult.error;
-      convResult = await runSingleConvQuery("*, contact:chat_contacts(id, name, phone_number)");
+      convResult = await runSingleConvQuery(
+        Date.now() >= slaConvColumnsMissingUntil
+          ? CONVERSATION_SINGLE_SLA_SCALAR_COLUMNS
+          : CONVERSATION_SINGLE_SAFE_SCALAR_COLUMNS
+      );
     }
     if (convResult.error) {
       lastDbError = convResult.error;
       convResult = await runSingleConvQuery(CONVERSATION_SINGLE_SAFE_SCALAR_COLUMNS);
-    }
-    if (convResult.error) {
-      lastDbError = convResult.error;
-      convResult = await runSingleConvQuery("*");
     }
 
     let rawConv: any = !convResult.error && convResult.data ? { ...(convResult.data as any) } : null;
@@ -22437,7 +22484,13 @@ app.get("/api/v1/chat/conversations/:id", async (req, res, next) => {
                 return q.maybeSingle();
               };
 
-              let phoneConvRes = await runPhoneConvQuery(CONVERSATION_LIST_LIGHT_COLUMNS);
+              let phoneConvRes =
+                Date.now() >= slaConvColumnsMissingUntil
+                  ? await runPhoneConvQuery(CONVERSATION_LIST_SLA_LIGHT_COLUMNS)
+                  : ({ error: { message: "cached_missing_sla_cols" }, data: null } as any);
+              if (phoneConvRes.error) {
+                phoneConvRes = await runPhoneConvQuery(CONVERSATION_LIST_LIGHT_COLUMNS);
+              }
               if (phoneConvRes.error) {
                 phoneConvRes = await runPhoneConvQuery(CONVERSATION_LIST_FALLBACK_COLUMNS);
               }
@@ -22775,8 +22828,10 @@ app.get("/api/v1/chat/conversations/:id", async (req, res, next) => {
       effectiveStoreIds,
       [conv]
     );
+    const finalConv = enrichedConv || conv;
+    overlayConversationSlaTimestamps([finalConv]);
 
-    return res.json({ success: true, data: enrichedConv || conv });
+    return res.json({ success: true, data: finalConv });
   } catch (err: any) {
     console.error("[Chat API][ERROR /conversations/:id]:", err?.message || err);
     return res.status(500).json({
@@ -23632,6 +23687,9 @@ app.put("/api/v1/chat-analytics/settings", async (req, res) => {
       csat_cooldown_days: req.body?.csat_cooldown_days,
       csat_expire_hours: req.body?.csat_expire_hours,
       abandon_hours: req.body?.abandon_hours,
+      sla_first_response_minutes: req.body?.sla_first_response_minutes,
+      sla_alerts_enabled: req.body?.sla_alerts_enabled,
+      abandon_reengage_message: req.body?.abandon_reengage_message,
     });
 
     return res.json({ success: true, data: updated });
@@ -24023,7 +24081,8 @@ app.post("/api/v1/chat/send", requireChatEnabled, async (req, res) => {
       type,
       sender_type,
       userId,
-      role
+      role,
+      reengage,
     } = req.body;
     const storeId = (req.headers["x-tenant-id"] as string) || (req.body.storeId as string) || (req.body.tenantId as string) || "default";
     const resolvedMediaUrl = media_url || mediaUrl || undefined;
@@ -24111,7 +24170,72 @@ app.post("/api/v1/chat/send", requireChatEnabled, async (req, res) => {
     );
 
     if (!is_private && sender_type !== "BOT" && sender_type !== "SYSTEM") {
-      void recordFirstHumanResponseIfEmpty(supabaseAdmin, conversation_id);
+      let shouldMarkReengaged = Boolean(reengage);
+      if (!shouldMarkReengaged) {
+        try {
+          const [settingsObj, convSnap] = await Promise.all([
+            getChatAnalyticsSettings(supabaseAdmin, storeId),
+            Date.now() >= slaConvColumnsMissingUntil
+              ? supabaseAdmin
+                  .from("chat_conversations")
+                  .select(
+                    "id, first_human_response_at, last_customer_message_at, last_agent_message_at, reengaged_at"
+                  )
+                  .eq("id", conversation_id)
+                  .limit(1)
+                  .maybeSingle()
+              : Promise.resolve({ data: null, error: null } as any),
+          ]);
+          const snapObj: any = {
+            id: conversation_id,
+            first_human_response_at:
+              convSnap?.data?.first_human_response_at ??
+              (conversation as any)?.first_human_response_at ??
+              null,
+            last_customer_message_at:
+              convSnap?.data?.last_customer_message_at ??
+              (conversation as any)?.last_customer_message_at ??
+              null,
+            last_agent_message_at:
+              convSnap?.data?.last_agent_message_at ??
+              (conversation as any)?.last_agent_message_at ??
+              null,
+            reengaged_at:
+              convSnap?.data?.reengaged_at ??
+              (conversation as any)?.reengaged_at ??
+              null,
+          };
+          overlayConversationSlaTimestamps([snapObj]);
+          const agentRefIso = snapObj.last_agent_message_at || snapObj.first_human_response_at;
+          const agentMs = agentRefIso ? new Date(agentRefIso).getTime() : 0;
+          const custMs = snapObj.last_customer_message_at
+            ? new Date(snapObj.last_customer_message_at).getTime()
+            : 0;
+          const reengagedMs = snapObj.reengaged_at ? new Date(snapObj.reengaged_at).getTime() : 0;
+          const abandonMs = Math.max(1, Number(settingsObj?.abandon_hours || 4)) * 3600 * 1000;
+          if (
+            agentMs > 0 &&
+            (custMs <= 0 || agentMs >= custMs) &&
+            Date.now() - agentMs > abandonMs &&
+            (!reengagedMs || reengagedMs < agentMs)
+          ) {
+            shouldMarkReengaged = true;
+          }
+        } catch (_) {}
+      }
+
+      const slaTsPatch = await recordHumanAgentMessageTimestamps(supabaseAdmin, conversation_id, {
+        timestampIso: (message as any)?.created_at || new Date().toISOString(),
+        markReengaged: shouldMarkReengaged,
+      });
+      if (conversation && slaTsPatch) {
+        (conversation as any).first_human_response_at =
+          (conversation as any).first_human_response_at || slaTsPatch.first_human_response_at;
+        (conversation as any).last_agent_message_at = slaTsPatch.last_agent_message_at;
+        if (slaTsPatch.reengaged_at) {
+          (conversation as any).reengaged_at = slaTsPatch.reengaged_at;
+        }
+      }
 
       // Garante que o objeto conversation retornado e transmitido via SSE contenha o nome real do atendente
       if (conversation) {

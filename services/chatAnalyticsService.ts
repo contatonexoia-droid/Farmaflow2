@@ -44,6 +44,9 @@ export interface ChatAnalyticsSettings {
   csat_cooldown_days: number;
   csat_expire_hours: number;
   abandon_hours: number;
+  sla_first_response_minutes: number;
+  sla_alerts_enabled: boolean;
+  abandon_reengage_message: string;
   updated_at?: string;
 }
 
@@ -268,10 +271,15 @@ export interface ChatAnalyticsOverviewResponse {
 export const DEFAULT_CSAT_MESSAGE =
   "Olá! Você foi atendido(a) por *{{atendente}}* na *{{loja}}*. De 1 a 5, como foi seu atendimento hoje? (Responda apenas com o número)";
 
+export const DEFAULT_ABANDON_REENGAGE_MESSAGE =
+  "Olá {{cliente}}! Vi que nosso atendimento ficou em aberto por aqui. Ainda posso te ajudar com seu pedido ou orçamento na {{loja}}?";
+
 // ============================================================================
 // OVERLAY EM MEMÓRIA (garante funcionamento antes mesmo da migration SQL)
 // ============================================================================
+const SETTINGS_CACHE_TTL_MS = 30_000;
 const settingsMemoryByStore = new Map<string, ChatAnalyticsSettings>();
+const settingsMemoryTsByStore = new Map<string, number>();
 const storeGoalsMemoryByKey = new Map<string, ChatStoreGoalRecord>();
 const conversationAnalyticsMemory = new Map<
   string,
@@ -281,6 +289,9 @@ const conversationAnalyticsMemory = new Map<
     closed_by_name?: string | null;
     closed_at?: string | null;
     first_human_response_at?: string | null;
+    last_customer_message_at?: string | null;
+    last_agent_message_at?: string | null;
+    reengaged_at?: string | null;
   }
 >();
 const csatSurveysMemory = new Map<string, ChatCsatSurveyRecord>();
@@ -357,11 +368,51 @@ function buildDefaultSettings(storeId: string): ChatAnalyticsSettings {
     csat_cooldown_days: 7,
     csat_expire_hours: 12,
     abandon_hours: 4,
+    sla_first_response_minutes: 5,
+    sla_alerts_enabled: true,
+    abandon_reengage_message: DEFAULT_ABANDON_REENGAGE_MESSAGE,
+  };
+}
+
+function normalizeSettingsRow(
+  data: any,
+  fallbackStoreId: string,
+  memFallback?: ChatAnalyticsSettings
+): ChatAnalyticsSettings {
+  const rawSlaMinutes =
+    data?.sla_first_response_minutes ?? memFallback?.sla_first_response_minutes ?? 5;
+  const rawSlaEnabled =
+    data?.sla_alerts_enabled !== undefined
+      ? Boolean(data.sla_alerts_enabled)
+      : memFallback?.sla_alerts_enabled !== undefined
+        ? Boolean(memFallback.sla_alerts_enabled)
+        : true;
+  const rawReengageMsg = String(
+    data?.abandon_reengage_message ||
+      memFallback?.abandon_reengage_message ||
+      DEFAULT_ABANDON_REENGAGE_MESSAGE
+  ).trim();
+
+  return {
+    store_id: String(data?.store_id || fallbackStoreId),
+    csat_enabled: Boolean(data?.csat_enabled),
+    csat_message:
+      String(data?.csat_message || DEFAULT_CSAT_MESSAGE).trim() || DEFAULT_CSAT_MESSAGE,
+    csat_cooldown_days: Math.max(0, Number(data?.csat_cooldown_days ?? 7)),
+    csat_expire_hours: Math.max(1, Number(data?.csat_expire_hours ?? 12)),
+    abandon_hours: Math.max(1, Number(data?.abandon_hours ?? 4)),
+    sla_first_response_minutes: Math.max(
+      1,
+      Math.min(120, Math.round(Number.isFinite(Number(rawSlaMinutes)) ? Number(rawSlaMinutes) : 5))
+    ),
+    sla_alerts_enabled: rawSlaEnabled,
+    abandon_reengage_message: rawReengageMsg || DEFAULT_ABANDON_REENGAGE_MESSAGE,
+    updated_at: data?.updated_at || undefined,
   };
 }
 
 // ============================================================================
-// 1) CONFIGURAÇÕES DO CSAT POR LOJA (chat_analytics_settings)
+// 1) CONFIGURAÇÕES DO CSAT E ALERTAS SLA POR LOJA (chat_analytics_settings)
 // ============================================================================
 export async function getChatAnalyticsSettings(
   supabaseAdmin: SupabaseClient,
@@ -372,34 +423,55 @@ export async function getChatAnalyticsSettings(
     new Set([storeId, ...candidateStoreIds].map((s) => String(s || "").trim()).filter(Boolean))
   );
 
+  const nowMs = Date.now();
+  for (const cand of storeCandidates) {
+    const cached = settingsMemoryByStore.get(cand);
+    const cachedAt = settingsMemoryTsByStore.get(cand) || 0;
+    if (cached && nowMs - cachedAt < SETTINGS_CACHE_TTL_MS) {
+      return cached;
+    }
+  }
+
+  const memFallback =
+    settingsMemoryByStore.get(storeId) ||
+    storeCandidates.map((c) => settingsMemoryByStore.get(c)).find(Boolean);
+
   try {
-    const { data, error } = await supabaseAdmin
+    const targetCandidates = storeCandidates.length > 0 ? storeCandidates : [storeId];
+    let { data, error } = await supabaseAdmin
       .from("chat_analytics_settings")
-      .select("store_id, csat_enabled, csat_message, csat_cooldown_days, csat_expire_hours, abandon_hours, updated_at")
-      .in("store_id", storeCandidates.length > 0 ? storeCandidates : [storeId])
+      .select(
+        "store_id, csat_enabled, csat_message, csat_cooldown_days, csat_expire_hours, abandon_hours, sla_first_response_minutes, sla_alerts_enabled, abandon_reengage_message, updated_at"
+      )
+      .in("store_id", targetCandidates)
       .limit(1)
       .maybeSingle();
 
+    if (error && isMissingRelationOrColumnError(error)) {
+      const fallbackRes = await supabaseAdmin
+        .from("chat_analytics_settings")
+        .select(
+          "store_id, csat_enabled, csat_message, csat_cooldown_days, csat_expire_hours, abandon_hours, updated_at"
+        )
+        .in("store_id", targetCandidates)
+        .limit(1)
+        .maybeSingle();
+      data = fallbackRes.data as any;
+      error = fallbackRes.error;
+    }
+
     if (!error && data) {
-      const normalized: ChatAnalyticsSettings = {
-        store_id: String(data.store_id || storeId),
-        csat_enabled: Boolean(data.csat_enabled),
-        csat_message: String(data.csat_message || DEFAULT_CSAT_MESSAGE).trim() || DEFAULT_CSAT_MESSAGE,
-        csat_cooldown_days: Math.max(0, Number(data.csat_cooldown_days ?? 7)),
-        csat_expire_hours: Math.max(1, Number(data.csat_expire_hours ?? 12)),
-        abandon_hours: Math.max(1, Number(data.abandon_hours ?? 4)),
-        updated_at: data.updated_at || undefined,
-      };
+      const normalized = normalizeSettingsRow(data, storeId, memFallback);
       settingsMemoryByStore.set(storeId, normalized);
+      settingsMemoryTsByStore.set(storeId, nowMs);
       return normalized;
     }
   } catch {
     // Fallback em memória caso a tabela ainda não tenha sido criada
   }
 
-  for (const cand of storeCandidates) {
-    const cached = settingsMemoryByStore.get(cand);
-    if (cached) return cached;
+  if (memFallback) {
+    return memFallback;
   }
 
   return buildDefaultSettings(storeId);
@@ -433,17 +505,47 @@ export async function upsertChatAnalyticsSettings(
       input.abandon_hours !== undefined && Number.isFinite(Number(input.abandon_hours))
         ? Math.max(1, Math.min(72, Math.round(Number(input.abandon_hours))))
         : current.abandon_hours,
+    sla_first_response_minutes:
+      input.sla_first_response_minutes !== undefined &&
+      Number.isFinite(Number(input.sla_first_response_minutes))
+        ? Math.max(1, Math.min(120, Math.round(Number(input.sla_first_response_minutes))))
+        : current.sla_first_response_minutes ?? 5,
+    sla_alerts_enabled:
+      typeof input.sla_alerts_enabled === "boolean"
+        ? input.sla_alerts_enabled
+        : current.sla_alerts_enabled ?? true,
+    abandon_reengage_message:
+      typeof input.abandon_reengage_message === "string" && input.abandon_reengage_message.trim()
+        ? input.abandon_reengage_message.trim()
+        : current.abandon_reengage_message || DEFAULT_ABANDON_REENGAGE_MESSAGE,
     updated_at: nowIso,
   };
 
   settingsMemoryByStore.set(storeId, nextSettings);
+  settingsMemoryTsByStore.set(storeId, Date.now());
 
   try {
     const { error } = await supabaseAdmin
       .from("chat_analytics_settings")
       .upsert(nextSettings, { onConflict: "store_id" });
 
-    if (error && !isMissingRelationOrColumnError(error)) {
+    if (error && isMissingRelationOrColumnError(error)) {
+      const legacyPayload = {
+        store_id: nextSettings.store_id,
+        csat_enabled: nextSettings.csat_enabled,
+        csat_message: nextSettings.csat_message,
+        csat_cooldown_days: nextSettings.csat_cooldown_days,
+        csat_expire_hours: nextSettings.csat_expire_hours,
+        abandon_hours: nextSettings.abandon_hours,
+        updated_at: nextSettings.updated_at,
+      };
+      const { error: legacyErr } = await supabaseAdmin
+        .from("chat_analytics_settings")
+        .upsert(legacyPayload, { onConflict: "store_id" });
+      if (legacyErr && !isMissingRelationOrColumnError(legacyErr)) {
+        console.warn("[ChatAnalytics] Aviso ao salvar chat_analytics_settings (legacy):", legacyErr.message);
+      }
+    } else if (error) {
       console.warn("[ChatAnalytics] Aviso ao salvar chat_analytics_settings:", error.message);
     }
   } catch (err: any) {
@@ -693,7 +795,7 @@ export async function upsertChatStoreGoal(
 }
 
 // ============================================================================
-// 2) REGISTRO DA PRIMEIRA RESPOSTA HUMANA (/api/v1/chat/send)
+// 2) REGISTRO LEVE DE TIMESTAMPS DE SLA E ABANDONO (SEM POLLING EXTRA)
 // ============================================================================
 export async function recordFirstHumanResponseIfEmpty(
   supabaseAdmin: SupabaseClient,
@@ -719,6 +821,142 @@ export async function recordFirstHumanResponseIfEmpty(
   } catch {
     // Non-blocking se a coluna ainda não existir
   }
+}
+
+export async function recordCustomerMessageTimestamp(
+  supabaseAdmin: SupabaseClient,
+  conversationId: string,
+  timestampIso?: string | null
+): Promise<void> {
+  if (!conversationId) return;
+  const cleanId = String(conversationId);
+  const nowIso = timestampIso && !Number.isNaN(new Date(timestampIso).getTime())
+    ? new Date(timestampIso).toISOString()
+    : new Date().toISOString();
+
+  const existingMem = conversationAnalyticsMemory.get(cleanId) || {};
+  conversationAnalyticsMemory.set(cleanId, {
+    ...existingMem,
+    last_customer_message_at: nowIso,
+    reengaged_at: null,
+  });
+
+  try {
+    const { error } = await supabaseAdmin
+      .from("chat_conversations")
+      .update({
+        last_customer_message_at: nowIso,
+        reengaged_at: null,
+      })
+      .eq("id", cleanId);
+    if (error && !isMissingRelationOrColumnError(error)) {
+      console.warn("[ChatAnalytics] Aviso ao gravar last_customer_message_at:", error.message);
+    }
+  } catch {
+    // Non-blocking se colunas ainda não existirem antes da migration
+  }
+}
+
+export async function recordHumanAgentMessageTimestamps(
+  supabaseAdmin: SupabaseClient,
+  conversationId: string,
+  opts?: { timestampIso?: string | null; markReengaged?: boolean }
+): Promise<{
+  first_human_response_at: string;
+  last_agent_message_at: string;
+  reengaged_at?: string;
+} | null> {
+  if (!conversationId) return null;
+  const cleanId = String(conversationId);
+  const nowIso =
+    opts?.timestampIso && !Number.isNaN(new Date(opts.timestampIso).getTime())
+      ? new Date(opts.timestampIso).toISOString()
+      : new Date().toISOString();
+
+  const existingMem = conversationAnalyticsMemory.get(cleanId) || {};
+  const firstHumanTs = existingMem.first_human_response_at || nowIso;
+  const nextMem: any = {
+    ...existingMem,
+    first_human_response_at: firstHumanTs,
+    last_agent_message_at: nowIso,
+  };
+  if (opts?.markReengaged) {
+    nextMem.reengaged_at = nowIso;
+  }
+  conversationAnalyticsMemory.set(cleanId, nextMem);
+
+  try {
+    await supabaseAdmin
+      .from("chat_conversations")
+      .update({ first_human_response_at: nowIso })
+      .eq("id", cleanId)
+      .is("first_human_response_at", null);
+  } catch {
+    // Non-blocking
+  }
+
+  try {
+    const patch: Record<string, any> = {
+      last_agent_message_at: nowIso,
+    };
+    if (opts?.markReengaged) {
+      patch.reengaged_at = nowIso;
+    }
+    const { error } = await supabaseAdmin
+      .from("chat_conversations")
+      .update(patch)
+      .eq("id", cleanId);
+    if (error && !isMissingRelationOrColumnError(error)) {
+      console.warn("[ChatAnalytics] Aviso ao gravar last_agent_message_at:", error.message);
+    }
+  } catch {
+    // Non-blocking
+  }
+
+  return {
+    first_human_response_at: firstHumanTs,
+    last_agent_message_at: nowIso,
+    ...(opts?.markReengaged ? { reengaged_at: nowIso } : {}),
+  };
+}
+
+export function overlayConversationSlaTimestamps<T extends Record<string, any>>(
+  conversations: T[]
+): T[] {
+  if (!Array.isArray(conversations) || conversations.length === 0) return conversations;
+  const pickNewerIso = (a?: string | null, b?: string | null): string | null | undefined => {
+    const ta = a ? new Date(a).getTime() : 0;
+    const tb = b ? new Date(b).getTime() : 0;
+    if (ta <= 0 && tb <= 0) return a ?? b ?? null;
+    return tb > ta ? b : a;
+  };
+
+  for (const conv of conversations) {
+    if (!conv?.id) continue;
+    const mem = conversationAnalyticsMemory.get(String(conv.id));
+    if (!mem) continue;
+    if (!conv.first_human_response_at && mem.first_human_response_at) {
+      (conv as any).first_human_response_at = mem.first_human_response_at;
+    }
+    const mergedCustAt = pickNewerIso(conv.last_customer_message_at, mem.last_customer_message_at);
+    if (mergedCustAt) {
+      (conv as any).last_customer_message_at = mergedCustAt;
+    }
+    const mergedAgentAt = pickNewerIso(conv.last_agent_message_at, mem.last_agent_message_at);
+    if (mergedAgentAt) {
+      (conv as any).last_agent_message_at = mergedAgentAt;
+    }
+    if (mem.reengaged_at === null && mem.last_customer_message_at) {
+      const custMemMs = new Date(mem.last_customer_message_at).getTime();
+      const dbReMs = conv.reengaged_at ? new Date(conv.reengaged_at).getTime() : 0;
+      if (custMemMs >= dbReMs) {
+        (conv as any).reengaged_at = null;
+      }
+    } else if (mem.reengaged_at) {
+      (conv as any).reengaged_at = pickNewerIso(conv.reengaged_at, mem.reengaged_at);
+    }
+  }
+  return conversations;
 }
 
 // ============================================================================

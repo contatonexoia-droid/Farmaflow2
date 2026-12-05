@@ -78,6 +78,9 @@ interface CsatSettingsData {
   csat_cooldown_days: number;
   csat_expire_hours: number;
   abandon_hours: number;
+  sla_first_response_minutes: number;
+  sla_alerts_enabled: boolean;
+  abandon_reengage_message: string;
 }
 
 function getCurrentBrazilMonthString(): string {
@@ -98,6 +101,29 @@ function getCurrentBrazilMonthString(): string {
 
 const DEFAULT_CSAT_TEMPLATE =
   'Olá! Você foi atendido(a) por *{{atendente}}* na *{{loja}}*. De 1 a 5, como foi seu atendimento hoje? (Responda apenas com o número)';
+
+const DEFAULT_ABANDON_REENGAGE_TEMPLATE =
+  'Olá {{cliente}}! Vi que nosso atendimento ficou em aberto por aqui. Ainda posso te ajudar com seu pedido ou orçamento na {{loja}}?';
+
+function normalizeSettingsData(raw: any, fallbackStoreId: string): CsatSettingsData {
+  return {
+    store_id: String(raw?.store_id || fallbackStoreId),
+    csat_enabled: Boolean(raw?.csat_enabled),
+    csat_message: String(raw?.csat_message || DEFAULT_CSAT_TEMPLATE),
+    csat_cooldown_days: Math.max(0, Number(raw?.csat_cooldown_days ?? 7)),
+    csat_expire_hours: Math.max(1, Number(raw?.csat_expire_hours ?? 12)),
+    abandon_hours: Math.max(1, Number(raw?.abandon_hours ?? 4)),
+    sla_first_response_minutes: Math.max(
+      1,
+      Math.min(120, Number(raw?.sla_first_response_minutes ?? 5) || 5)
+    ),
+    sla_alerts_enabled:
+      raw?.sla_alerts_enabled !== undefined ? Boolean(raw.sla_alerts_enabled) : true,
+    abandon_reengage_message: String(
+      raw?.abandon_reengage_message || DEFAULT_ABANDON_REENGAGE_TEMPLATE
+    ),
+  };
+}
 
 function formatDurationSeconds(seconds: number | null | undefined): string {
   if (seconds === null || seconds === undefined || !Number.isFinite(seconds) || seconds <= 0) {
@@ -194,14 +220,9 @@ export const ChatAnalyticsDashboard: React.FC<ChatAnalyticsDashboardProps> = ({
   const [isSettingsOpen, setIsSettingsOpen] = useState<boolean>(false);
   const [settingsTargetStoreId, setSettingsTargetStoreId] = useState<string>(effectiveStoreId);
   const [isLoadingUnitSettings, setIsLoadingUnitSettings] = useState<boolean>(false);
-  const [settings, setSettings] = useState<CsatSettingsData>({
-    store_id: effectiveStoreId,
-    csat_enabled: false,
-    csat_message: DEFAULT_CSAT_TEMPLATE,
-    csat_cooldown_days: 7,
-    csat_expire_hours: 12,
-    abandon_hours: 4,
-  });
+  const [settings, setSettings] = useState<CsatSettingsData>(() =>
+    normalizeSettingsData({}, effectiveStoreId)
+  );
   const [isSavingSettings, setIsSavingSettings] = useState<boolean>(false);
 
   const [isGoalsModalOpen, setIsGoalsModalOpen] = useState<boolean>(false);
@@ -313,7 +334,7 @@ export const ChatAnalyticsDashboard: React.FC<ChatAnalyticsDashboardProps> = ({
         if (res.ok) {
           const json = await res.json().catch(() => ({}));
           if (json?.data) {
-            setSettings(json.data);
+            setSettings(normalizeSettingsData(json.data, unitStoreId));
           }
         }
       } catch {
@@ -389,7 +410,7 @@ export const ChatAnalyticsDashboard: React.FC<ChatAnalyticsDashboardProps> = ({
       if (settingsRes.ok) {
         const settingsJson = await settingsRes.json().catch(() => ({}));
         if (!controller.signal.aborted && reqId === latestRequestIdRef.current && settingsJson?.data) {
-          setSettings(settingsJson.data);
+          setSettings(normalizeSettingsData(settingsJson.data, singleSettingsStoreId));
         }
       }
     } catch (err: any) {
@@ -630,7 +651,7 @@ export const ChatAnalyticsDashboard: React.FC<ChatAnalyticsDashboardProps> = ({
         throw new Error(json?.error || 'Erro ao salvar configurações.');
       }
       if (json?.data) {
-        setSettings(json.data);
+        setSettings(normalizeSettingsData(json.data, targetUnit));
       }
       const unitObj = availableStoresList.find((s) => s.id === targetUnit);
       toast.success(
@@ -1507,15 +1528,15 @@ export const ChatAnalyticsDashboard: React.FC<ChatAnalyticsDashboardProps> = ({
         )}
       </div>
 
-      {/* Modal de Configuração de CSAT por Loja */}
+      {/* Modal de Configuração de CSAT & Alertas por Loja */}
       {isSettingsOpen && (
         <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-lg w-full overflow-hidden animate-in zoom-in-95 duration-150">
-            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between bg-slate-50">
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-lg w-full max-h-[90vh] flex flex-col overflow-hidden animate-in zoom-in-95 duration-150">
+            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between bg-slate-50 shrink-0">
               <div className="flex items-center gap-2">
                 <Sparkles className="w-5 h-5 text-emerald-600" />
                 <h3 className="font-black text-slate-900 text-base">
-                  Configurar Pesquisa de Satisfação (CSAT)
+                  Configurar CSAT &amp; Alertas em Tempo Real
                 </h3>
               </div>
               <button
@@ -1527,7 +1548,7 @@ export const ChatAnalyticsDashboard: React.FC<ChatAnalyticsDashboardProps> = ({
               </button>
             </div>
 
-            <form onSubmit={handleSaveSettings} className="p-5 space-y-4">
+            <form onSubmit={handleSaveSettings} className="p-5 space-y-4 overflow-y-auto">
               {/* Seletor de Unidade dentro do Modal (Exibido para Matriz) */}
               {effectiveIsNetworkCapable && availableStoresList.length > 1 && (
                 <div className="p-3.5 rounded-xl bg-emerald-50/60 border border-emerald-200 space-y-1.5">
@@ -1555,138 +1576,251 @@ export const ChatAnalyticsDashboard: React.FC<ChatAnalyticsDashboardProps> = ({
                     ))}
                   </select>
                   <p className="text-[11px] text-slate-500">
-                    A configuração de CSAT é salva individualmente para a unidade selecionada acima.
+                    As configurações de CSAT e alertas de SLA são salvas individualmente para a unidade selecionada acima.
                   </p>
                 </div>
               )}
 
-              <div className="flex items-center justify-between p-3.5 rounded-xl bg-slate-50 border border-slate-200">
+              {/* Seção 1: Pesquisa de Satisfação (CSAT) */}
+              <div className="space-y-3">
+                <div className="flex items-center justify-between p-3.5 rounded-xl bg-slate-50 border border-slate-200">
+                  <div>
+                    <p className="text-sm font-bold text-slate-900">
+                      Disparar pesquisa CSAT ao finalizar conversa
+                    </p>
+                    <p className="text-xs text-slate-500">
+                      Envia pergunta de 1 a 5 no WhatsApp com o nome real do atendente
+                    </p>
+                  </div>
+                  <label className="relative inline-flex items-center cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={settings.csat_enabled}
+                      onChange={(e) =>
+                        setSettings((prev) => ({ ...prev, csat_enabled: e.target.checked }))
+                      }
+                      className="sr-only peer"
+                    />
+                    <div className="w-11 h-6 bg-slate-300 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-emerald-600" />
+                  </label>
+                </div>
+
                 <div>
-                  <p className="text-sm font-bold text-slate-900">
-                    Disparar pesquisa CSAT ao finalizar conversa
-                  </p>
-                  <p className="text-xs text-slate-500">
-                    Envia pergunta de 1 a 5 no WhatsApp com o nome real do atendente
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="block text-xs font-bold text-slate-700">
+                      Mensagem de Avaliação no WhatsApp
+                    </label>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSettings((prev) => ({
+                            ...prev,
+                            csat_message: `${prev.csat_message} {{atendente}}`,
+                          }))
+                        }
+                        className="px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 text-[10px] font-bold border border-emerald-200 hover:bg-emerald-100 cursor-pointer"
+                      >
+                        + {'{{atendente}}'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSettings((prev) => ({
+                            ...prev,
+                            csat_message: `${prev.csat_message} {{loja}}`,
+                          }))
+                        }
+                        className="px-2 py-0.5 rounded bg-blue-50 text-blue-700 text-[10px] font-bold border border-blue-200 hover:bg-blue-100 cursor-pointer"
+                      >
+                        + {'{{loja}}'}
+                      </button>
+                    </div>
+                  </div>
+                  <textarea
+                    rows={3}
+                    value={settings.csat_message}
+                    onChange={(e) =>
+                      setSettings((prev) => ({ ...prev, csat_message: e.target.value }))
+                    }
+                    className="w-full rounded-xl border border-slate-300 p-3 text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                    placeholder={DEFAULT_CSAT_TEMPLATE}
+                  />
+                  <p className="text-[11px] text-slate-400 mt-1">
+                    As respostas de 1 a 5 são capturadas silenciosamente sem reabrir a conversa na fila.
                   </p>
                 </div>
-                <label className="relative inline-flex items-center cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={settings.csat_enabled}
-                    onChange={(e) =>
-                      setSettings((prev) => ({ ...prev, csat_enabled: e.target.checked }))
-                    }
-                    className="sr-only peer"
-                  />
-                  <div className="w-11 h-6 bg-slate-300 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-emerald-600" />
-                </label>
-              </div>
 
-              <div>
-                <div className="flex items-center justify-between mb-1">
-                  <label className="block text-xs font-bold text-slate-700">
-                    Mensagem de Avaliação no WhatsApp
-                  </label>
-                  <div className="flex items-center gap-1">
-                    <button
-                      type="button"
-                      onClick={() =>
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                      Cooldown CSAT (dias)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={90}
+                      value={settings.csat_cooldown_days}
+                      onChange={(e) =>
                         setSettings((prev) => ({
                           ...prev,
-                          csat_message: `${prev.csat_message} {{atendente}}`,
+                          csat_cooldown_days: Number(e.target.value) || 0,
                         }))
                       }
-                      className="px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 text-[10px] font-bold border border-emerald-200 hover:bg-emerald-100 cursor-pointer"
-                    >
-                      + {'{{atendente}}'}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
+                      className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs font-bold text-slate-800"
+                    />
+                    <span className="text-[10px] text-slate-400">Evita spam ao mesmo cliente</span>
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                      Validade CSAT (h)
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={72}
+                      value={settings.csat_expire_hours}
+                      onChange={(e) =>
                         setSettings((prev) => ({
                           ...prev,
-                          csat_message: `${prev.csat_message} {{loja}}`,
+                          csat_expire_hours: Number(e.target.value) || 12,
                         }))
                       }
-                      className="px-2 py-0.5 rounded bg-blue-50 text-blue-700 text-[10px] font-bold border border-blue-200 hover:bg-blue-100 cursor-pointer"
-                    >
-                      + {'{{loja}}'}
-                    </button>
+                      className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs font-bold text-slate-800"
+                    />
+                    <span className="text-[10px] text-slate-400">Janela p/ capturar nota</span>
                   </div>
                 </div>
-                <textarea
-                  rows={3}
-                  value={settings.csat_message}
-                  onChange={(e) =>
-                    setSettings((prev) => ({ ...prev, csat_message: e.target.value }))
-                  }
-                  className="w-full rounded-xl border border-slate-300 p-3 text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500"
-                  placeholder={DEFAULT_CSAT_TEMPLATE}
-                />
-                <p className="text-[11px] text-slate-400 mt-1">
-                  As respostas de 1 a 5 são capturadas silenciosamente sem reabrir a conversa na fila.
-                </p>
               </div>
 
-              <div className="grid grid-cols-3 gap-3">
-                <div>
-                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
-                    Cooldown (dias)
+              {/* Seção 2: Alertas em Tempo Real (Central de Chat) */}
+              <div className="pt-3 border-t border-slate-200 space-y-3">
+                <div className="flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 text-amber-600" />
+                  <h4 className="text-xs font-black uppercase tracking-wide text-slate-800">
+                    Alertas em Tempo Real (Central de Chat)
+                  </h4>
+                </div>
+
+                <div className="flex items-center justify-between p-3.5 rounded-xl bg-amber-50/60 border border-amber-200/80">
+                  <div>
+                    <p className="text-sm font-bold text-slate-900">
+                      Exibir alertas de SLA e abandono na Central de Chat
+                    </p>
+                    <p className="text-xs text-slate-500">
+                      Destaca atrasos de 1ª resposta e conversas sem retorno na fila ao vivo
+                    </p>
+                  </div>
+                  <label className="relative inline-flex items-center cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={settings.sla_alerts_enabled}
+                      onChange={(e) =>
+                        setSettings((prev) => ({ ...prev, sla_alerts_enabled: e.target.checked }))
+                      }
+                      className="sr-only peer"
+                    />
+                    <div className="w-11 h-6 bg-slate-300 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-amber-600" />
                   </label>
-                  <input
-                    type="number"
-                    min={0}
-                    max={90}
-                    value={settings.csat_cooldown_days}
-                    onChange={(e) =>
-                      setSettings((prev) => ({
-                        ...prev,
-                        csat_cooldown_days: Number(e.target.value) || 0,
-                      }))
-                    }
-                    className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs font-bold text-slate-800"
-                  />
-                  <span className="text-[10px] text-slate-400">Evita spam ao mesmo cliente</span>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                      Tempo limite para 1ª resposta humana (minutos)
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={120}
+                      value={settings.sla_first_response_minutes}
+                      onChange={(e) =>
+                        setSettings((prev) => ({
+                          ...prev,
+                          sla_first_response_minutes: Math.max(
+                            1,
+                            Math.min(120, Number(e.target.value) || 5)
+                          ),
+                        }))
+                      }
+                      className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs font-bold text-slate-800"
+                    />
+                    <span className="text-[10px] text-slate-400">
+                      Aviso âmbar aos 70% • Crítico acima de {settings.sla_first_response_minutes}m
+                    </span>
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                      Alerta de abandono sem retorno (horas)
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={72}
+                      value={settings.abandon_hours}
+                      onChange={(e) =>
+                        setSettings((prev) => ({
+                          ...prev,
+                          abandon_hours: Math.max(1, Math.min(72, Number(e.target.value) || 4)),
+                        }))
+                      }
+                      className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs font-bold text-slate-800"
+                    />
+                    <span className="text-[10px] text-slate-400">
+                      Cliente sem resposta após última msg humana
+                    </span>
+                  </div>
                 </div>
 
                 <div>
-                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
-                    Validade CSAT (h)
-                  </label>
-                  <input
-                    type="number"
-                    min={1}
-                    max={72}
-                    value={settings.csat_expire_hours}
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="block text-xs font-bold text-slate-700">
+                      Mensagem padrão do botão &ldquo;Retomar conversa&rdquo;
+                    </label>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSettings((prev) => ({
+                            ...prev,
+                            abandon_reengage_message: `${prev.abandon_reengage_message} {{cliente}}`,
+                          }))
+                        }
+                        className="px-2 py-0.5 rounded bg-amber-50 text-amber-800 text-[10px] font-bold border border-amber-200 hover:bg-amber-100 cursor-pointer"
+                      >
+                        + {'{{cliente}}'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSettings((prev) => ({
+                            ...prev,
+                            abandon_reengage_message: `${prev.abandon_reengage_message} {{loja}}`,
+                          }))
+                        }
+                        className="px-2 py-0.5 rounded bg-blue-50 text-blue-700 text-[10px] font-bold border border-blue-200 hover:bg-blue-100 cursor-pointer"
+                      >
+                        + {'{{loja}}'}
+                      </button>
+                    </div>
+                  </div>
+                  <textarea
+                    rows={3}
+                    value={settings.abandon_reengage_message}
                     onChange={(e) =>
                       setSettings((prev) => ({
                         ...prev,
-                        csat_expire_hours: Number(e.target.value) || 12,
+                        abandon_reengage_message: e.target.value,
                       }))
                     }
-                    className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs font-bold text-slate-800"
+                    className="w-full rounded-xl border border-slate-300 p-3 text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-amber-500"
+                    placeholder={DEFAULT_ABANDON_REENGAGE_TEMPLATE}
                   />
-                  <span className="text-[10px] text-slate-400">Janela p/ capturar nota</span>
-                </div>
-
-                <div>
-                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
-                    Alerta abandono (h)
-                  </label>
-                  <input
-                    type="number"
-                    min={1}
-                    max={72}
-                    value={settings.abandon_hours}
-                    onChange={(e) =>
-                      setSettings((prev) => ({
-                        ...prev,
-                        abandon_hours: Number(e.target.value) || 4,
-                      }))
-                    }
-                    className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs font-bold text-slate-800"
-                  />
-                  <span className="text-[10px] text-slate-400">Sem retorno humano</span>
+                  <p className="text-[11px] text-slate-400 mt-1">
+                    Preenche o campo do atendente para revisão antes do envio (nunca envia sozinho).
+                  </p>
                 </div>
               </div>
 
