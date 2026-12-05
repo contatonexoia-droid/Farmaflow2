@@ -270,10 +270,16 @@ export const ChatCentral = ({
   const latestRequestIdRef = useRef<number>(0);
   const messagesReqIdRef = latestRequestIdRef;
   const contextReqIdRef = useRef<number>(0);
+  const conversationsAbortRef = useRef<AbortController | null>(null);
   const messagesAbortRef = useRef<AbortController | null>(null);
   const contextAbortRef = useRef<AbortController | null>(null);
+  const isFetchingConversationsRef = useRef<boolean>(false);
+  const isFetchingMessagesRef = useRef<boolean>(false);
+  const isRealtimeSubscribedRef = useRef<boolean>(false);
+  const realtimeConvRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastTransitionedConvIdRef = useRef<string | null>(null);
   const selectedConversationId = selectedConversation?.id ? String(selectedConversation.id) : null;
+  const [messagesFetchError, setMessagesFetchError] = useState<string | null>(null);
 
   const getContactCacheKey = (conv: any): string => {
     if (!conv) return '';
@@ -328,6 +334,8 @@ export const ChatCentral = ({
       try { contextAbortRef.current.abort(); } catch (_) {}
       contextAbortRef.current = null;
     }
+    isFetchingMessagesRef.current = false;
+    setMessagesFetchError(null);
 
     const cachedMsgs = messagesCacheRef.current.get(conv.id);
     if (cachedMsgs) {
@@ -367,6 +375,8 @@ export const ChatCentral = ({
       try { contextAbortRef.current.abort(); } catch (_) {}
       contextAbortRef.current = null;
     }
+    isFetchingMessagesRef.current = false;
+    setMessagesFetchError(null);
     setSelectedConversation(null);
     setMessages([]);
     setIsLoadingMessages(false);
@@ -606,7 +616,7 @@ export const ChatCentral = ({
     return Array.from(ids);
   }, [effectiveUserId, rawUserId, localUser, currentUser]);
 
-  const fetchConversationsRef = useRef<() => void>(() => {});
+  const fetchConversationsRef = useRef<(opts?: { background?: boolean }) => void>(() => {});
   const fetchMessagesRef = useRef<(convId: string, opts?: { background?: boolean }) => void>(() => {});
 
   // Anti-collision state
@@ -828,8 +838,18 @@ export const ChatCentral = ({
               row.content === '🚫 Mensagem apagada' ||
               row.content === '🚫 Nota interna apagada'
             );
-            const mediaUrl = rowDeleted ? undefined : (row.media_url || row.mediaUrl);
-            const mediaType = rowDeleted ? 'text' : (row.media_type || row.mediaType || row.type || (mediaUrl ? 'image' : 'text'));
+            const rawMediaType = rowDeleted
+              ? 'text'
+              : (row.media_type || row.mediaType || row.type || (row.media_url || row.mediaUrl ? 'image' : 'text'));
+            const mediaType = String(rawMediaType || 'text').toLowerCase();
+            const isMediaRow = !rowDeleted && mediaType !== 'text';
+            const rawInlineMediaUrl = row.media_url || row.mediaUrl;
+            const mediaUrl = rowDeleted
+              ? undefined
+              : (rawInlineMediaUrl ||
+                  (isMediaRow && row.id
+                    ? `/api/v1/chat/messages/${encodeURIComponent(String(row.id))}/media?tenantId=${encodeURIComponent(tenantId || 'default')}`
+                    : undefined));
             const formattedMsg = {
               ...row,
               is_deleted: rowDeleted,
@@ -911,7 +931,34 @@ export const ChatCentral = ({
                 return nextMessages;
               });
             }
-            fetchConversationsRef.current();
+            // Atualiza preview local da conversa imediatamente sem disparar tempestade de GET /conversations
+            if (row.conversation_id) {
+              const targetConvId = String(row.conversation_id);
+              const previewText = formattedMsg.content || (mediaType !== 'text' ? `[${mediaType}]` : '');
+              const msgTime = formattedMsg.created_at || new Date().toISOString();
+              setConversations((prev) => {
+                const exists = prev.some((c) => String(c.id) === targetConvId);
+                if (!exists) {
+                  if (!realtimeConvRefreshTimerRef.current) {
+                    realtimeConvRefreshTimerRef.current = setTimeout(() => {
+                      realtimeConvRefreshTimerRef.current = null;
+                      fetchConversationsRef.current({ background: true });
+                    }, 1500);
+                  }
+                  return prev;
+                }
+                return prev.map((c) =>
+                  String(c.id) === targetConvId
+                    ? {
+                        ...c,
+                        last_message_content: previewText || c.last_message_content,
+                        last_message_at: msgTime,
+                        updated_at: msgTime,
+                      }
+                    : c
+                );
+              });
+            }
           }
         }
       )
@@ -958,29 +1005,58 @@ export const ChatCentral = ({
             }
 
             if (Object.keys(patch).length > 0) {
+              let foundInList = false;
               setConversations((prev) =>
-                prev.map((c) => (String(c.id) === convId ? { ...c, ...patch } : c))
+                prev.map((c) => {
+                  if (String(c.id) === convId) {
+                    foundInList = true;
+                    return { ...c, ...patch };
+                  }
+                  return c;
+                })
               );
               setSelectedConversation((prev: any) =>
                 prev && String(prev.id) === convId ? { ...prev, ...patch } : prev
               );
+              if (foundInList) {
+                return;
+              }
             }
           }
-          fetchConversationsRef.current();
+          if (!realtimeConvRefreshTimerRef.current) {
+            realtimeConvRefreshTimerRef.current = setTimeout(() => {
+              realtimeConvRefreshTimerRef.current = null;
+              fetchConversationsRef.current({ background: true });
+            }, 1500);
+          }
         }
       )
-      .subscribe();
+      .subscribe((status) => {
+        isRealtimeSubscribedRef.current = status === 'SUBSCRIBED';
+      });
 
-    // 2. Short-polling fallback seguro (sem abrir conexões SSE HTTP/1.1 permanentes que saturam o navegador)
+    // 2. Fallback polling leve (25s) com trava inFlight obrigatória — evita competir com Realtime ou saturar as 6 conexões HTTP/1.1 do Chrome
     const intervalId = setInterval(() => {
-      fetchConversationsRef.current();
+      if (!isFetchingConversationsRef.current) {
+        fetchConversationsRef.current({ background: true });
+      }
       const currentOpenId = selectedChatIdRef.current;
-      if (currentOpenId && !userClosedChatRef.current) {
+      if (
+        currentOpenId &&
+        !userClosedChatRef.current &&
+        !isFetchingMessagesRef.current &&
+        !isRealtimeSubscribedRef.current
+      ) {
         fetchMessagesRef.current(currentOpenId, { background: true });
       }
-    }, 5000);
+    }, 25000);
 
     return () => {
+      isRealtimeSubscribedRef.current = false;
+      if (realtimeConvRefreshTimerRef.current) {
+        clearTimeout(realtimeConvRefreshTimerRef.current);
+        realtimeConvRefreshTimerRef.current = null;
+      }
       supabase.removeChannel(channel);
       clearInterval(intervalId);
     };
@@ -1342,7 +1418,34 @@ export const ChatCentral = ({
     }
   };
 
-  const fetchConversations = async () => {
+  const fetchConversations = async (opts: { background?: boolean } = {}) => {
+    const isBackground = Boolean(opts?.background);
+
+    // Trava inFlight obrigatória: se já houver uma requisição em voo em background, não empilha outra!
+    if (isBackground && isFetchingConversationsRef.current) {
+      return;
+    }
+
+    let controller: AbortController | null = null;
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
+
+    if (typeof AbortController !== 'undefined') {
+      if (!isBackground && conversationsAbortRef.current) {
+        try {
+          conversationsAbortRef.current.abort();
+        } catch (_) {}
+      }
+      controller = new AbortController();
+      conversationsAbortRef.current = controller;
+      timeoutId = setTimeout(() => {
+        try {
+          controller?.abort();
+        } catch (_) {}
+      }, 10000);
+    }
+
+    isFetchingConversationsRef.current = true;
+
     try {
       const currentTenantId = tenantId || localUser?.tenant_id || currentUser?.tenant_id || localStorage.getItem('ff_tenant_id') || localStorage.getItem('farmaflow_current_tenant_id') || '';
 
@@ -1361,9 +1464,13 @@ export const ChatCentral = ({
       const targetInboxParam = (isOperador && inboxes.length === 1) ? inboxes[0].id : (selectedInboxId !== 'all' ? selectedInboxId : 'all');
       const queryParams = userId ? `&userId=${encodeURIComponent(userId)}&role=${encodeURIComponent(cleanRole)}` : '';
 
-      const res = await fetch(`/api/v1/chat/conversations?tenantId=${encodeURIComponent(currentTenantId || tenantId || 'default')}&inboxId=${encodeURIComponent(targetInboxParam)}${queryParams}`, {
-        headers
-      });
+      const res = await fetch(
+        `/api/v1/chat/conversations?tenantId=${encodeURIComponent(currentTenantId || tenantId || 'default')}&inboxId=${encodeURIComponent(targetInboxParam)}&limit=100${queryParams}`,
+        {
+          headers,
+          ...(controller ? { signal: controller.signal } : {}),
+        }
+      );
 
       const normalizeConvRecord = (raw: any) => {
         let c = { ...raw };
@@ -1412,7 +1519,6 @@ export const ChatCentral = ({
       };
 
       const syncSelectedConversationSafely = (list: any[]) => {
-        // NUNCA reabre nem auto-seleciona conversa se o usuário clicou em Voltar (<) ou não tem conversa aberta
         if (userClosedChatRef.current || !selectedChatIdRef.current) {
           return;
         }
@@ -1458,13 +1564,13 @@ export const ChatCentral = ({
         return;
       }
 
-      let query = supabase
+      const { data, error } = await supabase
         .from('chat_conversations')
-        .select('*, contact:chat_contacts(name, phone_number)')
+        .select('id, store_id, contact_id, inbox_id, team_id, assigned_user_id, is_human_controlled, status, kanban_stage, last_message_at, last_message_content, unread_count, is_bot_active, bot_handoff_reason, created_at, updated_at, contact:chat_contacts(name, phone_number)')
         .eq('store_id', currentTenantId || tenantId)
-        .order('last_message_at', { ascending: false });
+        .order('last_message_at', { ascending: false })
+        .limit(100);
 
-      const { data, error } = await query;
       if (!error && data && data.length > 0) {
         const list = data.map(normalizeConvRecord);
         setConversations(list);
@@ -1479,11 +1585,16 @@ export const ChatCentral = ({
           } catch (_) {}
         }
       }
-    } catch (e) {
-      console.warn("Error fetching conversations", e);
-      if (isOperador) {
-        setConversations([]);
+    } catch (e: any) {
+      if (e?.name !== 'AbortError') {
+        console.warn("Error fetching conversations", e);
       }
+    } finally {
+      if (timeoutId) clearTimeout(timeoutId);
+      if (conversationsAbortRef.current === controller) {
+        conversationsAbortRef.current = null;
+      }
+      isFetchingConversationsRef.current = false;
     }
   };
 
@@ -1521,8 +1632,12 @@ export const ChatCentral = ({
     if (!cleanConvId) return;
 
     const isBackground = Boolean(opts.background);
-    // Só incrementa latestRequestIdRef quando NÃO for polling de background,
-    // impedindo que o setInterval de 5s invalide o carregamento inicial e trave isLoadingMessages em true!
+
+    // Trava inFlight obrigatória para background polling: nunca empilha chamadas paralelas de messages
+    if (isBackground && isFetchingMessagesRef.current) {
+      return;
+    }
+
     const reqId = isBackground
       ? latestRequestIdRef.current
       : ++latestRequestIdRef.current;
@@ -1531,6 +1646,10 @@ export const ChatCentral = ({
       userClosedChatRef.current ||
       selectedChatIdRef.current !== cleanConvId ||
       (!isBackground && latestRequestIdRef.current !== reqId);
+
+    if (!isBackground) {
+      setMessagesFetchError(null);
+    }
 
     // Exibe cache imediatamente se disponível para nunca bloquear a tela com skeleton
     const cachedNow = messagesCacheRef.current.get(cleanConvId);
@@ -1545,6 +1664,8 @@ export const ChatCentral = ({
 
     let controller: AbortController | null = null;
     let timeoutId: ReturnType<typeof setTimeout> | null = null;
+    let didTimeout = false;
+
     if (typeof AbortController !== 'undefined') {
       if (!isBackground && messagesAbortRef.current) {
         try { messagesAbortRef.current.abort(); } catch (_) {}
@@ -1554,9 +1675,12 @@ export const ChatCentral = ({
         messagesAbortRef.current = controller;
       }
       timeoutId = setTimeout(() => {
+        didTimeout = true;
         try { controller?.abort(); } catch (_) {}
-      }, 12000);
+      }, 10000);
     }
+
+    isFetchingMessagesRef.current = true;
 
     try {
       const currentTenantId = tenantId || localUser?.tenant_id || currentUser?.tenant_id || localStorage.getItem('ff_tenant_id') || localStorage.getItem('farmaflow_current_tenant_id') || '';
@@ -1573,7 +1697,7 @@ export const ChatCentral = ({
       } catch (_) {}
 
       const queryParams = userId ? `&userId=${encodeURIComponent(userId)}&role=${encodeURIComponent(cleanRole)}&tenantId=${encodeURIComponent(currentTenantId || tenantId || 'default')}` : '';
-      const res = await fetch(`/api/v1/chat/messages?conversationId=${encodeURIComponent(cleanConvId)}&limit=100${queryParams}`, {
+      const res = await fetch(`/api/v1/chat/messages?conversationId=${encodeURIComponent(cleanConvId)}&limit=80${queryParams}`, {
         headers,
         ...(controller ? { signal: controller.signal } : {})
       });
@@ -1585,22 +1709,31 @@ export const ChatCentral = ({
         if (Array.isArray(json?.data)) {
           const dedupedServer = deduplicateChatMessages(json.data);
           messagesCacheRef.current.set(cleanConvId, dedupedServer);
+          setMessagesFetchError(null);
           setMessages(mergeWithPendingLocalMessages(cleanConvId, dedupedServer));
           return;
         }
       }
 
+      if (controller?.signal.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
+
+      // Fallback leve sem media_url (nunca puxa blobs Base64 gigantes direto do Postgres para o navegador)
       const { data, error } = await supabase
         .from('chat_messages')
-        .select('*')
+        .select('id, conversation_id, sender_type, sender_id, content, media_type, is_private, message_ack, reaction, reactions, remote_id, is_deleted, created_at')
         .eq('conversation_id', cleanConvId)
         .order('created_at', { ascending: false })
-        .limit(100);
+        .limit(80);
 
       if (isStale()) return;
 
       if (error) {
         console.error('[ChatCentral] Erro ao consultar chat_messages no Supabase:', error.message, error);
+        if (!isBackground && (!cachedNow || cachedNow.length === 0)) {
+          setMessagesFetchError('Não foi possível carregar as mensagens desta conversa. Verifique sua conexão e tente novamente.');
+        }
       } else if (data) {
         if (isOperador && allowedInboxIds.length > 0) {
           const conv = conversations.find(c => c.id === cleanConvId);
@@ -1628,29 +1761,46 @@ export const ChatCentral = ({
             row.content === '🚫 Mensagem apagada' ||
             row.content === '🚫 Nota interna apagada'
           );
+          const rawType = String(row.media_type || row.mediaType || 'text').toLowerCase();
+          const isMediaRow = !rowDeleted && rawType !== 'text';
+          const onDemandUrl = isMediaRow && row.id
+            ? `/api/v1/chat/messages/${encodeURIComponent(String(row.id))}/media?tenantId=${encodeURIComponent(currentTenantId || tenantId || 'default')}${userId ? `&userId=${encodeURIComponent(userId)}` : ''}${cleanRole ? `&role=${encodeURIComponent(cleanRole)}` : ''}`
+            : undefined;
           return {
             ...row,
             is_deleted: rowDeleted,
             content: rowDeleted ? (row.is_private ? '🚫 Nota interna apagada' : '🚫 Mensagem apagada') : row.content,
-            media_url: rowDeleted ? undefined : (row.media_url || row.mediaUrl),
-            mediaUrl: rowDeleted ? undefined : (row.mediaUrl || row.media_url),
-            media_type: rowDeleted ? 'text' : (row.media_type || row.mediaType),
-            mediaType: rowDeleted ? 'text' : (row.mediaType || row.media_type),
+            media_url: rowDeleted ? undefined : (row.media_url || row.mediaUrl || onDemandUrl),
+            mediaUrl: rowDeleted ? undefined : (row.mediaUrl || row.media_url || onDemandUrl),
+            media_type: rowDeleted ? 'text' : (row.media_type || row.mediaType || 'text'),
+            mediaType: rowDeleted ? 'text' : (row.mediaType || row.media_type || 'text'),
             reaction: rowDeleted ? null : (row.reaction || (parsedReactions.length > 0 ? parsedReactions[parsedReactions.length - 1].emoji : null)),
             reactions: rowDeleted ? [] : parsedReactions
           };
         }));
         if (isStale()) return;
         messagesCacheRef.current.set(cleanConvId, formatted);
+        setMessagesFetchError(null);
         setMessages(mergeWithPendingLocalMessages(cleanConvId, formatted));
       }
     } catch (e: any) {
-      if (e?.name !== 'AbortError') {
+      if (isStale()) return;
+      if (e?.name === 'AbortError') {
+        if (didTimeout && !isBackground && (!cachedNow || cachedNow.length === 0)) {
+          setMessagesFetchError('O carregamento das mensagens excedeu o tempo limite. Clique abaixo para tentar novamente.');
+        }
+      } else {
         console.warn("Error fetching messages", e);
+        if (!isBackground && (!cachedNow || cachedNow.length === 0)) {
+          setMessagesFetchError('Falha ao carregar o histórico de mensagens desta conversa.');
+        }
       }
     } finally {
       if (timeoutId) clearTimeout(timeoutId);
-      // Garante que isLoadingMessages NUNCA fique preso em true após AbortError, timeout ou re-render
+      if (messagesAbortRef.current === controller) {
+        messagesAbortRef.current = null;
+      }
+      isFetchingMessagesRef.current = false;
       if (
         userClosedChatRef.current ||
         !selectedChatIdRef.current ||
@@ -4040,6 +4190,29 @@ export const ChatCentral = ({
                         <span>Carregando histórico da conversa...</span>
                       </div>
                     </div>
+                  ) : messages.length === 0 && messagesFetchError ? (
+                    <div className="flex flex-col items-center justify-center h-full text-center py-8 px-4">
+                      <AlertCircle className="w-9 h-9 mb-2 text-amber-500 opacity-85" />
+                      <p
+                        className={`text-xs font-semibold max-w-xs mb-3 ${
+                          isDarkTheme ? 'text-[#e9edef]' : 'text-gray-700'
+                        }`}
+                      >
+                        {messagesFetchError}
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (selectedConversation?.id) {
+                            void fetchMessages(String(selectedConversation.id), { background: false });
+                          }
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-bold bg-[#00a884] hover:bg-[#008f6f] text-white shadow-xs transition-colors cursor-pointer"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        <span>Tentar novamente</span>
+                      </button>
+                    </div>
                   ) : messages.length === 0 ? (
                     <div className="flex flex-col items-center justify-center h-full text-gray-400 text-center py-8">
                       <MessageSquare className="w-10 h-10 mb-2 opacity-25" />
@@ -4241,10 +4414,24 @@ export const ChatCentral = ({
                               <div className="my-1">
                                 <video
                                   controls
+                                  preload="metadata"
                                   src={mediaUrl}
                                   className="max-w-full sm:max-w-xs max-h-72 rounded-lg my-1 shadow-sm"
+                                  onError={(e) => {
+                                    e.currentTarget.style.display = 'none';
+                                    const fallback = e.currentTarget
+                                      .nextElementSibling as HTMLElement;
+                                    if (fallback) fallback.style.display = 'flex';
+                                  }}
                                 />
-                                {msg.content && msg.content !== '[Vídeo]' && (
+                                <div
+                                  style={{ display: 'none' }}
+                                  className="items-center gap-1.5 text-sm italic opacity-80 my-1 bg-black/5 p-2 rounded-lg"
+                                >
+                                  <span>🎬</span>
+                                  <span>{msg.content || '[Vídeo]'}</span>
+                                </div>
+                                {msg.content && msg.content !== '[Vídeo]' && msg.content !== '[Video]' && (
                                   <p className="text-[13.5px] leading-snug mt-1.5 whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
                                     {renderWhatsAppFormattedText(msg.content)}
                                   </p>

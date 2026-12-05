@@ -34,7 +34,7 @@ import { continuousUseRefillManager } from "./services/continuousUseRefillManage
 import { csatManager } from "./services/csatManager.js";
 import { contactMergeManager } from "./services/contactMergeManager.js";
 import { inboxStore } from "./services/inboxStore.js";
-import { chatStore } from "./services/chatStore.js";
+import { chatStore, resolveConversationKanbanStage } from "./services/chatStore.js";
 import {
   authenticateChatAssignmentUser,
   listEligibleChatAgents,
@@ -3846,6 +3846,33 @@ function addOperatorStoreVariants(target: Set<string>, raw?: unknown): void {
   }
 }
 
+const OPERATOR_AUTH_TOKEN_CACHE_TTL_MS = 60_000;
+const operatorAuthTokenCache = new Map<string, { ts: number; user: any }>();
+
+const STORE_CANDIDATES_FAST_CACHE_TTL_MS = 60_000;
+const storeCandidatesFastCache = new Map<string, { ts: number; ids: string[] }>();
+
+const OPERATOR_ACCESS_CONTEXT_CACHE_TTL_MS = 15_000;
+const operatorAccessContextCache = new Map<string, { ts: number; ctx: OperatorAccessContext }>();
+
+async function resolveStoreCandidateIdsCached(rawStoreId?: string | null): Promise<string[]> {
+  const key = String(rawStoreId || "").trim().toLowerCase();
+  if (!key || key === "default") return [];
+  const cached = storeCandidatesFastCache.get(key);
+  if (cached && Date.now() - cached.ts < STORE_CANDIDATES_FAST_CACHE_TTL_MS) {
+    return cached.ids;
+  }
+  const ids = await resolveStoreCandidateIds(rawStoreId);
+  storeCandidatesFastCache.set(key, { ts: Date.now(), ids });
+  if (storeCandidatesFastCache.size > 500) {
+    const now = Date.now();
+    for (const [k, v] of storeCandidatesFastCache.entries()) {
+      if (now - v.ts > STORE_CANDIDATES_FAST_CACHE_TTL_MS) storeCandidatesFastCache.delete(k);
+    }
+  }
+  return ids;
+}
+
 async function resolveOperatorAccessContext(
   storeId: string,
   userId?: string,
@@ -3854,6 +3881,29 @@ async function resolveOperatorAccessContext(
   headerUserId?: string,
   headerUserRole?: string
 ): Promise<OperatorAccessContext> {
+  const cleanAuthToken = authHeader ? String(authHeader).replace(/^Bearer\s+/i, "").trim() : "";
+  const tokenCacheSuffix =
+    cleanAuthToken && cleanAuthToken !== "undefined" && cleanAuthToken !== "null"
+      ? cleanAuthToken.slice(-24)
+      : "";
+  const cacheKey = `${String(storeId || "default").trim().toLowerCase()}::${String(userId || "").trim().toLowerCase()}::${String(userRole || "").trim().toLowerCase()}::${String(headerUserId || "").trim().toLowerCase()}::${String(headerUserRole || "").trim().toLowerCase()}::${tokenCacheSuffix}`;
+
+  const cachedCtx = operatorAccessContextCache.get(cacheKey);
+  if (cachedCtx && Date.now() - cachedCtx.ts < OPERATOR_ACCESS_CONTEXT_CACHE_TTL_MS) {
+    return cachedCtx.ctx;
+  }
+
+  const rememberContext = (ctx: OperatorAccessContext): OperatorAccessContext => {
+    operatorAccessContextCache.set(cacheKey, { ts: Date.now(), ctx });
+    if (operatorAccessContextCache.size > 600) {
+      const now = Date.now();
+      for (const [k, v] of operatorAccessContextCache.entries()) {
+        if (now - v.ts > OPERATOR_ACCESS_CONTEXT_CACHE_TTL_MS) operatorAccessContextCache.delete(k);
+      }
+    }
+    return ctx;
+  };
+
   const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   const candidateUserIds = new Set<string>();
   const candidateEmails = new Set<string>();
@@ -3897,14 +3947,14 @@ async function resolveOperatorAccessContext(
 
   // Para sessões sintéticas de administrador (admin_*), resolve acesso diretamente sem consultar tenant_users.id
   if (hasSyntheticAdminSession && (isExplicitAdminRole || !isRestrictedChatOperatorRole(detectedRole))) {
-    return {
+    return rememberContext({
       isOperator: false,
       allowedInboxIds: [],
       allowedTeamIds: [],
       allowedDepartmentNames: [],
       operatorIdentifiers: [],
       operatorTenantIds: [],
-    };
+    });
   }
 
   let authoritativeRole = "";
@@ -3913,11 +3963,27 @@ async function resolveOperatorAccessContext(
     detectedRole === "superadmin" ||
     Array.from(candidateEmails).some((em) => OPERATOR_SUPER_ADMIN_EMAILS.has(em));
 
-  // 1. Tentar resolver a partir do token Bearer se fornecido
-  const cleanAuthToken = authHeader ? String(authHeader).replace(/^Bearer\s+/i, "").trim() : "";
+  // 1. Tentar resolver a partir do token Bearer se fornecido (com cache em memória de 60s para evitar round-trip GoTrue a cada poll)
   if (cleanAuthToken && cleanAuthToken !== "undefined" && cleanAuthToken !== "null") {
     try {
-      const { data: { user: authUser } } = await supabaseAdmin.auth.getUser(cleanAuthToken);
+      let authUser: any = null;
+      const cachedAuth = operatorAuthTokenCache.get(cleanAuthToken);
+      if (cachedAuth && Date.now() - cachedAuth.ts < OPERATOR_AUTH_TOKEN_CACHE_TTL_MS) {
+        authUser = cachedAuth.user;
+      } else {
+        const { data: { user: fetchedUser } } = await supabaseAdmin.auth.getUser(cleanAuthToken);
+        authUser = fetchedUser || null;
+        if (authUser) {
+          operatorAuthTokenCache.set(cleanAuthToken, { ts: Date.now(), user: authUser });
+          if (operatorAuthTokenCache.size > 400) {
+            const now = Date.now();
+            for (const [k, v] of operatorAuthTokenCache.entries()) {
+              if (now - v.ts > OPERATOR_AUTH_TOKEN_CACHE_TTL_MS) operatorAuthTokenCache.delete(k);
+            }
+          }
+        }
+      }
+
       if (authUser) {
         addCandidate(authUser.id);
         if (authUser.email) {
@@ -3954,24 +4020,24 @@ async function resolveOperatorAccessContext(
   }
 
   if (isSuperAdminUser) {
-    return {
+    return rememberContext({
       isOperator: false,
       allowedInboxIds: [],
       allowedTeamIds: [],
       allowedDepartmentNames: [],
       operatorIdentifiers: Array.from(new Set([...candidateUserIds, ...candidateEmails])),
       operatorTenantIds: [],
-    };
+    });
   }
 
   const candidateStoreIds = storeId && storeId !== "default"
-    ? await resolveStoreCandidateIds(storeId)
+    ? await resolveStoreCandidateIdsCached(storeId)
     : [];
   const currentStoreVariants = new Set<string>();
   addOperatorStoreVariants(currentStoreVariants, storeId);
   for (const c of candidateStoreIds) addOperatorStoreVariants(currentStoreVariants, c);
 
-  // 2. Buscar correspondência em tenant_users (usando select("*") para suportar is_active/active e priorizando a loja atual)
+  // 2. Buscar correspondência em tenant_users apenas pelos identificadores do usuário (sem varrer todos os usuários da loja)
   try {
     const rawIds = Array.from(candidateUserIds);
     const validUuids = rawIds.filter((id) => UUID_REGEX.test(id));
@@ -3999,18 +4065,6 @@ async function resolveOperatorAccessContext(
             .from("tenant_users")
             .select("*")
             .or(`id.in.(${validUuids.join(",")}),supabase_user_id.in.(${validUuids.join(",")})`)
-        )
-      );
-    }
-
-    const uuidStoreCandidates = candidateStoreIds.filter((id) => UUID_REGEX.test(id));
-    if (uuidStoreCandidates.length > 0 && rawEmails.length > 0) {
-      tuQueries.push(
-        Promise.resolve(
-          supabaseAdmin
-            .from("tenant_users")
-            .select("*")
-            .in("tenant_id", uuidStoreCandidates)
         )
       );
     }
@@ -4075,14 +4129,14 @@ async function resolveOperatorAccessContext(
   const isOperator = isRestrictedChatOperatorRole(detectedRole);
 
   if (!isOperator) {
-    return {
+    return rememberContext({
       isOperator: false,
       allowedInboxIds: [],
       allowedTeamIds: [],
       allowedDepartmentNames: [],
       operatorIdentifiers: allSearchIdentifiers,
       operatorTenantIds: Array.from(operatorTenantIds),
-    };
+    });
   }
 
   const allowedIdsSet = new Set<string>();
@@ -4090,32 +4144,45 @@ async function resolveOperatorAccessContext(
   const allowedDeptNamesSet = new Set<string>();
 
   if (allSearchIdentifiers.length > 0) {
-    // Helper seguro para consultar tabelas onde user_id pode ser coluna UUID ou TEXT no PostgreSQL
+    // Helper seguro em paralelo para consultar tabelas onde user_id pode ser coluna UUID ou TEXT no PostgreSQL
     const queryByUserIdsSafe = async (table: string, selectCols: string): Promise<any[]> => {
-      const rows: any[] = [];
+      const subQueries: Promise<any>[] = [];
       if (uuidSearchIdentifiers.length > 0) {
-        try {
-          const { data, error } = await supabaseAdmin
-            .from(table)
-            .select(selectCols)
-            .in("user_id", uuidSearchIdentifiers);
-          if (!error && Array.isArray(data)) rows.push(...data);
-        } catch (_) {}
+        subQueries.push(
+          Promise.resolve(
+            supabaseAdmin
+              .from(table)
+              .select(selectCols)
+              .in("user_id", uuidSearchIdentifiers)
+          ).catch(() => ({ data: null, error: true }))
+        );
       }
       if (nonUuidSearchIdentifiers.length > 0) {
-        try {
-          const { data, error } = await supabaseAdmin
-            .from(table)
-            .select(selectCols)
-            .in("user_id", nonUuidSearchIdentifiers);
-          if (!error && Array.isArray(data)) rows.push(...data);
-        } catch (_) {}
+        subQueries.push(
+          Promise.resolve(
+            supabaseAdmin
+              .from(table)
+              .select(selectCols)
+              .in("user_id", nonUuidSearchIdentifiers)
+          ).catch(() => ({ data: null, error: true }))
+        );
+      }
+      const subResults = await Promise.all(subQueries);
+      const rows: any[] = [];
+      for (const r of subResults) {
+        if (!r?.error && Array.isArray(r?.data)) rows.push(...r.data);
       }
       return rows;
     };
 
-    // 3. Buscar em department_access
-    const deptRows = await queryByUserIdsSafe("department_access", "department_id, user_id, tenant_id");
+    // 3-5. Buscar em paralelo em department_access, inbox_members, chat_team_members e team_members
+    const [deptRows, memberRows, teamRows, altTeamRows] = await Promise.all([
+      queryByUserIdsSafe("department_access", "department_id, user_id, tenant_id"),
+      queryByUserIdsSafe("inbox_members", "inbox_id, user_id"),
+      queryByUserIdsSafe("chat_team_members", "team_id, user_id"),
+      queryByUserIdsSafe("team_members", "team_id, user_id"),
+    ]);
+
     deptRows.forEach((r: any) => {
       if (r.department_id) {
         const deptVal = String(r.department_id).trim();
@@ -4128,68 +4195,55 @@ async function resolveOperatorAccessContext(
       if (r.tenant_id) operatorTenantIds.add(String(r.tenant_id).trim());
     });
 
-    // 4. Buscar em inbox_members
-    const memberRows = await queryByUserIdsSafe("inbox_members", "inbox_id, user_id");
     memberRows.forEach((r: any) => {
       if (r.inbox_id) allowedIdsSet.add(String(r.inbox_id).trim());
     });
 
-    // 5. Buscar em chat_team_members (e fallback team_members caso exista)
-    const teamRows = await queryByUserIdsSafe("chat_team_members", "team_id, user_id");
     teamRows.forEach((r: any) => {
       if (r.team_id) allowedTeamIdsSet.add(String(r.team_id).trim());
     });
 
-    const altTeamRows = await queryByUserIdsSafe("team_members", "team_id, user_id");
     altTeamRows.forEach((r: any) => {
       if (r.team_id) allowedTeamIdsSet.add(String(r.team_id).trim());
     });
 
-    // 6. Buscar em inboxStore (memória / cache local de membros)
-    try {
-      const storeInboxes = await inboxStore.getInboxes(storeId);
-      for (const ib of storeInboxes) {
-        const members = await inboxStore.getMembers(ib.id);
-        if (members && members.some((m) => allSearchIdentifiers.includes(m))) {
-          allowedIdsSet.add(ib.id);
-        }
-      }
-    } catch (e) {
-      console.warn("[OperatorAccess] Error querying inboxStore members:", e);
-    }
-
-    // 7. Expandir inboxes vinculados aos times do operador via inbox_teams
+    // 6. Expandir inboxes vinculados aos times do operador via inbox_teams em paralelo
     const teamIdsArr = Array.from(allowedTeamIdsSet).filter((id) => UUID_REGEX.test(id));
     if (teamIdsArr.length > 0) {
-      try {
-        const { data: inboxTeamRows } = await supabaseAdmin
-          .from("inbox_teams")
-          .select("inbox_id, team_id")
-          .in("team_id", teamIdsArr);
-        if (Array.isArray(inboxTeamRows)) {
-          inboxTeamRows.forEach((row: any) => {
-            if (row.inbox_id) allowedIdsSet.add(String(row.inbox_id).trim());
-          });
-        }
-      } catch (_) {}
+      const [inboxTeamRes, teamMetaRes] = await Promise.all([
+        Promise.resolve(
+          supabaseAdmin
+            .from("inbox_teams")
+            .select("inbox_id, team_id")
+            .in("team_id", teamIdsArr)
+        ).catch(() => ({ data: null })),
+        Promise.resolve(
+          supabaseAdmin
+            .from("chat_teams")
+            .select("id, name")
+            .in("id", teamIdsArr)
+        ).catch(() => ({ data: null })),
+      ]);
 
-      try {
-        const { data: teamMetaRows } = await supabaseAdmin
-          .from("chat_teams")
-          .select("id, name")
-          .in("id", teamIdsArr);
-        if (Array.isArray(teamMetaRows)) {
-          teamMetaRows.forEach((t: any) => {
-            if (t.name) allowedDeptNamesSet.add(normalizeDepartmentText(t.name));
-          });
-        }
-      } catch (_) {}
+      if (Array.isArray(inboxTeamRes?.data)) {
+        inboxTeamRes.data.forEach((row: any) => {
+          if (row.inbox_id) allowedIdsSet.add(String(row.inbox_id).trim());
+        });
+      }
+      if (Array.isArray(teamMetaRes?.data)) {
+        teamMetaRes.data.forEach((t: any) => {
+          if (t.name) allowedDeptNamesSet.add(normalizeDepartmentText(t.name));
+        });
+      }
     }
 
-    // 8. Resolver nomes de departamentos das caixas permitidas e sincronizar correspondência case-insensitive
+    // 7. Resolver nomes de departamentos das caixas permitidas e sincronizar correspondência case-insensitive
     const effectiveStoreCandidates = new Set<string>(candidateStoreIds);
-    for (const opTid of operatorTenantIds) {
-      const resolved = await resolveStoreCandidateIds(opTid);
+    const extraTenantLookups = Array.from(operatorTenantIds).map((opTid) =>
+      resolveStoreCandidateIdsCached(opTid)
+    );
+    const resolvedExtraArrays = await Promise.all(extraTenantLookups);
+    for (const resolved of resolvedExtraArrays) {
       resolved.forEach((id) => effectiveStoreCandidates.add(id));
     }
 
@@ -4230,7 +4284,6 @@ async function resolveOperatorAccessContext(
           allowedDeptNamesSet.add(normName);
         }
       }
-      // Match case-insensitive entre department_access / time e o nome da caixa (ex.: "Vendas" === "vendas")
       for (const ib of storeInboxRows) {
         const normName = normalizeDepartmentText(ib.name);
         if (normName && allowedDeptNamesSet.has(normName)) {
@@ -4240,14 +4293,14 @@ async function resolveOperatorAccessContext(
     } catch (_) {}
   }
 
-  return {
+  return rememberContext({
     isOperator: true,
     allowedInboxIds: Array.from(allowedIdsSet),
     allowedTeamIds: Array.from(allowedTeamIdsSet),
     allowedDepartmentNames: Array.from(allowedDeptNamesSet),
     operatorIdentifiers: allSearchIdentifiers,
     operatorTenantIds: Array.from(operatorTenantIds),
-  };
+  });
 }
 
 async function resolveOperatorAllowedInboxIds(
@@ -4293,15 +4346,30 @@ async function verifyOperatorConversationAccess(params: {
     params.headerUserRole
   );
 
-  // Busca conversa no Supabase (com fallback para chatStore)
+  // Administradores, proprietários, gerentes, matriz e Super Admins não sofrem bloqueio de operador restrito
+  // Retorno imediato sem precisar consultar chat_conversations no banco!
+  if (!ctx.isOperator) {
+    return { allowed: true, conversation: null, context: ctx };
+  }
+
+  // Busca apenas colunas leves da conversa no Supabase para operadores restritos
   let convData: any = null;
   try {
-    const { data } = await supabaseAdmin
+    const { data, error } = await supabaseAdmin
       .from("chat_conversations")
-      .select("*")
+      .select("id, store_id, inbox_id, team_id, assigned_user_id, bot_handoff_reason")
       .eq("id", params.conversationId)
       .maybeSingle();
-    convData = data || null;
+    if (!error && data) {
+      convData = data;
+    } else {
+      const { data: fallbackData } = await supabaseAdmin
+        .from("chat_conversations")
+        .select("*")
+        .eq("id", params.conversationId)
+        .maybeSingle();
+      convData = fallbackData || null;
+    }
   } catch (_) {}
 
   if (!convData) {
@@ -4312,11 +4380,6 @@ async function verifyOperatorConversationAccess(params: {
 
   if (!convData) {
     return { allowed: true, conversation: null, context: ctx };
-  }
-
-  // Administradores, proprietários, gerentes, matriz e Super Admins não sofrem bloqueio de operador restrito
-  if (!ctx.isOperator) {
-    return { allowed: true, conversation: convData, context: ctx };
   }
 
   // Validação de isolamento de loja para operadores restritos (comparando variantes normalizadas sem prefixo store_)
@@ -21689,22 +21752,71 @@ app.post("/api/v1/stories/automation/run-now", checkTenantAccess, async (req, re
 });
 
 // --- ENDPOINTS DE CHAT ---
+const STORE_CHAT_LABELS_CACHE_TTL_MS = 30_000;
+const storeChatLabelsCache = new Map<string, { ts: number; labelsById: Map<string, any> }>();
+
+async function getStoreChatLabelsMapCached(storeId: string): Promise<Map<string, any>> {
+  const cacheKey = String(storeId || "default").trim().toLowerCase();
+  const cached = storeChatLabelsCache.get(cacheKey);
+  if (cached && Date.now() - cached.ts < STORE_CHAT_LABELS_CACHE_TTL_MS) {
+    return cached.labelsById;
+  }
+  const labelsById = new Map<string, any>();
+  try {
+    const allLabels = await chatStore.getLabels(storeId);
+    if (Array.isArray(allLabels)) {
+      for (const l of allLabels) {
+        if (l?.id) labelsById.set(String(l.id), l);
+      }
+    }
+  } catch (_) {}
+  storeChatLabelsCache.set(cacheKey, { ts: Date.now(), labelsById });
+  return labelsById;
+}
+
+const CONVERSATION_LIST_LIGHT_COLUMNS =
+  "id, store_id, contact_id, inbox_id, team_id, assigned_user_id, assigned_user_name, assigned_at, is_human_controlled, status, kanban_stage, last_message_at, last_message_content, unread_count, is_bot_active, bot_handoff_reason, created_at, updated_at, contact:chat_contacts(id, name, phone_number)";
+
+const CONVERSATION_LIST_FALLBACK_COLUMNS =
+  "id, store_id, contact_id, inbox_id, team_id, assigned_user_id, is_human_controlled, status, kanban_stage, last_message_at, last_message_content, unread_count, is_bot_active, bot_handoff_reason, created_at, updated_at, contact:chat_contacts(id, name, phone_number)";
+
 app.get("/api/v1/chat/conversations", async (req, res) => {
+  const tStart = Date.now();
+  let tAuthMs = 0;
+  let tStoreIdsMs = 0;
+  let tDbConvMs = 0;
+  let tLabelsMs = 0;
+  let tEnrichMs = 0;
+
   try {
     const storeId = (req.query.tenantId as string) || (req.query.storeId as string) || (req.headers["x-tenant-id"] as string) || "default";
     const inboxId = req.query.inboxId as string | undefined;
     const userId = (req.query.userId as string) || (req.headers["x-user-id"] as string) || undefined;
     const userRole = (req.query.role as string) || (req.headers["x-user-role"] as string) || undefined;
     const authHeader = req.headers["authorization"] as string | undefined;
+    const requestedLimitRaw = Number(req.query.limit || 100);
+    const safeConvLimit = Number.isFinite(requestedLimitRaw)
+      ? Math.max(20, Math.min(100, Math.floor(requestedLimitRaw)))
+      : 100;
 
-    const opCtx = await resolveOperatorAccessContext(
-      storeId,
-      userId,
-      userRole,
-      authHeader,
-      req.headers["x-user-id"] as string,
-      req.headers["x-user-role"] as string
-    );
+    const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+    const t0 = Date.now();
+    const [opCtx, candidateStoreIds] = await Promise.all([
+      resolveOperatorAccessContext(
+        storeId,
+        userId,
+        userRole,
+        authHeader,
+        req.headers["x-user-id"] as string,
+        req.headers["x-user-role"] as string
+      ),
+      storeId && storeId !== "default"
+        ? resolveStoreCandidateIdsCached(storeId)
+        : Promise.resolve([] as string[]),
+    ]);
+    tAuthMs = Date.now() - t0;
+    tStoreIdsMs = tAuthMs;
 
     if (opCtx.isOperator) {
       const hasAnyScope =
@@ -21717,7 +21829,6 @@ app.get("/api/v1/chat/conversations", async (req, res) => {
         return res.json({ data: [] });
       }
 
-      // Se filtrou por uma caixa específica, valida se o operador tem acesso
       if (inboxId && inboxId !== "all" && inboxId !== "none") {
         if (opCtx.allowedInboxIds.length > 0 && !opCtx.allowedInboxIds.includes(inboxId)) {
           return res.json({ data: [] });
@@ -21726,7 +21837,7 @@ app.get("/api/v1/chat/conversations", async (req, res) => {
     }
 
     let selectedInboxName: string | undefined = undefined;
-    if (inboxId && inboxId !== "all" && inboxId !== "none" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(inboxId.trim())) {
+    if (inboxId && inboxId !== "all" && inboxId !== "none" && UUID_REGEX.test(inboxId.trim())) {
       try {
         const { data: ibRow } = await supabaseAdmin
           .from("inboxes")
@@ -21737,31 +21848,232 @@ app.get("/api/v1/chat/conversations", async (req, res) => {
       } catch (_) {}
     }
 
-    const conversations = await chatStore.getConversations(
-      storeId,
-      inboxId && inboxId !== "all" && inboxId !== "none" ? inboxId : undefined,
-      opCtx.isOperator ? opCtx.allowedInboxIds : undefined,
-      {
-        allowedTeamIds: opCtx.allowedTeamIds,
-        allowedDepartmentNames: opCtx.allowedDepartmentNames,
-        operatorIdentifiers: opCtx.operatorIdentifiers,
-        selectedInboxName
-      }
-    );
+    const effectiveStoreIds = candidateStoreIds.length > 0 ? candidateStoreIds : [storeId];
+    const applyDirectInboxFilter =
+      Boolean(inboxId && inboxId !== "all" && inboxId !== "none" && UUID_REGEX.test(inboxId.trim())) &&
+      !selectedInboxName &&
+      !opCtx.isOperator;
+    const dbFetchLimit = opCtx.isOperator ? Math.min(150, safeConvLimit * 2) : safeConvLimit;
 
-    const candidateStoreIds = storeId && storeId !== "default"
-      ? await resolveStoreCandidateIds(storeId)
-      : [];
+    const tDbStart = Date.now();
+    const runBoundedConversationsQuery = async (cols: string) => {
+      let q = supabaseAdmin
+        .from("chat_conversations")
+        .select(cols)
+        .in("store_id", effectiveStoreIds)
+        .order("last_message_at", { ascending: false })
+        .limit(dbFetchLimit);
+      if (applyDirectInboxFilter && inboxId) {
+        q = q.eq("inbox_id", inboxId.trim());
+      }
+      return q;
+    };
+
+    let convResult = await runBoundedConversationsQuery(CONVERSATION_LIST_LIGHT_COLUMNS);
+    if (convResult.error) {
+      convResult = await runBoundedConversationsQuery(CONVERSATION_LIST_FALLBACK_COLUMNS);
+    }
+    if (convResult.error) {
+      convResult = await runBoundedConversationsQuery("*, contact:chat_contacts(id, name, phone_number)");
+    }
+    tDbConvMs = Date.now() - tDbStart;
+
+    let conversations: any[] = [];
+
+    const matchesOperatorVisibility = (conv: any): boolean => {
+      if (!opCtx.isOperator) return true;
+      const validAllowedInboxes = new Set(opCtx.allowedInboxIds.filter(Boolean));
+      const validAllowedTeams = new Set(opCtx.allowedTeamIds.filter(Boolean));
+      const validAllowedDepts = new Set(
+        opCtx.allowedDepartmentNames.map(normalizeDepartmentText).filter(Boolean)
+      );
+      const opIds = opCtx.operatorIdentifiers.map((v) => String(v).trim().toLowerCase()).filter(Boolean);
+
+      // Se a loja não possui restrição explícita de setor/equipe configurada para o operador, permite visualizar as conversas da loja
+      if (validAllowedInboxes.size === 0 && validAllowedTeams.size === 0 && validAllowedDepts.size === 0) {
+        return true;
+      }
+
+      const assignedCandidates = [
+        conv.assigned_user_id,
+        conv.assigned_to,
+        typeof conv.bot_handoff_reason === "string" && conv.bot_handoff_reason.startsWith("ASSIGNED:")
+          ? conv.bot_handoff_reason.slice("ASSIGNED:".length).trim()
+          : null,
+      ]
+        .filter(Boolean)
+        .map((v) => String(v).trim().toLowerCase());
+
+      if (opIds.length > 0 && assignedCandidates.some((id) => opIds.includes(id))) {
+        return true;
+      }
+      if (conv.inbox_id && validAllowedInboxes.has(conv.inbox_id)) {
+        return true;
+      }
+      if (conv.team_id && validAllowedTeams.has(conv.team_id)) {
+        return true;
+      }
+      if (conv.department && validAllowedDepts.has(normalizeDepartmentText(conv.department))) {
+        return true;
+      }
+      return false;
+    };
+
+    const matchesSelectedInbox = (conv: any): boolean => {
+      if (!inboxId || inboxId === "all" || inboxId === "none") return true;
+      if (!UUID_REGEX.test(inboxId.trim())) return true;
+      const targetId = inboxId.trim();
+      if (conv.inbox_id === targetId) return true;
+      if (
+        selectedInboxName &&
+        conv.department &&
+        normalizeDepartmentText(conv.department) === normalizeDepartmentText(selectedInboxName)
+      ) {
+        return true;
+      }
+      return false;
+    };
+
+    if (!convResult.error && Array.isArray(convResult.data)) {
+      const rawConversations = convResult.data as any[];
+      for (const conv of rawConversations) {
+        if (
+          !conv.assigned_user_id &&
+          typeof conv.bot_handoff_reason === "string" &&
+          conv.bot_handoff_reason.startsWith("ASSIGNED:")
+        ) {
+          const extractedUser = conv.bot_handoff_reason.slice("ASSIGNED:".length).trim();
+          if (extractedUser) {
+            conv.assigned_user_id = extractedUser;
+            conv.assigned_to = extractedUser;
+          }
+        }
+      }
+
+      conversations = rawConversations
+        .filter((conv) => matchesOperatorVisibility(conv) && matchesSelectedInbox(conv))
+        .slice(0, safeConvLimit);
+
+      // Lote único de etiquetas para as conversas retornadas (máx 100 IDs)
+      const tLblStart = Date.now();
+      const convIds = conversations.map((c: any) => c.id).filter(Boolean);
+      const convLabelsMap = new Map<string, any[]>();
+      if (convIds.length > 0) {
+        try {
+          const [relRes, labelById] = await Promise.all([
+            supabaseAdmin
+              .from("chat_conversation_labels")
+              .select("conversation_id, label_id")
+              .in("conversation_id", convIds),
+            getStoreChatLabelsMapCached(storeId),
+          ]);
+          if (Array.isArray(relRes.data)) {
+            for (const row of relRes.data) {
+              const lbl = labelById.get(String(row.label_id));
+              if (lbl) {
+                const arr = convLabelsMap.get(row.conversation_id) || [];
+                if (!arr.some((x) => x.id === lbl.id)) arr.push(lbl);
+                convLabelsMap.set(row.conversation_id, arr);
+              }
+            }
+          }
+        } catch (_) {}
+      }
+      tLabelsMs = Date.now() - tLblStart;
+
+      for (const conv of conversations) {
+        if (typeof conv.last_message_content === "string" && conv.last_message_content.length > 400) {
+          conv.last_message_content = conv.last_message_content.startsWith("data:")
+            ? "[Mídia]"
+            : `${conv.last_message_content.slice(0, 400)}...`;
+        }
+
+        const resolvedStage = resolveConversationKanbanStage(conv);
+        conv.kanban_stage = resolvedStage;
+        conv.stage = resolvedStage;
+
+        if (resolvedStage === "finalizado") {
+          conv.is_bot_active = false;
+          conv.status = "CLOSED";
+        } else if (resolvedStage === "saiu_entrega") {
+          conv.is_bot_active = false;
+          if (!conv.status || conv.status === "CLOSED") conv.status = "OPEN";
+        } else if (resolvedStage === "aguardando_pagamento") {
+          if (!conv.status || conv.status === "CLOSED") conv.status = "PENDING";
+        } else if (resolvedStage === "ia_atendendo") {
+          conv.is_human_controlled = false;
+          conv.is_bot_active = true;
+          conv.assigned_user_id = null;
+          conv.assigned_to = null;
+          if (!conv.status || conv.status === "OPEN" || conv.status === "human_takeover") {
+            conv.status = "bot";
+          }
+        } else if (resolvedStage === "novos_triagem") {
+          conv.is_bot_active = false;
+          conv.is_human_controlled = false;
+          conv.assigned_user_id = null;
+          conv.assigned_to = null;
+          if (!conv.status || conv.status === "CLOSED") conv.status = "OPEN";
+        } else {
+          const isHumanControlled =
+            conv.is_human_controlled === true ||
+            Boolean(conv.assigned_user_id) ||
+            Boolean(conv.assigned_to) ||
+            conv.status === "human_takeover" ||
+            conv.status === "em_atendimento" ||
+            resolvedStage === "em_atendimento";
+
+          if (isHumanControlled) {
+            conv.is_human_controlled = true;
+            conv.is_bot_active = false;
+            if (conv.status === "bot" || conv.status === "BOT" || !conv.status || conv.status === "CLOSED") {
+              conv.status = "human_takeover";
+            }
+          }
+        }
+
+        conv.labels = convLabelsMap.get(conv.id) || [];
+      }
+    } else {
+      const tFallbackStart = Date.now();
+      const fallbackConvs = await chatStore.getConversations(
+        storeId,
+        inboxId && inboxId !== "all" && inboxId !== "none" ? inboxId : undefined,
+        opCtx.isOperator ? opCtx.allowedInboxIds : undefined,
+        {
+          allowedTeamIds: opCtx.allowedTeamIds,
+          allowedDepartmentNames: opCtx.allowedDepartmentNames,
+          operatorIdentifiers: opCtx.operatorIdentifiers,
+          selectedInboxName,
+        }
+      );
+      conversations = fallbackConvs.slice(0, safeConvLimit);
+      tDbConvMs = Date.now() - tFallbackStart;
+    }
+
+    const tEnrichStart = Date.now();
     const enrichedConversations = await enrichConversationsWithAssignmentMetadata(
       supabaseAdmin,
       storeId,
-      candidateStoreIds,
+      effectiveStoreIds,
       conversations
     );
+    tEnrichMs = Date.now() - tEnrichStart;
+
+    const totalMs = Date.now() - tStart;
+    if (totalMs > 2000) {
+      console.warn(
+        `[Chat API][SLOW /conversations] total=${totalMs}ms (auth=${tAuthMs}ms, storeIds=${tStoreIdsMs}ms, dbConv=${tDbConvMs}ms, labels=${tLabelsMs}ms, enrich=${tEnrichMs}ms) storeId=${storeId} count=${enrichedConversations.length}`
+      );
+    }
 
     return res.json({ data: enrichedConversations });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message });
+    const totalMs = Date.now() - tStart;
+    console.error(`[Chat API][ERROR /conversations] total=${totalMs}ms:`, err?.message || err);
+    if (!res.headersSent) {
+      return res.status(500).json({ error: err?.message || "Erro ao carregar conversas." });
+    }
   }
 });
 
@@ -21778,7 +22090,7 @@ app.get("/api/v1/chat/assignment-stream", async (req, res) => {
     const auth = await authenticateChatAssignmentUser(
       supabaseAdmin,
       req,
-      resolveStoreCandidateIds
+      resolveStoreCandidateIdsCached
     );
     if (!auth.actor) {
       return res.status(auth.status || 401).json({ error: auth.error || "Não autorizado." });
@@ -21797,7 +22109,7 @@ app.get("/api/v1/chat/agents", async (req, res) => {
     const auth = await authenticateChatAssignmentUser(
       supabaseAdmin,
       req,
-      resolveStoreCandidateIds
+      resolveStoreCandidateIdsCached
     );
     if (!auth.actor) {
       return res.status(auth.status || 401).json({ error: auth.error || "Não autorizado." });
@@ -21822,7 +22134,7 @@ app.post("/api/v1/chat/conversations/:id/claim", async (req, res) => {
     const auth = await authenticateChatAssignmentUser(
       supabaseAdmin,
       req,
-      resolveStoreCandidateIds
+      resolveStoreCandidateIdsCached
     );
     if (!auth.actor) {
       return res.status(auth.status || 401).json({ success: false, error: auth.error || "Não autorizado." });
@@ -21831,7 +22143,7 @@ app.post("/api/v1/chat/conversations/:id/claim", async (req, res) => {
       supabaseAdmin,
       conversationId,
       auth.actor,
-      resolveStoreCandidateIds
+      resolveStoreCandidateIdsCached
     );
     return res.status(result.status).json(result.body);
   } catch (err: any) {
@@ -21848,7 +22160,7 @@ app.post("/api/v1/chat/conversations/:id/takeover", async (req, res) => {
     const auth = await authenticateChatAssignmentUser(
       supabaseAdmin,
       req,
-      resolveStoreCandidateIds
+      resolveStoreCandidateIdsCached
     );
     if (!auth.actor) {
       return res.status(auth.status || 401).json({ success: false, error: auth.error || "Não autorizado." });
@@ -21857,7 +22169,7 @@ app.post("/api/v1/chat/conversations/:id/takeover", async (req, res) => {
       supabaseAdmin,
       conversationId,
       auth.actor,
-      resolveStoreCandidateIds
+      resolveStoreCandidateIdsCached
     );
     return res.status(result.status).json(result.body);
   } catch (err: any) {
@@ -21865,7 +22177,62 @@ app.post("/api/v1/chat/conversations/:id/takeover", async (req, res) => {
   }
 });
 
+// Cache em memória curto para mídias grandes servidas sob demanda (suporta HTTP Range 206 em vídeos/áudios sem re-consultar o Postgres)
+const MESSAGE_MEDIA_CACHE_TTL_MS = 120_000;
+const messageMediaBinaryCache = new Map<
+  string,
+  {
+    ts: number;
+    conversationId: string;
+    isDeleted: boolean;
+    mediaType: string;
+    mimeType?: string;
+    buffer?: Buffer;
+    externalUrl?: string;
+    rawDataUri?: string;
+    hasMedia: boolean;
+  }
+>();
+
+function inferMessageMediaTypeFromLightRow(row: any): string {
+  const rawType = String(row?.media_type || row?.mediaType || row?.type || "").trim().toLowerCase();
+  if (rawType && rawType !== "text") {
+    if (rawType.includes("video")) return "video";
+    if (rawType.includes("audio") || rawType.includes("ptt") || rawType.includes("voice")) return "audio";
+    if (rawType.includes("image") || rawType.includes("sticker")) return "image";
+    if (rawType.includes("document") || rawType.includes("pdf") || rawType.includes("file")) return "document";
+    return rawType;
+  }
+  const contentTrim = String(row?.content || "").trim();
+  if (/^\[(v[ií]deo|video)\]$/i.test(contentTrim)) return "video";
+  if (/^\[([aá]udio|audio)\]$/i.test(contentTrim)) return "audio";
+  if (/^\[(imagem|image|foto|figurinha)\]$/i.test(contentTrim)) return "image";
+  if (/^\[(documento|arquivo|pdf)\]$/i.test(contentTrim)) return "document";
+  return "text";
+}
+
+function buildOnDemandMessageMediaUrl(
+  messageId: string,
+  storeId: string,
+  userId?: string,
+  userRole?: string
+): string {
+  const params = new URLSearchParams();
+  if (storeId) params.set("tenantId", storeId);
+  if (userId) params.set("userId", userId);
+  if (userRole) params.set("role", userRole);
+  const qs = params.toString();
+  return `/api/v1/chat/messages/${encodeURIComponent(messageId)}/media${qs ? `?${qs}` : ""}`;
+}
+
+const LIGHT_CHAT_MESSAGES_SELECT_FULL =
+  "id, conversation_id, sender_type, sender_id, content, media_type, is_private, message_ack, reaction, reactions, remote_id, is_deleted, deleted_at, deleted_by, created_at";
+
+const LIGHT_CHAT_MESSAGES_SELECT_CORE =
+  "id, conversation_id, sender_type, content, media_type, is_private, created_at";
+
 app.get("/api/v1/chat/messages", async (req, res) => {
+  const tStart = Date.now();
   try {
     const conversationId = String(req.query.conversationId || "").trim();
     if (!conversationId) {
@@ -21876,12 +22243,30 @@ app.get("/api/v1/chat/messages", async (req, res) => {
     const userId = (req.query.userId as string) || (req.headers["x-user-id"] as string) || undefined;
     const userRole = (req.query.role as string) || (req.headers["x-user-role"] as string) || undefined;
     const authHeader = req.headers["authorization"] as string | undefined;
-    const requestedLimitRaw = Number(req.query.limit || 100);
+    const requestedLimitRaw = Number(req.query.limit || 80);
     const safeLimit = Number.isFinite(requestedLimitRaw)
-      ? Math.max(20, Math.min(100, Math.floor(requestedLimitRaw)))
-      : 100;
+      ? Math.max(20, Math.min(80, Math.floor(requestedLimitRaw)))
+      : 80;
 
-    // Executa validação de acesso e busca indexada das últimas mensagens em paralelo para resposta sub-100ms
+    // PROJEÇÃO LEVE OBRIGATÓRIA: NUNCA seleciona `media_url` no SELECT de listagem para evitar leitura TOAST
+    // de dezenas de megabytes de Base64 (ex.: data:video/mp4;base64,...) no PostgreSQL.
+    const fetchLightMessagesFromDb = async () => {
+      const firstTry = await supabaseAdmin
+        .from("chat_messages")
+        .select(LIGHT_CHAT_MESSAGES_SELECT_FULL)
+        .eq("conversation_id", conversationId)
+        .order("created_at", { ascending: false })
+        .limit(safeLimit);
+      if (!firstTry.error) return firstTry;
+
+      return supabaseAdmin
+        .from("chat_messages")
+        .select(LIGHT_CHAT_MESSAGES_SELECT_CORE)
+        .eq("conversation_id", conversationId)
+        .order("created_at", { ascending: false })
+        .limit(safeLimit);
+    };
+
     const [accessCheck, dbQuery] = await Promise.all([
       verifyOperatorConversationAccess({
         storeId,
@@ -21893,12 +22278,7 @@ app.get("/api/v1/chat/messages", async (req, res) => {
         headerUserRole: req.headers["x-user-role"] as string,
         deniedErrorMessage: "Permissão negada para acessar mensagens desta conversa."
       }),
-      supabaseAdmin
-        .from("chat_messages")
-        .select("*")
-        .eq("conversation_id", conversationId)
-        .order("created_at", { ascending: false })
-        .limit(safeLimit),
+      fetchLightMessagesFromDb(),
     ]);
 
     if (!accessCheck.allowed) {
@@ -21911,17 +22291,37 @@ app.get("/api/v1/chat/messages", async (req, res) => {
           row.is_deleted === true ||
           (row.is_deleted === undefined &&
             (row.content === "🚫 Mensagem apagada" || row.content === "🚫 Nota interna apagada"));
-        const mediaUrl = isDeleted ? undefined : (row.media_url || row.mediaUrl);
-        const mediaType = isDeleted
-          ? "text"
-          : (row.media_type ||
-            row.mediaType ||
-            row.type ||
-            (mediaUrl
-              ? mediaUrl.startsWith("data:audio") || /\.(ogg|oga|opus|mp3|wav|m4a)/i.test(mediaUrl)
-                ? "audio"
-                : "image"
-              : "text"));
+        const mediaType = isDeleted ? "text" : inferMessageMediaTypeFromLightRow(row);
+        const isMediaRow = !isDeleted && mediaType !== "text";
+
+        // Se por acaso uma linha legada veio com media_url inline pequeno (< 60KB e não vídeo/áudio Base64), preserva;
+        // caso contrário, aponta para o endpoint sob demanda /api/v1/chat/messages/:messageId/media.
+        const rawInlineUrl = row.media_url || row.mediaUrl;
+        let resolvedMediaUrl: string | undefined = undefined;
+        if (!isDeleted) {
+          if (
+            typeof rawInlineUrl === "string" &&
+            rawInlineUrl.length > 0 &&
+            rawInlineUrl.length < 60_000 &&
+            !rawInlineUrl.startsWith("data:video") &&
+            !rawInlineUrl.startsWith("data:audio")
+          ) {
+            resolvedMediaUrl = rawInlineUrl;
+          } else if (isMediaRow && row.id) {
+            resolvedMediaUrl = buildOnDemandMessageMediaUrl(String(row.id), storeId, userId, userRole);
+          }
+        }
+
+        let safeContent = isDeleted
+          ? (row.is_private ? "🚫 Nota interna apagada" : "🚫 Mensagem apagada")
+          : row.content;
+        if (typeof safeContent === "string" && safeContent.length > 100_000) {
+          if (safeContent.startsWith("data:") && row.id && !resolvedMediaUrl) {
+            resolvedMediaUrl = buildOnDemandMessageMediaUrl(String(row.id), storeId, userId, userRole);
+          }
+          safeContent = isMediaRow ? `[${mediaType.toUpperCase()}]` : `${safeContent.slice(0, 10_000)}...`;
+        }
+
         let parsedReactions = row.reactions;
         if (typeof parsedReactions === "string") {
           try {
@@ -21933,27 +22333,213 @@ app.get("/api/v1/chat/messages", async (req, res) => {
         if (!Array.isArray(parsedReactions)) {
           parsedReactions = row.reaction ? [{ emoji: row.reaction, created_at: row.created_at }] : [];
         }
+
         return {
           ...row,
           is_deleted: isDeleted,
-          content: isDeleted ? (row.is_private ? "🚫 Nota interna apagada" : "🚫 Mensagem apagada") : row.content,
+          content: safeContent,
           reaction: isDeleted ? null : (row.reaction || (parsedReactions.length > 0 ? parsedReactions[parsedReactions.length - 1].emoji : null)),
           reactions: isDeleted ? [] : parsedReactions,
           remote_id: row.remote_id || null,
-          media_url: mediaUrl,
-          mediaUrl: mediaUrl,
+          has_media: Boolean(resolvedMediaUrl),
+          media_url: resolvedMediaUrl,
+          mediaUrl: resolvedMediaUrl,
           media_type: mediaType,
           mediaType: mediaType,
           type: mediaType,
         };
       });
+
+      const totalMs = Date.now() - tStart;
+      if (totalMs > 1000) {
+        console.warn(`[Chat API][SLOW /messages] total=${totalMs}ms conv=${conversationId} count=${chronological.length}`);
+      }
       return res.json({ data: chronological });
     }
 
     const messages = await chatStore.getMessages(conversationId);
-    return res.json({ data: messages.slice(-safeLimit) });
+    const sanitizedFallback = messages.slice(-safeLimit).map((m: any) => {
+      const rawUrl = m.media_url || m.mediaUrl;
+      const isLargeOrStreamMedia =
+        typeof rawUrl === "string" &&
+        (rawUrl.length > 60_000 || rawUrl.startsWith("data:video") || rawUrl.startsWith("data:audio"));
+      const cleanUrl = isLargeOrStreamMedia && m.id
+        ? buildOnDemandMessageMediaUrl(String(m.id), storeId, userId, userRole)
+        : rawUrl;
+      return {
+        ...m,
+        media_url: cleanUrl,
+        mediaUrl: cleanUrl,
+      };
+    });
+    return res.json({ data: sanitizedFallback });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message });
+    console.error("[Chat API][ERROR /messages]:", err?.message || err);
+    if (!res.headersSent) {
+      return res.status(500).json({ error: err?.message || "Erro ao carregar mensagens." });
+    }
+  }
+});
+
+// Endpoint autenticado para servir mídia de mensagem sob demanda (streaming binário com suporte a Range 206 ou JSON)
+app.get("/api/v1/chat/messages/:messageId/media", async (req, res) => {
+  try {
+    const messageId = String(req.params.messageId || "").trim();
+    if (!messageId) {
+      return res.status(400).json({ error: "messageId é obrigatório." });
+    }
+
+    const storeId = (req.query.tenantId as string) || (req.query.storeId as string) || (req.headers["x-tenant-id"] as string) || "default";
+    const userId = (req.query.userId as string) || (req.headers["x-user-id"] as string) || undefined;
+    const userRole = (req.query.role as string) || (req.headers["x-user-role"] as string) || undefined;
+    const authHeader = req.headers["authorization"] as string | undefined;
+    const wantJson = req.query.format === "json";
+
+    let entry = messageMediaBinaryCache.get(messageId);
+    if (!entry || Date.now() - entry.ts > MESSAGE_MEDIA_CACHE_TTL_MS) {
+      let row: any = null;
+      const { data, error } = await supabaseAdmin
+        .from("chat_messages")
+        .select("id, conversation_id, media_url, media_type, is_deleted")
+        .eq("id", messageId)
+        .maybeSingle();
+
+      if (!error && data) {
+        row = data;
+      } else {
+        const { data: fallbackData } = await supabaseAdmin
+          .from("chat_messages")
+          .select("id, conversation_id, media_url, media_type")
+          .eq("id", messageId)
+          .maybeSingle();
+        row = fallbackData || null;
+      }
+
+      if (!row) {
+        return res.status(404).json({ error: "Mídia não encontrada." });
+      }
+
+      const isDeleted = row.is_deleted === true;
+      const rawMediaUrl = isDeleted ? "" : String(row.media_url || "").trim();
+      const mediaType = String(row.media_type || "image").toLowerCase();
+
+      let mimeType: string | undefined;
+      let buffer: Buffer | undefined;
+      let externalUrl: string | undefined;
+      let hasMedia = false;
+
+      if (rawMediaUrl.startsWith("data:")) {
+        const commaIdx = rawMediaUrl.indexOf(",");
+        if (commaIdx > 0) {
+          const header = rawMediaUrl.slice(5, commaIdx);
+          const payload = rawMediaUrl.slice(commaIdx + 1);
+          mimeType = header.split(";")[0] || (mediaType === "video" ? "video/mp4" : mediaType === "audio" ? "audio/ogg" : "image/jpeg");
+          buffer = Buffer.from(payload, "base64");
+          hasMedia = buffer.length > 0;
+        }
+      } else if (
+        (rawMediaUrl.startsWith("http://") || rawMediaUrl.startsWith("https://")) &&
+        !rawMediaUrl.includes("whatsapp.net") &&
+        !rawMediaUrl.includes("whatsapp.com")
+      ) {
+        externalUrl = rawMediaUrl;
+        hasMedia = true;
+      }
+
+      entry = {
+        ts: Date.now(),
+        conversationId: String(row.conversation_id || ""),
+        isDeleted,
+        mediaType,
+        mimeType,
+        buffer,
+        externalUrl,
+        rawDataUri: wantJson && rawMediaUrl.startsWith("data:") ? rawMediaUrl : undefined,
+        hasMedia,
+      };
+
+      // Mantém no máximo 25 mídias recentes em cache para não pressionar memória RAM do container
+      if (messageMediaBinaryCache.size >= 25) {
+        const oldestKey = messageMediaBinaryCache.keys().next().value;
+        if (oldestKey) messageMediaBinaryCache.delete(oldestKey);
+      }
+      messageMediaBinaryCache.set(messageId, entry);
+    }
+
+    if (entry.conversationId) {
+      const accessCheck = await verifyOperatorConversationAccess({
+        storeId,
+        conversationId: entry.conversationId,
+        userId,
+        userRole,
+        authHeader,
+        headerUserId: req.headers["x-user-id"] as string,
+        headerUserRole: req.headers["x-user-role"] as string,
+        deniedErrorMessage: "Permissão negada para acessar mídia desta conversa.",
+      });
+      if (!accessCheck.allowed) {
+        return res.status(accessCheck.status || 403).json({ error: accessCheck.error });
+      }
+    }
+
+    if (!entry.hasMedia || entry.isDeleted) {
+      if (wantJson) {
+        return res.json({ data: { id: messageId, has_media: false, media_url: null } });
+      }
+      return res.status(404).end();
+    }
+
+    if (wantJson) {
+      return res.json({
+        data: {
+          id: messageId,
+          has_media: true,
+          media_type: entry.mediaType,
+          media_url:
+            entry.externalUrl ||
+            (entry.buffer && entry.mimeType
+              ? `data:${entry.mimeType};base64,${entry.buffer.toString("base64")}`
+              : null),
+        },
+      });
+    }
+
+    if (entry.externalUrl) {
+      res.setHeader("Cache-Control", "private, max-age=3600");
+      return res.redirect(302, entry.externalUrl);
+    }
+
+    if (entry.buffer) {
+      const totalLength = entry.buffer.length;
+      const contentType = entry.mimeType || "application/octet-stream";
+      res.setHeader("Content-Type", contentType);
+      res.setHeader("Accept-Ranges", "bytes");
+      res.setHeader("Cache-Control", "private, max-age=3600");
+
+      const rangeHeader = req.headers.range;
+      if (rangeHeader && typeof rangeHeader === "string" && rangeHeader.startsWith("bytes=")) {
+        const parts = rangeHeader.replace(/bytes=/, "").split("-");
+        const start = parseInt(parts[0], 10);
+        const end = parts[1] ? parseInt(parts[1], 10) : totalLength - 1;
+        if (!isNaN(start) && !isNaN(end) && start >= 0 && end < totalLength && start <= end) {
+          const chunkSize = end - start + 1;
+          res.status(206);
+          res.setHeader("Content-Range", `bytes ${start}-${end}/${totalLength}`);
+          res.setHeader("Content-Length", String(chunkSize));
+          return res.end(entry.buffer.subarray(start, end + 1));
+        }
+      }
+
+      res.setHeader("Content-Length", String(totalLength));
+      return res.status(200).end(entry.buffer);
+    }
+
+    return res.status(404).end();
+  } catch (err: any) {
+    console.error("[Chat API][ERROR /messages/:id/media]:", err?.message || err);
+    if (!res.headersSent) {
+      return res.status(500).json({ error: err?.message || "Erro ao carregar mídia da mensagem." });
+    }
   }
 });
 
