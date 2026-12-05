@@ -18,9 +18,21 @@ import {
   Award,
   Sparkles,
   Building2,
+  Target,
+  Filter,
+  RotateCcw,
+  UserCheck,
+  Radio,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { supabase } from '../services/supabase';
+import {
+  OverviewData,
+  StoreGoalFormData,
+  StoreOptionItem,
+} from './analytics/types';
+import { StoreGoalsModal } from './analytics/StoreGoalsModal';
+import { StoresRankingSection } from './analytics/StoresRankingSection';
 
 interface NetworkTenantOption {
   id: string;
@@ -59,113 +71,6 @@ interface ChatAnalyticsDashboardProps {
 
 type PeriodPreset = 'today' | 'yesterday' | '7d' | '30d' | 'custom';
 
-interface StoreOptionItem {
-  id: string;
-  name: string;
-  isMatrix?: boolean;
-}
-
-interface StoreComparisonItem {
-  storeId: string;
-  storeName: string;
-  isMatrix: boolean;
-  totalConversations: number;
-  closedConversations: number;
-  openConversations: number;
-  avgFirstResponseSeconds: number | null;
-  conversionRate: number;
-  convertedCount: number;
-  revenueGenerated: number;
-  abandonmentRate: number;
-  abandonedCount: number;
-  pickupInStoreCount: number;
-  csatAverage: number | null;
-  csatTotalAnswered: number;
-  csatEnabled: boolean;
-}
-
-interface OverviewData {
-  isNetworkCapable?: boolean;
-  isConsolidatedView?: boolean;
-  activeScopeLabel?: string;
-  availableStores?: StoreOptionItem[];
-  storesComparison?: StoreComparisonItem[];
-  networkCsatSummary?: {
-    activeStoresCount: number;
-    totalStoresCount: number;
-    byStoreId: Record<string, boolean>;
-  };
-  period: {
-    from: string;
-    to: string;
-    abandonHours: number;
-  };
-  kpis: {
-    totalConversations: number;
-    closedConversations: number;
-    openConversations: number;
-    avgFirstResponseSeconds: number | null;
-    conversionRate: number;
-    convertedCount: number;
-    revenueGenerated: number;
-    abandonmentRate: number;
-    abandonedCount: number;
-    botAloneRate: number;
-    botAloneCount: number;
-    humanHandoffRate: number;
-    humanHandoffCount: number;
-    csatAverage: number | null;
-    csatTotalAnswered: number;
-    csatTotalSent: number;
-    csatResponseRate: number;
-    csatDistribution: {
-      rating1: number;
-      rating2: number;
-      rating3: number;
-      rating4: number;
-      rating5: number;
-    };
-  };
-  closeReasons: Array<{
-    reason: string;
-    label: string;
-    count: number;
-    percentage: number;
-  }>;
-  hourlyDistribution: Array<{
-    hour: number;
-    label: string;
-    count: number;
-  }>;
-  peakHoursLabel: string;
-  agentsRanking: Array<{
-    agentId: string;
-    agentName: string;
-    storeId?: string;
-    storeName?: string;
-    attendedCount: number;
-    closedCount: number;
-    salesCount: number;
-    conversionRate: number;
-    avgFirstResponseSeconds: number | null;
-    csatAverage: number | null;
-    csatCount: number;
-  }>;
-  lowRatings: Array<{
-    id: string;
-    conversationId: string;
-    storeId?: string;
-    storeName?: string;
-    customerName: string;
-    customerPhone: string;
-    agentName: string;
-    rating: number;
-    rawReply: string;
-    answeredAt: string;
-    closeReason: string | null;
-  }>;
-}
-
 interface CsatSettingsData {
   store_id: string;
   csat_enabled: boolean;
@@ -173,6 +78,22 @@ interface CsatSettingsData {
   csat_cooldown_days: number;
   csat_expire_hours: number;
   abandon_hours: number;
+}
+
+function getCurrentBrazilMonthString(): string {
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/Sao_Paulo',
+      year: 'numeric',
+      month: '2-digit',
+    }).formatToParts(new Date());
+    const y = parts.find((p) => p.type === 'year')?.value;
+    const m = parts.find((p) => p.type === 'month')?.value;
+    if (y && m) return `${y}-${m}`;
+  } catch {
+    // Fallback
+  }
+  return new Date().toISOString().slice(0, 7);
 }
 
 const DEFAULT_CSAT_TEMPLATE =
@@ -256,6 +177,9 @@ export const ChatAnalyticsDashboard: React.FC<ChatAnalyticsDashboardProps> = ({
     }
   }, [effectiveMatrixFlag, effectiveNetworkStores.length, effectiveStoreId]);
 
+  const [selectedAgentFilter, setSelectedAgentFilter] = useState<string>('ALL');
+  const [selectedChannelFilter, setSelectedChannelFilter] = useState<string>('ALL');
+
   const [periodPreset, setPeriodPreset] = useState<PeriodPreset>('7d');
   const [customFrom, setCustomFrom] = useState<string>(() => {
     const d = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
@@ -279,6 +203,21 @@ export const ChatAnalyticsDashboard: React.FC<ChatAnalyticsDashboardProps> = ({
     abandon_hours: 4,
   });
   const [isSavingSettings, setIsSavingSettings] = useState<boolean>(false);
+
+  const [isGoalsModalOpen, setIsGoalsModalOpen] = useState<boolean>(false);
+  const [goalsTargetStoreId, setGoalsTargetStoreId] = useState<string>(effectiveStoreId);
+  const [goalsMonthRef, setGoalsMonthRef] = useState<string>(() => getCurrentBrazilMonthString());
+  const [isLoadingGoal, setIsLoadingGoal] = useState<boolean>(false);
+  const [isSavingGoal, setIsSavingGoal] = useState<boolean>(false);
+  const [goalForm, setGoalForm] = useState<StoreGoalFormData>(() => ({
+    store_id: effectiveStoreId,
+    month_ref: getCurrentBrazilMonthString(),
+    target_revenue: 0,
+    target_conversion_rate: 30,
+    target_first_response_minutes: 5,
+    target_csat: 4.5,
+    chats_per_agent_hour: 8,
+  }));
 
   const effectiveRole = userRole || currentUser?.role || '';
 
@@ -413,6 +352,12 @@ export const ChatAnalyticsDashboard: React.FC<ChatAnalyticsDashboardProps> = ({
       if (targetFilter === 'ALL') {
         qs.set('scope', 'all');
       }
+      if (selectedAgentFilter && selectedAgentFilter !== 'ALL') {
+        qs.set('agentId', selectedAgentFilter);
+      }
+      if (selectedChannelFilter && selectedChannelFilter !== 'ALL') {
+        qs.set('channel', selectedChannelFilter);
+      }
 
       const singleSettingsStoreId = targetFilter !== 'ALL' ? targetFilter : effectiveStoreId;
       const settingsQs = new URLSearchParams({
@@ -455,7 +400,14 @@ export const ChatAnalyticsDashboard: React.FC<ChatAnalyticsDashboardProps> = ({
         setIsLoading(false);
       }
     }
-  }, [effectiveStoreId, selectedStoreFilter, buildAuthHeaders, computeDateRangeIso]);
+  }, [
+    effectiveStoreId,
+    selectedStoreFilter,
+    selectedAgentFilter,
+    selectedChannelFilter,
+    buildAuthHeaders,
+    computeDateRangeIso,
+  ]);
 
   useEffect(() => {
     void fetchDashboardData();
@@ -516,6 +468,125 @@ export const ChatAnalyticsDashboard: React.FC<ChatAnalyticsDashboardProps> = ({
   const handleSelectStoreFilter = (newStoreId: string) => {
     userChangedFilterRef.current = true;
     setSelectedStoreFilter(newStoreId);
+    setSelectedAgentFilter('ALL');
+  };
+
+  const handleClearCrossFilters = () => {
+    setSelectedAgentFilter('ALL');
+    setSelectedChannelFilter('ALL');
+    if (effectiveIsNetworkCapable && availableStoresList.length > 1) {
+      userChangedFilterRef.current = true;
+      setSelectedStoreFilter('ALL');
+    }
+  };
+
+  const fetchUnitGoal = useCallback(
+    async (unitStoreId: string, month: string) => {
+      if (!unitStoreId || unitStoreId === 'ALL') return;
+      setIsLoadingGoal(true);
+      try {
+        const headers = await buildAuthHeaders();
+        const qs = new URLSearchParams({
+          storeId: unitStoreId,
+          baseStoreId: effectiveStoreId,
+          month,
+        });
+        const res = await fetch(`/api/v1/chat-analytics/goals?${qs.toString()}`, {
+          headers,
+        });
+        if (res.ok) {
+          const json = await res.json().catch(() => ({}));
+          if (json?.data) {
+            setGoalForm({
+              store_id: json.data.store_id || unitStoreId,
+              month_ref: json.data.month_ref || month,
+              target_revenue: Number(json.data.target_revenue ?? 0),
+              target_conversion_rate: Number(json.data.target_conversion_rate ?? 30),
+              target_first_response_minutes: Number(
+                json.data.target_first_response_minutes ?? 5
+              ),
+              target_csat: Number(json.data.target_csat ?? 4.5),
+              chats_per_agent_hour: Number(json.data.chats_per_agent_hour ?? 8),
+              hasGoal: Boolean(json.data.hasGoal),
+            });
+          }
+        }
+      } catch {
+        // Ignore
+      } finally {
+        setIsLoadingGoal(false);
+      }
+    },
+    [effectiveStoreId, buildAuthHeaders]
+  );
+
+  const handleOpenGoalsModal = (explicitStoreId?: string) => {
+    const defaultUnitId =
+      explicitStoreId && explicitStoreId !== 'ALL'
+        ? explicitStoreId
+        : selectedStoreFilter !== 'ALL'
+          ? selectedStoreFilter
+          : availableStoresList[0]?.id || effectiveStoreId;
+    const defaultMonth = overview?.goalMonthRef || getCurrentBrazilMonthString();
+    setGoalsTargetStoreId(defaultUnitId);
+    setGoalsMonthRef(defaultMonth);
+    setIsGoalsModalOpen(true);
+    void fetchUnitGoal(defaultUnitId, defaultMonth);
+  };
+
+  const handleChangeGoalsTargetStore = (newUnitId: string) => {
+    setGoalsTargetStoreId(newUnitId);
+    void fetchUnitGoal(newUnitId, goalsMonthRef);
+  };
+
+  const handleChangeGoalsMonth = (newMonth: string) => {
+    setGoalsMonthRef(newMonth);
+    void fetchUnitGoal(goalsTargetStoreId, newMonth);
+  };
+
+  const handleSaveGoal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const targetUnit =
+      effectiveIsNetworkCapable && goalsTargetStoreId && goalsTargetStoreId !== 'ALL'
+        ? goalsTargetStoreId
+        : selectedStoreFilter !== 'ALL'
+          ? selectedStoreFilter
+          : effectiveStoreId;
+
+    setIsSavingGoal(true);
+    try {
+      const headers = await buildAuthHeaders();
+      const res = await fetch('/api/v1/chat-analytics/goals', {
+        method: 'PUT',
+        headers,
+        body: JSON.stringify({
+          storeId: targetUnit,
+          baseStoreId: effectiveStoreId,
+          month_ref: goalsMonthRef,
+          target_revenue: goalForm.target_revenue,
+          target_conversion_rate: goalForm.target_conversion_rate,
+          target_first_response_minutes: goalForm.target_first_response_minutes,
+          target_csat: goalForm.target_csat,
+          chats_per_agent_hour: goalForm.chats_per_agent_hour,
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(json?.error || 'Erro ao salvar metas mensais.');
+      }
+      const unitObj = availableStoresList.find((s) => s.id === targetUnit);
+      toast.success(
+        unitObj && effectiveIsNetworkCapable
+          ? `Metas de ${goalsMonthRef} salvas para ${unitObj.name}!`
+          : `Metas de ${goalsMonthRef} salvas com sucesso!`
+      );
+      setIsGoalsModalOpen(false);
+      void fetchDashboardData();
+    } catch (err: any) {
+      toast.error(err?.message || 'Falha ao salvar metas mensais.');
+    } finally {
+      setIsSavingGoal(false);
+    }
   };
 
   const handleOpenSettingsModal = () => {
@@ -676,40 +747,162 @@ export const ChatAnalyticsDashboard: React.FC<ChatAnalyticsDashboardProps> = ({
     ? (overview?.networkCsatSummary?.totalStoresCount ?? availableStoresList.length)
     : availableStoresList.length;
 
+  const availableAgentsList = overview?.availableAgents || [];
+  const availableChannelsList = overview?.availableChannels?.length
+    ? overview.availableChannels
+    : [
+        { value: 'whatsapp_human', label: 'WhatsApp Humano', count: 0 },
+        { value: 'whatsapp_ai', label: 'Só IA', count: 0 },
+        { value: 'whatsapp_catalog', label: 'Catálogo / Loja', count: 0 },
+      ];
+  const hasAnyActiveFilter =
+    selectedAgentFilter !== 'ALL' ||
+    selectedChannelFilter !== 'ALL' ||
+    (effectiveIsNetworkCapable && availableStoresList.length > 1 && selectedStoreFilter !== 'ALL');
+  const anomalyAlert = overview?.volumeAnomalyAlert;
+  const staffing = overview?.staffingRecommendation;
+  const rankingList =
+    overview?.storesRanking && overview.storesRanking.length > 0
+      ? overview.storesRanking
+      : overview?.storesComparison || [];
+
   return (
     <div className="space-y-6 pb-10">
       {/* Cabeçalho e Filtros */}
-      <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-2.5">
-            <div className="w-10 h-10 rounded-xl bg-emerald-50 border border-emerald-100 flex items-center justify-center text-emerald-600">
-              <BarChart3 className="w-5 h-5" />
-            </div>
-            <div>
-              <div className="flex items-center gap-2 flex-wrap">
-                <h1 className="text-xl font-black text-slate-900 tracking-tight">
-                  Indicadores da Central de Chat
-                </h1>
-                {isConsolidated && (
-                  <span className="px-2 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 text-[11px] font-black uppercase tracking-wide">
-                    Rede Consolidada
-                  </span>
-                )}
+      <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs space-y-4">
+        <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+          <div>
+            <div className="flex items-center gap-2.5">
+              <div className="w-10 h-10 rounded-xl bg-emerald-50 border border-emerald-100 flex items-center justify-center text-emerald-600">
+                <BarChart3 className="w-5 h-5" />
               </div>
-              <p className="text-xs text-slate-500">
-                Desempenho de atendimento, conversão em vendas, motivos de perda e satisfação CSAT
-                {selectedUnitName ? (
-                  <strong className="text-slate-700 font-bold"> • {selectedUnitName}</strong>
-                ) : (
-                  ''
-                )}
-              </p>
+              <div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <h1 className="text-xl font-black text-slate-900 tracking-tight">
+                    Indicadores da Central de Chat
+                  </h1>
+                  {isConsolidated && (
+                    <span className="px-2 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 text-[11px] font-black uppercase tracking-wide">
+                      Rede Consolidada
+                    </span>
+                  )}
+                </div>
+                <p className="text-xs text-slate-500">
+                  Desempenho de atendimento, conversão em vendas, motivos de perda e satisfação CSAT
+                  {selectedUnitName ? (
+                    <strong className="text-slate-700 font-bold"> • {selectedUnitName}</strong>
+                  ) : (
+                    ''
+                  )}
+                </p>
+              </div>
             </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Seletor de Período */}
+            <div className="inline-flex items-center bg-slate-100 p-1 rounded-xl border border-slate-200">
+              {(
+                [
+                  { id: 'today', label: 'Hoje' },
+                  { id: 'yesterday', label: 'Ontem' },
+                  { id: '7d', label: '7 dias' },
+                  { id: '30d', label: '30 dias' },
+                  { id: 'custom', label: 'Personalizado' },
+                ] as Array<{ id: PeriodPreset; label: string }>
+              ).map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => setPeriodPreset(p.id)}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                    periodPreset === p.id
+                      ? 'bg-white text-emerald-700 shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
+
+            {periodPreset === 'custom' && (
+              <div className="flex items-center gap-1.5 bg-slate-50 border border-slate-200 rounded-xl px-2.5 py-1">
+                <Calendar className="w-3.5 h-3.5 text-slate-400" />
+                <input
+                  type="date"
+                  value={customFrom}
+                  onChange={(e) => setCustomFrom(e.target.value)}
+                  className="text-xs font-semibold text-slate-700 bg-transparent focus:outline-none"
+                />
+                <span className="text-xs text-slate-400">até</span>
+                <input
+                  type="date"
+                  value={customTo}
+                  onChange={(e) => setCustomTo(e.target.value)}
+                  className="text-xs font-semibold text-slate-700 bg-transparent focus:outline-none"
+                />
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={() => void fetchDashboardData()}
+              disabled={isLoading}
+              className="px-3 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
+              <span>Atualizar</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => handleOpenGoalsModal()}
+              className="px-3 py-2 rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer"
+            >
+              <Target className="w-3.5 h-3.5" />
+              <span>Metas Mensais</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleOpenSettingsModal}
+              className="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold flex items-center gap-2 transition-colors cursor-pointer shadow-2xs"
+            >
+              <Settings className="w-3.5 h-3.5" />
+              <span>Configurar CSAT</span>
+              {isConsolidated ? (
+                <span
+                  className={`px-1.5 py-0.5 rounded-full text-[10px] font-black uppercase ${
+                    csatActiveStoresCount > 0
+                      ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/30'
+                      : 'bg-slate-700 text-slate-300'
+                  }`}
+                >
+                  {csatActiveStoresCount}/{csatTotalStoresCount} ativas
+                </span>
+              ) : (
+                <span
+                  className={`px-1.5 py-0.5 rounded-full text-[10px] font-black uppercase ${
+                    settings.csat_enabled
+                      ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/30'
+                      : 'bg-slate-700 text-slate-300'
+                  }`}
+                >
+                  {settings.csat_enabled ? 'Ativo' : 'Inativo'}
+                </span>
+              )}
+            </button>
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          {/* Seletor de Loja / Unidade (Exclusivo para Matriz / Rede) */}
+        {/* Barra de Filtros Cruzados: Unidade (Matriz) + Atendente + Canal */}
+        <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center gap-2.5">
+          <div className="flex items-center gap-1.5 text-[11px] font-black uppercase tracking-wider text-slate-400 mr-1">
+            <Filter className="w-3.5 h-3.5" />
+            <span>Filtros:</span>
+          </div>
+
           {effectiveIsNetworkCapable && availableStoresList.length > 1 && (
             <div className="relative flex items-center">
               <Building2 className="w-3.5 h-3.5 text-emerald-600 absolute left-3 pointer-events-none" />
@@ -732,92 +925,98 @@ export const ChatAnalyticsDashboard: React.FC<ChatAnalyticsDashboardProps> = ({
             </div>
           )}
 
-          {/* Seletor de Período */}
-          <div className="inline-flex items-center bg-slate-100 p-1 rounded-xl border border-slate-200">
-            {(
-              [
-                { id: 'today', label: 'Hoje' },
-                { id: 'yesterday', label: 'Ontem' },
-                { id: '7d', label: '7 dias' },
-                { id: '30d', label: '30 dias' },
-                { id: 'custom', label: 'Personalizado' },
-              ] as Array<{ id: PeriodPreset; label: string }>
-            ).map((p) => (
-              <button
-                key={p.id}
-                type="button"
-                onClick={() => setPeriodPreset(p.id)}
-                className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                  periodPreset === p.id
-                    ? 'bg-white text-emerald-700 shadow-2xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                {p.label}
-              </button>
-            ))}
+          {/* Seletor de Atendente */}
+          <div className="relative flex items-center">
+            <UserCheck className="w-3.5 h-3.5 text-slate-500 absolute left-3 pointer-events-none" />
+            <select
+              value={selectedAgentFilter}
+              onChange={(e) => setSelectedAgentFilter(e.target.value)}
+              aria-label="Filtrar por atendente"
+              className={`pl-8 pr-7 py-2 rounded-xl border text-xs font-bold focus:outline-none focus:ring-2 focus:ring-emerald-500 cursor-pointer transition-colors ${
+                selectedAgentFilter !== 'ALL'
+                  ? 'border-blue-300 bg-blue-50 text-blue-900'
+                  : 'border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700'
+              }`}
+            >
+              <option value="ALL">
+                Todos os atendentes ({availableAgentsList.length})
+              </option>
+              {availableAgentsList.map((ag) => (
+                <option key={ag.id} value={ag.id}>
+                  {ag.name}
+                  {isConsolidated && ag.storeName ? ` • ${ag.storeName}` : ''}
+                </option>
+              ))}
+            </select>
           </div>
 
-          {periodPreset === 'custom' && (
-            <div className="flex items-center gap-1.5 bg-slate-50 border border-slate-200 rounded-xl px-2.5 py-1">
-              <Calendar className="w-3.5 h-3.5 text-slate-400" />
-              <input
-                type="date"
-                value={customFrom}
-                onChange={(e) => setCustomFrom(e.target.value)}
-                className="text-xs font-semibold text-slate-700 bg-transparent focus:outline-none"
-              />
-              <span className="text-xs text-slate-400">até</span>
-              <input
-                type="date"
-                value={customTo}
-                onChange={(e) => setCustomTo(e.target.value)}
-                className="text-xs font-semibold text-slate-700 bg-transparent focus:outline-none"
-              />
-            </div>
+          {/* Seletor de Canal */}
+          <div className="relative flex items-center">
+            <Radio className="w-3.5 h-3.5 text-slate-500 absolute left-3 pointer-events-none" />
+            <select
+              value={selectedChannelFilter}
+              onChange={(e) => setSelectedChannelFilter(e.target.value)}
+              aria-label="Filtrar por canal"
+              className={`pl-8 pr-7 py-2 rounded-xl border text-xs font-bold focus:outline-none focus:ring-2 focus:ring-emerald-500 cursor-pointer transition-colors ${
+                selectedChannelFilter !== 'ALL'
+                  ? 'border-purple-300 bg-purple-50 text-purple-900'
+                  : 'border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700'
+              }`}
+            >
+              <option value="ALL">Todos os canais</option>
+              {availableChannelsList.map((ch) => (
+                <option key={ch.value} value={ch.value}>
+                  {ch.label} ({ch.count})
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {hasAnyActiveFilter && (
+            <button
+              type="button"
+              onClick={handleClearCrossFilters}
+              className="px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-100 text-slate-600 text-xs font-bold flex items-center gap-1 cursor-pointer transition-colors"
+            >
+              <RotateCcw className="w-3 h-3" />
+              <span>Limpar filtros</span>
+            </button>
           )}
-
-          <button
-            type="button"
-            onClick={() => void fetchDashboardData()}
-            disabled={isLoading}
-            className="px-3 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
-            <span>Atualizar</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={handleOpenSettingsModal}
-            className="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold flex items-center gap-2 transition-colors cursor-pointer shadow-2xs"
-          >
-            <Settings className="w-3.5 h-3.5" />
-            <span>Configurar CSAT</span>
-            {isConsolidated ? (
-              <span
-                className={`px-1.5 py-0.5 rounded-full text-[10px] font-black uppercase ${
-                  csatActiveStoresCount > 0
-                    ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/30'
-                    : 'bg-slate-700 text-slate-300'
-                }`}
-              >
-                {csatActiveStoresCount}/{csatTotalStoresCount} ativas
-              </span>
-            ) : (
-              <span
-                className={`px-1.5 py-0.5 rounded-full text-[10px] font-black uppercase ${
-                  settings.csat_enabled
-                    ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/30'
-                    : 'bg-slate-700 text-slate-300'
-                }`}
-              >
-                {settings.csat_enabled ? 'Ativo' : 'Inativo'}
-              </span>
-            )}
-          </button>
         </div>
       </div>
+
+      {/* Banner de Alerta de Volume Acima do Normal Hoje */}
+      {anomalyAlert?.isAboveNormal && (
+        <div className="rounded-2xl border border-amber-300 bg-gradient-to-r from-amber-50 via-orange-50 to-amber-50 p-4 shadow-xs flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <div className="w-10 h-10 rounded-xl bg-amber-500 text-white flex items-center justify-center shrink-0 shadow-2xs">
+              <AlertTriangle className="w-5 h-5" />
+            </div>
+            <div>
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="text-xs font-black uppercase tracking-wider text-amber-800">
+                  Alerta de Pico de Atendimento Hoje
+                </span>
+                <span className="px-2 py-0.5 rounded-full bg-amber-200/70 text-amber-900 text-[10px] font-black">
+                  {anomalyAlert.currentHourRange} • Horário de Brasília
+                </span>
+              </div>
+              <p className="text-xs sm:text-sm font-bold text-slate-800 mt-0.5">
+                Movimento hoje está{' '}
+                <span className="text-orange-700 font-black">
+                  +{anomalyAlert.percentAbove}% acima do normal
+                </span>{' '}
+                para este horário ({anomalyAlert.currentTodayCount} conversas vs. média de{' '}
+                {anomalyAlert.baselineAvgCount}). Recomendação: reforçar o balcão com{' '}
+                <span className="text-orange-700 font-black">
+                  +{anomalyAlert.suggestedExtraAgents} atendente(s)
+                </span>
+                .
+              </p>
+            </div>
+          </div>
+        </div>
+      )}
 
       {errorMsg && (
         <div className="bg-rose-50 border border-rose-200 text-rose-700 rounded-2xl p-4 flex items-center justify-between">
@@ -982,121 +1181,18 @@ export const ChatAnalyticsDashboard: React.FC<ChatAnalyticsDashboardProps> = ({
         </div>
       </div>
 
-      {/* Tabela Comparativa por Unidade (Exibida no modo Consolidado da Rede) */}
-      {isConsolidated && (overview?.storesComparison?.length ?? 0) > 0 && (
-        <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs">
-          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 mb-4">
-            <div className="flex items-center gap-2">
-              <Building2 className="w-5 h-5 text-emerald-600" />
-              <div>
-                <h2 className="text-base font-black text-slate-900">
-                  Comparativo por Unidade
-                </h2>
-                <p className="text-xs text-slate-500">
-                  Clique em qualquer unidade abaixo para filtrar o painel (drill-down em 1 clique)
-                </p>
-              </div>
-            </div>
-            <span className="px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-bold">
-              {overview!.storesComparison!.length} lojas na rede
-            </span>
-          </div>
+      {/* Ranking de Lojas & Metas Mensais (Matriz) ou Progresso da Unidade (Filial) */}
+      <StoresRankingSection
+        isConsolidated={isConsolidated}
+        goalMonthRef={overview?.goalMonthRef}
+        storesRanking={rankingList}
+        onSelectStore={handleSelectStoreFilter}
+        onOpenGoalsModal={handleOpenGoalsModal}
+        formatDurationSeconds={formatDurationSeconds}
+        formatCurrencyBRL={formatCurrencyBRL}
+      />
 
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse">
-              <thead>
-                <tr className="border-b border-slate-200 text-[11px] font-black uppercase tracking-wider text-slate-400">
-                  <th className="py-3 px-3">Unidade</th>
-                  <th className="py-3 px-3 text-center">Conversas</th>
-                  <th className="py-3 px-3 text-center">1ª Resposta</th>
-                  <th className="py-3 px-3 text-center">Conversão / Receita</th>
-                  <th className="py-3 px-3 text-center">Abandono</th>
-                  <th className="py-3 px-3 text-center">Retirada Loja</th>
-                  <th className="py-3 px-3 text-center">CSAT (1–5)</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 text-xs">
-                {overview!.storesComparison!.map((st) => (
-                  <tr
-                    key={st.storeId}
-                    onClick={() => handleSelectStoreFilter(st.storeId)}
-                    title={`Clique para filtrar os indicadores apenas da unidade ${st.storeName}`}
-                    className="hover:bg-emerald-50/50 transition-colors cursor-pointer group"
-                  >
-                    <td className="py-3 px-3">
-                      <div className="flex items-center gap-2">
-                        <span className="font-bold text-slate-900 group-hover:text-emerald-700 transition-colors">
-                          {st.storeName}
-                        </span>
-                        {st.isMatrix && (
-                          <span className="px-1.5 py-0.5 rounded bg-slate-900 text-white text-[10px] font-black uppercase">
-                            Matriz
-                          </span>
-                        )}
-                      </div>
-                    </td>
-                    <td className="py-3 px-3 text-center">
-                      <span className="font-black text-slate-900">{st.totalConversations}</span>
-                      <span className="text-slate-400 text-[11px] ml-1">
-                        ({st.closedConversations} fin. / {st.openConversations} ab.)
-                      </span>
-                    </td>
-                    <td className="py-3 px-3 text-center font-bold text-slate-700">
-                      {formatDurationSeconds(st.avgFirstResponseSeconds)}
-                    </td>
-                    <td className="py-3 px-3 text-center">
-                      <div className="inline-flex flex-col items-center">
-                        <span className="font-black text-emerald-700">
-                          {st.conversionRate}% • {formatCurrencyBRL(st.revenueGenerated)}
-                        </span>
-                        <span className="text-[10px] text-slate-400 font-semibold">
-                          {st.convertedCount} vendas
-                        </span>
-                      </div>
-                    </td>
-                    <td className="py-3 px-3 text-center">
-                      <span
-                        className={`px-2 py-0.5 rounded-md font-bold ${
-                          st.abandonmentRate > 25
-                            ? 'bg-amber-100 text-amber-800'
-                            : 'bg-slate-100 text-slate-700'
-                        }`}
-                      >
-                        {st.abandonmentRate}% ({st.abandonedCount})
-                      </span>
-                    </td>
-                    <td className="py-3 px-3 text-center font-bold text-teal-700">
-                      {st.pickupInStoreCount}
-                    </td>
-                    <td className="py-3 px-3 text-center">
-                      <div className="inline-flex items-center gap-1.5">
-                        {st.csatAverage !== null ? (
-                          <span className="px-2 py-0.5 rounded-md bg-amber-50 text-amber-800 font-black">
-                            {st.csatAverage.toFixed(2)} ★ ({st.csatTotalAnswered})
-                          </span>
-                        ) : (
-                          <span className="text-slate-400">—</span>
-                        )}
-                        <span
-                          className={`px-1.5 py-0.5 rounded text-[9px] font-black uppercase ${
-                            st.csatEnabled
-                              ? 'bg-emerald-100 text-emerald-700'
-                              : 'bg-slate-100 text-slate-400'
-                          }`}
-                        >
-                          {st.csatEnabled ? 'CSAT Ativo' : 'Inativo'}
-                        </span>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      )}
-
-      {/* Gráficos: Motivos de Encerramento + Pico de Horário (00h..23h) */}
+      {/* Gráficos: Motivos de Encerramento + Pico de Horário & Escala Sugerida */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         {/* Motivos de Encerramento */}
         <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs">
@@ -1134,52 +1230,109 @@ export const ChatAnalyticsDashboard: React.FC<ChatAnalyticsDashboardProps> = ({
           </div>
         </div>
 
-        {/* Pico de Horário (00h às 23h) */}
-        <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs flex flex-col justify-between">
-          <div className="flex items-center justify-between mb-4">
-            <div>
-              <h2 className="text-base font-black text-slate-900">
-                Pico de Horário no WhatsApp
-              </h2>
-              <p className="text-xs text-slate-500">
-                Distribuição de conversas por hora do dia (Horário de Brasília)
-              </p>
+        {/* Pico de Horário (00h às 23h) + Escala Sugerida */}
+        <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs flex flex-col justify-between gap-4">
+          <div>
+            <div className="flex items-center justify-between mb-4 gap-2 flex-wrap">
+              <div>
+                <h2 className="text-base font-black text-slate-900">
+                  Pico de Horário no WhatsApp
+                </h2>
+                <p className="text-xs text-slate-500">
+                  Distribuição de conversas por hora do dia (Horário de Brasília)
+                </p>
+              </div>
+              <span className="px-2.5 py-1 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-700 text-xs font-black flex items-center gap-1">
+                <TrendingUp className="w-3.5 h-3.5" />
+                Pico: {overview?.peakHoursLabel || '—'}
+              </span>
             </div>
-            <span className="px-2.5 py-1 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-700 text-xs font-black flex items-center gap-1">
-              <TrendingUp className="w-3.5 h-3.5" />
-              Pico: {overview?.peakHoursLabel || '—'}
-            </span>
-          </div>
 
-          <div className="h-44 flex items-end gap-1 pt-4 pb-1 border-b border-slate-100">
-            {(overview?.hourlyDistribution || []).map((slot) => {
-              const heightPct =
-                slot.count > 0 ? Math.max(10, Math.round((slot.count / maxHourlyCount) * 100)) : 4;
-              return (
-                <div
-                  key={slot.hour}
-                  className="flex-1 flex flex-col items-center justify-end h-full group relative"
-                  title={`${slot.label}: ${slot.count} conversas`}
-                >
+            <div className="h-40 flex items-end gap-1 pt-4 pb-1 border-b border-slate-100">
+              {(overview?.hourlyDistribution || []).map((slot) => {
+                const heightPct =
+                  slot.count > 0 ? Math.max(10, Math.round((slot.count / maxHourlyCount) * 100)) : 4;
+                const staffSlot = staffing?.hourly?.find((h) => h.hour === slot.hour);
+                const isPeakSlot = Boolean(staffSlot?.isPeak);
+                const tooltipText = staffSlot
+                  ? `${slot.label}: ${slot.count} conv. (média ${staffSlot.avgChatsPerHour}/dia • Escala: ${staffSlot.suggestedAgents} atend.)`
+                  : `${slot.label}: ${slot.count} conversas`;
+
+                return (
                   <div
-                    className={`w-full rounded-t-md transition-all ${
-                      slot.count > 0
-                        ? 'bg-emerald-500 group-hover:bg-emerald-600'
-                        : 'bg-slate-100'
-                    }`}
-                    style={{ height: `${heightPct}%` }}
-                  />
-                </div>
-              );
-            })}
+                    key={slot.hour}
+                    className="flex-1 flex flex-col items-center justify-end h-full group relative"
+                    title={tooltipText}
+                  >
+                    <div
+                      className={`w-full rounded-t-md transition-all ${
+                        slot.count > 0
+                          ? isPeakSlot
+                            ? 'bg-amber-500 group-hover:bg-amber-600'
+                            : 'bg-emerald-500 group-hover:bg-emerald-600'
+                          : 'bg-slate-100'
+                      }`}
+                      style={{ height: `${heightPct}%` }}
+                    />
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="flex justify-between text-[10px] font-bold text-slate-400 pt-2">
+              <span>00h</span>
+              <span>06h</span>
+              <span>12h</span>
+              <span>18h</span>
+              <span>23h</span>
+            </div>
           </div>
 
-          <div className="flex justify-between text-[10px] font-bold text-slate-400 pt-2">
-            <span>00h</span>
-            <span>06h</span>
-            <span>12h</span>
-            <span>18h</span>
-            <span>23h</span>
+          {/* Escala Sugerida por Pico de Horário */}
+          <div className="pt-3 border-t border-slate-100">
+            <div className="flex items-center justify-between gap-2 mb-2 flex-wrap">
+              <span className="text-xs font-black text-slate-800 flex items-center gap-1.5">
+                <Users className="w-3.5 h-3.5 text-emerald-600" />
+                <span>Escala Mínima Sugerida por Faixa</span>
+              </span>
+              {staffing && (
+                <span className="text-[10px] font-semibold text-slate-400">
+                  Base: {staffing.chatsPerAgentHour} chats/h por atendente • {staffing.daysInPeriod}{' '}
+                  dia(s)
+                </span>
+              )}
+            </div>
+
+            {staffing && staffing.windows.length > 0 ? (
+              <div className="flex flex-wrap gap-2">
+                {staffing.windows.map((win) => (
+                  <div
+                    key={win.label}
+                    className={`px-2.5 py-1.5 rounded-xl border text-[11px] font-bold flex items-center gap-1.5 ${
+                      win.isPeak
+                        ? 'bg-amber-50 border-amber-200 text-amber-900'
+                        : 'bg-slate-50 border-slate-200 text-slate-700'
+                    }`}
+                    title={`Média de ${win.avgChatsPerHour} conversas/hora`}
+                  >
+                    <span className="font-black">{win.label}:</span>
+                    <span>
+                      {win.suggestedAgents}{' '}
+                      {win.suggestedAgents === 1 ? 'atendente' : 'atendentes'}
+                    </span>
+                    {win.isPeak && (
+                      <span className="px-1.5 py-0.2 rounded bg-amber-200 text-amber-900 text-[9px] font-black uppercase">
+                        Pico
+                      </span>
+                    )}
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="text-xs text-slate-400">
+                Sem atendimentos no período para calcular sugestão de escala.
+              </p>
+            )}
           </div>
         </div>
       </div>
@@ -1557,6 +1710,23 @@ export const ChatAnalyticsDashboard: React.FC<ChatAnalyticsDashboardProps> = ({
           </div>
         </div>
       )}
+
+      {/* Modal de Metas Mensais & Capacidade */}
+      <StoreGoalsModal
+        isOpen={isGoalsModalOpen}
+        onClose={() => setIsGoalsModalOpen(false)}
+        effectiveIsNetworkCapable={effectiveIsNetworkCapable}
+        availableStoresList={availableStoresList}
+        targetStoreId={goalsTargetStoreId}
+        onChangeTargetStore={handleChangeGoalsTargetStore}
+        monthRef={goalsMonthRef}
+        onChangeMonthRef={handleChangeGoalsMonth}
+        goal={goalForm}
+        onChangeGoal={setGoalForm}
+        isLoading={isLoadingGoal}
+        isSaving={isSavingGoal}
+        onSubmit={handleSaveGoal}
+      />
     </div>
   );
 };

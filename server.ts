@@ -59,6 +59,10 @@ import {
   handleConversationFinalizedAnalytics,
   interceptWebhookCsatReplyIfPending,
   getChatAnalyticsOverview,
+  getChatStoreGoalsBatch,
+  getChatStoreGoal,
+  upsertChatStoreGoal,
+  normalizeMonthRef,
 } from "./services/chatAnalyticsService.js";
 import { teamStore } from "./services/teamStore.js";
 import { aiAgentService, DEFAULT_AI_AGENT_PROMPT, DEFAULT_MANIPULACAO_PROMPT, DEFAULT_MANIPULACAO_FORWARD_MESSAGE, isDrugstoreDefaultPrompt, isLegacyManipulacaoV1Prompt, isolateUrlsInText, extractUrlAndCleanText, ensureStoreUrlCacheBuster, formatToWhatsAppMarkdown, cleanSearchInterjections, PHARMA_EXPANSIONS, extractProductSize, productMatchesSize } from "./services/aiAgentService.js";
@@ -23453,12 +23457,16 @@ app.get("/api/v1/chat-analytics/overview", async (req, res) => {
 
     const from = typeof req.query.from === "string" ? req.query.from : null;
     const to = typeof req.query.to === "string" ? req.query.to : null;
+    const agentId = typeof req.query.agentId === "string" ? req.query.agentId : null;
+    const channel = typeof req.query.channel === "string" ? req.query.channel : null;
 
     const overview = await getChatAnalyticsOverview(supabaseAdmin, {
       storeId: access.storeId,
       candidateStoreIds: access.candidateStoreIds,
       from,
       to,
+      agentId,
+      channel,
       isNetworkCapable: access.isNetworkCapable,
       isConsolidatedView: access.isConsolidatedView,
       availableStores: access.availableStores,
@@ -23471,6 +23479,105 @@ app.get("/api/v1/chat-analytics/overview", async (req, res) => {
     return res.status(500).json({
       success: false,
       error: err?.message || "Erro ao carregar indicadores da Central de Chat.",
+    });
+  }
+});
+
+app.get("/api/v1/chat-analytics/goals", async (req, res) => {
+  try {
+    const access = await resolveChatAnalyticsOperatorAccess(req);
+    if (!access.allowed) {
+      return res.status(access.status).json({ success: false, error: access.error });
+    }
+
+    const monthRef = normalizeMonthRef(
+      typeof req.query.month === "string" ? req.query.month : null
+    );
+
+    if (access.isConsolidatedView) {
+      const goalsMap = await getChatStoreGoalsBatch(
+        supabaseAdmin,
+        access.targetStores,
+        monthRef
+      );
+      const list = access.targetStores.map((st) => ({
+        ...(goalsMap.get(st.id) || {
+          store_id: st.id,
+          month_ref: monthRef,
+          target_revenue: 0,
+          target_conversion_rate: 30,
+          target_first_response_minutes: 5,
+          target_csat: 4.5,
+          chats_per_agent_hour: 8,
+          hasGoal: false,
+        }),
+        storeName: st.name,
+      }));
+      return res.json({ success: true, monthRef, data: list });
+    }
+
+    const goal = await getChatStoreGoal(
+      supabaseAdmin,
+      access.storeId,
+      access.candidateStoreIds,
+      monthRef
+    );
+    return res.json({ success: true, monthRef, data: goal });
+  } catch (err: any) {
+    console.error("[ChatAnalytics] Erro em GET /goals:", err);
+    return res.status(500).json({
+      success: false,
+      error: err?.message || "Erro ao carregar metas mensais da loja.",
+    });
+  }
+});
+
+app.put("/api/v1/chat-analytics/goals", async (req, res) => {
+  try {
+    const rawTargetStoreId = String(req.body?.storeId || req.query?.storeId || "").trim();
+    if (rawTargetStoreId.toUpperCase() === "ALL") {
+      return res.status(400).json({
+        success: false,
+        error: "Selecione uma unidade específica para salvar as metas mensais.",
+      });
+    }
+
+    const access = await resolveChatAnalyticsOperatorAccess(req);
+    if (!access.allowed) {
+      return res.status(access.status).json({ success: false, error: access.error });
+    }
+
+    if (access.isConsolidatedView) {
+      return res.status(400).json({
+        success: false,
+        error: "Selecione uma unidade específica para salvar as metas mensais.",
+      });
+    }
+
+    const monthRef = normalizeMonthRef(
+      req.body?.month_ref || req.body?.monthRef || req.query?.month
+    );
+
+    const updated = await upsertChatStoreGoal(supabaseAdmin, access.storeId, {
+      month_ref: monthRef,
+      target_revenue:
+        req.body?.target_revenue ?? req.body?.targetRevenue,
+      target_conversion_rate:
+        req.body?.target_conversion_rate ?? req.body?.targetConversionRate,
+      target_first_response_minutes:
+        req.body?.target_first_response_minutes ?? req.body?.targetFirstResponseMinutes,
+      target_csat:
+        req.body?.target_csat ?? req.body?.targetCsat,
+      chats_per_agent_hour:
+        req.body?.chats_per_agent_hour ?? req.body?.chatsPerAgentHour,
+    });
+
+    return res.json({ success: true, data: updated });
+  } catch (err: any) {
+    console.error("[ChatAnalytics] Erro em PUT /goals:", err);
+    return res.status(500).json({
+      success: false,
+      error: err?.message || "Erro ao salvar metas mensais da loja.",
     });
   }
 });
