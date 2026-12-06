@@ -1780,9 +1780,6 @@ export const updateProductAiFields = async (products: Product[]) => {
             if (typeof p.manufacturer === "string" && p.manufacturer.trim()) {
               payload.manufacturer = p.manufacturer.trim();
             }
-            if (p.requires_prescription === true) {
-              payload.requires_prescription = true;
-            }
 
             let query = supabase.from("products").update(payload).eq("id", p.id);
             if (p.tenantId) {

@@ -1539,7 +1539,6 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
             usage: details.usage || prev.usage,
             sideEffects: details.sideEffects || prev.sideEffects,
             contraindications: details.contraindications || prev.contraindications,
-            requires_prescription: Boolean(prev.requires_prescription || details.requiresPrescription),
             isAiEnriched: true,
           };
         });
@@ -3939,7 +3938,6 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
                                 usage: updated.usage || latest.usage,
                                 category: updated.category || latest.category,
                                 manufacturer: updated.manufacturer || latest.manufacturer,
-                                requires_prescription: Boolean(latest.requires_prescription || updated.requires_prescription),
                                 isAiEnriched: updated.isAiEnriched
                             };
                         });
@@ -3973,7 +3971,6 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
                             ...(patch.indications !== undefined ? { indications: patch.indications } : {}),
                             ...(patch.usage !== undefined ? { usage: patch.usage } : {}),
                             ...(patch.drugType !== undefined ? { drugType: patch.drugType } : {}),
-                            requires_prescription: Boolean(prod.requires_prescription || patch.requires_prescription),
                             isAiEnriched: true,
                         });
                     }
@@ -4089,7 +4086,6 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
             ...(patch.indications !== undefined ? { indications: patch.indications } : {}),
             ...(patch.usage !== undefined ? { usage: patch.usage } : {}),
             ...(patch.drugType !== undefined ? { drugType: patch.drugType } : {}),
-            requires_prescription: Boolean(prod.requires_prescription || patch.requires_prescription),
             isAiEnriched: true,
           });
         }
@@ -5619,7 +5615,6 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
                             drugType: updated.drugType || latest.drugType,
                             category: updated.category || latest.category,
                             manufacturer: updated.manufacturer || latest.manufacturer,
-                            requires_prescription: Boolean(latest.requires_prescription || updated.requires_prescription),
                             isAiEnriched: true,
                         };
                     });
@@ -5649,7 +5644,6 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
                             category: updated.category || latest.category,
                             drugType: updated.drugType || latest.drugType,
                             activePrinciple: updated.activePrinciple || latest.activePrinciple,
-                            requires_prescription: Boolean(latest.requires_prescription || updated.requires_prescription),
                         };
                     });
                     onProductsStateUpdate(mergedBatch);

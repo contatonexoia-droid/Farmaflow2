@@ -237,9 +237,6 @@ export const CatalogAiEnrichmentModal: React.FC<CatalogAiEnrichmentModalProps> =
             ...(patch.indications !== undefined ? { indications: patch.indications } : {}),
             ...(patch.usage !== undefined ? { usage: patch.usage } : {}),
             ...(patch.drugType !== undefined ? { drugType: patch.drugType } : {}),
-            requires_prescription: Boolean(
-              orig.requires_prescription || patch.requires_prescription
-            ),
             isAiEnriched: true,
           });
         }
@@ -452,9 +449,6 @@ export const CatalogAiEnrichmentModal: React.FC<CatalogAiEnrichmentModalProps> =
             ...(patch.manufacturer !== undefined
               ? { manufacturer: patch.manufacturer }
               : {}),
-            requires_prescription: Boolean(
-              orig.requires_prescription || patch.requires_prescription
-            ),
             isAiEnriched: true,
           });
         });
@@ -782,7 +776,7 @@ export const CatalogAiEnrichmentModal: React.FC<CatalogAiEnrichmentModalProps> =
                         Sobrescrever campos já preenchidos
                       </span>
                       <span className="block text-xs font-medium text-amber-800">
-                        Desativado por padrão. Marcações manuais de receita controlada nunca são removidas.
+                        Desativado por padrão. A marcação de receita controlada é 100% manual por loja e nunca é alterada pela IA.
                       </span>
                     </div>
                   </label>

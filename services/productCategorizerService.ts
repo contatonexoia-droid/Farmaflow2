@@ -11,7 +11,6 @@ import {
   AiConfidenceLevel,
   AnvisaMatchInfo,
   createProductAiError,
-  doesAnvisaTarjaRequirePrescription,
   formatAnvisaSubstanceToDcb,
   getSupabaseAdmin,
   isMatchedProductNameValid,
@@ -20,6 +19,7 @@ import {
   normalizeCompareText,
   normalizeEanDigits,
   sanitizeTextHint,
+  stripPrescriptionAndControlledFields,
 } from "./productAiService.js";
 import {
   AiEnginePreference,
@@ -2150,7 +2150,8 @@ async function finalizeAndPersistCategorizeOutcome(params: {
     updatedFields.push("category");
   }
 
-  // Aproveita match oficial CMED para corrigir drug_type, active_principle e requires_prescription
+  // Aproveita match oficial CMED para corrigir drug_type e active_principle
+  // (requires_prescription é 100% manual e exclusivo por loja — nunca alterado por IA/EAN)
   if (anvisa.found) {
     const mappedDrugType = mapAnvisaTipoProdutoToDrugType(anvisa.drugType);
     const currentDrugNorm = normalizeTaxonomyText(prod.drugType || "");
@@ -2173,14 +2174,10 @@ async function finalizeAndPersistCategorizeOutcome(params: {
       clientPatch.activePrinciple = dcb;
       updatedFields.push("activePrinciple");
     }
-
-    // Nunca remove requires_prescription = true já marcado manualmente
-    if (prod.requires_prescription !== true && doesAnvisaTarjaRequirePrescription(anvisa.tarja)) {
-      dbPatch.requires_prescription = true;
-      clientPatch.requires_prescription = true;
-      updatedFields.push("requires_prescription");
-    }
   }
+
+  stripPrescriptionAndControlledFields(dbPatch);
+  stripPrescriptionAndControlledFields(clientPatch);
 
   if (updatedFields.length === 0) {
     return {

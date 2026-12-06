@@ -70,9 +70,6 @@ export const processAiEnrichmentQueue = async (
             product.manufacturer && product.manufacturer !== "Outros"
               ? product.manufacturer
               : cached.manufacturer || product.manufacturer,
-          requires_prescription: Boolean(
-            product.requires_prescription || cached.requires_prescription
-          ),
           isAiEnriched: true,
         });
         report.tokensSaved += 250;
@@ -142,9 +139,6 @@ export const processAiEnrichmentQueue = async (
               product.manufacturer && product.manufacturer !== "Outros"
                 ? product.manufacturer
                 : enrichedData.manufacturer || product.manufacturer,
-            requires_prescription: Boolean(
-              product.requires_prescription || enrichedData.requires_prescription
-            ),
             isAiEnriched: true,
           });
         });

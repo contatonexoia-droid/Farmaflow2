@@ -83,6 +83,7 @@ import {
   propagateEnrichedSourcesToOtherStores,
   syncAllStoresEanEnrichmentZeroTokens,
   hydrateTenantCatalogFromEanBase,
+  stripPrescriptionAndControlledFields,
 } from "./services/productAiService.js";
 import {
   parseCmedSpreadsheetBuffer,
@@ -26792,34 +26793,35 @@ app.post(["/api/ai/enrich-product", "/api/v1/ai/enrich-product"], requireProduct
     });
 
     // Propagação automática assíncrona em background (0 tokens) para outras drogarias com mesmo EAN válido
+    // Receita/retenção/controlado nunca é propagado entre lojas (100% manual por loja)
+    const safeData = stripPrescriptionAndControlledFields({ ...(data as Record<string, any>) });
     const resolvedTenantId = String(tenantId || req.resolvedTenantId || "").trim() || undefined;
     const validEan = isValidCommercialEan(barcode);
     if (
       propagateToOtherStores !== false &&
       validEan &&
-      (data.confidence === "high" || Boolean(data.anvisaMatched))
+      (safeData.confidence === "high" || Boolean(safeData.anvisaMatched))
     ) {
       void propagateEnrichedSourcesToOtherStores([
         {
           sourceTenantId: resolvedTenantId,
           ean: validEan,
           name: String(name).trim(),
-          activePrinciple: data.activePrinciple || undefined,
-          drugType: data.drugType || undefined,
-          presentation: data.presentation || undefined,
-          description: data.description || undefined,
-          indications: data.indications || undefined,
-          usage: data.usage || undefined,
-          requiresPrescription: Boolean(data.requiresPrescription),
-          confidence: data.confidence,
-          anvisaMatched: Boolean(data.anvisaMatched),
+          activePrinciple: safeData.activePrinciple || undefined,
+          drugType: safeData.drugType || undefined,
+          presentation: safeData.presentation || undefined,
+          description: safeData.description || undefined,
+          indications: safeData.indications || undefined,
+          usage: safeData.usage || undefined,
+          confidence: safeData.confidence,
+          anvisaMatched: Boolean(safeData.anvisaMatched),
         },
       ]).catch((propErr: any) => {
         console.warn("[API /api/ai/enrich-product] Aviso na propagação por EAN:", propErr?.message || propErr);
       });
     }
 
-    return res.json({ success: true, data });
+    return res.json({ success: true, data: safeData });
   } catch (err: any) {
     console.error("[API /api/ai/enrich-product Error]:", err?.message || err);
     const status = Number(err?.statusCode) || 500;

@@ -755,9 +755,14 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
           if (outcome.status === 'updated' && outcome.patch && Object.keys(outcome.patch).length > 0) {
             const orig = productsById.get(outcome.id);
             if (orig) {
+              const {
+                requires_prescription: _ignoredRx,
+                requiresPrescription: _ignoredRxCamel,
+                ...safePatch
+              } = outcome.patch;
               const updatedProd: Product = {
                 ...orig,
-                ...outcome.patch,
+                ...safePatch,
               };
               productsById.set(outcome.id, updatedProd);
               mergedChunkProducts.push(updatedProd);

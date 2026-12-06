@@ -170,6 +170,32 @@ async function getAiRequestHeaders(
   };
 }
 
+const PRESCRIPTION_AND_CONTROLLED_KEYS = [
+  "requires_prescription",
+  "requiresPrescription",
+  "prescription_required",
+  "prescriptionRequired",
+  "is_controlled",
+  "isControlled",
+  "controlled",
+  "prescription_type",
+  "prescriptionType",
+  "retention",
+  "retencao_receita",
+  "retencaoReceita",
+  "exige_receita",
+  "tarja",
+] as const;
+
+function stripPrescriptionFields<T extends Record<string, any>>(obj: T): T {
+  if (!obj || typeof obj !== "object") return obj;
+  const copy: Record<string, any> = { ...obj };
+  for (const key of PRESCRIPTION_AND_CONTROLLED_KEYS) {
+    if (key in copy) delete copy[key];
+  }
+  return copy as T;
+}
+
 async function parseJsonSafe(response: Response): Promise<any> {
   try {
     return await response.json();
@@ -282,10 +308,15 @@ export const enrichCatalogMiniBatch = async (params: {
   }
 
   const rawItems = Array.isArray(data?.items) ? data.items : [];
-  const rawOutcomes = Array.isArray(data?.outcomes) ? data.outcomes : [];
+  const rawOutcomes = Array.isArray(data?.outcomes)
+    ? data.outcomes.map((o: any) => ({
+        ...o,
+        patch: o?.patch ? stripPrescriptionFields(o.patch) : {},
+      }))
+    : [];
 
   const normalizedItems = products.map((origProd, idx) => {
-    const item = rawItems[idx] || {};
+    const item = stripPrescriptionFields(rawItems[idx] || {});
     if (!item || Object.keys(item).length === 0) return {};
 
     const classified = classifyProductTaxonomy({
@@ -298,11 +329,11 @@ export const enrichCatalogMiniBatch = async (params: {
       manufacturer: item.manufacturer || origProd.manufacturer,
     });
 
-    return {
+    return stripPrescriptionFields({
       ...item,
       department: classified.department,
       category: item.category || classified.subcategory,
-    };
+    });
   });
 
   return {
@@ -341,7 +372,12 @@ export const hydrateCatalogByEanBase = async (params: {
     matchedEans: Number(data?.matchedEans || 0),
     updatedProducts: Number(data?.updatedProducts || 0),
     fieldsFilled: Number(data?.fieldsFilled || 0),
-    updatedItems: Array.isArray(data?.updatedItems) ? data.updatedItems : [],
+    updatedItems: Array.isArray(data?.updatedItems)
+      ? data.updatedItems.map((it: any) => ({
+          ...it,
+          patch: it?.patch ? stripPrescriptionFields(it.patch) : {},
+        }))
+      : [],
     tokensUsed: 0,
   };
 };
@@ -438,7 +474,12 @@ export const categorizeCatalogMiniBatch = async (params: {
   }
 
   return {
-    outcomes: Array.isArray(data?.outcomes) ? data.outcomes : [],
+    outcomes: Array.isArray(data?.outcomes)
+      ? data.outcomes.map((o: any) => ({
+          ...o,
+          patch: o?.patch ? stripPrescriptionFields(o.patch) : {},
+        }))
+      : [],
     resolvedWithoutAi: Number(data?.resolvedWithoutAi) || 0,
     providerUsed: data?.providerUsed,
     providerModel: data?.providerModel,
@@ -520,7 +561,7 @@ export const fetchProductDetailsBatch = async (
     const items = Array.isArray(data?.items) ? data.items : Array.isArray(data) ? data : [];
 
     return productsToEnrich.map((origProd, idx) => {
-      const item = items[idx] || {};
+      const item = stripPrescriptionFields(items[idx] || {});
       if (!item || Object.keys(item).length === 0) return {};
 
       const classified = classifyProductTaxonomy({
@@ -533,11 +574,11 @@ export const fetchProductDetailsBatch = async (
         manufacturer: item.manufacturer || origProd.manufacturer,
       });
 
-      return {
+      return stripPrescriptionFields({
         ...item,
         department: classified.department,
         category: item.category || classified.subcategory,
-      };
+      });
     });
   } catch (e: any) {
     console.error("Erro Gemini Batch Details:", e);
@@ -574,10 +615,11 @@ export const fetchProductDetails = async (input: string | ProductDetailsAiReques
       throw new Error(data?.error || "Erro na comunicação com o servidor de IA.");
     }
 
-    const result = data?.data || data;
-    if (!result || typeof result !== "object") {
+    const rawResult = data?.data || data;
+    if (!rawResult || typeof rawResult !== "object") {
       throw new Error("Resposta inválida recebida do servidor de IA.");
     }
+    const result = stripPrescriptionFields(rawResult);
 
     const classified = classifyProductTaxonomy({
       name: payload.name,
@@ -589,11 +631,11 @@ export const fetchProductDetails = async (input: string | ProductDetailsAiReques
       manufacturer: result.manufacturer || payload.manufacturer,
     });
 
-    return {
+    return stripPrescriptionFields({
       ...result,
       department: classified.department,
       category: result.category || classified.subcategory,
-    };
+    });
   } catch (e: any) {
     console.error("Erro ao enriquecer produto com IA:", e);
     throw new Error(e?.message || "Erro na comunicação com a IA.");

@@ -68,7 +68,6 @@ export interface ProductAiEnrichResult {
   usage: string;
   sideEffects: string;
   contraindications: string;
-  requiresPrescription: boolean;
   confidence: AiConfidenceLevel;
   confidenceReason: string;
   anvisaMatched?: boolean;
@@ -511,10 +510,41 @@ function standardizeActivePrinciple(
   return uniqueParts.join(" + ");
 }
 
+const FORBIDDEN_PRESCRIPTION_FIELD_KEYS = [
+  "requires_prescription",
+  "requiresPrescription",
+  "prescription_required",
+  "prescriptionRequired",
+  "is_controlled",
+  "isControlled",
+  "controlled",
+  "prescription_type",
+  "prescriptionType",
+  "retention",
+  "retencao_receita",
+  "retencaoReceita",
+  "exige_receita",
+  "tarja",
+] as const;
+
+/**
+ * Remove explicitamente qualquer campo de receita/retenção/controlado/tarja
+ * antes de persistir no banco ou retornar patches de IA/EAN.
+ * A marcação de receita controlada é 100% manual e exclusiva de cada loja.
+ */
+export function stripPrescriptionAndControlledFields<T extends Record<string, any>>(obj: T): T {
+  if (!obj || typeof obj !== "object") return obj;
+  for (const key of FORBIDDEN_PRESCRIPTION_FIELD_KEYS) {
+    if (key in obj) {
+      delete obj[key];
+    }
+  }
+  return obj;
+}
+
 function ensureMedicationSafetyGuidance(
   usage: string,
-  isMed: boolean,
-  requiresPrescription: boolean
+  isMed: boolean
 ): string {
   const clean = String(usage || "").trim();
   if (!clean) return "";
@@ -531,27 +561,8 @@ function ensureMedicationSafetyGuidance(
   ) {
     return clean;
   }
-  const suffix = requiresPrescription
-    ? " Uso sob prescrição e acompanhamento médico ou orientação do farmacêutico."
-    : " Siga sempre as orientações da bula, prescrição médica ou do farmacêutico.";
+  const suffix = " Siga sempre as orientações da bula, prescrição médica ou do farmacêutico.";
   return `${clean.replace(/\.$/, "")}.${suffix}`;
-}
-
-function detectControlledKeywords(text: string): boolean {
-  const norm = normalizeCompareText(text);
-  return (
-    norm.includes("tarja preta") ||
-    norm.includes("tarja vermelha") ||
-    norm.includes("controle especial") ||
-    norm.includes("receita retida") ||
-    norm.includes("retencao de receita") ||
-    norm.includes("psicotropico") ||
-    norm.includes("antimicrobiano") ||
-    norm.includes("antibiotico") ||
-    /\b(amoxicilina|azitromicina|cefalexina|ciprofloxacino|levofloxacino|clonazepam|rivotril|alprazolam|frontal|diazepam|bromazepam|zolpidem|stilnox|escitalopram|sertralina|fluoxetina|venlafaxina|desvenlafaxina|pregabalina|ritalina|metilfenidato|venvance|lisdexanfetamina|sibutramina|isotretinoina|roacutan)\b/.test(
-      norm
-    )
-  );
 }
 
 export function formatAnvisaSubstanceToDcb(rawSubstance?: string | null): string {
@@ -593,28 +604,9 @@ export function mapAnvisaTipoProdutoToDrugType(rawTipo?: string | null): string 
   return "";
 }
 
-export function doesAnvisaTarjaRequirePrescription(rawTarja?: string | null): boolean {
-  const norm = normalizeCompareText(rawTarja);
-  if (!norm) return false;
-  if (norm.includes("sem tarja") || norm.includes("venda livre") || norm === "isento") {
-    return false;
-  }
-  return (
-    norm.includes("tarja vermelha") ||
-    norm.includes("tarja preta") ||
-    norm.includes("sob prescricao") ||
-    norm.includes("prescricao medica") ||
-    norm.includes("controle especial") ||
-    norm.includes("sujeito a controle") ||
-    norm.includes("retencao de receita") ||
-    norm.includes("antimicrobiano")
-  );
-}
-
 function buildLockedAnvisaContext(anvisa: AnvisaMatchInfo) {
   const dcb = formatAnvisaSubstanceToDcb(anvisa.activePrinciple);
   const mappedType = mapAnvisaTipoProdutoToDrugType(anvisa.drugType);
-  const rx = doesAnvisaTarjaRequirePrescription(anvisa.tarja);
   return {
     nome_comercial: anvisa.productName || "",
     principio_ativo_dcb: dcb || anvisa.activePrinciple || "",
@@ -623,8 +615,6 @@ function buildLockedAnvisaContext(anvisa: AnvisaMatchInfo) {
     classe_terapeutica: anvisa.therapeuticClass || "",
     tipo_produto_anvisa: anvisa.drugType || "",
     tipo_legal_mapeado: mappedType || "",
-    tarja: anvisa.tarja || "",
-    exige_receita: rx,
   };
 }
 
@@ -725,7 +715,7 @@ export async function lookupEanReferenceBatch(
     const { data: peerRows } = await supabaseAdmin
       .from("products")
       .select(
-        "id, tenant_id, name, barcode, active_principle, drug_type, manufacturer, presentation, category, description, indications, usage, requires_prescription, is_ai_enriched"
+        "id, tenant_id, name, barcode, active_principle, drug_type, manufacturer, presentation, category, description, indications, usage, is_ai_enriched"
       )
       .in("barcode", cleanEans)
       .eq("is_ai_enriched", true)
@@ -801,7 +791,6 @@ export async function enrichProductWithAi(input: ProductAiEnrichInput): Promise<
       usage: "",
       sideEffects: "",
       contraindications: "",
-      requiresPrescription: Boolean(input.requires_prescription),
       confidence: "low",
       confidenceReason: ambiguousReason,
       anvisaMatched: false,
@@ -885,7 +874,6 @@ Retorne apenas JSON válido.`;
         usage: { type: Type.STRING },
         sideEffects: { type: Type.STRING },
         contraindications: { type: Type.STRING },
-        requiresPrescription: { type: Type.BOOLEAN },
       },
       required: [
         "confidence",
@@ -907,7 +895,7 @@ Retorne apenas JSON válido.`;
       maxOutputTokens: 4096,
       enginePreference: input.aiEnginePreference || "auto",
       openAiFormatInstruction:
-        'Responda estritamente em JSON (objeto único) com as chaves: confidence ("high"|"medium"|"low"), confidence_reason, is_medication (boolean), description, suggestedCode, activePrinciple, drugType, department, category, manufacturer, presentation, indications, usage, sideEffects, contraindications, requiresPrescription (boolean).',
+        'Responda estritamente em JSON (objeto único) com as chaves: confidence ("high"|"medium"|"low"), confidence_reason, is_medication (boolean), description, suggestedCode, activePrinciple, drugType, department, category, manufacturer, presentation, indications, usage, sideEffects, contraindications.',
     });
 
     const parsed: any = cascadeRes.data;
@@ -936,9 +924,6 @@ Retorne apenas JSON válido.`;
     const lockedAnvisaDrugType = anvisaMatched
       ? mapAnvisaTipoProdutoToDrugType(eanRef?.anvisa?.drugType)
       : "";
-    const anvisaTarjaRx = anvisaMatched
-      ? doesAnvisaTarjaRequirePrescription(eanRef?.anvisa?.tarja)
-      : false;
 
     const resolvedDrugType =
       lockedAnvisaDrugType ||
@@ -961,9 +946,7 @@ Retorne apenas JSON válido.`;
         name: cleanName,
         department: classified.department,
         drugType: resolvedDrugType,
-        requires_prescription: Boolean(
-          input.requires_prescription || anvisaTarjaRx || parsed.requiresPrescription
-        ),
+        requires_prescription: Boolean(input.requires_prescription),
       });
 
     // Camada 4: Coerência de apresentação e princípio ativo travado quando ANVISA encontrou
@@ -986,20 +969,9 @@ Retorne apenas JSON válido.`;
           cleanName
         );
 
-    const requiresPrescription =
-      Boolean(input.requires_prescription) ||
-      anvisaTarjaRx ||
-      (isMed &&
-        rawConfidence === "high" &&
-        (Boolean(parsed.requiresPrescription) ||
-          detectControlledKeywords(
-            `${cleanName} ${eanRef?.anvisa?.tarja || ""} ${eanRef?.anvisa?.drugType || ""} ${resolvedDrugType} ${parsed.contraindications || ""}`
-          )));
-
     const safeUsage = ensureMedicationSafetyGuidance(
       typeof parsed.usage === "string" ? parsed.usage.trim() : "",
-      isMed,
-      requiresPrescription
+      isMed
     );
 
     const resolvedManufacturer =
@@ -1008,7 +980,7 @@ Retorne apenas JSON válido.`;
         ? parsed.manufacturer.trim()
         : cleanManufacturer);
 
-    return {
+    return stripPrescriptionAndControlledFields({
       description: typeof parsed.description === "string" ? parsed.description.trim() : "",
       suggestedCode: typeof parsed.suggestedCode === "string" ? parsed.suggestedCode.trim() : "",
       activePrinciple: standardizedActive || cleanActivePrinciple,
@@ -1021,12 +993,11 @@ Retorne apenas JSON válido.`;
       usage: safeUsage,
       sideEffects: typeof parsed.sideEffects === "string" ? parsed.sideEffects.trim() : "",
       contraindications: typeof parsed.contraindications === "string" ? parsed.contraindications.trim() : "",
-      requiresPrescription,
       confidence: rawConfidence,
       confidenceReason,
       anvisaMatched,
       cacheReused: false,
-    };
+    });
   } catch (err: any) {
     console.error("[ProductAiService enrichProductWithAi Error]:", err?.message || err);
     throw mapGeminiException(err, "Não foi possível gerar os detalhes do produto com a IA no momento.");
@@ -1149,22 +1120,15 @@ function buildValidatedPatch(
     updatedFieldNames.push("manufacturer");
   }
 
-  // requires_prescription: NUNCA sobrescreve `true` já definido manualmente para `false`
-  const alreadyRequiresPrescription = Boolean(origProduct.requires_prescription);
-  if (
-    !alreadyRequiresPrescription &&
-    candidateFields.requiresPrescription === true &&
-    (confidence === "high" || anvisaMatched)
-  ) {
-    patch.requires_prescription = true;
-    dbUpdate.requires_prescription = true;
-    updatedFieldNames.push("requires_prescription");
-  }
-
+  // Receita / retenção / controlado é 100% manual e exclusivo de cada loja:
+  // nunca incluir no patch ou dbUpdate do Enriquecimento por IA / cache EAN.
   if (updatedFieldNames.length > 0 || !origProduct.is_ai_enriched) {
     patch.isAiEnriched = true;
     dbUpdate.is_ai_enriched = true;
   }
+
+  stripPrescriptionAndControlledFields(patch);
+  stripPrescriptionAndControlledFields(dbUpdate);
 
   return { patch, dbUpdate, updatedFieldNames };
 }
@@ -1244,7 +1208,6 @@ REGRAS OBRIGATÓRIAS DAS 5 CAMADAS DE SEGURANÇA:
    - description: 2 a 4 frases objetivas, claras e persuasivas em português do Brasil para conversão na loja online, sem promessas milagrosas.
    - indications: para que serve / benefícios principais.
    - usage: Modo de Uso claro e responsável. Em medicamentos, mantenha orientação geral fiel à bula e inclua sempre recomendação de seguir prescrição médica ou orientação do farmacêutico (nunca invente posologias arriscadas).
-   - requiresPrescription: true apenas para tarjados/controlados/antimicrobianos sob receita.
 7. TAXONOMIA OFICIAL:
    - drugType: EXATAMENTE um de ['Referência', 'Genérico', 'Similar', 'Fitoterápico', 'Biológico', 'Específico', 'Cosmético', 'Higiene', 'Suplemento', 'Correlato', 'Outros'].
    - department e category: use EXCLUSIVAMENTE os 7 Departamentos Oficiais e suas Subcategorias Oficiais:
@@ -1290,7 +1253,6 @@ REGRAS OBRIGATÓRIAS DAS 5 CAMADAS DE SEGURANÇA:
         presentation: { type: Type.STRING },
         indications: { type: Type.STRING },
         usage: { type: Type.STRING },
-        requiresPrescription: { type: Type.BOOLEAN },
       },
       required: [
         "batch_ref",
@@ -1309,7 +1271,7 @@ REGRAS OBRIGATÓRIAS DAS 5 CAMADAS DE SEGURANÇA:
     maxOutputTokens: 8192,
     enginePreference,
     openAiFormatInstruction:
-      'Responda estritamente em JSON válido no formato {"results": [ ... ]}, onde cada item do array "results" corresponde exatamente a um batch_ref recebido ("ITEM_1"...) e contém: batch_ref, matched_product_name, confidence ("high"|"medium"|"low"), confidence_reason, is_medication (boolean), description, activePrinciple, drugType, department, category, manufacturer, presentation, indications, usage, requiresPrescription (boolean).',
+      'Responda estritamente em JSON válido no formato {"results": [ ... ]}, onde cada item do array "results" corresponde exatamente a um batch_ref recebido ("ITEM_1"...) e contém: batch_ref, matched_product_name, confidence ("high"|"medium"|"low"), confidence_reason, is_medication (boolean), description, activePrinciple, drugType, department, category, manufacturer, presentation, indications, usage.',
   });
 
   const parsed = cascadeRes.data;
@@ -1434,9 +1396,6 @@ async function processMiniBatchInternal(
       const lockedAnvisaDrugType = anvisaMatched
         ? mapAnvisaTipoProdutoToDrugType(eanInfo?.anvisa?.drugType)
         : "";
-      const anvisaTarjaRx = anvisaMatched
-        ? doesAnvisaTarjaRequirePrescription(eanInfo?.anvisa?.tarja)
-        : false;
 
       const resolvedPeerDrugType = lockedAnvisaDrugType || String(peer.drug_type || "").trim();
       const isMed =
@@ -1446,9 +1405,7 @@ async function processMiniBatchInternal(
           department: inp.department,
           category: authRow.category,
           drugType: resolvedPeerDrugType || authRow.drug_type,
-          requires_prescription: Boolean(
-            authRow.requires_prescription || anvisaTarjaRx || peer.requires_prescription
-          ),
+          requires_prescription: Boolean(authRow.requires_prescription),
         });
 
       const presCoherence = validatePresentationCoherence(inp.name, peer.presentation || "");
@@ -1460,14 +1417,12 @@ async function processMiniBatchInternal(
         indications: String(peer.indications || "").trim(),
         usage: ensureMedicationSafetyGuidance(
           String(peer.usage || "").trim(),
-          isMed,
-          Boolean(authRow.requires_prescription || anvisaTarjaRx || peer.requires_prescription)
+          isMed
         ),
         drugType: resolvedPeerDrugType,
         category: String(peer.category || "").trim(),
         manufacturer:
           (anvisaMatched && eanInfo?.anvisa?.manufacturer) || String(peer.manufacturer || "").trim(),
-        requiresPrescription: Boolean(anvisaTarjaRx || peer.requires_prescription),
         cacheReused: true,
       };
 
@@ -1499,6 +1454,7 @@ async function processMiniBatchInternal(
       });
 
       if (stillMissingAfterPeer.length === 0) {
+        stripPrescriptionAndControlledFields(dbUpdate);
         if (shouldPersist && supabaseAdmin && Object.keys(dbUpdate).length > 0 && !inp.id.startsWith("idx_")) {
           const { error: upErr } = await supabaseAdmin
             .from("products")
@@ -1670,9 +1626,6 @@ async function processMiniBatchInternal(
       const lockedAnvisaDrugType = anvisaMatched
         ? mapAnvisaTipoProdutoToDrugType(eanInfo?.anvisa?.drugType)
         : "";
-      const anvisaTarjaRx = anvisaMatched
-        ? doesAnvisaTarjaRequirePrescription(eanInfo?.anvisa?.tarja)
-        : false;
 
       const resolvedDrugType =
         lockedAnvisaDrugType || String(aiItem.drugType || "").trim();
@@ -1696,9 +1649,7 @@ async function processMiniBatchInternal(
           name: input.name,
           department: classified.department,
           drugType: resolvedDrugType,
-          requires_prescription: Boolean(
-            authRow.requires_prescription || anvisaTarjaRx || aiItem.requiresPrescription
-          ),
+          requires_prescription: Boolean(authRow.requires_prescription),
         });
 
       // Camada 4a: Coerência numérica da apresentação
@@ -1722,20 +1673,9 @@ async function processMiniBatchInternal(
             input.name
           );
 
-      const requiresPrescription =
-        Boolean(authRow.requires_prescription) ||
-        anvisaTarjaRx ||
-        (isMed &&
-          confidence === "high" &&
-          (Boolean(aiItem.requiresPrescription) ||
-            detectControlledKeywords(
-              `${input.name} ${eanInfo?.anvisa?.tarja || ""} ${eanInfo?.anvisa?.drugType || ""} ${resolvedDrugType}`
-            )));
-
       const safeUsage = ensureMedicationSafetyGuidance(
         String(aiItem.usage || "").trim(),
-        isMed,
-        requiresPrescription
+        isMed
       );
 
       const candidateFields = {
@@ -1747,7 +1687,6 @@ async function processMiniBatchInternal(
         drugType: resolvedDrugType,
         category: classified.subcategory,
         manufacturer: String(eanInfo?.anvisa?.manufacturer || aiItem.manufacturer || "").trim(),
-        requiresPrescription,
         cacheReused: false,
       };
 
@@ -1760,6 +1699,7 @@ async function processMiniBatchInternal(
         anvisaMatched
       );
 
+      stripPrescriptionAndControlledFields(dbUpdate);
       if (shouldPersist && supabaseAdmin && Object.keys(dbUpdate).length > 0 && !input.id.startsWith("idx_")) {
         const { error: upErr } = await supabaseAdmin
           .from("products")
@@ -1844,9 +1784,6 @@ async function processMiniBatchInternal(
         outcome.patch?.indications || authRow.indications || ""
       ).trim();
       const mergedUsage = String(outcome.patch?.usage || authRow.usage || "").trim();
-      const mergedRx = Boolean(
-        authRow.requires_prescription || outcome.patch?.requires_prescription
-      );
 
       if (
         mergedDesc ||
@@ -1867,7 +1804,6 @@ async function processMiniBatchInternal(
           description: mergedDesc || undefined,
           indications: mergedInd || undefined,
           usage: mergedUsage || undefined,
-          requiresPrescription: mergedRx,
           confidence: outcome.confidence,
           anvisaMatched: outcome.anvisaMatched,
         });
@@ -1999,7 +1935,6 @@ export interface EanPropagationSource {
   description?: string;
   indications?: string;
   usage?: string;
-  requiresPrescription?: boolean;
   confidence: AiConfidenceLevel;
   anvisaMatched: boolean;
 }
@@ -2034,7 +1969,7 @@ async function fetchManipulacaoTenantIds(supabaseAdmin: SupabaseClient): Promise
  * Monta atualização parcial estritamente segura para uma loja de destino:
  * - SOMENTE campos técnicos/comerciais permitidos
  * - SOMENTE campos vazios ou rasos no destino
- * - `requires_prescription` apenas em mão única (false -> true)
+ * - NUNCA toca em receita/retenção/controlado (`requires_prescription` é 100% manual e exclusivo por loja)
  * - NUNCA toca em preço, estoque, nome, categoria, departamento, foto, fabricante ou destaques
  */
 function buildSafeTargetEanUpdate(
@@ -2071,9 +2006,7 @@ function buildSafeTargetEanUpdate(
       isMedicationProduct({
         name: targetName,
         drug_type: targetRow.drug_type || source.drugType,
-        requires_prescription: Boolean(
-          targetRow.requires_prescription || source.requiresPrescription
-        ),
+        requires_prescription: Boolean(targetRow.requires_prescription),
       });
     if (targetIsMed) {
       dbUpdate.active_principle = srcActive;
@@ -2129,17 +2062,13 @@ function buildSafeTargetEanUpdate(
     fieldsCount++;
   }
 
-  // 7. requires_prescription (mão única: somente false -> true)
-  if (!Boolean(targetRow.requires_prescription) && source.requiresPrescription === true) {
-    dbUpdate.requires_prescription = true;
-    patch.requires_prescription = true;
-    fieldsCount++;
-  }
-
   if (fieldsCount > 0) {
     dbUpdate.is_ai_enriched = true;
     patch.isAiEnriched = true;
   }
+
+  stripPrescriptionAndControlledFields(dbUpdate);
+  stripPrescriptionAndControlledFields(patch);
 
   return { dbUpdate, patch, fieldsCount };
 }
@@ -2169,9 +2098,11 @@ async function executeGroupedProductUpdates(
   >();
 
   for (const item of updates) {
-    const sortedKeys = Object.keys(item.dbUpdate).sort();
+    const safeUpdate = stripPrescriptionAndControlledFields({ ...item.dbUpdate });
+    const sortedKeys = Object.keys(safeUpdate).sort();
+    if (sortedKeys.length === 0) continue;
     const canonicalPayload: Record<string, any> = {};
-    for (const k of sortedKeys) canonicalPayload[k] = item.dbUpdate[k];
+    for (const k of sortedKeys) canonicalPayload[k] = safeUpdate[k];
     const groupKey = `${item.tenantId}::${JSON.stringify(canonicalPayload)}`;
 
     const existing = groups.get(groupKey);
@@ -2346,7 +2277,6 @@ function buildBestMasterSourceForEan(
   let bestPres = "";
   let bestInd = "";
   let bestUsage = "";
-  let anyRx = false;
 
   for (const row of enrichedPeers) {
     const rowName = String(row.name || "").trim();
@@ -2383,8 +2313,6 @@ function buildBestMasterSourceForEan(
 
     const usage = String(row.usage || "").trim();
     if (usage && usage.length >= 5 && usage.length > bestUsage.length) bestUsage = usage;
-
-    if (row.requires_prescription === true) anyRx = true;
   }
 
   const anvisaFound = Boolean(anvisa?.found);
@@ -2394,7 +2322,6 @@ function buildBestMasterSourceForEan(
     const lockedDt = mapAnvisaTipoProdutoToDrugType(anvisa?.drugType);
     if (lockedDt) bestDrugType = lockedDt;
     if (!bestPres && anvisa?.presentation) bestPres = String(anvisa.presentation).trim();
-    if (doesAnvisaTarjaRequirePrescription(anvisa?.tarja)) anyRx = true;
   }
 
   const signalCount =
@@ -2415,7 +2342,6 @@ function buildBestMasterSourceForEan(
     description: bestDesc || undefined,
     indications: bestInd || undefined,
     usage: bestUsage || undefined,
-    requiresPrescription: anyRx,
     confidence: "high",
     anvisaMatched: anvisaFound,
   };
@@ -2660,7 +2586,7 @@ export async function hydrateTenantCatalogFromEanBase(
     const { data: peerRows } = await supabaseAdmin
       .from("products")
       .select(
-        "id, tenant_id, name, barcode, active_principle, drug_type, presentation, description, indications, usage, requires_prescription, is_ai_enriched"
+        "id, tenant_id, name, barcode, active_principle, drug_type, presentation, description, indications, usage, is_ai_enriched"
       )
       .in("barcode", chunk)
       .eq("is_ai_enriched", true)
