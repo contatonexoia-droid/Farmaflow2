@@ -1,1922 +1,3100 @@
+import crypto from "node:crypto";
+import { SupabaseClient } from "@supabase/supabase-js";
+import { GoogleGenAI, Type, ThinkingLevel } from "@google/genai";
+import {
+  resolveGeminiCandidateModels,
+  isLegacyOrDeprecatedGeminiName,
+  blacklistUnavailableGeminiModel,
+} from "./aiProviderService.js";
+
 /**
- * FARMAFLOW - Serviço de Busca, Validação Estrita e Enriquecimento de Fotos por EAN
- * 
- * Busca fotos de produtos farmacêuticos e cosméticos via Código de Barras (EAN)
- * em cascata otimizada para ambientes Cloud (Vercel / AWS) e persiste
- * definitivamente no Supabase Storage (bucket products/ean/{ean}.jpg).
- * 
- * Regras de Ouro:
- * - Ignora medicamentos Genéricos ou produtos com foto automática de fabricante (mantém a caixa padrão do laboratório).
- * - Filtra rigorosamente banners promocionais (ex: Meli+ / Mercado Livre), ícones de martelo/leilão (gavel/flaticon/auction),
- *   placeholders, logos e imagens com proporção de banner horizontal (width > height * 1.5).
+ * Serviço de Alta Precisão para Busca, Validação e Armazenamento de Imagens por EAN/GTIN.
+ *
+ * Princípio de produção:
+ * "Melhor não salvar foto do que salvar a foto do produto errado."
+ *
+ * Funil de 5 camadas:
+ * 1. Validação estrita de GTIN/EAN (8/12/13/14 dígitos + Módulo-10 GS1 + bloqueio de internos/fictícios)
+ * 2. Busca estruturada multi-candidato + ranking ponderado por fonte e correspondência exata de EAN
+ * 3. Filtros técnicos (MIME real jpeg/png/webp, >= 4KB, dimensões, proporção, SHA-256) e lexicais (nome, marca/lab, dosagem, forma, qtd)
+ * 4. Validação visual obrigatória via Gemini Vision (@google/genai) com corte >= 80 e bloqueio de conflitos
+ * 5. Cache EAN verificado em Supabase Storage (`ean/{ean}.jpg` + `ean/{ean}.meta.json`) com blacklist por EAN
+ *    e ação de correção rápida ("Foto errada / Refazer busca").
  */
 
-import type { SupabaseClient } from '@supabase/supabase-js';
+const STORAGE_BUCKET = "products";
+const EAN_FOLDER = "ean";
+const MANUAL_FOLDER = "manual";
+const DEFAULT_TIMEOUT_MS = 8000;
+const VISION_TIMEOUT_MS = 13000;
+const ITEM_PIPELINE_TIMEOUT_MS = 24000;
+const MIN_VALID_IMAGE_BYTES = 4096; // 4KB mínimo (rejeita thumbnails quebrados e placeholders)
+const MAX_VALID_IMAGE_BYTES = 10 * 1024 * 1024; // 10MB máximo
+const MIN_IMAGE_DIMENSION_PX = 120;
+const VISION_AUTO_APPROVE_MIN_CONFIDENCE = 80;
+const META_CACHE_TTL_MS = 60 * 1000;
 
-export type EanImageSource = 
-  | 'supabase_cross_tenant'
-  | 'supabase_cache' 
-  | 'mercadolivre'
-  | 'web_scraper'
-  | 'drogariasaopaulo' 
-  | 'pacheco' 
-  | 'paguemenos' 
-  | 'araujo'
-  | 'venancio'
-  | 'panvel'
-  | 'nissei'
-  | 'cosmos_cdn' 
-  | 'openbeautyfacts' 
-  | 'openfoodfacts' 
-  | 'cosmos_api' 
-  | 'client_browser_fallback'
-  | null;
+export type EanSearchStatus =
+  | "reused_verified_cache"
+  | "updated_high_confidence"
+  | "invalid_ean"
+  | "rejected_low_confidence"
+  | "skipped_generic"
+  | "not_found"
+  | "error";
+
+export type VisionTriState = "true" | "false" | "unknown";
+
+export interface VisionValidationResult {
+  isProductPhoto: boolean;
+  matchesProduct: boolean;
+  matchesDosageAndQuantity: VisionTriState;
+  matchesBrandOrLab: VisionTriState;
+  confidence: number;
+  reason: string;
+  modelUsed?: string;
+}
+
+export interface EanCandidatePreview {
+  id: string;
+  url: string;
+  source: string;
+  sourceTier: CandidateSourceTier;
+  title?: string;
+  brand?: string;
+  eanMatched: boolean;
+  lexicalScore: number;
+  lexicalWarnings: string[];
+  width?: number;
+  height?: number;
+  sizeBytes?: number;
+  sha256?: string;
+  vision?: VisionValidationResult;
+  approved: boolean;
+  rejectionReason?: string;
+}
+
+export type CandidateSourceTier =
+  | "pharmacy_vtex"
+  | "cosmos"
+  | "open_facts"
+  | "marketplace"
+  | "web_search"
+  | "external";
+
+export interface EanImageMeta {
+  ean: string;
+  verified: boolean;
+  confidence: number;
+  source: string;
+  sourceUrl?: string;
+  sha256?: string;
+  reason?: string;
+  verifiedBy?: "vision" | "manual";
+  verifiedAt?: string;
+  invalidatedAt?: string;
+  rejectedUrls: string[];
+  rejectedHashes: string[];
+}
 
 export interface EanImageResult {
   success: boolean;
-  ean: string;
-  url?: string;
-  source?: EanImageSource;
+  status: EanSearchStatus;
+  imageUrl?: string;
+  source?: string;
+  cached?: boolean;
+  confidence?: number;
+  reason?: string;
   error?: string;
-  productId?: string;
-  skippedGeneric?: boolean;
+  ean?: string;
+  vision?: VisionValidationResult;
+  candidates?: EanCandidatePreview[];
 }
 
-export interface BatchSyncOptions {
-  tenantId?: string;
-  productIds?: string[];
-  limit?: number;
-  concurrency?: number;
+export interface BatchSyncRejectedItem {
+  productId: string;
+  name: string;
+  ean: string;
+  status: "invalid_ean" | "rejected_low_confidence" | "not_found" | "skipped_generic" | "error";
+  reason: string;
+  confidence?: number;
 }
 
 export interface BatchSyncSummary {
   total: number;
   processed: number;
   updated: number;
-  failed: number;
+  updatedHighConfidence: number;
+  reusedVerifiedCache: number;
   cached: number;
-  skippedGeneric?: number;
-  results: EanImageResult[];
+  invalidEan: number;
+  rejectedLowConfidence: number;
+  skippedGeneric: number;
+  failed: number;
+  rejectedDetails: BatchSyncRejectedItem[];
+  results: Array<{
+    productId: string;
+    ean: string;
+    name?: string;
+    status: EanSearchStatus;
+    imageUrl?: string;
+    source?: string;
+    confidence?: number;
+    reason?: string;
+  }>;
 }
 
-export interface CleanupCorruptedImagesSummary {
-  success: boolean;
-  scannedProducts: number;
-  cleanedTotal: number;
-  cleanedGenericOverwrites: number;
-  cleanedPlaceholdersAndIcons: number;
-  cleanedBannersInStorage: number;
-  deletedStorageFiles: string[];
-  cleanedProductIds: string[];
+export interface ProductSearchContext {
+  productName?: string;
+  manufacturer?: string;
+  presentation?: string;
+  drugType?: string;
+  tenantId?: string;
+  productId?: string;
+  externalUrl?: string;
+  forceRefresh?: boolean;
+  skipGenericCheck?: boolean;
+  returnCandidates?: boolean;
 }
 
-/**
- * Lista de laboratórios de medicamentos genéricos conhecidos no Brasil
- */
-export const KNOWN_GENERIC_MANUFACTURERS = [
-  'geolab',
-  'medley',
-  'ems',
-  'neo quimica',
-  'neo química',
-  'neoquimica',
-  'teuto',
-  'eurofarma',
-  'cimed',
-  'prati',
-  'donaduzzi',
-  'prati-donaduzzi',
-  'prati donaduzzi',
-  'nova quimica',
-  'nova química',
-  'novaquimica',
-  'sandoz',
-  'biosintetica',
-  'biosintética',
-  'ache',
-  'aché',
-  'germed',
-  'legrand',
-  'pharlab',
-  'globo',
-  'vitamedic',
-  'uniao quimica',
-  'união química',
-  'cristalia',
-  'cristália',
-  'ranbaxy',
-  'althaia',
-  'sanofi',
-  'brainfarma',
-  'multilab',
-  'momenta',
-  'torrent',
-  'zydus',
-  'hipolabor',
-  'halex istar',
-  'blau',
-  'belfar',
-  'natulab',
-  'greenpharma',
-  'merck',
-  'abbott',
-  'actavis',
-  'accord',
-  'aurobindo',
-  'biolab',
-  'cellera',
-  'diffucap',
-  'farmace',
-  'fresenius',
-  'glenmark',
-  'hypera',
-  'instituto biochimico',
-  'libbs',
-  'mabxience',
-  'myralis',
-  'natcofarma',
-  'novartis',
-  'pfizer',
-  'servier',
-  'sun pharma',
-  'supera',
-  'uci-farma',
-  'uci farma',
-  'zalika'
+interface RawCandidate {
+  id: string;
+  url: string;
+  source: string;
+  sourceTier: CandidateSourceTier;
+  title?: string;
+  brand?: string;
+  eanMatched: boolean;
+  sourceScore: number;
+}
+
+interface RankedCandidate extends RawCandidate {
+  lexicalScore: number;
+  lexicalWarnings: string[];
+  lexicalHardConflict: boolean;
+  lexicalConflictReason?: string;
+  combinedPreScore: number;
+}
+
+interface DownloadedImageInfo {
+  buffer: Buffer;
+  contentType: "image/jpeg" | "image/png" | "image/webp";
+  width: number;
+  height: number;
+  sizeBytes: number;
+  sha256: string;
+}
+
+// Cache em memória de metadados (TTL 60s) para reduzir leituras repetidas em lote
+const metaMemoryCache = new Map<string, { meta: EanImageMeta | null; ts: number }>();
+
+// Cache em memória para buckets já verificados durante o ciclo de vida do servidor
+let bucketVerified = false;
+
+// ============================================================================
+// DETECÇÃO DE MEDICAMENTOS GENÉRICOS E NORMALIZAÇÃO
+// ============================================================================
+
+const KNOWN_GENERIC_MANUFACTURERS = [
+  "ems",
+  "medley",
+  "neo quimica",
+  "neoquimica",
+  "eurofarma",
+  "ache",
+  "biosintetica",
+  "germed",
+  "prati",
+  "prati donaduzzi",
+  "prati-donaduzzi",
+  "cimed",
+  "legrand",
+  "sandoz",
+  "teuto",
+  "geolab",
+  "nova quimica",
+  "novaquimica",
+  "vitamedic",
+  "globo",
+  "ranbaxy",
+  "mylan",
+  "viatris",
+  "accord",
+  "torrent",
+  "glenmark",
+  "pharlab",
+  "brainfarma",
+  "hypera",
+  "mantecorp",
+  "cosmed",
+  "multilab",
+  "cazi",
+  "bayer",
+  "sanofi",
+  "pfizer",
+  "novartis",
+  "astrazeneca",
+  "roche",
+  "merck",
+  "msd",
+  "gsk",
+  "abbott",
+  "takeda",
+  "libbs",
+  "apsen",
+  "biolab",
+  "cristalia",
+  "uniao quimica",
+  "uniaoquimica",
+  "momenta",
+  "farma",
+  "boehringer",
+  "janssen",
+  "servier",
+  "alcon",
+  "allergan",
+  "supera",
+  "fqm",
+  "farmoquimica",
+  "marjan",
+  "herbarium",
+  "kley hertz",
+  "hertz",
+  "natulab",
+  "airela",
+  "cifarma",
+  "bunker",
+  "myralis",
+  "catarinense",
+  "esmeralda",
 ];
 
-/**
- * Verifica se um produto é medicamento Genérico ou utiliza imagem automática de fabricante.
- * Produtos Genéricos recebem automaticamente a foto da caixa do laboratório cadastrado no FarmaFlow
- * e NUNCA devem ter sua foto sobrescrita por busca de EAN na internet.
- */
-export function isGenericMedicationProduct(
-  prod: {
-    name?: string | null;
-    drug_type?: string | null;
-    drugType?: string | null;
-    category?: string | null;
-    department?: string | null;
-    manufacturer?: string | null;
-    is_generic?: boolean | null;
-    image?: string | null;
-  },
-  tenantManufacturerLogos?: Record<string, string> | null,
-  customManufacturers?: string[] | null
-): boolean {
-  if (!prod) return false;
+function normalizeText(value?: string | null): string {
+  if (!value) return "";
+  return String(value)
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .trim();
+}
 
-  if (prod.is_generic === true) return true;
+export function isGenericMedicationProduct(product?: {
+  drug_type?: string | null;
+  drugType?: string | null;
+  name?: string | null;
+  category?: string | null;
+}): boolean {
+  if (!product) return false;
+  const drugType = normalizeText(product.drug_type || product.drugType);
+  if (drugType.includes("generico")) return true;
 
-  const normalize = (str?: string | null) =>
-    String(str || '')
-      .toLowerCase()
-      .normalize('NFD')
-      .replace(/[\u0300-\u036f]/g, '')
-      .trim();
+  const category = normalizeText(product.category);
+  if (category.includes("generico")) return true;
 
-  const drugTypeNorm = normalize(prod.drug_type || prod.drugType);
-  if (drugTypeNorm === 'generico' || drugTypeNorm.includes('generico')) {
-    return true;
-  }
-
-  const categoryNorm = normalize(prod.category);
-  if (categoryNorm === 'generico' || categoryNorm === 'genericos' || categoryNorm.includes('medicamento generico')) {
-    return true;
-  }
-
-  const nameRaw = String(prod.name || '').trim();
-  const nameNorm = normalize(nameRaw);
-  const mfgNorm = normalize(prod.manufacturer);
-
-  // Lista combinada de fabricantes conhecidos + fabricantes cadastrados na loja
-  const registeredNorms = new Set<string>(KNOWN_GENERIC_MANUFACTURERS.map(m => normalize(m)));
-  if (tenantManufacturerLogos && typeof tenantManufacturerLogos === 'object') {
-    for (const k of Object.keys(tenantManufacturerLogos)) {
-      const nk = normalize(k);
-      if (nk && nk !== 'outros') registeredNorms.add(nk);
-    }
-  }
-  if (Array.isArray(customManufacturers)) {
-    for (const m of customManufacturers) {
-      const nm = normalize(m);
-      if (nm && nm !== 'outros') registeredNorms.add(nm);
-    }
-  }
-
-  // Se o produto já possui a URL exata de um logo de fabricante cadastrado no tenant
-  if (prod.image && tenantManufacturerLogos && typeof tenantManufacturerLogos === 'object') {
-    const imgTrim = String(prod.image).trim();
-    const logoUrls = Object.values(tenantManufacturerLogos).filter(Boolean).map(v => String(v).trim());
-    if (logoUrls.includes(imgTrim)) {
-      return true;
-    }
-  }
-
-  // Indicadores explícitos de Genérico no nome: "GENERICO", "GENÉRICO", "GEN.", "(GEN)"
-  if (/\b(generico|genericos|gen\.|med\s+gen)\b/i.test(nameNorm) || /\(\s*gen\s*\)/i.test(nameNorm)) {
-    return true;
-  }
-
-  // Padrão de nomenclatura de ERP farmacêutico para genéricos: " G " ou final " G" (ex: "DIPIRONA 500MG G MEDLEY", "LOSARTANA 50MG G")
-  // Cuidado para não confundir com Fralda Tam G: exige não ser fralda/absorvente/roupa e ter indicador de dosagem ou laboratório
-  const isHygieneOrDiaper = /\b(fralda|fraldas|huggies|pampers|mamypoko|pompom|turma da monica|babysec|absorvente|cueca|calcinha| meia |luva|camiseta)\b/i.test(nameNorm);
-  if (!isHygieneOrDiaper) {
-    const hasStandaloneG = /\s+g\s+/i.test(nameNorm) || /\s+g$/i.test(nameNorm) || /\bgen\b/i.test(nameNorm);
-    if (hasStandaloneG) {
-      const hasDosageIndicator = /\b\d+\s*(mg|mcg|ml|g|ui|comp|cpr|cp|cap|caps|gts|gotas|amp|env)\b/i.test(nameNorm);
-      const matchesKnownLab = Array.from(registeredNorms).some(
-        lab => lab.length >= 3 && (nameNorm.includes(lab) || (mfgNorm && mfgNorm.includes(lab)))
-      );
-      if (hasDosageIndicator || matchesKnownLab) {
-        return true;
-      }
-    }
-  }
+  const name = normalizeText(product.name);
+  if (/\bgenerico\b/.test(name)) return true;
+  if (/\bgen\b/.test(name)) return true;
+  if (/\(\s*g\s*\)/.test(name)) return true;
+  if (/\s-\s*g\b/.test(name)) return true;
+  if (/\s+g\s*$/.test(name)) return true;
 
   return false;
 }
 
-/**
- * Valida e limpa o código EAN (apenas dígitos numéricos entre 8 e 14 caracteres).
- */
-export function validateAndCleanEan(ean: string | null | undefined): { isValid: boolean; cleanEan: string } {
-  if (!ean) return { isValid: false, cleanEan: '' };
-  const cleanEan = String(ean).trim().replace(/\D/g, '');
-  const isValid = cleanEan.length >= 8 && cleanEan.length <= 14;
-  return { isValid, cleanEan };
+function isGenericProductWithoutKnownLab(product?: {
+  drug_type?: string | null;
+  drugType?: string | null;
+  name?: string | null;
+  manufacturer?: string | null;
+  category?: string | null;
+}): boolean {
+  if (!isGenericMedicationProduct(product)) return false;
+  const combined = normalizeText(`${product?.name || ""} ${product?.manufacturer || ""}`);
+  const hasKnownLab = KNOWN_GENERIC_MANUFACTURERS.some((lab) => {
+    const escaped = lab.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp(`\\b${escaped}\\b`, "i").test(combined);
+  });
+  return !hasKnownLab;
 }
 
-let resolvedBucketName: string | null = null;
+// ============================================================================
+// CAMADA 1: VALIDAÇÃO ESTRITA DE GTIN / EAN (MÓDULO-10 GS1)
+// ============================================================================
 
-/**
- * Garante que o bucket do Supabase Storage esteja acessível e público.
- * Tenta 'products' e faz fallback para 'product-images' se necessário.
- */
-export async function getOrEnsureStorageBucket(supabaseAdmin: SupabaseClient): Promise<string> {
-  if (resolvedBucketName) return resolvedBucketName;
+const SEQUENTIAL_PATTERNS = [
+  "01234567",
+  "12345678",
+  "23456789",
+  "98765432",
+  "87654321",
+  "0123456789",
+  "1234567890",
+  "9876543210",
+];
 
-  const targetBucket = 'products';
-  try {
-    const { data: bucket, error: getErr } = await supabaseAdmin.storage.getBucket(targetBucket);
-    if (!getErr && bucket) {
-      resolvedBucketName = targetBucket;
-      return targetBucket;
-    }
+function computeGs1CheckDigit(payloadDigits: string): number {
+  let sum = 0;
+  let weight = 3;
+  for (let i = payloadDigits.length - 1; i >= 0; i--) {
+    sum += Number(payloadDigits[i]) * weight;
+    weight = weight === 3 ? 1 : 3;
+  }
+  return (10 - (sum % 10)) % 10;
+}
 
-    const { error: createErr } = await supabaseAdmin.storage.createBucket(targetBucket, {
-      public: true,
-      fileSizeLimit: 10485760 // 10MB
-    });
-
-    if (!createErr) {
-      console.log(`[EanImageService] Bucket '${targetBucket}' criado com sucesso no Supabase Storage.`);
-      resolvedBucketName = targetBucket;
-      return targetBucket;
-    }
-
-    const { data: listBuckets } = await supabaseAdmin.storage.listBuckets();
-    if (listBuckets && listBuckets.length > 0) {
-      const match = listBuckets.find(b => b.name === 'products' || b.name === 'product-images');
-      if (match) {
-        resolvedBucketName = match.name;
-        return match.name;
-      }
-      resolvedBucketName = listBuckets[0].name;
-      return resolvedBucketName;
-    }
-  } catch (err) {
-    console.warn(`[EanImageService] Falha ao verificar bucket '${targetBucket}', usando fallback 'product-images':`, err);
+export function isValidGtin(rawEan: string | null | undefined): {
+  valid: boolean;
+  cleanEan: string | null;
+  reason?: string;
+} {
+  if (!rawEan) {
+    return { valid: false, cleanEan: null, reason: "EAN não informado" };
   }
 
-  resolvedBucketName = 'products';
-  return resolvedBucketName;
+  const digits = String(rawEan).replace(/\D/g, "").trim();
+  if (!digits) {
+    return { valid: false, cleanEan: null, reason: "EAN vazio ou sem dígitos" };
+  }
+
+  if (![8, 12, 13, 14].includes(digits.length)) {
+    return {
+      valid: false,
+      cleanEan: null,
+      reason: `EAN fora do padrão GTIN (${digits.length} dígitos; aceito apenas 8, 12, 13 ou 14)`,
+    };
+  }
+
+  // Rejeita todos os dígitos iguais (0000000000000, 1111111111111, 9999999999999)
+  if (/^(\d)\1+$/.test(digits)) {
+    return { valid: false, cleanEan: null, reason: "EAN fictício (dígitos repetidos)" };
+  }
+
+  // Rejeita códigos fictícios com muitos zeros ou padrão de teste brasileiro
+  if (/^7890{7,}/.test(digits) || /^7900{7,}/.test(digits) || /0{8,}/.test(digits)) {
+    return { valid: false, cleanEan: null, reason: "EAN fictício ou de teste (sequência de zeros)" };
+  }
+
+  // Rejeita padrões sequenciais comuns
+  if (SEQUENTIAL_PATTERNS.some((seq) => digits.includes(seq))) {
+    return { valid: false, cleanEan: null, reason: "EAN fictício (sequência numérica)" };
+  }
+
+  // Rejeita prefixos de circulação restrita / internos de balança ou ERP (padrão GS1)
+  if (digits.length === 13 && (digits.startsWith("2") || digits.startsWith("02"))) {
+    return {
+      valid: false,
+      cleanEan: null,
+      reason: "Código interno de loja/balança (prefixo GS1 restrito 2 ou 02)",
+    };
+  }
+  if (digits.length === 8 && (digits.startsWith("0") || digits.startsWith("2"))) {
+    return {
+      valid: false,
+      cleanEan: null,
+      reason: "Código EAN-8 interno/restrito (prefixo 0 ou 2)",
+    };
+  }
+  if (digits.length === 12 && (digits.startsWith("2") || digits.startsWith("4"))) {
+    return {
+      valid: false,
+      cleanEan: null,
+      reason: "Código UPC-12 interno/restrito (prefixo 2 ou 4)",
+    };
+  }
+
+  // Validação obrigatória do dígito verificador GS1 Módulo-10
+  const payload = digits.slice(0, -1);
+  const actualCheckDigit = Number(digits[digits.length - 1]);
+  const expectedCheckDigit = computeGs1CheckDigit(payload);
+  if (actualCheckDigit !== expectedCheckDigit) {
+    return {
+      valid: false,
+      cleanEan: null,
+      reason: `Dígito verificador GS1 inválido (esperado ${expectedCheckDigit}, recebido ${actualCheckDigit})`,
+    };
+  }
+
+  return { valid: true, cleanEan: digits };
 }
 
-/**
- * Rejeita URLs de imagem que são banners promocionais (Meli+), ícones de leilão/martelo (gavel/flaticon),
- * placeholders regulatórios genéricos, logos, SVGs ou ícones "sem foto".
- */
-export function isPlaceholderImageUrl(url: string | null | undefined): boolean {
+export function validateAndCleanEan(rawEan: string | null | undefined): string | null {
+  const check = isValidGtin(rawEan);
+  return check.valid ? check.cleanEan : null;
+}
+
+// ============================================================================
+// DETECÇÃO DE PLACEHOLDERS E JUNK URLs
+// ============================================================================
+
+const JUNK_IMAGE_KEYWORDS = [
+  "placeholder",
+  "sem-imagem",
+  "sem_imagem",
+  "semimagem",
+  "sem-foto",
+  "sem_foto",
+  "semfoto",
+  "no-image",
+  "no_image",
+  "noimage",
+  "no-photo",
+  "no_photo",
+  "nophoto",
+  "not-found",
+  "not_found",
+  "notfound",
+  "indisponivel",
+  "unavailable",
+  "default-product",
+  "default_product",
+  "default-image",
+  "default_image",
+  "product-default",
+  "imagem-padrao",
+  "foto-padrao",
+  "padrao.png",
+  "padrao.jpg",
+  "default.jpg",
+  "default.png",
+  "logo",
+  "banner",
+  "favicon",
+  "avatar",
+  "sprite",
+  "loading",
+  "spinner",
+  "blank",
+  "spacer",
+  "pixel",
+  "watermark",
+  "coming-soon",
+  "coming_soon",
+  "missing",
+  "empty",
+  "broken",
+  "bluesoft.com.br/assets/product-placeholder",
+  "assets/no-image",
+  "s3.amazonaws.com/cosmos-placeholder",
+  "static.openfoodfacts.org/images/misc",
+];
+
+// Hashes SHA-256 conhecidos de imagens genéricas/placeholder de CDNs
+const KNOWN_PLACEHOLDER_HASHES = new Set<string>([
+  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", // 0 bytes
+]);
+
+export function isPlaceholderImageUrl(url?: string | null): boolean {
   if (!url) return true;
-  const raw = String(url).trim();
-  if (!raw || raw === 'IGNORE' || raw === 'PENDENTE_CURADORIA' || raw === 'null' || raw === 'undefined') {
-    return true;
-  }
+  const trimmed = String(url).trim();
+  if (!trimmed || trimmed === "IGNORE") return true;
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith("data:image/svg")) return true;
+  if (/\.(svg|ico|gif)(\?|$|#)/i.test(lower)) return true;
 
-  const l = raw.toLowerCase();
-
-  // Rejeita SVGs ou base64 curtos (ícones/placeholders)
-  if (l.endsWith('.svg') || l.includes('.svg?') || l.startsWith('data:image/svg')) {
-    return true;
-  }
-  if (l.startsWith('data:image/') && raw.length < 4096) {
-    return true;
-  }
-
-  const blockedTerms = [
-    // Banners Mercado Livre / Meli+ / Assinaturas
-    'meli+',
-    'meliplus',
-    'meli-plus',
-    'meli_plus',
-    'loyalty',
-    'level-6',
-    'level_6',
-    'level6',
-    'assinatura',
-    'disney',
-    'deezer',
-    'starplus',
-    'mercado-pontos',
-    'mercadopontos',
-    'loy-',
-    ' pill-',
-    // Ícones de martelo / leilão / flaticon / vetores genéricos
-    'flaticon',
-    '4668502',
-    'gavel',
-    'hammer',
-    'martelo',
-    'auction',
-    'leilao',
-    'leilão',
-    'freepik',
-    'vecteezy',
-    'pngtree',
-    'shutterstock',
-    'istockphoto',
-    'depositphotos',
-    // Banners, headers, footers, ícones e logos
-    'banner',
-    'promo-banner',
-    'header',
-    'footer',
-    'sprite',
-    '/icon',
-    '-icon.',
-    '_icon.',
-    'favicon',
-    'avatar',
-    '/logo',
-    '-logo.',
-    '_logo.',
-    'logomarca',
-    'selo-',
-    'badge-',
-    // Placeholders e Sem Foto
-    'tarja-vermelha',
-    'tarja_vermelha',
-    'tarja%20vermelha',
-    'tarja vermelha',
-    'tarja-preta',
-    'tarja_preta',
-    'tarja%20preta',
-    'tarja preta',
-    'generico-tarja',
-    'genericos-tarja',
-    'generico_tarja',
-    'no-image',
-    'no_image',
-    'noimage',
-    'sem-foto',
-    'sem_foto',
-    'semfoto',
-    'sem-imagem',
-    'sem_imagem',
-    'indisponivel',
-    'default-product',
-    'default_product',
-    'product-default',
-    'placeholder',
-    'blank.',
-    '1x1.',
-    'pixel.'
-  ];
-
-  for (const term of blockedTerms) {
-    if (l.includes(term)) {
+  for (const kw of JUNK_IMAGE_KEYWORDS) {
+    if (lower.includes(kw)) {
+      // Evita falso positivo em URLs do nosso próprio Supabase Storage bucket products/ean/{ean}.jpg
+      if (lower.includes("/storage/v1/object/public/products/ean/") && kw === "default") {
+        continue;
+      }
       return true;
     }
   }
-
   return false;
 }
 
-/**
- * Extrai largura e altura (width x height) diretamente dos bytes binários da imagem (JPEG, PNG, GIF, WebP).
- */
-export function extractImageDimensions(buffer: Buffer): { width: number; height: number } | null {
-  try {
-    if (!buffer || buffer.length < 24) return null;
+// ============================================================================
+// UTILITÁRIOS HTTP + PARSE DE DIMENSÕES E ASSINATURA DE IMAGEM
+// ============================================================================
 
-    // 1. PNG: 89 50 4E 47 0D 0A 1A 0A + IHDR chunk (width nos bytes 16..19, height nos bytes 20..23)
-    if (
-      buffer[0] === 0x89 &&
-      buffer[1] === 0x50 &&
-      buffer[2] === 0x4e &&
-      buffer[3] === 0x47
-    ) {
+async function fetchWithTimeout(
+  url: string,
+  options: RequestInit = {},
+  timeoutMs: number = DEFAULT_TIMEOUT_MS
+): Promise<Response> {
+  const controller = new AbortController();
+  const id = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(url, {
+      ...options,
+      signal: controller.signal,
+      headers: {
+        "User-Agent":
+          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        Accept: "application/json, text/html, image/webp, image/jpeg, image/png, */*;q=0.8",
+        "Accept-Language": "pt-BR,pt;q=0.9,en;q=0.8",
+        ...(options.headers || {}),
+      },
+    });
+    return response;
+  } finally {
+    clearTimeout(id);
+  }
+}
+
+function detectImageSignature(
+  buffer: Buffer
+): "image/jpeg" | "image/png" | "image/webp" | null {
+  if (!buffer || buffer.length < 16) return null;
+
+  // JPEG: FF D8 FF
+  if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
+    return "image/jpeg";
+  }
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    buffer[0] === 0x89 &&
+    buffer[1] === 0x50 &&
+    buffer[2] === 0x4e &&
+    buffer[3] === 0x47 &&
+    buffer[4] === 0x0d &&
+    buffer[5] === 0x0a &&
+    buffer[6] === 0x1a &&
+    buffer[7] === 0x0a
+  ) {
+    return "image/png";
+  }
+  // WEBP: RIFF....WEBP
+  if (
+    buffer[0] === 0x52 &&
+    buffer[1] === 0x49 &&
+    buffer[2] === 0x46 &&
+    buffer[3] === 0x46 &&
+    buffer[8] === 0x57 &&
+    buffer[9] === 0x45 &&
+    buffer[10] === 0x42 &&
+    buffer[11] === 0x50
+  ) {
+    return "image/webp";
+  }
+  return null;
+}
+
+function getImageDimensions(
+  buffer: Buffer,
+  contentType: "image/jpeg" | "image/png" | "image/webp"
+): { width: number; height: number } | null {
+  try {
+    if (contentType === "image/png" && buffer.length >= 24) {
       const width = buffer.readUInt32BE(16);
       const height = buffer.readUInt32BE(20);
       if (width > 0 && height > 0) return { width, height };
     }
 
-    // 2. GIF: "GIF87a" ou "GIF89a" (width nos bytes 6..7 LE, height nos bytes 8..9 LE)
-    if (
-      buffer[0] === 0x47 &&
-      buffer[1] === 0x49 &&
-      buffer[2] === 0x46
-    ) {
-      const width = buffer.readUInt16LE(6);
-      const height = buffer.readUInt16LE(8);
-      if (width > 0 && height > 0) return { width, height };
-    }
-
-    // 3. WEBP: "RIFF" .... "WEBP"
-    if (
-      buffer.length >= 30 &&
-      buffer.slice(0, 4).toString('ascii') === 'RIFF' &&
-      buffer.slice(8, 12).toString('ascii') === 'WEBP'
-    ) {
-      const chunkHeader = buffer.slice(12, 16).toString('ascii');
-      if (chunkHeader === 'VP8 ' && buffer.length >= 30) {
-        // Lossy WebP: keyframe header nos bytes 23..25 (0x9D 0x01 0x2A)
-        const width = buffer.readUInt16LE(26) & 0x3fff;
-        const height = buffer.readUInt16LE(28) & 0x3fff;
-        if (width > 0 && height > 0) return { width, height };
-      } else if (chunkHeader === 'VP8L' && buffer.length >= 25) {
-        // Lossless WebP: signature 0x2f no byte 20, 4 bytes packed width/height nos bytes 21..24
-        const b0 = buffer[21];
-        const b1 = buffer[22];
-        const b2 = buffer[23];
-        const b3 = buffer[24];
-        const width = 1 + (((b1 & 0x3f) << 8) | b0);
-        const height = 1 + (((b3 & 0x0f) << 10) | (b2 << 2) | ((b1 & 0xc0) >> 6));
-        if (width > 0 && height > 0) return { width, height };
-      } else if (chunkHeader === 'VP8X' && buffer.length >= 30) {
-        // Extended WebP: 24-bit LE width-1 nos bytes 24..26, height-1 nos bytes 27..29
-        const width = 1 + (buffer[24] | (buffer[25] << 8) | (buffer[26] << 16));
-        const height = 1 + (buffer[27] | (buffer[28] << 8) | (buffer[29] << 16));
-        if (width > 0 && height > 0) return { width, height };
-      }
-    }
-
-    // 4. JPEG: FF D8 ... procura marcador SOF (FF C0..CF, exceto C4, C8, CC)
-    if (buffer[0] === 0xff && buffer[1] === 0xd8) {
+    if (contentType === "image/jpeg") {
       let offset = 2;
       while (offset + 9 < buffer.length) {
         if (buffer[offset] !== 0xff) {
           offset++;
           continue;
         }
-        // Pula bytes de preenchimento 0xFF
-        while (offset < buffer.length && buffer[offset] === 0xff) {
+        const marker = buffer[offset + 1];
+        // Ignora padding 0xFF
+        if (marker === 0xff) {
           offset++;
-        }
-        if (offset >= buffer.length) break;
-
-        const marker = buffer[offset];
-        offset++;
-
-        // Marcadores sem comprimento (SOI, EOI, RST0..RST7, TEM)
-        if (marker === 0xd8 || marker === 0xd9 || (marker >= 0xd0 && marker <= 0xd7) || marker === 0x01) {
           continue;
         }
-
-        if (offset + 2 > buffer.length) break;
-        const segmentLength = buffer.readUInt16BE(offset);
-        if (segmentLength < 2) break;
-
-        // Marcadores SOF0..SOF15 (Start Of Frame) que contêm a resolução real
-        const isSofMarker =
+        // Marcadores SOF0..SOF3, SOF5..SOF7, SOF9..SOF11, SOF13..SOF15
+        if (
           (marker >= 0xc0 && marker <= 0xc3) ||
           (marker >= 0xc5 && marker <= 0xc7) ||
           (marker >= 0xc9 && marker <= 0xcb) ||
-          (marker >= 0xcd && marker <= 0xcf);
-
-        if (isSofMarker && offset + 7 <= buffer.length) {
-          const height = buffer.readUInt16BE(offset + 3);
-          const width = buffer.readUInt16BE(offset + 5);
-          if (width > 0 && height > 0) {
-            return { width, height };
-          }
+          (marker >= 0xcd && marker <= 0xcf)
+        ) {
+          const height = buffer.readUInt16BE(offset + 5);
+          const width = buffer.readUInt16BE(offset + 7);
+          if (width > 0 && height > 0) return { width, height };
+          break;
         }
-
-        offset += segmentLength;
+        if (marker === 0xd9 || marker === 0xda) break;
+        const segmentLength = buffer.readUInt16BE(offset + 2);
+        if (segmentLength < 2) break;
+        offset += 2 + segmentLength;
       }
     }
-  } catch (_) {}
 
-  return null;
-}
-
-/**
- * Valida se um buffer de imagem corresponde a uma foto real de produto (quadrada ou vertical)
- * e rejeita banners horizontais (ex: Meli+ R$ 74,90/mês onde width > height * 1.5) ou ícones minúsculos.
- */
-export function isValidProductImageBuffer(buffer: Buffer): {
-  valid: boolean;
-  width?: number;
-  height?: number;
-  reason?: string;
-} {
-  if (!buffer || buffer.length < 3072) {
-    return { valid: false, reason: 'Arquivo muito pequeno (< 3KB, provável ícone ou pixel)' };
-  }
-
-  const dims = extractImageDimensions(buffer);
-  if (dims) {
-    const { width, height } = dims;
-    // Rejeita miniaturas/ícones muito pequenos
-    if (width < 100 || height < 100) {
-      return {
-        valid: false,
-        width,
-        height,
-        reason: `Dimensões muito pequenas para foto de produto (${width}x${height})`
-      };
-    }
-
-    // Rejeita banners horizontais (ex: banner Meli+ 720x180, 1200x300, etc.)
-    if (width > height * 1.5) {
-      return {
-        valid: false,
-        width,
-        height,
-        reason: `Proporção de banner horizontal bloqueada (${width}x${height})`
-      };
-    }
-
-    // Rejeita tiras verticais extremas
-    if (height > width * 2.6) {
-      return {
-        valid: false,
-        width,
-        height,
-        reason: `Proporção vertical estreita bloqueada (${width}x${height})`
-      };
-    }
-
-    return { valid: true, width, height };
-  }
-
-  return { valid: true };
-}
-
-/**
- * Verifica se uma URL no Supabase Storage é realmente uma imagem de produto válida (e não um banner Meli+ salvo anteriormente).
- * Se for um banner inválido salvo no passado, remove do Storage para limpar o cache envenenado.
- */
-async function validateOrPurgeSupabaseImageUrl(
-  supabaseAdmin: SupabaseClient,
-  url: string,
-  cleanEan: string
-): Promise<boolean> {
-  if (!url || isPlaceholderImageUrl(url)) return false;
-
-  try {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 4500);
-    const res = await fetch(url, {
-      method: 'GET',
-      signal: controller.signal
-    });
-    clearTimeout(timeout);
-
-    if (!res.ok) return false;
-
-    const arrayBuf = await res.arrayBuffer();
-    const buf = Buffer.from(arrayBuf);
-    const check = isValidProductImageBuffer(buf);
-
-    if (!check.valid) {
-      console.warn(`[EanImageService] Imagem em cache para EAN ${cleanEan} reprovada (${check.reason}). Removendo do Storage...`);
-      try {
-        await supabaseAdmin.storage.from('products').remove([`ean/${cleanEan}.jpg`]);
-      } catch (_) {}
-      return false;
-    }
-
-    return true;
-  } catch (_) {
-    return false;
-  }
-}
-
-/**
- * 1. SINCRONIZAÇÃO GLOBAL ENTRE TENANTS NO BANCO:
- * Consulta na tabela products se outra drogaria já possui foto válida salva no Supabase Storage para este EAN.
- */
-export async function checkCrossTenantDbImage(
-  supabaseAdmin: SupabaseClient,
-  cleanEan: string,
-  productId?: string,
-  tenantId?: string
-): Promise<string | null> {
-  try {
-    const { data, error } = await supabaseAdmin
-      .from('products')
-      .select('image')
-      .eq('barcode', cleanEan)
-      .not('image', 'is', null)
-      .neq('image', '')
-      .or('image.ilike.%supabase.co%,image.ilike.%/storage/v1/object/public/%')
-      .limit(3);
-
-    if (!error && data && data.length > 0) {
-      for (const row of data) {
-        if (row.image && !isPlaceholderImageUrl(row.image)) {
-          const isValidCached = await validateOrPurgeSupabaseImageUrl(supabaseAdmin, row.image, cleanEan);
-          if (isValidCached) {
-            const existingUrl = row.image;
-            await updateProductImageInDb(supabaseAdmin, productId, existingUrl, tenantId, cleanEan);
-            return existingUrl;
-          }
-        }
+    if (contentType === "image/webp" && buffer.length >= 30) {
+      const chunkHeader = buffer.toString("ascii", 12, 16);
+      if (chunkHeader === "VP8 " && buffer.length >= 30) {
+        const width = buffer.readUInt16LE(26) & 0x3fff;
+        const height = buffer.readUInt16LE(28) & 0x3fff;
+        if (width > 0 && height > 0) return { width, height };
+      } else if (chunkHeader === "VP8L" && buffer.length >= 25) {
+        const bits = buffer.readUInt32LE(21);
+        const width = (bits & 0x3fff) + 1;
+        const height = ((bits >> 14) & 0x3fff) + 1;
+        if (width > 0 && height > 0) return { width, height };
+      } else if (chunkHeader === "VP8X" && buffer.length >= 30) {
+        const width = 1 + buffer.readUIntLE(24, 3);
+        const height = 1 + buffer.readUIntLE(27, 3);
+        if (width > 0 && height > 0) return { width, height };
       }
     }
-  } catch (err) {
-    console.debug(`[EanImageService] Consulta cross-tenant falhou para ${cleanEan}:`, err);
-  }
-
-  return null;
-}
-
-/**
- * 2. VERIFICAÇÃO DE CACHE NO SUPABASE STORAGE (VALIDANDO DIMENSÕES CONTRA BANNERS):
- */
-export async function checkExistingSupabaseImage(
-  supabaseAdmin: SupabaseClient,
-  bucketName: string,
-  cleanEan: string
-): Promise<string | null> {
-  const candidateBuckets = Array.from(new Set(['products', bucketName, 'product-images']));
-
-  for (const bucket of candidateBuckets) {
-    const filePath = `ean/${cleanEan}.jpg`;
-    try {
-      const { data: publicData } = supabaseAdmin.storage
-        .from(bucket)
-        .getPublicUrl(filePath);
-
-      if (publicData?.publicUrl) {
-        const isValid = await validateOrPurgeSupabaseImageUrl(supabaseAdmin, publicData.publicUrl, cleanEan);
-        if (isValid) {
-          return publicData.publicUrl;
-        }
-      }
-    } catch (_) {}
-  }
-
-  return null;
-}
-
-/**
- * Detecta o tipo real de imagem a partir dos magic bytes do buffer.
- */
-export function detectImageContentType(buffer: Buffer, fallbackType: string = 'image/jpeg'): string | null {
-  if (buffer.length < 4) return null;
-  // JPEG: FF D8
-  if (buffer[0] === 0xff && buffer[1] === 0xd8) {
-    return 'image/jpeg';
-  }
-  // PNG: 89 50 4E 47
-  if (buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47) {
-    return 'image/png';
-  }
-  // WEBP: RIFF .... WEBP
-  if (buffer.length > 12 && buffer.slice(8, 12).toString('ascii') === 'WEBP') {
-    return 'image/webp';
-  }
-  // GIF: GIF8
-  if (buffer[0] === 0x47 && buffer[1] === 0x49 && buffer[2] === 0x46) {
-    return 'image/gif';
-  }
-  if (fallbackType && fallbackType.toLowerCase().includes('image/') && !fallbackType.toLowerCase().includes('svg')) {
-    return fallbackType.split(';')[0].trim();
+  } catch {
+    return null;
   }
   return null;
 }
 
-/**
- * Faz download de um buffer de imagem com headers de navegador e validação rigorosa de URL, tipo e proporção.
- */
-export async function downloadImageBuffer(
-  url: string, 
-  customHeaders: Record<string, string> = {}
-): Promise<{ buffer: Buffer; contentType: string } | null> {
+async function downloadAndValidateImageTechnical(
+  imageUrl: string,
+  rejectedHashes?: Set<string>
+): Promise<{ ok: boolean; data?: DownloadedImageInfo; reason?: string }> {
+  if (!imageUrl || !/^https?:\/\//i.test(imageUrl)) {
+    return { ok: false, reason: "URL de imagem inválida" };
+  }
+  if (isPlaceholderImageUrl(imageUrl)) {
+    return { ok: false, reason: "URL bloqueada pelo filtro anti-placeholder/banner" };
+  }
+
   try {
-    if (isPlaceholderImageUrl(url)) return null;
-
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 6000);
-
-    const response = await fetch(url, {
-      method: 'GET',
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-        'Accept': 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
-        'Accept-Language': 'pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7',
-        ...customHeaders
+    const res = await fetchWithTimeout(
+      imageUrl,
+      {
+        headers: {
+          Accept: "image/jpeg,image/png,image/webp;q=0.9,*/*;q=0.1",
+        },
       },
-      signal: controller.signal
-    });
+      9000
+    );
 
-    clearTimeout(timeout);
-
-    if (!response.ok) return null;
-
-    const finalUrl = response.url.toLowerCase();
-    if (isPlaceholderImageUrl(finalUrl)) {
-      return null;
+    if (!res.ok) {
+      return { ok: false, reason: `HTTP ${res.status} ao baixar imagem` };
     }
 
-    const arrayBuffer = await response.arrayBuffer();
+    const rawContentType = (res.headers.get("content-type") || "").toLowerCase();
+    // Rejeita HTML, JSON, SVG, GIF explícitos
+    if (
+      rawContentType.includes("text/html") ||
+      rawContentType.includes("application/json") ||
+      rawContentType.includes("image/svg") ||
+      rawContentType.includes("image/gif") ||
+      rawContentType.includes("image/x-icon")
+    ) {
+      return { ok: false, reason: `Tipo MIME rejeitado (${rawContentType.split(";")[0]})` };
+    }
+
+    const arrayBuffer = await res.arrayBuffer();
     const buffer = Buffer.from(arrayBuffer);
 
-    if (buffer.length < 3072) {
-      return null;
-    }
-
-    const headText = buffer.slice(0, 150).toString('utf-8').toLowerCase().trim();
-    if (
-      headText.startsWith('<!doctype') ||
-      headText.startsWith('<html') ||
-      headText.startsWith('<?xml') ||
-      headText.startsWith('<svg') ||
-      headText.includes('<svg') ||
-      headText.startsWith('{')
-    ) {
-      return null;
-    }
-
-    const detectedType = detectImageContentType(buffer, response.headers.get('content-type') || 'image/jpeg');
-    if (!detectedType) {
-      return null;
-    }
-
-    // Validação rigorosa de dimensões e proporção (bloqueia banners horizontais Meli+ e ícones pequenos)
-    const qualityCheck = isValidProductImageBuffer(buffer);
-    if (!qualityCheck.valid) {
-      console.debug(`[EanImageService] Imagem descartada (${url}): ${qualityCheck.reason}`);
-      return null;
-    }
-
-    return { buffer, contentType: detectedType };
-  } catch (err) {
-    return null;
-  }
-}
-
-/**
- * Verifica se o título/alt de um card de produto possui correspondência real com o EAN ou com as palavras-chave do nome do produto,
- * e garante que não contenha termos de assinatura/banner (ex: Meli+).
- */
-function doesTitleMatchProductOrEan(
-  candidateTitleOrAlt: string | null | undefined,
-  cleanEan: string,
-  productName?: string
-): boolean {
-  const norm = (s?: string | null) =>
-    String(s || '')
-      .toLowerCase()
-      .normalize('NFD')
-      .replace(/[\u0300-\u036f]/g, '')
-      .trim();
-
-  const title = norm(candidateTitleOrAlt);
-  if (!title) return false;
-
-  // Bloqueia imediatamente títulos/alts de assinatura Meli+, promoções ou banners
-  const forbiddenAltTerms = [
-    'meli+',
-    'meli plus',
-    'meliplus',
-    'assinatura',
-    'por apenas r$',
-    '/mes',
-    'disney+',
-    'deezer',
-    'frete gratis',
-    'mercado livre',
-    'mercado pago',
-    'leilao',
-    'gavel',
-    'banner'
-  ];
-  for (const term of forbiddenAltTerms) {
-    if (title.includes(term)) return false;
-  }
-
-  // Se o título contém o próprio EAN de 8-14 dígitos, é match exato
-  if (cleanEan && title.includes(cleanEan)) {
-    return true;
-  }
-
-  // Se temos o nome do produto, exige que a primeira palavra relevante (ou pelo menos uma palavra-chave >= 4 letras) esteja no título
-  if (productName && productName.trim().length >= 3) {
-    const stopWords = new Set([
-      'para', 'com', 'sem', 'por', 'dos', 'das', 'uma', 'uns', 'umas',
-      'caixa', 'frasco', 'embalagem', 'unidade', 'unidades', 'unid',
-      'comprimido', 'comprimidos', 'capsula', 'capsulas', 'gotas',
-      'solucao', 'xarope', 'pomada', 'creme', 'locao', 'shampoo',
-      'condicionador', 'sabonete', 'desodorante', 'infantil', 'adulto',
-      ' T ', 'tam', 'tamanho', 'leve', 'pague', 'gratis', 'oferta', 'kit'
-    ]);
-    const keywords = norm(productName)
-      .replace(/[^a-z0-9\s]/g, ' ')
-      .split(/\s+/)
-      .filter(w => w.length >= 4 && !/^\d+$/.test(w) && !stopWords.has(w));
-
-    if (keywords.length > 0) {
-      const matchedKeywords = keywords.filter(kw => title.includes(kw));
-      return matchedKeywords.length >= 1;
-    }
-  }
-
-  // Se não temos o nome do produto para comparar, só aceita se o título tiver aparência de produto (>= 8 chars)
-  return title.length >= 8;
-}
-
-/**
- * FONTE A: Consulta Mercado Livre Brasil por GTIN/EAN com filtro anti-banner Meli+.
- * - NUNCA extrai `http2.mlstatic.com/D_...` cegamente do HTML (pois páginas sem resultado exibem o banner do Meli+ no mesmo domínio).
- * - Exige correspondência real no catálogo oficial por GTIN ou em elementos de produto `ui-search-result-image__element` / `poly-component__picture`
- *   cujo `alt` ou título corresponda ao EAN ou às palavras-chave do produto.
- */
-export async function searchMercadoLivre(cleanEan: string, productName?: string): Promise<string | null> {
-  const headers = {
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-    'Accept': 'application/json, text/plain, */*',
-    'Accept-Language': 'pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7'
-  };
-
-  const toHighRes = (url: string | null | undefined): string | null => {
-    if (!url || typeof url !== 'string' || !url.startsWith('http')) return null;
-    if (isPlaceholderImageUrl(url)) return null;
-    let high = url.replace(/-[IV]\.(jpg|webp|jpeg)/i, '-O.$1');
-    high = high.replace(/-[A-Z0-9]+\.(webp|jpg|jpeg)/i, '-O.$1');
-    if (high.endsWith('"') || high.endsWith("'")) high = high.slice(0, -1);
-    return isPlaceholderImageUrl(high) ? null : high;
-  };
-
-  // 1. API Oficial Mercado Livre Brasil por GTIN/Product Identifier (busca exata de catálogo)
-  try {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 3000);
-    const res = await fetch(`https://api.mercadolibre.com/products/search?status=active&site_id=MLB&product_identifier=${cleanEan}`, {
-      headers,
-      signal: controller.signal
-    });
-    clearTimeout(timeout);
-    if (res.ok) {
-      const data = await res.json();
-      const firstResult = data?.results?.[0];
-      if (firstResult) {
-        const title = firstResult.name || firstResult.title || cleanEan;
-        if (!productName || doesTitleMatchProductOrEan(title, cleanEan, productName)) {
-          const pic = firstResult?.pictures?.[0]?.url || firstResult?.thumbnail;
-          const highRes = toHighRes(pic);
-          if (highRes) return highRes;
-        }
-      }
-    }
-  } catch (_) {}
-
-  // 2. API Oficial Mercado Livre Brasil por Query (sites/MLB/search?q=)
-  try {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 3000);
-    const res = await fetch(`https://api.mercadolibre.com/sites/MLB/search?q=${cleanEan}`, {
-      headers,
-      signal: controller.signal
-    });
-    clearTimeout(timeout);
-    if (res.ok) {
-      const data = await res.json();
-      const results = Array.isArray(data?.results) ? data.results : [];
-      for (const item of results.slice(0, 3)) {
-        const itemTitle = item?.title || '';
-        if (doesTitleMatchProductOrEan(itemTitle, cleanEan, productName)) {
-          const pic = item?.pictures?.[0]?.url || item?.thumbnail;
-          const highRes = toHighRes(pic);
-          if (highRes) return highRes;
-        }
-      }
-    }
-  } catch (_) {}
-
-  // 3. Fallback: Catálogo público de listagem Mercado Livre (APENAS imagens de cards de produto com validação de alt/title)
-  try {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 3500);
-    const res = await fetch(`https://lista.mercadolivre.com.br/${cleanEan}`, {
-      headers: {
-        ...headers,
-        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
-      },
-      signal: controller.signal
-    });
-    clearTimeout(timeout);
-    if (res.ok) {
-      const html = await res.text();
-
-      // Verifica se a página não é de "Não há anúncios que correspondam à sua busca"
-      const isNoResultsPage =
-        html.includes('Não há anúncios que correspondam') ||
-        html.includes('ui-search-rescue') ||
-        html.includes('Não encontramos anúncios');
-
-      if (!isNoResultsPage) {
-        // Extrai apenas tags <img ...> pertencentes a cards de resultados de produtos
-        const imgTagRegex = /<img\b[^>]*class=["'][^"']*(?:ui-search-result-image__element|poly-component__picture)[^"']*["'][^>]*>/gi;
-        const imgTags = [...html.matchAll(imgTagRegex)].map(m => m[0]);
-
-        for (const tag of imgTags) {
-          const altMatch = tag.match(/\balt=["']([^"']+)["']/i) || tag.match(/\btitle=["']([^"']+)["']/i);
-          const altText = altMatch ? altMatch[1] : '';
-
-          if (!doesTitleMatchProductOrEan(altText, cleanEan, productName)) {
-            continue;
-          }
-
-          const srcMatch =
-            tag.match(/\bdata-src=["'](https:\/\/http2\.mlstatic\.com\/D_[^"'\s<>]+)["']/i) ||
-            tag.match(/\bsrc=["'](https:\/\/http2\.mlstatic\.com\/D_[^"'\s<>]+)["']/i);
-
-          if (srcMatch && srcMatch[1]) {
-            const candidate = toHighRes(srcMatch[1]);
-            if (candidate) return candidate;
-          }
-        }
-      }
-    }
-  } catch (_) {}
-
-  return null;
-}
-
-/**
- * FONTE B: Buscador de Imagens por EAN (Bing / DuckDuckGo Scraper) com validação de correspondência.
- * Exige que o card/metadado contenha o EAN ou palavras-chave do produto e bloqueia ícones (flaticon/gavel) e banners (Meli+).
- */
-export async function searchWebImageScraper(cleanEan: string, productName?: string): Promise<string | null> {
-  const query = `"${cleanEan}" ${productName ? productName.trim().slice(0, 45) : 'farmacia'}`;
-  const headers = {
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-    'Accept-Language': 'pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7'
-  };
-
-  // 1. Bing Images Scraper (extração estruturada de m={...} com murl, t, ow, oh)
-  try {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 4000);
-    const res = await fetch(`https://www.bing.com/images/search?q=${encodeURIComponent(query)}&first=1`, {
-      headers,
-      signal: controller.signal
-    });
-    clearTimeout(timeout);
-
-    if (res.ok) {
-      const html = await res.text();
-      // Extrai objetos de metadados `m="{&quot;murl&quot;:...}"` do Bing Images
-      const metaBlocks = [...html.matchAll(/\bm=["'](\{[^"']*murl[^"']*\})["']/gi)].map(m =>
-        m[1]
-          .replace(/&quot;/g, '"')
-          .replace(/&amp;/g, '&')
-      );
-
-      for (const rawJson of metaBlocks) {
-        try {
-          const parsed = JSON.parse(rawJson);
-          const imgUrl = parsed?.murl || parsed?.imgurl;
-          const title = parsed?.t || parsed?.desc || '';
-          const ow = Number(parsed?.ow || 0);
-          const oh = Number(parsed?.oh || 0);
-
-          if (!imgUrl || typeof imgUrl !== 'string' || !imgUrl.startsWith('http')) continue;
-          if (isPlaceholderImageUrl(imgUrl)) continue;
-          if (imgUrl.includes('bing.com') || imgUrl.includes('microsoft.com')) continue;
-
-          // Se o Bing informou dimensões no JSON, rejeita banners horizontais imediatamente
-          if (ow > 0 && oh > 0) {
-            if (ow > oh * 1.5 || ow < 100 || oh < 100) continue;
-          }
-
-          if (title && !doesTitleMatchProductOrEan(title, cleanEan, productName)) {
-            continue;
-          }
-
-          return imgUrl;
-        } catch (_) {}
-      }
-    }
-  } catch (_) {}
-
-  // 2. DuckDuckGo Scraper (apenas se encontrar URL de farmácia/catálogo confiável)
-  try {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 4000);
-    const res = await fetch(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`, {
-      headers,
-      signal: controller.signal
-    });
-    clearTimeout(timeout);
-
-    if (res.ok) {
-      const html = await res.text();
-      const imgMatches = [...html.matchAll(/https?:\/\/[^"'\s<>]+\.(?:jpg|jpeg|png|webp)/gi)]
-        .map(m => m[0])
-        .filter(u =>
-          !u.includes('duckduckgo.com') &&
-          !u.includes('mlstatic.com') &&
-          !isPlaceholderImageUrl(u)
-        );
-
-      if (imgMatches.length > 0) {
-        return imgMatches[0];
-      }
-    }
-  } catch (_) {}
-
-  return null;
-}
-
-/**
- * FONTE C: Consulta VTEX Farmácias Nacionais com Headers de IP e Idioma Brasileiro.
- * Redes: Drogaria São Paulo, Pacheco, Pague Menos, Araujo, Venancio, Panvel, Nissei.
- */
-export async function searchPharmacyNetworks(cleanEan: string): Promise<{ url: string; source: EanImageSource } | null> {
-  const providers: Array<{ source: EanImageSource; url: string; origin: string }> = [
-    {
-      source: 'drogariasaopaulo',
-      url: `https://www.drogariasaopaulo.com.br/api/catalog_system/pub/products/search?fq=alternateIds_Ean:${cleanEan}`,
-      origin: 'https://www.drogariasaopaulo.com.br'
-    },
-    {
-      source: 'pacheco',
-      url: `https://www.drogariaspacheco.com.br/api/catalog_system/pub/products/search?fq=alternateIds_Ean:${cleanEan}`,
-      origin: 'https://www.drogariaspacheco.com.br'
-    },
-    {
-      source: 'paguemenos',
-      url: `https://www.paguemenos.com.br/api/catalog_system/pub/products/search?fq=alternateIds_Ean:${cleanEan}`,
-      origin: 'https://www.paguemenos.com.br'
-    },
-    {
-      source: 'araujo',
-      url: `https://www.drogariaaraujo.com.br/api/catalog_system/pub/products/search?fq=alternateIds_Ean:${cleanEan}`,
-      origin: 'https://www.drogariaaraujo.com.br'
-    },
-    {
-      source: 'venancio',
-      url: `https://www.drogariasvenancio.com.br/api/catalog_system/pub/products/search?fq=alternateIds_Ean:${cleanEan}`,
-      origin: 'https://www.drogariasvenancio.com.br'
-    },
-    {
-      source: 'panvel',
-      url: `https://www.panvel.com/api/catalog_system/pub/products/search?fq=alternateIds_Ean:${cleanEan}`,
-      origin: 'https://www.panvel.com'
-    },
-    {
-      source: 'nissei',
-      url: `https://www.farmaciasnissei.com.br/api/catalog_system/pub/products/search?fq=alternateIds_Ean:${cleanEan}`,
-      origin: 'https://www.farmaciasnissei.com.br'
-    }
-  ];
-
-  try {
-    const promises = providers.map(async (p) => {
-      try {
-        const controller = new AbortController();
-        const to = setTimeout(() => controller.abort(), 3500);
-        const res = await fetch(p.url, {
-          signal: controller.signal,
-          headers: {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-            'Accept': 'application/json, text/plain, */*',
-            'Accept-Language': 'pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7',
-            'Origin': p.origin,
-            'Referer': `${p.origin}/`,
-            'Sec-Ch-Ua': '"Chromium";v="124", "Google Chrome";v="124", "Not-A.Brand";v="99"',
-            'Sec-Ch-Ua-Mobile': '?0',
-            'Sec-Ch-Ua-Platform': '"Windows"',
-            'Sec-Fetch-Dest': 'empty',
-            'Sec-Fetch-Mode': 'cors',
-            'Sec-Fetch-Site': 'same-origin'
-          }
-        });
-        clearTimeout(to);
-
-        if (res.ok) {
-          const contentType = res.headers.get('content-type') || '';
-          if (contentType.includes('application/json')) {
-            const data = await res.json();
-            const imageUrl = data?.[0]?.items?.[0]?.images?.[0]?.imageUrl;
-            if (imageUrl && typeof imageUrl === 'string' && imageUrl.startsWith('http') && !isPlaceholderImageUrl(imageUrl)) {
-              return { url: imageUrl, source: p.source };
-            }
-          }
-        }
-      } catch (_) {}
-      return null;
-    });
-
-    const results = await Promise.all(promises);
-    const valid = results.find(r => r !== null);
-    return valid || null;
-  } catch (_) {
-    return null;
-  }
-}
-
-/**
- * Busca a imagem de um produto pelo código EAN em cascata completa (Waterfall):
- * - Ignora medicamentos Genéricos ou produtos com foto automática de fabricante.
- * - Valida estritamente proporção e bloqueia banners do Meli+ e ícones de martelo/leilão.
- */
-export async function fetchAndStoreProductImageByEan(
-  supabaseAdmin: SupabaseClient,
-  ean: string,
-  productName?: string,
-  tenantId?: string,
-  productId?: string,
-  externalImageUrl?: string,
-  imageBase64?: string
-): Promise<EanImageResult> {
-  const { isValid, cleanEan } = validateAndCleanEan(ean);
-  if (!isValid) {
-    return {
-      success: false,
-      ean: ean || '',
-      error: 'EAN inválido. O código de barras deve conter entre 8 e 14 dígitos numéricos.',
-      productId
-    };
-  }
-
-  // Verifica se o produto é Medicamento Genérico ou já possui imagem automática de fabricante
-  let effectiveProductName = productName;
-  if (productId || tenantId) {
-    try {
-      let prodQuery = supabaseAdmin
-        .from('products')
-        .select('id, name, drug_type, category, manufacturer, image, tenant_id');
-
-      if (productId) {
-        prodQuery = prodQuery.eq('id', productId);
-      } else if (tenantId) {
-        prodQuery = prodQuery.eq('tenant_id', tenantId).eq('barcode', cleanEan);
-      }
-
-      const { data: prodRow } = await prodQuery.limit(1).maybeSingle();
-      if (prodRow) {
-        if (!effectiveProductName && prodRow.name) {
-          effectiveProductName = prodRow.name;
-        }
-
-        let tenantLogos: Record<string, string> | null = null;
-        let customMfgs: string[] | null = null;
-        const targetTid = tenantId || prodRow.tenant_id;
-        if (targetTid) {
-          const { data: tRow } = await supabaseAdmin
-            .from('tenants')
-            .select('manufacturer_logos, custom_manufacturers')
-            .eq('id', targetTid)
-            .maybeSingle();
-          tenantLogos = tRow?.manufacturer_logos || null;
-          customMfgs = tRow?.custom_manufacturers || null;
-        }
-
-        if (isGenericMedicationProduct(prodRow, tenantLogos, customMfgs)) {
-          return {
-            success: false,
-            ean: cleanEan,
-            error: 'Produto ignorado: Medicamento Genérico utiliza automaticamente a imagem padrão da caixa do laboratório/fabricante.',
-            productId: prodRow.id || productId,
-            skippedGeneric: true
-          };
-        }
-      }
-    } catch (_) {}
-  } else if (effectiveProductName && isGenericMedicationProduct({ name: effectiveProductName })) {
-    return {
-      success: false,
-      ean: cleanEan,
-      error: 'Produto ignorado: Medicamento Genérico utiliza automaticamente a imagem padrão da caixa do laboratório/fabricante.',
-      productId,
-      skippedGeneric: true
-    };
-  }
-
-  const bucketName = await getOrEnsureStorageBucket(supabaseAdmin);
-  const storagePath = `ean/${cleanEan}.jpg`;
-
-  // 1. REAPROVEITAMENTO GLOBAL CROSS-TENANT NO BANCO (com validação anti-banner):
-  const crossTenantUrl = await checkCrossTenantDbImage(supabaseAdmin, cleanEan, productId, tenantId);
-  if (crossTenantUrl) {
-    return {
-      success: true,
-      ean: cleanEan,
-      url: crossTenantUrl,
-      source: 'supabase_cross_tenant',
-      productId
-    };
-  }
-
-  // 2. REAPROVEITAMENTO NO SUPABASE STORAGE (com validação anti-banner):
-  const cachedUrl = await checkExistingSupabaseImage(supabaseAdmin, bucketName, cleanEan);
-  if (cachedUrl) {
-    await updateProductImageInDb(supabaseAdmin, productId, cachedUrl, tenantId, cleanEan);
-    return {
-      success: true,
-      ean: cleanEan,
-      url: cachedUrl,
-      source: 'supabase_cache',
-      productId
-    };
-  }
-
-  let foundBuffer: Buffer | null = null;
-  let foundContentType = 'image/jpeg';
-  let sourceFound: EanImageSource = null;
-
-  // 3. PERSISTÊNCIA DIRETA SE O FRONTEND ENVIOU BASE64 OU URL EXTERNA (validada contra banners e ícones):
-  if (imageBase64 && typeof imageBase64 === 'string' && imageBase64.length > 4096) {
-    try {
-      const cleanData = imageBase64.replace(/^data:image\/[a-zA-Z+]+;base64,/, '');
-      const buf = Buffer.from(cleanData, 'base64');
-      const quality = isValidProductImageBuffer(buf);
-      if (quality.valid) {
-        const detected = detectImageContentType(buf, 'image/jpeg');
-        if (detected) {
-          foundBuffer = buf;
-          foundContentType = detected;
-          sourceFound = 'client_browser_fallback';
-        }
-      }
-    } catch (_) {}
-  }
-
-  if (!foundBuffer && externalImageUrl && typeof externalImageUrl === 'string' && externalImageUrl.startsWith('http')) {
-    try {
-      const dl = await downloadImageBuffer(externalImageUrl);
-      if (dl && dl.buffer.length >= 3072) {
-        foundBuffer = dl.buffer;
-        foundContentType = dl.contentType;
-        sourceFound = 'client_browser_fallback';
-      }
-    } catch (_) {}
-  }
-
-  // 4. FONTE A: Redes de Farmácias Nacionais VTEX (priorizadas por terem fotos 100% farmacêuticas reais)
-  if (!foundBuffer) {
-    try {
-      const pharmacyCandidate = await searchPharmacyNetworks(cleanEan);
-      if (pharmacyCandidate) {
-        const dl = await downloadImageBuffer(pharmacyCandidate.url);
-        if (dl && dl.buffer.length >= 3072) {
-          foundBuffer = dl.buffer;
-          foundContentType = dl.contentType;
-          sourceFound = pharmacyCandidate.source;
-        }
-      }
-    } catch (err) {
-      console.debug(`[EanImageService] Busca em redes de farmácia falhou para ${cleanEan}:`, err);
-    }
-  }
-
-  // 5. FONTE B: CDN Cosmos (Bluesoft)
-  if (!foundBuffer) {
-    try {
-      const cosmosCdnUrl = `https://cdn-cosmos.bluesoft.com.br/products/${cleanEan}`;
-      const result = await downloadImageBuffer(cosmosCdnUrl, {
-        'Referer': 'https://cosmos.bluesoft.com.br/'
-      });
-
-      if (result && result.buffer.length >= 3072) {
-        foundBuffer = result.buffer;
-        foundContentType = result.contentType;
-        sourceFound = 'cosmos_cdn';
-      }
-    } catch (err) {
-      console.debug(`[EanImageService] CDN Cosmos falhou para ${cleanEan}:`, err);
-    }
-  }
-
-  // 6. FONTE C: OpenBeautyFacts (Cosméticos, dermocosméticos, higiene e perfumaria)
-  if (!foundBuffer) {
-    try {
-      const obfController = new AbortController();
-      const obfTimeout = setTimeout(() => obfController.abort(), 4000);
-      const obfRes = await fetch(`https://world.openbeautyfacts.org/api/v2/product/${cleanEan}.json`, {
-        signal: obfController.signal,
-        headers: { 'User-Agent': 'FarmaFlow/1.0 (contato@farmaflow.online)' }
-      });
-      clearTimeout(obfTimeout);
-
-      if (obfRes.ok) {
-        const obfData = await obfRes.json();
-        const candUrl =
-          obfData?.product?.image_front_url ||
-          obfData?.product?.image_url ||
-          obfData?.product?.selected_images?.front?.display?.pt ||
-          obfData?.product?.selected_images?.front?.display?.en;
-
-        if (candUrl && typeof candUrl === 'string' && candUrl.startsWith('http')) {
-          const dl = await downloadImageBuffer(candUrl);
-          if (dl && dl.buffer.length >= 3072) {
-            foundBuffer = dl.buffer;
-            foundContentType = dl.contentType;
-            sourceFound = 'openbeautyfacts';
-          }
-        }
-      }
-    } catch (_) {}
-  }
-
-  // 7. FONTE D: OpenFoodFacts (Suplementos, vitaminas, nutrição e alimentos infantis)
-  if (!foundBuffer) {
-    try {
-      const offController = new AbortController();
-      const offTimeout = setTimeout(() => offController.abort(), 4000);
-      const offRes = await fetch(`https://br.openfoodfacts.org/api/v2/product/${cleanEan}.json`, {
-        signal: offController.signal,
-        headers: { 'User-Agent': 'FarmaFlow/1.0 (contato@farmaflow.online)' }
-      });
-      clearTimeout(offTimeout);
-
-      if (offRes.ok) {
-        const offData = await offRes.json();
-        const candUrl =
-          offData?.product?.image_front_url ||
-          offData?.product?.image_url ||
-          offData?.product?.selected_images?.front?.display?.pt ||
-          offData?.product?.selected_images?.front?.display?.en;
-
-        if (candUrl && typeof candUrl === 'string' && candUrl.startsWith('http')) {
-          const dl = await downloadImageBuffer(candUrl);
-          if (dl && dl.buffer.length >= 3072) {
-            foundBuffer = dl.buffer;
-            foundContentType = dl.contentType;
-            sourceFound = 'openfoodfacts';
-          }
-        }
-      }
-    } catch (_) {}
-  }
-
-  // 8. FONTE E: Mercado Livre Brasil (com validação estrita anti-Meli+ e correspondência de título)
-  if (!foundBuffer) {
-    try {
-      const mlUrl = await searchMercadoLivre(cleanEan, effectiveProductName);
-      if (mlUrl) {
-        const dl = await downloadImageBuffer(mlUrl);
-        if (dl && dl.buffer.length >= 3072) {
-          foundBuffer = dl.buffer;
-          foundContentType = dl.contentType;
-          sourceFound = 'mercadolivre';
-        }
-      }
-    } catch (err) {
-      console.debug(`[EanImageService] Mercado Livre falhou para ${cleanEan}:`, err);
-    }
-  }
-
-  // 9. FONTE F: Buscador Web (Bing / DuckDuckGo com filtro anti-banner e anti-ícone)
-  if (!foundBuffer) {
-    try {
-      const webImgUrl = await searchWebImageScraper(cleanEan, effectiveProductName);
-      if (webImgUrl) {
-        const dl = await downloadImageBuffer(webImgUrl);
-        if (dl && dl.buffer.length >= 3072) {
-          foundBuffer = dl.buffer;
-          foundContentType = dl.contentType;
-          sourceFound = 'web_scraper';
-        }
-      }
-    } catch (err) {
-      console.debug(`[EanImageService] Web scraper falhou para ${cleanEan}:`, err);
-    }
-  }
-
-  // 10. FONTE G: API Cosmos Oficial (caso COSMOS_API_TOKEN esteja configurado no ambiente)
-  const cosmosToken = process.env.COSMOS_API_TOKEN;
-  if (!foundBuffer && cosmosToken) {
-    try {
-      const cosmosController = new AbortController();
-      const cosmosTimeout = setTimeout(() => cosmosController.abort(), 4000);
-      const cosmosRes = await fetch(`https://api.cosmos.bluesoft.com.br/gtins/${cleanEan}`, {
-        signal: cosmosController.signal,
-        headers: {
-          'X-Cosmos-Token': cosmosToken,
-          'User-Agent': 'Cosmos-API-Request'
-        }
-      });
-      clearTimeout(cosmosTimeout);
-
-      if (cosmosRes.ok) {
-        const cosmosJson = await cosmosRes.json();
-        const candUrl = cosmosJson?.thumbnail || cosmosJson?.image;
-        if (candUrl && typeof candUrl === 'string' && candUrl.startsWith('http')) {
-          const dl = await downloadImageBuffer(candUrl);
-          if (dl && dl.buffer.length >= 3072) {
-            foundBuffer = dl.buffer;
-            foundContentType = dl.contentType;
-            sourceFound = 'cosmos_api';
-          }
-        }
-      }
-    } catch (err) {
-      console.debug(`[EanImageService] API Oficial Cosmos falhou para ${cleanEan}:`, err);
-    }
-  }
-
-  if (!foundBuffer) {
-    return {
-      success: false,
-      ean: cleanEan,
-      error: 'Foto válida não encontrada nas bases públicas de código de barras para este EAN.',
-      productId
-    };
-  }
-
-  // 11. PERSISTÊNCIA DEFINITIVA NO SUPABASE STORAGE (Bucket products/ean/{cleanEan}.jpg)
-  try {
-    let uploadSuccess = false;
-    let lastUploadError: any = null;
-    const maxRetries = 3;
-
-    for (let attempt = 1; attempt <= maxRetries; attempt++) {
-      const { error: uploadError } = await supabaseAdmin.storage
-        .from(bucketName)
-        .upload(storagePath, foundBuffer, {
-          contentType: foundContentType || 'image/jpeg',
-          upsert: true
-        });
-
-      if (!uploadError) {
-        uploadSuccess = true;
-        break;
-      }
-
-      lastUploadError = uploadError;
-      const isConnectionLimit = 
-        uploadError.message?.includes('Too many connections') ||
-        (uploadError as any)?.statusCode === '500' ||
-        (uploadError as any)?.status === 500;
-
-      console.warn(`[EanImageService] Tentativa ${attempt}/${maxRetries} de upload falhou (${bucketName}/${storagePath}):`, uploadError.message);
-
-      if (isConnectionLimit && attempt < maxRetries) {
-        const backoffMs = attempt * 800 + Math.floor(Math.random() * 400);
-        await new Promise(resolve => setTimeout(resolve, backoffMs));
-      } else if (attempt < maxRetries) {
-        await new Promise(resolve => setTimeout(resolve, 500));
-      }
-    }
-
-    if (!uploadSuccess && lastUploadError) {
+    if (buffer.length < MIN_VALID_IMAGE_BYTES) {
       return {
-        success: false,
-        ean: cleanEan,
-        error: `Erro ao salvar no Supabase Storage: ${lastUploadError.message}`,
-        productId
+        ok: false,
+        reason: `Arquivo muito pequeno (${buffer.length} bytes < 4KB)`,
+      };
+    }
+    if (buffer.length > MAX_VALID_IMAGE_BYTES) {
+      return {
+        ok: false,
+        reason: `Arquivo excede limite (${Math.round(buffer.length / 1024 / 1024)}MB > 10MB)`,
       };
     }
 
-    const { data: publicUrlData } = supabaseAdmin.storage
-      .from(bucketName)
-      .getPublicUrl(storagePath);
+    // Valida assinatura binária real (rejeita HTML disfarçado, SVG, GIF animado)
+    const detectedMime = detectImageSignature(buffer);
+    if (!detectedMime) {
+      return {
+        ok: false,
+        reason: "Assinatura binária inválida (aceito apenas JPEG, PNG ou WEBP reais)",
+      };
+    }
 
-    const publicUrl = publicUrlData.publicUrl;
+    // Valida dimensões e proporção
+    const dims = getImageDimensions(buffer, detectedMime);
+    if (!dims || dims.width < MIN_IMAGE_DIMENSION_PX || dims.height < MIN_IMAGE_DIMENSION_PX) {
+      return {
+        ok: false,
+        reason: dims
+          ? `Resolução insuficiente (${dims.width}x${dims.height}px < ${MIN_IMAGE_DIMENSION_PX}px)`
+          : "Não foi possível ler dimensões válidas da imagem",
+      };
+    }
 
-    await updateProductImageInDb(supabaseAdmin, productId, publicUrl, tenantId, cleanEan);
+    const aspectRatio = dims.width / dims.height;
+    if (aspectRatio > 1.75 || aspectRatio < 0.38) {
+      return {
+        ok: false,
+        reason: `Proporção extrema de banner/strip (${dims.width}x${dims.height}px)`,
+      };
+    }
+
+    const sha256 = crypto.createHash("sha256").update(buffer).digest("hex");
+    if (KNOWN_PLACEHOLDER_HASHES.has(sha256)) {
+      return { ok: false, reason: "Imagem corresponde a placeholder conhecido" };
+    }
+    if (rejectedHashes && rejectedHashes.has(sha256)) {
+      return { ok: false, reason: "Imagem previamente marcada como incorreta para este EAN" };
+    }
 
     return {
-      success: true,
-      ean: cleanEan,
-      url: publicUrl,
-      source: sourceFound,
-      productId
+      ok: true,
+      data: {
+        buffer,
+        contentType: detectedMime,
+        width: dims.width,
+        height: dims.height,
+        sizeBytes: buffer.length,
+        sha256,
+      },
     };
   } catch (err: any) {
     return {
-      success: false,
-      ean: cleanEan,
-      error: `Exceção ao persistir no storage: ${err?.message || err}`,
-      productId
+      ok: false,
+      reason: err?.name === "AbortError" ? "Timeout ao baixar imagem" : `Erro no download: ${err?.message || "desconhecido"}`,
     };
   }
 }
 
-/**
- * Atualiza o registro do produto no Supabase com a URL definitiva.
- */
-export async function updateProductImageInDb(
-  supabaseAdmin: SupabaseClient,
-  productId?: string,
-  imageUrl?: string,
-  tenantId?: string,
-  barcode?: string
-) {
-  if (!imageUrl || isPlaceholderImageUrl(imageUrl)) return;
+// ============================================================================
+// CAMADA 2B: FILTRO LEXICAL DE FARMÁCIA (DOSAGEM, FORMA, QUANTIDADE, MARCA/LAB)
+// ============================================================================
 
-  try {
-    let query = supabaseAdmin
-      .from('products')
-      .update({
-        image: imageUrl,
-        updated_at: new Date().toISOString()
-      });
-
-    if (productId) {
-      query = query.eq('id', productId);
-    } else if (barcode) {
-      query = query.eq('barcode', barcode);
-    } else {
-      return;
-    }
-
-    if (tenantId) {
-      query = query.eq('tenant_id', tenantId);
-    }
-
-    const { error } = await query;
-    if (error) {
-      console.warn(`[EanImageService] Aviso ao atualizar coluna image do produto ${productId || barcode}:`, error.message);
-    }
-  } catch (err) {
-    console.warn(`[EanImageService] Exceção ao atualizar produto ${productId || barcode}:`, err);
-  }
+interface ExtractedPharmaTokens {
+  dosages: Set<string>;
+  packCounts: Set<string>;
+  forms: Set<string>;
+  labs: Set<string>;
+  coreWords: Set<string>;
 }
 
-/**
- * Processamento em lote para enriquecimento de fotos de produtos sem imagem.
- * Ignora automaticamente medicamentos Genéricos ou produtos que já possuem imagem válida / fabricante.
- */
-export async function syncEanImagesBatch(
-  supabaseAdmin: SupabaseClient,
-  options: BatchSyncOptions
-): Promise<BatchSyncSummary> {
-  const { tenantId, productIds, limit = 50, concurrency = 4 } = options;
+const STOPWORDS = new Set([
+  "de",
+  "da",
+  "do",
+  "das",
+  "dos",
+  "com",
+  "sem",
+  "para",
+  "por",
+  "em",
+  "na",
+  "no",
+  "nas",
+  "nos",
+  "a",
+  "o",
+  "e",
+  "ou",
+  "um",
+  "uma",
+  "uso",
+  "adulto",
+  "infantil",
+  "oral",
+  "topico",
+  "generico",
+  "gen",
+  "similar",
+  "medicamento",
+  "caixa",
+  "cx",
+  "frasco",
+  "fr",
+  "embalagem",
+  "emb",
+  "kit",
+  "leve",
+  "pague",
+  "oferta",
+  "promocao",
+  "unidade",
+  "unidades",
+  "un",
+  "unid",
+  "c",
+  "s",
+]);
 
-  let tenantLogos: Record<string, string> | null = null;
-  let customMfgs: string[] | null = null;
-  if (tenantId) {
-    try {
-      const { data: tRow } = await supabaseAdmin
-        .from('tenants')
-        .select('manufacturer_logos, custom_manufacturers')
-        .eq('id', tenantId)
-        .maybeSingle();
-      tenantLogos = tRow?.manufacturer_logos || null;
-      customMfgs = tRow?.custom_manufacturers || null;
-    } catch (_) {}
+const FORM_GROUPS: Array<{ group: string; patterns: RegExp[] }> = [
+  { group: "comprimido", patterns: [/\b(cpr|comp|comprimidos?|drg|drageas?|caplets?)\b/] },
+  { group: "capsula", patterns: [/\b(caps?|capsulas?)\b/] },
+  { group: "gotas", patterns: [/\b(gotas?|gts|solucao\s+oral\s+gotas?)\b/] },
+  { group: "xarope", patterns: [/\b(xarope|xpe|suspensao|solucao\s+oral|elixir)\b/] },
+  { group: "creme_pomada", patterns: [/\b(creme|pomada|gel\s+creme|gel\b|locao|ungueto|balsamo)\b/] },
+  { group: "spray", patterns: [/\b(spray|aerosol|aerossol|nasal)\b/] },
+  { group: "injetavel", patterns: [/\b(injetavel|inj|ampola|ampolas|seringa)\b/] },
+  { group: "colirio", patterns: [/\b(colirio|oftalmico|oftalmica)\b/] },
+  { group: "supositorio", patterns: [/\b(supositorio|supositorios)\b/] },
+  { group: "shampoo", patterns: [/\b(shampoo|xampu)\b/] },
+  { group: "condicionador", patterns: [/\b(condicionador)\b/] },
+  { group: "sabonete", patterns: [/\b(sabonete)\b/] },
+  { group: "desodorante", patterns: [/\b(desodorante|antitranspirante)\b/] },
+  { group: "protetor_solar", patterns: [/\b(protetor\s+solar|bloqueador\s+solar|fps\s*\d+)\b/] },
+  { group: "fralda", patterns: [/\b(fralda|fraldas)\b/] },
+  { group: "absorvente", patterns: [/\b(absorvente|absorventes)\b/] },
+];
+
+function normalizeDosageToken(rawNum: string, rawUnit: string): string {
+  const num = parseFloat(rawNum.replace(",", "."));
+  const unit = rawUnit.toLowerCase().replace("µ", "mc").replace("u", "mc");
+  if (!Number.isFinite(num) || num <= 0) return `${rawNum}${rawUnit}`;
+
+  // Normaliza g <-> mg para evitar falso conflito entre "1g" e "1000mg" ou "0,5g" e "500mg"
+  if (unit === "g" || unit === "gr") {
+    if (num <= 5) {
+      const mg = Math.round(num * 1000 * 100) / 100;
+      return `${mg}mg`;
+    }
+    return `${num}g`;
+  }
+  if (unit === "l") {
+    const ml = Math.round(num * 1000);
+    return `${ml}ml`;
+  }
+  if (unit === "iu") return `${num}ui`;
+  return `${num}${unit}`;
+}
+
+function extractPharmaTokens(text: string): ExtractedPharmaTokens {
+  const norm = normalizeText(text);
+  const dosages = new Set<string>();
+  const packCounts = new Set<string>();
+  const forms = new Set<string>();
+  const labs = new Set<string>();
+  const coreWords = new Set<string>();
+
+  // 1. Dosagens e concentrações (ex: 500mg, 1g, 20mg/ml, 100mcg, 200ml, 500ui, 2%)
+  const dosageRegex = /(\d+(?:[.,]\d+)?)\s*(mg\/ml|mg\/g|mcg\/ml|mg|mcg|ug|µg|gr|g|ml|l|ui|iu|%)\b/g;
+  let m: RegExpExecArray | null;
+  while ((m = dosageRegex.exec(norm)) !== null) {
+    dosages.add(normalizeDosageToken(m[1], m[2]));
   }
 
-  let query = supabaseAdmin
-    .from('products')
-    .select('id, name, barcode, image, tenant_id, drug_type, category, manufacturer')
-    .not('barcode', 'is', null)
-    .neq('barcode', '');
-
-  if (tenantId) {
-    query = query.eq('tenant_id', tenantId);
+  // 2. Quantidade na embalagem (ex: 10 cpr, 30 caps, 20 envelopes, 60 un)
+  const packRegex =
+    /(?:\bc\/?\s*|\bcom\s+)?(\d{1,4})\s*(cpr|comp|comprimidos?|caps?|capsulas?|drg|drageas?|env|envelopes?|saches?|amp|ampolas?|flaconetes?|tiras?|unid|unidades?|un|frascos?|fr|blisters?)\b/g;
+  while ((m = packRegex.exec(norm)) !== null) {
+    const qty = parseInt(m[1], 10);
+    if (qty > 0 && qty <= 2000) {
+      packCounts.add(String(qty));
+    }
   }
 
-  if (productIds && productIds.length > 0) {
-    const safeIds = productIds.slice(0, Math.min(limit, 100));
-    query = query.in('id', safeIds);
-  } else {
-    query = query.or('image.is.null,image.eq.,image.ilike.%placeholder%,image.ilike.%sem-foto%,image.ilike.%no-image%');
+  // 3. Forma farmacêutica / tipo de produto
+  for (const fg of FORM_GROUPS) {
+    if (fg.patterns.some((p) => p.test(norm))) {
+      forms.add(fg.group);
+    }
   }
 
-  query = query.limit(Math.min(limit, 100));
+  // 4. Laboratórios conhecidos
+  for (const lab of KNOWN_GENERIC_MANUFACTURERS) {
+    const escaped = lab.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    if (new RegExp(`\\b${escaped}\\b`, "i").test(norm)) {
+      // Normaliza sinônimos de laboratório
+      const canonical =
+        lab === "neoquimica"
+          ? "neo quimica"
+          : lab === "novaquimica"
+          ? "nova quimica"
+          : lab === "uniaoquimica"
+          ? "uniao quimica"
+          : lab === "prati" || lab === "prati-donaduzzi"
+          ? "prati donaduzzi"
+          : lab === "hertz"
+          ? "kley hertz"
+          : lab === "fqm"
+          ? "farmoquimica"
+          : lab;
+      labs.add(canonical);
+    }
+  }
 
-  const { data: rawProducts, error } = await query;
+  // 5. Palavras centrais (substâncias/marcas)
+  const stripped = norm
+    .replace(dosageRegex, " ")
+    .replace(/[^a-z0-9\s]/g, " ")
+    .split(/\s+/)
+    .filter((w) => w.length >= 3 && !/^\d+$/.test(w) && !STOPWORDS.has(w));
+  for (const w of stripped) {
+    coreWords.add(w);
+  }
 
-  if (error || !rawProducts || rawProducts.length === 0) {
-    if (error) {
-      console.error('[EanImageService] Erro ao buscar produtos para lote:', error);
+  return { dosages, packCounts, forms, labs, coreWords };
+}
+
+function setsOverlap<T>(a: Set<T>, b: Set<T>): boolean {
+  for (const item of a) {
+    if (b.has(item)) return true;
+  }
+  return false;
+}
+
+function evaluateLexicalMatch(
+  target: { productName?: string; manufacturer?: string; presentation?: string; drugType?: string },
+  candidate: { title?: string; brand?: string; url?: string; eanMatched?: boolean; sourceTier: CandidateSourceTier },
+  cleanEan: string
+): {
+  lexicalScore: number;
+  warnings: string[];
+  hardConflict: boolean;
+  conflictReason?: string;
+} {
+  const targetText = [target.productName, target.presentation, target.manufacturer]
+    .filter(Boolean)
+    .join(" ");
+  const candidateText = [candidate.title, candidate.brand].filter(Boolean).join(" ");
+
+  if (!targetText.trim()) {
+    return { lexicalScore: 0, warnings: [], hardConflict: false };
+  }
+
+  // Quando a fonte é CDN por EAN direto (ex: Cosmos CDN sem texto), não dá para pontuar lexicalmente
+  // — nesse caso, a validação visual do Gemini Vision decidirá.
+  if (!candidateText.trim()) {
+    if (candidate.eanMatched) {
+      return {
+        lexicalScore: 0,
+        warnings: ["Fonte sem título textual (depende de validação visual)"],
+        hardConflict: false,
+      };
     }
     return {
-      total: 0,
-      processed: 0,
-      updated: 0,
-      failed: 0,
-      cached: 0,
-      skippedGeneric: 0,
-      results: []
+      lexicalScore: -40,
+      warnings: ["Candidato sem título e sem confirmação de EAN"],
+      hardConflict: true,
+      conflictReason: "Candidato web sem título nem confirmação de EAN",
     };
   }
 
-  // Filtra produtos que já têm foto válida ou que são medicamentos Genéricos / com foto de fabricante
-  let skippedGeneric = 0;
-  const productsToProcess = rawProducts.filter((prod: any) => {
-    const hasValidExistingPhoto = prod.image && String(prod.image).trim() !== '' && !isPlaceholderImageUrl(prod.image);
-    if (hasValidExistingPhoto) {
-      return false;
+  const tTokens = extractPharmaTokens(targetText);
+  const cTokens = extractPharmaTokens(candidateText);
+  const warnings: string[] = [];
+  let score = 0;
+  let hardConflict = false;
+  let conflictReason: string | undefined;
+
+  // 1. Correspondência de dosagem (CRÍTICO)
+  if (tTokens.dosages.size > 0 && cTokens.dosages.size > 0) {
+    if (setsOverlap(tTokens.dosages, cTokens.dosages)) {
+      score += 22;
+    } else {
+      const msg = `Dosagem conflitante (esperado ${Array.from(tTokens.dosages).join("/")}, candidato ${Array.from(cTokens.dosages).join("/")})`;
+      warnings.push(msg);
+      score -= 60;
+      hardConflict = true;
+      conflictReason = msg;
     }
-    if (isGenericMedicationProduct(prod, tenantLogos, customMfgs)) {
-      skippedGeneric++;
-      return false;
+  }
+
+  // 2. Correspondência de forma farmacêutica (CRÍTICO)
+  if (tTokens.forms.size > 0 && cTokens.forms.size > 0) {
+    if (setsOverlap(tTokens.forms, cTokens.forms)) {
+      score += 15;
+    } else {
+      const msg = `Forma farmacêutica incompatível (esperado ${Array.from(tTokens.forms).join("/")}, candidato ${Array.from(cTokens.forms).join("/")})`;
+      warnings.push(msg);
+      score -= 55;
+      hardConflict = true;
+      conflictReason = conflictReason || msg;
     }
-    return true;
+  }
+
+  // 3. Correspondência de quantidade na embalagem (ex: 10cpr vs 30cpr)
+  if (tTokens.packCounts.size > 0 && cTokens.packCounts.size > 0) {
+    if (setsOverlap(tTokens.packCounts, cTokens.packCounts)) {
+      score += 12;
+    } else {
+      const msg = `Quantidade divergente (esperado ${Array.from(tTokens.packCounts).join("/")}, candidato ${Array.from(cTokens.packCounts).join("/")})`;
+      warnings.push(msg);
+      score -= 32;
+      // Para fontes web/marketplace sem EAN confirmado, divergência de quantidade é conflito rígido
+      if (!candidate.eanMatched) {
+        hardConflict = true;
+        conflictReason = conflictReason || msg;
+      }
+    }
+  }
+
+  // 4. Correspondência de laboratório / marca
+  if (tTokens.labs.size > 0 && cTokens.labs.size > 0) {
+    if (setsOverlap(tTokens.labs, cTokens.labs)) {
+      score += 18;
+    } else {
+      const msg = `Laboratório conflitante (esperado ${Array.from(tTokens.labs).join("/")}, candidato ${Array.from(cTokens.labs).join("/")})`;
+      warnings.push(msg);
+      score -= 55;
+      hardConflict = true;
+      conflictReason = conflictReason || msg;
+    }
+  }
+
+  // 5. Sobreposição de palavras centrais do nome do produto
+  const tCore = Array.from(tTokens.coreWords);
+  if (tCore.length > 0) {
+    let matchedWords = 0;
+    for (const w of tCore) {
+      if (
+        cTokens.coreWords.has(w) ||
+        Array.from(cTokens.coreWords).some((cw) => cw.startsWith(w) || w.startsWith(cw))
+      ) {
+        matchedWords++;
+      }
+    }
+    const overlapRatio = matchedWords / tCore.length;
+    if (matchedWords === 0) {
+      const eanInText = normalizeText(candidateText).includes(cleanEan);
+      if (!eanInText) {
+        const msg = "Nome do candidato não corresponde ao produto cadastrado";
+        warnings.push(msg);
+        score -= 50;
+        hardConflict = true;
+        conflictReason = conflictReason || msg;
+      }
+    } else if (overlapRatio >= 0.6) {
+      score += 20;
+    } else if (overlapRatio >= 0.35) {
+      score += 10;
+    } else {
+      score -= 10;
+      warnings.push("Baixa correspondência nominal com o título do candidato");
+      if (candidate.sourceTier === "web_search" && !candidate.eanMatched && matchedWords < 2 && tCore.length >= 3) {
+        hardConflict = true;
+        conflictReason = conflictReason || "Baixa correspondência nominal em busca web";
+      }
+    }
+  }
+
+  return { lexicalScore: score, warnings, hardConflict, conflictReason };
+}
+
+// ============================================================================
+// CAMADA 2A: PROVEDORES MULTI-CANDIDATO (VTEX, COSMOS, OPEN FACTS, ML, BING)
+// ============================================================================
+
+const VTEX_PHARMACY_ENDPOINTS = [
+  {
+    name: "Drogaria São Paulo",
+    baseUrl: "https://www.drogariasaopaulo.com.br/api/catalog_system/pub/products/search?fq=alternateIds_Ean:",
+    score: 96,
+  },
+  {
+    name: "Drogarias Pacheco",
+    baseUrl: "https://www.drogariaspacheco.com.br/api/catalog_system/pub/products/search?fq=alternateIds_Ean:",
+    score: 96,
+  },
+  {
+    name: "Pague Menos",
+    baseUrl: "https://www.paguemenos.com.br/api/catalog_system/pub/products/search?fq=alternateIds_Ean:",
+    score: 95,
+  },
+  {
+    name: "Drogaria Araújo",
+    baseUrl: "https://www.araujo.com.br/api/catalog_system/pub/products/search?fq=alternateIds_Ean:",
+    score: 95,
+  },
+  {
+    name: "Farmácias Nissei",
+    baseUrl: "https://www.farmaciasnissei.com.br/api/catalog_system/pub/products/search?fq=alternateIds_Ean:",
+    score: 93,
+  },
+  {
+    name: "Panvel",
+    baseUrl: "https://www.panvel.com/api/catalog_system/pub/products/search?fq=alternateIds_Ean:",
+    score: 94,
+  },
+  {
+    name: "Drogaria Venancio",
+    baseUrl: "https://www.drogariavenancio.com.br/api/catalog_system/pub/products/search?fq=alternateIds_Ean:",
+    score: 93,
+  },
+];
+
+const TRUSTED_PHARMACY_DOMAINS = [
+  "drogasil.com.br",
+  "drogaraia.com.br",
+  "drogariasaopaulo.com.br",
+  "drogariaspacheco.com.br",
+  "paguemenos.com.br",
+  "panvel.com",
+  "araujo.com.br",
+  "farmaciasnissei.com.br",
+  "drogariavenancio.com.br",
+  "ultrafarma.com.br",
+  "farmadelivery.com.br",
+  "drogariasaojoao.com.br",
+  "farmaciasapp.com.br",
+  "onofre.com.br",
+  "drogariacatarinense.com.br",
+  "drogariaminasbrasil.com.br",
+  "drogariaglobo.com.br",
+  "drogariaiguatemi.com.br",
+  "cdn-cosmos.bluesoft.com.br",
+  "vteximg.com.br",
+  "vtexassets.com",
+];
+
+function isTrustedPharmacyDomain(urlStr?: string): boolean {
+  if (!urlStr) return false;
+  const lower = urlStr.toLowerCase();
+  return TRUSTED_PHARMACY_DOMAINS.some((d) => lower.includes(d));
+}
+
+async function collectVtexPharmacyCandidates(cleanEan: string): Promise<RawCandidate[]> {
+  const queries = VTEX_PHARMACY_ENDPOINTS.map(async (pharmacy): Promise<RawCandidate | null> => {
+    try {
+      const res = await fetchWithTimeout(
+        `${pharmacy.baseUrl}${encodeURIComponent(cleanEan)}`,
+        { headers: { Accept: "application/json" } },
+        5000
+      );
+      if (!res.ok) return null;
+      const data = await res.json();
+      if (!Array.isArray(data) || data.length === 0) return null;
+
+      for (const product of data) {
+        if (!Array.isArray(product?.items)) continue;
+        // CRÍTICO: localiza exatamente o SKU (item) cujo EAN corresponde a cleanEan
+        const exactItem = product.items.find((it: any) => {
+          const itemEan = String(it?.ean || "").replace(/\D/g, "");
+          return itemEan === cleanEan;
+        });
+        if (!exactItem) continue;
+
+        const images = Array.isArray(exactItem.images) ? exactItem.images : [];
+        const validImg = images.find(
+          (img: any) => img?.imageUrl && !isPlaceholderImageUrl(img.imageUrl)
+        );
+        if (!validImg?.imageUrl) continue;
+
+        const cleanUrl = String(validImg.imageUrl).trim().replace(/^http:\/\//i, "https://");
+        const title = String(exactItem.nameComplete || product.productName || exactItem.name || "").trim();
+        const brand = String(product.brand || "").trim();
+
+        return {
+          id: `vtex_${pharmacy.name}_${crypto.createHash("md5").update(cleanUrl).digest("hex").slice(0, 8)}`,
+          url: cleanUrl,
+          source: `Rede ${pharmacy.name}`,
+          sourceTier: "pharmacy_vtex",
+          title,
+          brand,
+          eanMatched: true,
+          sourceScore: pharmacy.score,
+        };
+      }
+      return null;
+    } catch {
+      return null;
+    }
   });
 
-  if (productsToProcess.length === 0) {
+  const settled = await Promise.allSettled(queries);
+  const out: RawCandidate[] = [];
+  for (const s of settled) {
+    if (s.status === "fulfilled" && s.value) {
+      out.push(s.value);
+    }
+  }
+  return out;
+}
+
+async function collectCosmosCandidates(cleanEan: string): Promise<RawCandidate[]> {
+  const results: RawCandidate[] = [];
+  const token = String(process.env.COSMOS_API_TOKEN || "").trim();
+
+  if (token) {
+    try {
+      const res = await fetchWithTimeout(
+        `https://api.cosmos.bluesoft.com.br/gtins/${encodeURIComponent(cleanEan)}.json`,
+        {
+          headers: {
+            "X-Cosmos-Token": token,
+            Accept: "application/json",
+          },
+        },
+        5000
+      );
+      if (res.ok) {
+        const data: any = await res.json();
+        const thumb = String(data?.thumbnail || "").trim();
+        if (thumb && !isPlaceholderImageUrl(thumb)) {
+          results.push({
+            id: `cosmos_api_${cleanEan}`,
+            url: thumb.replace(/^http:\/\//i, "https://"),
+            source: "Cosmos Bluesoft API",
+            sourceTier: "cosmos",
+            title: String(data?.description || "").trim(),
+            brand: String(data?.brand?.name || "").trim(),
+            eanMatched: true,
+            sourceScore: 91,
+          });
+        }
+      }
+    } catch {
+      // segue para CDN
+    }
+  }
+
+  // Cosmos CDN público (sempre validado depois por filtros técnicos + Gemini Vision!)
+  const cdnUrl = `https://cdn-cosmos.bluesoft.com.br/products/${cleanEan}`;
+  if (!results.some((r) => r.url === cdnUrl)) {
+    results.push({
+      id: `cosmos_cdn_${cleanEan}`,
+      url: cdnUrl,
+      source: "Cosmos Bluesoft CDN",
+      sourceTier: "cosmos",
+      eanMatched: true,
+      sourceScore: 80,
+    });
+  }
+
+  return results;
+}
+
+async function collectOpenFactsCandidates(cleanEan: string): Promise<RawCandidate[]> {
+  const endpoints = [
+    {
+      name: "OpenBeautyFacts",
+      url: `https://world.openbeautyfacts.org/api/v0/product/${encodeURIComponent(cleanEan)}.json`,
+      score: 79,
+    },
+    {
+      name: "OpenFoodFacts",
+      url: `https://world.openfoodfacts.org/api/v0/product/${encodeURIComponent(cleanEan)}.json`,
+      score: 77,
+    },
+  ];
+
+  const settled = await Promise.allSettled(
+    endpoints.map(async (ep): Promise<RawCandidate | null> => {
+      try {
+        const res = await fetchWithTimeout(ep.url, { headers: { Accept: "application/json" } }, 4500);
+        if (!res.ok) return null;
+        const data: any = await res.json();
+        if (data?.status !== 1 || !data?.product) return null;
+        const p = data.product;
+        const img = p.image_front_url || p.image_url || p.selected_images?.front?.display?.pt || p.selected_images?.front?.display?.en;
+        if (!img || isPlaceholderImageUrl(img)) return null;
+        const title = [p.product_name_pt || p.product_name, p.quantity].filter(Boolean).join(" ").trim();
+        const brand = String(p.brands || "").trim();
+        return {
+          id: `${ep.name.toLowerCase()}_${cleanEan}`,
+          url: String(img).trim().replace(/^http:\/\//i, "https://"),
+          source: ep.name,
+          sourceTier: "open_facts",
+          title,
+          brand,
+          eanMatched: true,
+          sourceScore: ep.score,
+        };
+      } catch {
+        return null;
+      }
+    })
+  );
+
+  const out: RawCandidate[] = [];
+  for (const s of settled) {
+    if (s.status === "fulfilled" && s.value) out.push(s.value);
+  }
+  return out;
+}
+
+async function collectMercadoLivreCandidates(cleanEan: string): Promise<RawCandidate[]> {
+  const urls = [
+    {
+      url: `https://api.mercadolibre.com/sites/MLB/search?product_identifier=${encodeURIComponent(cleanEan)}&limit=3`,
+      exactId: true,
+      score: 76,
+    },
+    {
+      url: `https://api.mercadolibre.com/sites/MLB/search?q=${encodeURIComponent(cleanEan)}&limit=3`,
+      exactId: false,
+      score: 64,
+    },
+  ];
+
+  const out: RawCandidate[] = [];
+  for (const entry of urls) {
+    try {
+      const res = await fetchWithTimeout(entry.url, { headers: { Accept: "application/json" } }, 4500);
+      if (!res.ok) continue;
+      const data: any = await res.json();
+      const items = Array.isArray(data?.results) ? data.results : [];
+      for (const item of items.slice(0, 2)) {
+        const rawThumb = String(item?.thumbnail || "").trim();
+        if (!rawThumb || isPlaceholderImageUrl(rawThumb)) continue;
+        const highResUrl = rawThumb
+          .replace(/^http:\/\//i, "https://")
+          .replace(/-I\.(jpg|jpeg|webp|png)$/i, "-O.$1");
+        const title = String(item?.title || "").trim();
+        const permalink = String(item?.permalink || "");
+        const hasEanInItem = entry.exactId || title.includes(cleanEan) || permalink.includes(cleanEan);
+        out.push({
+          id: `ml_${crypto.createHash("md5").update(highResUrl).digest("hex").slice(0, 8)}`,
+          url: highResUrl,
+          source: "Mercado Livre",
+          sourceTier: "marketplace",
+          title,
+          eanMatched: hasEanInItem,
+          sourceScore: hasEanInItem ? entry.score : entry.score - 8,
+        });
+      }
+      if (out.length >= 2) break;
+    } catch {
+      // ignora erro de rede do ML
+    }
+  }
+  return out;
+}
+
+async function collectBingImageCandidates(
+  cleanEan: string,
+  productName?: string
+): Promise<RawCandidate[]> {
+  const out: RawCandidate[] = [];
+  const shortName = String(productName || "")
+    .replace(/[^\p{L}\p{N}\s]/gu, " ")
+    .trim()
+    .split(/\s+/)
+    .slice(0, 5)
+    .join(" ");
+  const query = shortName ? `"${cleanEan}" ${shortName}` : `"${cleanEan}"`;
+
+  try {
+    const bingUrl = `https://www.bing.com/images/search?q=${encodeURIComponent(query)}&form=HDRSC2&first=1`;
+    const res = await fetchWithTimeout(bingUrl, {}, 5500);
+    if (!res.ok) return out;
+    const html = await res.text();
+
+    const regex = /m="({[^"]+})"/g;
+    let match: RegExpExecArray | null;
+    while ((match = regex.exec(html)) !== null && out.length < 5) {
+      try {
+        const decoded = match[1]
+          .replace(/&quot;/g, '"')
+          .replace(/&amp;/g, "&")
+          .replace(/&#39;/g, "'");
+        const json = JSON.parse(decoded);
+        const murl = String(json?.murl || "").trim();
+        const title = String(json?.t || "").trim();
+        const purl = String(json?.purl || "").trim();
+
+        if (!murl || !murl.startsWith("http") || isPlaceholderImageUrl(murl)) continue;
+
+        const eanInMeta =
+          murl.includes(cleanEan) || purl.includes(cleanEan) || title.includes(cleanEan);
+        const trustedDomain = isTrustedPharmacyDomain(murl) || isTrustedPharmacyDomain(purl);
+
+        // Regra anti-lixo: sem título E sem EAN na URL/domínio confiável -> descarta!
+        if (!title && !eanInMeta && !trustedDomain) continue;
+
+        out.push({
+          id: `bing_${crypto.createHash("md5").update(murl).digest("hex").slice(0, 8)}`,
+          url: murl.replace(/^http:\/\//i, "https://"),
+          source: trustedDomain ? "Busca Web (Farmácia)" : "Busca Web (Bing)",
+          sourceTier: "web_search",
+          title,
+          eanMatched: eanInMeta,
+          sourceScore: (trustedDomain ? 72 : 55) + (eanInMeta ? 12 : 0),
+        });
+      } catch {
+        // ignora JSON malformado no HTML do Bing
+      }
+    }
+  } catch {
+    // falha silenciosa na busca web
+  }
+
+  return out;
+}
+
+async function collectAndRankCandidates(
+  cleanEan: string,
+  context: ProductSearchContext,
+  rejectedUrls: Set<string>
+): Promise<{
+  ranked: RankedCandidate[];
+  discardedConflicts: Array<{ source: string; url: string; reason: string }>;
+}> {
+  const allRaw: RawCandidate[] = [];
+
+  // Se o chamador passou uma URL externa explícita (ex: /api/products/save-external-image),
+  // ainda assim passa pelo funil técnico + lexical + Gemini Vision!
+  if (context.externalUrl && /^https?:\/\//i.test(context.externalUrl)) {
+    allRaw.push({
+      id: `ext_${crypto.createHash("md5").update(context.externalUrl).digest("hex").slice(0, 8)}`,
+      url: context.externalUrl.trim(),
+      source: "URL Externa",
+      sourceTier: "external",
+      title: context.productName,
+      brand: context.manufacturer,
+      eanMatched: context.externalUrl.includes(cleanEan),
+      sourceScore: 70,
+    });
+  } else {
+    // Executa provedores em paralelo por ondas para máxima velocidade e precisão:
+    // Onda 1: Redes farmacêuticas VTEX + Cosmos + OpenFacts
+    const [vtexRes, cosmosRes, openFactsRes] = await Promise.all([
+      collectVtexPharmacyCandidates(cleanEan),
+      collectCosmosCandidates(cleanEan),
+      collectOpenFactsCandidates(cleanEan),
+    ]);
+    allRaw.push(...vtexRes, ...cosmosRes, ...openFactsRes);
+
+    // Onda 2: Mercado Livre + Bing Images (só se ainda temos menos de 3 candidatos fortes de farmácia)
+    const strongPharmacyCount = vtexRes.length + openFactsRes.length;
+    if (strongPharmacyCount < 3) {
+      const [mlRes, bingRes] = await Promise.all([
+        collectMercadoLivreCandidates(cleanEan),
+        collectBingImageCandidates(cleanEan, context.productName),
+      ]);
+      allRaw.push(...mlRes, ...bingRes);
+    }
+  }
+
+  // Deduplica URLs e remove URLs da blacklist deste EAN
+  const seenUrls = new Set<string>();
+  const deduped: RawCandidate[] = [];
+  for (const c of allRaw) {
+    const cleanUrl = c.url.trim();
+    const normUrl = cleanUrl.toLowerCase();
+    if (!cleanUrl || seenUrls.has(normUrl)) continue;
+    if (rejectedUrls.has(cleanUrl) || rejectedUrls.has(normUrl)) continue;
+    if (isPlaceholderImageUrl(cleanUrl)) continue;
+    seenUrls.add(normUrl);
+    deduped.push({ ...c, url: cleanUrl });
+  }
+
+  const ranked: RankedCandidate[] = [];
+  const discardedConflicts: Array<{ source: string; url: string; reason: string }> = [];
+
+  for (const c of deduped) {
+    const lex = evaluateLexicalMatch(
+      {
+        productName: context.productName,
+        manufacturer: context.manufacturer,
+        presentation: context.presentation,
+        drugType: context.drugType,
+      },
+      c,
+      cleanEan
+    );
+
+    if (lex.hardConflict) {
+      discardedConflicts.push({
+        source: c.source,
+        url: c.url,
+        reason: lex.conflictReason || "Conflito lexical com o produto",
+      });
+      continue;
+    }
+
+    ranked.push({
+      ...c,
+      lexicalScore: lex.lexicalScore,
+      lexicalWarnings: lex.warnings,
+      lexicalHardConflict: false,
+      combinedPreScore: c.sourceScore + lex.lexicalScore + (c.eanMatched ? 8 : 0),
+    });
+  }
+
+  ranked.sort((a, b) => b.combinedPreScore - a.combinedPreScore);
+  return { ranked: ranked.slice(0, 5), discardedConflicts };
+}
+
+// ============================================================================
+// CAMADA 3: VALIDAÇÃO VISUAL COM GEMINI VISION (@google/genai)
+// ============================================================================
+
+async function resolveVisionModelCandidates(apiKey: string): Promise<string[]> {
+  const ordered: string[] = [];
+  const seen = new Set<string>();
+
+  const pushSafe = (m?: string | null) => {
+    const clean = String(m || "").trim();
+    if (!clean) return;
+    const lower = clean.toLowerCase();
+    if (isLegacyOrDeprecatedGeminiName(lower)) return;
+    if (seen.has(lower)) return;
+    seen.add(lower);
+    ordered.push(clean);
+  };
+
+  // Preferência para modelos rápidos/multimodais suportados
+  try {
+    const discovered = await resolveGeminiCandidateModels({
+      apiKey,
+      includePro: false,
+    });
+    for (const m of discovered) {
+      pushSafe(m);
+    }
+  } catch {
+    // fallback estático moderno abaixo
+  }
+
+  // Adiciona modelos padrão recomendados no final se ainda não estiverem presentes
+  pushSafe("gemini-4-hydrogen");
+  pushSafe("gemini-3.1-flash-lite");
+  pushSafe("gemini-flash-latest");
+
+  return ordered.slice(0, 3);
+}
+
+function normalizeTriState(val: unknown): VisionTriState {
+  if (val === true) return "true";
+  if (val === false) return "false";
+  const s = String(val || "").toLowerCase().trim();
+  if (s === "true" || s === "match" || s === "sim") return "true";
+  if (s === "false" || s === "mismatch" || s === "nao" || s === "não") return "false";
+  return "unknown";
+}
+
+function isVisionApproved(vision?: VisionValidationResult | null): boolean {
+  if (!vision) return false;
+  return (
+    vision.isProductPhoto === true &&
+    vision.matchesProduct === true &&
+    vision.matchesDosageAndQuantity !== "false" &&
+    vision.matchesBrandOrLab !== "false" &&
+    Number(vision.confidence) >= VISION_AUTO_APPROVE_MIN_CONFIDENCE
+  );
+}
+
+export async function validateProductImageWithVision(params: {
+  buffer: Buffer;
+  contentType: "image/jpeg" | "image/png" | "image/webp";
+  ean: string;
+  productName?: string;
+  manufacturer?: string;
+  presentation?: string;
+  drugType?: string;
+  candidateSource?: string;
+  candidateTitle?: string;
+  candidateBrand?: string;
+}): Promise<{ ok: boolean; result?: VisionValidationResult; reason?: string }> {
+  const apiKey = String(process.env.GEMINI_API_KEY || "").trim();
+  if (!apiKey) {
     return {
-      total: rawProducts.length,
-      processed: rawProducts.length,
-      updated: 0,
-      failed: 0,
-      cached: 0,
-      skippedGeneric,
-      results: []
+      ok: false,
+      reason: "Chave GEMINI_API_KEY não configurada para validação visual",
     };
   }
 
-  const results: EanImageResult[] = [];
-  let updated = 0;
-  let cached = 0;
-  let failed = 0;
+  const models = await resolveVisionModelCandidates(apiKey);
+  if (models.length === 0) {
+    return {
+      ok: false,
+      reason: "Nenhum modelo Gemini Vision disponível no momento",
+    };
+  }
 
-  const safeConcurrency = Math.min(concurrency || 2, 2);
-  for (let i = 0; i < productsToProcess.length; i += safeConcurrency) {
-    const chunk = productsToProcess.slice(i, i + safeConcurrency);
-    const chunkResults: EanImageResult[] = [];
+  const ai = new GoogleGenAI({
+    apiKey,
+    httpOptions: { headers: { "User-Agent": "aistudio-build" } },
+  });
 
-    for (const prod of chunk) {
-      const res = await fetchAndStoreProductImageByEan(
-        supabaseAdmin,
-        prod.barcode,
-        prod.name,
-        prod.tenant_id,
-        prod.id
-      );
+  const base64Image = params.buffer.toString("base64");
+  const promptText = [
+    "Você é um auditor farmacêutico rigoroso de catálogo de drogarias no Brasil.",
+    "Analise a imagem enviada e decida se ela é REALMENTE a foto da embalagem/produto abaixo.",
+    "",
+    "DADOS DO PRODUTO CADASTRADO NA LOJA:",
+    `- EAN/GTIN: ${params.ean}`,
+    `- Nome: ${params.productName || "(não informado)"}`,
+    `- Marca / Laboratório: ${params.manufacturer || "(não informado)"}`,
+    `- Apresentação / Embalagem: ${params.presentation || "(não informado)"}`,
+    `- Tipo: ${params.drugType || "(não informado)"}`,
+    "",
+    "METADADOS DO CANDIDATO ENCONTRADO:",
+    `- Fonte: ${params.candidateSource || "desconhecida"}`,
+    `- Título da fonte: ${params.candidateTitle || "(sem título)"}`,
+    `- Marca da fonte: ${params.candidateBrand || "(não informada)"}`,
+    "",
+    "REGRAS ESTRITAS (NA DÚVIDA, REPROVE):",
+    "1. isProductPhoto = false se for logo de farmácia, banner promocional, ícone, texto genérico, ilustração artificial estranha, imagem corrompida, ou foto de prateleira/pessoa sem foco claro no produto.",
+    "2. matchesProduct = false se for outro produto, outro princípio ativo, outra linha/versão (ex.: adulto vs infantil, dia vs noite, shampoo vs condicionador, versão diferente).",
+    "3. matchesDosageAndQuantity: retorne 'false' se na embalagem estiver legível uma dosagem diferente (ex.: 500mg vs 1g, 20mg vs 40mg, 120ml vs 240ml), quantidade diferente (ex.: 10 cpr vs 30 cpr) ou forma farmacêutica diferente (ex.: gotas vs comprimidos, creme vs pomada). Retorne 'true' se confirmar na embalagem. Retorne 'unknown' apenas se não for legível na imagem.",
+    "4. matchesBrandOrLab: retorne 'false' se na embalagem aparecer outro laboratório ou outra marca (especialmente em genéricos/similares: Medley vs EMS vs Neo Química vs Eurofarma vs Cimed). Retorne 'true' se confirmar. Retorne 'unknown' se não estiver legível ou não tiver sido informado.",
+    "5. confidence (0 a 100): dê >= 85 APENAS quando tiver alta certeza visual de que é exatamente este produto. Se houver qualquer divergência de dosagem, quantidade, forma ou laboratório, confidence DEVE ser <= 35.",
+    "6. reason: explicação curta e direta em português (máximo 130 caracteres).",
+  ].join("\n");
 
-      if (res.success) {
-        if (res.source === 'supabase_cache' || res.source === 'supabase_cross_tenant') {
-          cached++;
-        }
-        updated++;
-      } else if (res.skippedGeneric) {
-        skippedGeneric++;
-      } else {
-        failed++;
+  const responseSchema = {
+    type: Type.OBJECT,
+    properties: {
+      isProductPhoto: { type: Type.BOOLEAN },
+      matchesProduct: { type: Type.BOOLEAN },
+      matchesDosageAndQuantity: {
+        type: Type.STRING,
+        enum: ["true", "false", "unknown"],
+      },
+      matchesBrandOrLab: {
+        type: Type.STRING,
+        enum: ["true", "false", "unknown"],
+      },
+      confidence: { type: Type.NUMBER },
+      reason: { type: Type.STRING },
+    },
+    required: [
+      "isProductPhoto",
+      "matchesProduct",
+      "matchesDosageAndQuantity",
+      "matchesBrandOrLab",
+      "confidence",
+      "reason",
+    ],
+  };
+
+  let lastError = "Falha na validação visual";
+
+  for (const model of models) {
+    try {
+      const isGemini4 = /^gemini-4/i.test(model);
+      const config: Record<string, any> = {
+        responseMimeType: "application/json",
+        responseSchema,
+      };
+      if (isGemini4) {
+        config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
       }
 
-      chunkResults.push(res);
-      await new Promise(resolve => setTimeout(resolve, 250));
-    }
+      const callPromise = ai.models.generateContent({
+        model,
+        contents: [
+          {
+            role: "user",
+            parts: [
+              {
+                inlineData: {
+                  data: base64Image,
+                  mimeType: params.contentType,
+                },
+              },
+              { text: promptText },
+            ],
+          },
+        ],
+        config,
+      });
 
-    results.push(...chunkResults);
+      const response = await Promise.race([
+        callPromise,
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error("Timeout na validação visual Gemini")), VISION_TIMEOUT_MS)
+        ),
+      ]);
 
-    if (i + safeConcurrency < productsToProcess.length) {
-      await new Promise(resolve => setTimeout(resolve, 400));
+      const rawText = String((response as any)?.text || "").trim();
+      if (!rawText) {
+        lastError = `Resposta vazia do modelo ${model}`;
+        continue;
+      }
+
+      const cleanedJson = rawText
+        .replace(/^```json\s*/i, "")
+        .replace(/^```\s*/i, "")
+        .replace(/```$/i, "")
+        .trim();
+      const parsed = JSON.parse(cleanedJson);
+
+      const confidence = Math.max(
+        0,
+        Math.min(100, Math.round(Number(parsed.confidence) || 0))
+      );
+
+      const result: VisionValidationResult = {
+        isProductPhoto: Boolean(parsed.isProductPhoto),
+        matchesProduct: Boolean(parsed.matchesProduct),
+        matchesDosageAndQuantity: normalizeTriState(parsed.matchesDosageAndQuantity),
+        matchesBrandOrLab: normalizeTriState(parsed.matchesBrandOrLab),
+        confidence,
+        reason: String(parsed.reason || "Avaliação visual concluída").trim().slice(0, 180),
+        modelUsed: model,
+      };
+
+      return { ok: true, result };
+    } catch (err: any) {
+      const msg = String(err?.message || err || "erro desconhecido");
+      lastError = msg;
+      if (/404|not found|not supported|deprecated/i.test(msg)) {
+        blacklistUnavailableGeminiModel(model, msg, apiKey);
+      }
+      // tenta próximo modelo candidato
     }
   }
 
   return {
-    total: rawProducts.length,
-    processed: results.length + skippedGeneric,
-    updated,
-    failed,
-    cached,
-    skippedGeneric,
-    results
+    ok: false,
+    reason: `Validação visual indisponível (${lastError.slice(0, 90)}) — foto não salva automaticamente para evitar produto errado`,
+  };
+}
+
+// ============================================================================
+// CAMADA 4: STORAGE SUPABASE, METADADOS VERIFICADOS E BLACKLIST POR EAN
+// ============================================================================
+
+async function ensureProductsBucketExists(supabaseAdmin: SupabaseClient): Promise<void> {
+  if (bucketVerified) return;
+  try {
+    const { data: buckets } = await supabaseAdmin.storage.listBuckets();
+    const exists = buckets?.some((b: any) => b.name === STORAGE_BUCKET || b.id === STORAGE_BUCKET);
+    if (!exists) {
+      await supabaseAdmin.storage.createBucket(STORAGE_BUCKET, {
+        public: true,
+        fileSizeLimit: MAX_VALID_IMAGE_BYTES,
+        allowedMimeTypes: [
+          "image/jpeg",
+          "image/png",
+          "image/webp",
+          "application/json",
+        ],
+      });
+    }
+    bucketVerified = true;
+  } catch {
+    // bucket provavelmente já existe
+  }
+}
+
+function getEanImageStoragePath(cleanEan: string): string {
+  return `${EAN_FOLDER}/${cleanEan}.jpg`;
+}
+
+function getEanMetaStoragePath(cleanEan: string): string {
+  return `${EAN_FOLDER}/${cleanEan}.meta.json`;
+}
+
+export async function readEanImageMeta(
+  supabaseAdmin: SupabaseClient,
+  cleanEan: string,
+  bypassMemoryCache = false
+): Promise<EanImageMeta | null> {
+  const now = Date.now();
+  if (!bypassMemoryCache) {
+    const cached = metaMemoryCache.get(cleanEan);
+    if (cached && now - cached.ts < META_CACHE_TTL_MS) {
+      return cached.meta;
+    }
+  }
+
+  try {
+    const metaPath = getEanMetaStoragePath(cleanEan);
+    const { data, error } = await supabaseAdmin.storage.from(STORAGE_BUCKET).download(metaPath);
+    if (error || !data) {
+      metaMemoryCache.set(cleanEan, { meta: null, ts: now });
+      return null;
+    }
+    const text = await data.text();
+    const parsed = JSON.parse(text);
+    const meta: EanImageMeta = {
+      ean: cleanEan,
+      verified: Boolean(parsed?.verified),
+      confidence: Number(parsed?.confidence) || 0,
+      source: String(parsed?.source || ""),
+      sourceUrl: parsed?.sourceUrl ? String(parsed.sourceUrl) : undefined,
+      sha256: parsed?.sha256 ? String(parsed.sha256) : undefined,
+      reason: parsed?.reason ? String(parsed.reason) : undefined,
+      verifiedBy: parsed?.verifiedBy === "manual" ? "manual" : parsed?.verifiedBy === "vision" ? "vision" : undefined,
+      verifiedAt: parsed?.verifiedAt ? String(parsed.verifiedAt) : undefined,
+      invalidatedAt: parsed?.invalidatedAt ? String(parsed.invalidatedAt) : undefined,
+      rejectedUrls: Array.isArray(parsed?.rejectedUrls)
+        ? parsed.rejectedUrls.map((u: any) => String(u)).filter(Boolean)
+        : [],
+      rejectedHashes: Array.isArray(parsed?.rejectedHashes)
+        ? parsed.rejectedHashes.map((h: any) => String(h)).filter(Boolean)
+        : [],
+    };
+    metaMemoryCache.set(cleanEan, { meta, ts: now });
+    return meta;
+  } catch {
+    metaMemoryCache.set(cleanEan, { meta: null, ts: now });
+    return null;
+  }
+}
+
+async function writeEanImageMeta(
+  supabaseAdmin: SupabaseClient,
+  meta: EanImageMeta
+): Promise<void> {
+  try {
+    await ensureProductsBucketExists(supabaseAdmin);
+    const metaPath = getEanMetaStoragePath(meta.ean);
+    const payload = Buffer.from(JSON.stringify(meta, null, 2), "utf-8");
+    const { error } = await supabaseAdmin.storage
+      .from(STORAGE_BUCKET)
+      .upload(metaPath, payload, {
+        contentType: "application/json",
+        upsert: true,
+        cacheControl: "60",
+      });
+    if (error) {
+      console.warn(`[EAN Image] Aviso ao gravar sidecar meta.json para ${meta.ean}:`, error.message);
+    }
+    metaMemoryCache.set(meta.ean, { meta, ts: Date.now() });
+  } catch (err: any) {
+    console.warn(`[EAN Image] Falha ao gravar meta.json para ${meta.ean}:`, err?.message);
+  }
+}
+
+function isMetaVerified(meta: EanImageMeta | null | undefined): boolean {
+  if (!meta || !meta.verified) return false;
+  if (meta.sha256 && meta.rejectedHashes.includes(meta.sha256)) return false;
+  if (meta.sourceUrl && meta.rejectedUrls.includes(meta.sourceUrl)) return false;
+  if (meta.verifiedBy === "manual") return true;
+  return Number(meta.confidence || 0) >= VISION_AUTO_APPROVE_MIN_CONFIDENCE;
+}
+
+async function checkVerifiedSupabaseCache(
+  supabaseAdmin: SupabaseClient,
+  cleanEan: string,
+  meta: EanImageMeta | null
+): Promise<{ publicUrl: string; meta: EanImageMeta } | null> {
+  if (!isMetaVerified(meta) || !meta) return null;
+
+  try {
+    const filePath = getEanImageStoragePath(cleanEan);
+    const { data: urlData } = supabaseAdmin.storage.from(STORAGE_BUCKET).getPublicUrl(filePath);
+    if (!urlData?.publicUrl) return null;
+
+    // Confirma via HEAD rápido que o objeto existe no Storage e >= 4KB
+    const headRes = await fetchWithTimeout(urlData.publicUrl, { method: "HEAD" }, 4000);
+    if (!headRes.ok) return null;
+    const len = Number(headRes.headers.get("content-length") || 0);
+    if (len > 0 && len < MIN_VALID_IMAGE_BYTES) return null;
+
+    return { publicUrl: urlData.publicUrl, meta };
+  } catch {
+    return null;
+  }
+}
+
+async function checkVerifiedCrossTenantDbImage(
+  supabaseAdmin: SupabaseClient,
+  cleanEan: string,
+  meta: EanImageMeta | null
+): Promise<{ imageUrl: string; confidence: number; source: string } | null> {
+  // BLINDAGEM DE CACHE COMPARTILHADO:
+  // Jamais propaga imagem de outra loja sem verificação confirmada!
+  const rejectedUrls = new Set(meta?.rejectedUrls || []);
+
+  // Caso 1: a tabela products já tem colunas image_verified / image_confidence (SQL aditivo aplicado)
+  try {
+    const { data, error } = await supabaseAdmin
+      .from("products")
+      .select("image, image_verified, image_confidence, image_source")
+      .eq("barcode", cleanEan)
+      .eq("image_verified", true)
+      .not("image", "is", null)
+      .neq("image", "")
+      .limit(5);
+
+    if (!error && Array.isArray(data)) {
+      for (const row of data) {
+        const img = String(row?.image || "").trim();
+        const conf = Number(row?.image_confidence ?? 0);
+        if (!img || isPlaceholderImageUrl(img)) continue;
+        if (rejectedUrls.has(img) || rejectedUrls.has(img.toLowerCase())) continue;
+        if (!img.includes("/storage/v1/object/public/")) continue;
+        if (conf >= VISION_AUTO_APPROVE_MIN_CONFIDENCE || conf === 100) {
+          return {
+            imageUrl: img,
+            confidence: conf || 90,
+            source: String(row?.image_source || "Cache EAN Verificado (Rede)"),
+          };
+        }
+      }
+    }
+  } catch {
+    // Colunas opcionais ainda não existem — fallback seguro via meta.json acima
+  }
+
+  // Caso 2: ean_master_catalog com image_verified = true (se tabela existir)
+  try {
+    const { data, error } = await supabaseAdmin
+      .from("ean_master_catalog")
+      .select("image_url, image_verified, image_confidence, source")
+      .eq("ean", cleanEan)
+      .eq("image_verified", true)
+      .maybeSingle();
+
+    if (!error && data?.image_url) {
+      const img = String(data.image_url).trim();
+      const conf = Number(data.image_confidence ?? 0);
+      if (
+        img &&
+        !isPlaceholderImageUrl(img) &&
+        !rejectedUrls.has(img) &&
+        img.includes("/storage/v1/object/public/") &&
+        conf >= VISION_AUTO_APPROVE_MIN_CONFIDENCE
+      ) {
+        return {
+          imageUrl: img,
+          confidence: conf,
+          source: String(data.source || "Cache EAN Master Verificado"),
+        };
+      }
+    }
+  } catch {
+    // Tabela/colunas opcionais não existem
+  }
+
+  return null;
+}
+
+/**
+ * Usado pela sincronização ERP em lote (server.ts): retorna SOMENTE imagens
+ * de EANs GTIN válidos que possuem verificação confirmada (nunca propaga foto não verificada!).
+ */
+export async function resolveVerifiedEanImagesBatch(
+  supabaseAdmin: SupabaseClient,
+  rawBarcodes: string[]
+): Promise<Map<string, string>> {
+  const resultMap = new Map<string, string>();
+  const validPairs: Array<{ raw: string; clean: string }> = [];
+  const uniqueClean = new Set<string>();
+
+  for (const raw of rawBarcodes) {
+    const check = isValidGtin(raw);
+    if (check.valid && check.cleanEan) {
+      validPairs.push({ raw, clean: check.cleanEan });
+      uniqueClean.add(check.cleanEan);
+    }
+  }
+
+  const cleanList = Array.from(uniqueClean);
+  if (cleanList.length === 0) return resultMap;
+
+  // 1. Consulta em lote por coluna image_verified = true (quando existir no banco)
+  const verifiedByClean = new Map<string, string>();
+  try {
+    const { data, error } = await supabaseAdmin
+      .from("products")
+      .select("barcode, image, image_verified, image_confidence")
+      .in("barcode", cleanList)
+      .eq("image_verified", true)
+      .not("image", "is", null)
+      .neq("image", "")
+      .limit(cleanList.length * 2);
+
+    if (!error && Array.isArray(data)) {
+      for (const row of data) {
+        const clean = validateAndCleanEan(row.barcode);
+        const img = String(row.image || "").trim();
+        const conf = Number(row.image_confidence ?? 0);
+        if (
+          clean &&
+          img &&
+          !isPlaceholderImageUrl(img) &&
+          img.includes("/storage/v1/object/public/") &&
+          conf >= VISION_AUTO_APPROVE_MIN_CONFIDENCE &&
+          !verifiedByClean.has(clean)
+        ) {
+          verifiedByClean.set(clean, img);
+        }
+      }
+    }
+  } catch {
+    // Coluna opcional não existe — segue para sidecar Storage
+  }
+
+  // 2. Para EANs ainda não resolvidos, consulta sidecar meta.json em paralelo (concorrência controlada)
+  const remaining = cleanList.filter((c) => !verifiedByClean.has(c)).slice(0, 60);
+  const CONCURRENCY = 6;
+  for (let i = 0; i < remaining.length; i += CONCURRENCY) {
+    const slice = remaining.slice(i, i + CONCURRENCY);
+    await Promise.all(
+      slice.map(async (cleanEan) => {
+        const meta = await readEanImageMeta(supabaseAdmin, cleanEan);
+        if (isMetaVerified(meta)) {
+          const { data: urlData } = supabaseAdmin.storage
+            .from(STORAGE_BUCKET)
+            .getPublicUrl(getEanImageStoragePath(cleanEan));
+          if (urlData?.publicUrl) {
+            verifiedByClean.set(cleanEan, urlData.publicUrl);
+          }
+        }
+      })
+    );
+  }
+
+  for (const pair of validPairs) {
+    const img = verifiedByClean.get(pair.clean);
+    if (img) {
+      resultMap.set(pair.raw, img);
+      resultMap.set(pair.clean, img);
+    }
+  }
+
+  return resultMap;
+}
+
+async function uploadImageToSupabaseStorage(
+  supabaseAdmin: SupabaseClient,
+  storagePath: string,
+  buffer: Buffer,
+  contentType: "image/jpeg" | "image/png" | "image/webp"
+): Promise<string | null> {
+  await ensureProductsBucketExists(supabaseAdmin);
+
+  const { error: uploadError } = await supabaseAdmin.storage
+    .from(STORAGE_BUCKET)
+    .upload(storagePath, buffer, {
+      contentType,
+      upsert: true,
+      cacheControl: "31536000",
+    });
+
+  if (uploadError) {
+    console.error(`[EAN Image] Falha ao subir imagem ${storagePath}:`, uploadError.message);
+    return null;
+  }
+
+  const { data: urlData } = supabaseAdmin.storage.from(STORAGE_BUCKET).getPublicUrl(storagePath);
+  return urlData?.publicUrl || null;
+}
+
+async function persistProductImageUpdate(
+  supabaseAdmin: SupabaseClient,
+  params: {
+    tenantId?: string;
+    productId?: string;
+    imageUrl: string | null;
+    verified: boolean;
+    confidence?: number | null;
+    source?: string | null;
+  }
+): Promise<void> {
+  if (!params.tenantId || !params.productId) return;
+
+  // Tenta gravar com colunas estruturadas (image_verified, image_confidence, image_source).
+  // Se as colunas opcionais não existirem no banco, faz fallback transparente apenas para { image }.
+  const extendedPayload: Record<string, any> = {
+    image: params.imageUrl,
+    image_verified: params.verified,
+    image_confidence: params.confidence ?? null,
+    image_source: params.source ?? null,
+  };
+
+  const { error } = await supabaseAdmin
+    .from("products")
+    .update(extendedPayload)
+    .eq("id", params.productId)
+    .eq("tenant_id", params.tenantId);
+
+  if (error) {
+    const msg = String(error.message || "").toLowerCase();
+    if (msg.includes("column") || error.code === "42703" || msg.includes("schema cache")) {
+      await supabaseAdmin
+        .from("products")
+        .update({ image: params.imageUrl })
+        .eq("id", params.productId)
+        .eq("tenant_id", params.tenantId);
+    } else {
+      console.warn("[EAN Image] Erro ao atualizar produto no banco:", error.message);
+    }
+  }
+}
+
+async function upsertEanMasterCatalogSafe(
+  supabaseAdmin: SupabaseClient,
+  params: {
+    ean: string;
+    imageUrl: string;
+    verified: boolean;
+    confidence: number;
+    source: string;
+  }
+): Promise<void> {
+  try {
+    await supabaseAdmin.from("ean_master_catalog").upsert(
+      {
+        ean: params.ean,
+        image_url: params.imageUrl,
+        image_verified: params.verified,
+        image_confidence: params.confidence,
+        source: params.source,
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: "ean" }
+    );
+  } catch {
+    // Tabela opcional — sidecar Storage meta.json já garante persistência
+  }
+}
+
+// ============================================================================
+// FUNIL PRINCIPAL: BUSCA, VALIDAÇÃO VISUAL E PERSISTÊNCIA SEGURA
+// ============================================================================
+
+async function runEanSearchPipelineInternal(
+  supabaseAdmin: SupabaseClient,
+  rawEan: string,
+  context: ProductSearchContext = {}
+): Promise<EanImageResult> {
+  // 1. VALIDAÇÃO ESTRITA DE GTIN/EAN (Módulo-10 GS1)
+  const gtinCheck = isValidGtin(rawEan);
+  if (!gtinCheck.valid || !gtinCheck.cleanEan) {
+    return {
+      success: false,
+      status: "invalid_ean",
+      ean: String(rawEan || "").trim(),
+      reason: gtinCheck.reason || "EAN inválido",
+      error: gtinCheck.reason || "EAN inválido",
+    };
+  }
+  const cleanEan = gtinCheck.cleanEan;
+
+  // Regra de proteção para genéricos sem laboratório identificado em lote automático
+  if (
+    !context.skipGenericCheck &&
+    !context.externalUrl &&
+    isGenericProductWithoutKnownLab({
+      name: context.productName,
+      manufacturer: context.manufacturer,
+      drugType: context.drugType,
+    })
+  ) {
+    return {
+      success: false,
+      status: "skipped_generic",
+      ean: cleanEan,
+      reason:
+        "Medicamento genérico sem laboratório identificado no cadastro — informe o laboratório ou use busca manual com seleção visual.",
+      error: "Medicamento genérico sem laboratório identificado.",
+    };
+  }
+
+  // Carrega metadados / blacklist deste EAN
+  const existingMeta = await readEanImageMeta(supabaseAdmin, cleanEan, Boolean(context.forceRefresh));
+  const rejectedUrls = new Set<string>(
+    (existingMeta?.rejectedUrls || []).flatMap((u) => [u, u.toLowerCase()])
+  );
+  const rejectedHashes = new Set<string>(existingMeta?.rejectedHashes || []);
+
+  // 2. CACHE EAN VERIFICADO (0 chamadas externas / 0 chamadas Vision!)
+  if (!context.forceRefresh && !context.externalUrl && !context.returnCandidates) {
+    const cachedStorage = await checkVerifiedSupabaseCache(supabaseAdmin, cleanEan, existingMeta);
+    if (cachedStorage) {
+      await persistProductImageUpdate(supabaseAdmin, {
+        tenantId: context.tenantId,
+        productId: context.productId,
+        imageUrl: cachedStorage.publicUrl,
+        verified: true,
+        confidence: cachedStorage.meta.confidence || 95,
+        source: cachedStorage.meta.source || "Cache EAN Verificado",
+      });
+      return {
+        success: true,
+        status: "reused_verified_cache",
+        imageUrl: cachedStorage.publicUrl,
+        source: cachedStorage.meta.source || "Cache EAN Verificado",
+        cached: true,
+        confidence: cachedStorage.meta.confidence || 95,
+        reason: "Foto reaproveitada do cache EAN verificado",
+        ean: cleanEan,
+      };
+    }
+
+    const crossTenant = await checkVerifiedCrossTenantDbImage(supabaseAdmin, cleanEan, existingMeta);
+    if (crossTenant) {
+      await persistProductImageUpdate(supabaseAdmin, {
+        tenantId: context.tenantId,
+        productId: context.productId,
+        imageUrl: crossTenant.imageUrl,
+        verified: true,
+        confidence: crossTenant.confidence,
+        source: crossTenant.source,
+      });
+      return {
+        success: true,
+        status: "reused_verified_cache",
+        imageUrl: crossTenant.imageUrl,
+        source: crossTenant.source,
+        cached: true,
+        confidence: crossTenant.confidence,
+        reason: "Foto verificada reaproveitada da base EAN da rede",
+        ean: cleanEan,
+      };
+    }
+  }
+
+  // 3. COLETA MULTI-CANDIDATO + RANKING + FILTRO LEXICAL
+  const { ranked, discardedConflicts } = await collectAndRankCandidates(
+    cleanEan,
+    context,
+    rejectedUrls
+  );
+
+  if (ranked.length === 0) {
+    if (discardedConflicts.length > 0) {
+      const topReason = discardedConflicts[0].reason;
+      return {
+        success: false,
+        status: "rejected_low_confidence",
+        ean: cleanEan,
+        confidence: 0,
+        reason: `Candidatos descartados por divergência: ${topReason}`,
+        error: `Candidatos descartados por divergência: ${topReason}`,
+        candidates: [],
+      };
+    }
+    return {
+      success: false,
+      status: "not_found",
+      ean: cleanEan,
+      reason: "Nenhuma imagem elegível encontrada para este EAN",
+      error: "Nenhuma imagem encontrada para este EAN",
+      candidates: [],
+    };
+  }
+
+  // 4. DOWNLOAD + FILTRO TÉCNICO + VALIDAÇÃO VISUAL GEMINI VISION
+  const evaluatedPreviews: EanCandidatePreview[] = [];
+  const seenHashes = new Set<string>();
+  let bestRejectedReason = "";
+  let bestRejectedConfidence = 0;
+
+  // Avaliamos até 3 candidatos tecnicamente válidos (no modo automático, paramos no 1º aprovado >= 80!)
+  const maxToVisionCheck = context.returnCandidates ? 3 : 3;
+  let visionChecksDone = 0;
+
+  for (const candidate of ranked) {
+    if (visionChecksDone >= maxToVisionCheck) break;
+
+    const dl = await downloadAndValidateImageTechnical(candidate.url, rejectedHashes);
+    if (!dl.ok) {
+      continue;
+    }
+
+    if (seenHashes.has(dl.data.sha256)) {
+      continue;
+    }
+    seenHashes.add(dl.data.sha256);
+
+    visionChecksDone++;
+    const visionRes = await validateProductImageWithVision({
+      buffer: dl.data.buffer,
+      contentType: dl.data.contentType,
+      ean: cleanEan,
+      productName: context.productName,
+      manufacturer: context.manufacturer,
+      presentation: context.presentation,
+      drugType: context.drugType,
+      candidateSource: candidate.source,
+      candidateTitle: candidate.title,
+      candidateBrand: candidate.brand,
+    });
+
+    if (!visionRes.ok) {
+      bestRejectedReason = visionRes.reason;
+      evaluatedPreviews.push({
+        id: candidate.id,
+        url: candidate.url,
+        source: candidate.source,
+        sourceTier: candidate.sourceTier,
+        title: candidate.title,
+        brand: candidate.brand,
+        eanMatched: candidate.eanMatched,
+        lexicalScore: candidate.lexicalScore,
+        lexicalWarnings: candidate.lexicalWarnings,
+        width: dl.data.width,
+        height: dl.data.height,
+        sizeBytes: dl.data.sizeBytes,
+        sha256: dl.data.sha256,
+        approved: false,
+        rejectionReason: visionRes.reason,
+      });
+      continue;
+    }
+
+    const vision = visionRes.result;
+    const approved = isVisionApproved(vision);
+    let rejectionReason: string | undefined;
+    if (!approved) {
+      if (!vision.isProductPhoto) {
+        rejectionReason = vision.reason || "Imagem não parece foto real de embalagem de produto";
+      } else if (!vision.matchesProduct) {
+        rejectionReason = vision.reason || "Foto pertence a outro produto";
+      } else if (vision.matchesDosageAndQuantity === "false") {
+        rejectionReason = vision.reason || "Dosagem, forma ou quantidade diverge na embalagem";
+      } else if (vision.matchesBrandOrLab === "false") {
+        rejectionReason = vision.reason || "Marca ou laboratório diverge na embalagem";
+      } else {
+        rejectionReason = `${vision.reason || "Confiança visual abaixo do corte seguro"} (${vision.confidence}%)`;
+      }
+
+      if (vision.confidence >= bestRejectedConfidence) {
+        bestRejectedConfidence = vision.confidence;
+        bestRejectedReason = rejectionReason;
+      }
+    }
+
+    evaluatedPreviews.push({
+      id: candidate.id,
+      url: candidate.url,
+      source: candidate.source,
+      sourceTier: candidate.sourceTier,
+      title: candidate.title,
+      brand: candidate.brand,
+      eanMatched: candidate.eanMatched,
+      lexicalScore: candidate.lexicalScore,
+      lexicalWarnings: candidate.lexicalWarnings,
+      width: dl.data.width,
+      height: dl.data.height,
+      sizeBytes: dl.data.sizeBytes,
+      sha256: dl.data.sha256,
+      vision,
+      approved,
+      rejectionReason,
+    });
+
+    // NO MODO AUTOMÁTICO: se aprovou com confiança >= 80 e zero conflitos, salva no Supabase Storage e encerra!
+    if (approved && !context.returnCandidates) {
+      const storagePath = getEanImageStoragePath(cleanEan);
+      const uploadedUrl = await uploadImageToSupabaseStorage(
+        supabaseAdmin,
+        storagePath,
+        dl.data.buffer,
+        dl.data.contentType
+      );
+
+      if (!uploadedUrl) {
+        return {
+          success: false,
+          status: "error",
+          ean: cleanEan,
+          reason: "Erro ao salvar imagem aprovada no Supabase Storage",
+          error: "Erro ao salvar imagem aprovada no Supabase Storage",
+        };
+      }
+
+      // Grava cache verificado com bust de versão para substituir eventual foto antiga invalidada
+      const versionedUrl = context.forceRefresh
+        ? `${uploadedUrl}?v=${Date.now()}`
+        : uploadedUrl;
+
+      const updatedMeta: EanImageMeta = {
+        ean: cleanEan,
+        verified: true,
+        confidence: vision.confidence,
+        source: candidate.source,
+        sourceUrl: candidate.url,
+        sha256: dl.data.sha256,
+        reason: vision.reason,
+        verifiedBy: "vision",
+        verifiedAt: new Date().toISOString(),
+        rejectedUrls: existingMeta?.rejectedUrls || [],
+        rejectedHashes: existingMeta?.rejectedHashes || [],
+      };
+      await writeEanImageMeta(supabaseAdmin, updatedMeta);
+
+      await Promise.all([
+        persistProductImageUpdate(supabaseAdmin, {
+          tenantId: context.tenantId,
+          productId: context.productId,
+          imageUrl: versionedUrl,
+          verified: true,
+          confidence: vision.confidence,
+          source: candidate.source,
+        }),
+        upsertEanMasterCatalogSafe(supabaseAdmin, {
+          ean: cleanEan,
+          imageUrl: versionedUrl,
+          verified: true,
+          confidence: vision.confidence,
+          source: candidate.source,
+        }),
+      ]);
+
+      return {
+        success: true,
+        status: "updated_high_confidence",
+        imageUrl: versionedUrl,
+        source: candidate.source,
+        cached: false,
+        confidence: vision.confidence,
+        reason: vision.reason,
+        vision,
+        ean: cleanEan,
+        candidates: evaluatedPreviews,
+      };
+    }
+  }
+
+  // Ordena previews por aprovação e confiança decrescente para seleção visual do gestor
+  evaluatedPreviews.sort((a, b) => {
+    if (a.approved !== b.approved) return a.approved ? -1 : 1;
+    const confDiff = (b.vision?.confidence || 0) - (a.vision?.confidence || 0);
+    if (confDiff !== 0) return confDiff;
+    return b.lexicalScore - a.lexicalScore;
+  });
+
+  // Se o modo era returnCandidates (ex: "Foto errada / Refazer busca"), retorna os top 3 para escolha manual
+  if (context.returnCandidates) {
+    const topApproved = evaluatedPreviews.find((c) => c.approved);
+    return {
+      success: evaluatedPreviews.length > 0,
+      status: topApproved ? "updated_high_confidence" : "rejected_low_confidence",
+      ean: cleanEan,
+      confidence: topApproved?.vision?.confidence ?? bestRejectedConfidence,
+      reason:
+        topApproved?.vision?.reason ||
+        bestRejectedReason ||
+        (evaluatedPreviews.length > 0
+          ? "Candidatos encontrados abaixo do corte automático (80%) — selecione manualmente se corresponder."
+          : "Nenhuma imagem tecnicamente válida encontrada após descartar fotos incorretas."),
+      candidates: evaluatedPreviews.slice(0, 3),
+    };
+  }
+
+  // Modo automático sem nenhum candidato >= 80 -> NÃO SALVA!
+  if (evaluatedPreviews.length === 0) {
+    return {
+      success: false,
+      status: "not_found",
+      ean: cleanEan,
+      reason: "Nenhuma imagem baixável e tecnicamente válida encontrada para este EAN",
+      error: "Nenhuma imagem tecnicamente válida encontrada",
+      candidates: [],
+    };
+  }
+
+  const finalReason =
+    bestRejectedReason ||
+    "Nenhum candidato atingiu confiança mínima de 80% na validação visual";
+
+  return {
+    success: false,
+    status: "rejected_low_confidence",
+    ean: cleanEan,
+    confidence: bestRejectedConfidence,
+    reason: finalReason,
+    error: finalReason,
+    candidates: evaluatedPreviews.slice(0, 3),
+  };
+}
+
+export async function fetchAndStoreProductImageByEan(
+  supabaseAdmin: SupabaseClient,
+  rawEan: string,
+  tenantId?: string,
+  productId?: string,
+  externalUrl?: string,
+  productName?: string,
+  options?: {
+    manufacturer?: string;
+    presentation?: string;
+    drugType?: string;
+    forceRefresh?: boolean;
+    skipGenericCheck?: boolean;
+    returnCandidates?: boolean;
+  }
+): Promise<EanImageResult> {
+  try {
+    return await Promise.race([
+      runEanSearchPipelineInternal(supabaseAdmin, rawEan, {
+        tenantId,
+        productId,
+        externalUrl,
+        productName,
+        manufacturer: options?.manufacturer,
+        presentation: options?.presentation,
+        drugType: options?.drugType,
+        forceRefresh: options?.forceRefresh,
+        skipGenericCheck: options?.skipGenericCheck,
+        returnCandidates: options?.returnCandidates,
+      }),
+      new Promise<EanImageResult>((resolve) =>
+        setTimeout(
+          () =>
+            resolve({
+              success: false,
+              status: "error",
+              ean: String(rawEan || "").trim(),
+              reason: "Tempo limite excedido ao validar imagem do produto",
+              error: "Tempo limite excedido ao validar imagem do produto",
+            }),
+          ITEM_PIPELINE_TIMEOUT_MS
+        )
+      ),
+    ]);
+  } catch (err: any) {
+    return {
+      success: false,
+      status: "error",
+      ean: String(rawEan || "").trim(),
+      reason: err?.message || "Erro inesperado na busca por EAN",
+      error: err?.message || "Erro inesperado na busca por EAN",
+    };
+  }
+}
+
+/**
+ * Busca até 3 candidatos validados visualmente para escolha manual em 1 clique
+ * (sem auto-salvar no produto).
+ */
+export async function searchEanImageCandidates(
+  supabaseAdmin: SupabaseClient,
+  params: {
+    ean: string;
+    productName?: string;
+    manufacturer?: string;
+    presentation?: string;
+    drugType?: string;
+  }
+): Promise<EanImageResult> {
+  return fetchAndStoreProductImageByEan(
+    supabaseAdmin,
+    params.ean,
+    undefined,
+    undefined,
+    undefined,
+    params.productName,
+    {
+      manufacturer: params.manufacturer,
+      presentation: params.presentation,
+      drugType: params.drugType,
+      forceRefresh: true,
+      skipGenericCheck: true,
+      returnCandidates: true,
+    }
+  );
+}
+
+/**
+ * Aprova manualmente uma imagem escolhida pelo gestor dentre os candidatos
+ * e grava definitivamente no Supabase Storage como foto verificada.
+ */
+export async function approveSelectedEanCandidate(
+  supabaseAdmin: SupabaseClient,
+  params: {
+    tenantId: string;
+    productId?: string;
+    ean?: string;
+    candidateUrl: string;
+    source?: string;
+  }
+): Promise<EanImageResult> {
+  const cleanUrl = String(params.candidateUrl || "").trim();
+  if (!cleanUrl || !/^https?:\/\//i.test(cleanUrl)) {
+    return {
+      success: false,
+      status: "error",
+      reason: "URL do candidato inválida",
+      error: "URL do candidato inválida",
+    };
+  }
+
+  const dl = await downloadAndValidateImageTechnical(cleanUrl);
+  if (!dl.ok) {
+    return {
+      success: false,
+      status: "error",
+      reason: `Imagem selecionada não passou na validação técnica: ${dl.reason}`,
+      error: dl.reason,
+    };
+  }
+
+  const gtin = isValidGtin(params.ean);
+  const cleanEan = gtin.valid && gtin.cleanEan ? gtin.cleanEan : null;
+  const storagePath = cleanEan
+    ? getEanImageStoragePath(cleanEan)
+    : `${MANUAL_FOLDER}/${params.productId || crypto.randomUUID()}.jpg`;
+
+  const uploadedUrl = await uploadImageToSupabaseStorage(
+    supabaseAdmin,
+    storagePath,
+    dl.data.buffer,
+    dl.data.contentType
+  );
+  if (!uploadedUrl) {
+    return {
+      success: false,
+      status: "error",
+      reason: "Erro ao salvar imagem aprovada no Supabase Storage",
+      error: "Erro ao salvar imagem aprovada no Supabase Storage",
+    };
+  }
+
+  const versionedUrl = `${uploadedUrl}?v=${Date.now()}`;
+  const sourceLabel = params.source ? `${params.source} (Aprovação Manual)` : "Aprovação Manual";
+
+  if (cleanEan) {
+    const prevMeta = await readEanImageMeta(supabaseAdmin, cleanEan, true);
+    // Remove da blacklist caso o gestor tenha aprovado explicitamente essa imagem
+    const filteredUrls = (prevMeta?.rejectedUrls || []).filter(
+      (u) => u.toLowerCase() !== cleanUrl.toLowerCase()
+    );
+    const filteredHashes = (prevMeta?.rejectedHashes || []).filter((h) => h !== dl.data.sha256);
+
+    await writeEanImageMeta(supabaseAdmin, {
+      ean: cleanEan,
+      verified: true,
+      confidence: 100,
+      source: sourceLabel,
+      sourceUrl: cleanUrl,
+      sha256: dl.data.sha256,
+      reason: "Confirmada visualmente pelo gestor da loja",
+      verifiedBy: "manual",
+      verifiedAt: new Date().toISOString(),
+      rejectedUrls: filteredUrls,
+      rejectedHashes: filteredHashes,
+    });
+
+    await upsertEanMasterCatalogSafe(supabaseAdmin, {
+      ean: cleanEan,
+      imageUrl: versionedUrl,
+      verified: true,
+      confidence: 100,
+      source: sourceLabel,
+    });
+  }
+
+  await persistProductImageUpdate(supabaseAdmin, {
+    tenantId: params.tenantId,
+    productId: params.productId,
+    imageUrl: versionedUrl,
+    verified: true,
+    confidence: 100,
+    source: sourceLabel,
+  });
+
+  return {
+    success: true,
+    status: "updated_high_confidence",
+    imageUrl: versionedUrl,
+    source: sourceLabel,
+    cached: false,
+    confidence: 100,
+    reason: "Imagem confirmada e salva permanentemente no Supabase Storage",
+    ean: cleanEan || undefined,
   };
 }
 
 /**
- * ROTINA DE LIMPEZA DE IMAGENS CORROMPIDAS NO BANCO E NO SUPABASE STORAGE:
- * 1. Remove fotos salvas em produtos que sejam Medicamentos Genéricos (para restaurar a caixa automática do fabricante).
- * 2. Remove URLs que contenham termos de banners (Meli+), ícones de martelo/leilão (gavel/flaticon/4668502) ou placeholders.
- * 3. Inspeciona as imagens salvas em `/storage/v1/object/public/products/ean/{ean}.jpg`: se o arquivo binário
- *    tiver proporção de banner horizontal (`width > height * 1.5`, típico do banner "meli+ Por apenas R$ 74,90/mês")
- *    ou ícone inválido, exclui o arquivo do Supabase Storage e limpa a coluna `image = null` no banco de dados!
+ * Fluxo "Foto errada / Refazer busca":
+ * 1. Remove a imagem errada do produto no banco
+ * 2. Registra URL + SHA-256 na lista de rejeição por EAN e invalida o cache compartilhado (`ean/{ean}.jpg` + `ean_master_catalog`)
+ * 3. Opcionalmente refaz a busca retornando até 3 candidatos novos (excluindo a foto errada) para escolha visual em 1 clique.
  */
+export async function reportWrongProductImage(
+  supabaseAdmin: SupabaseClient,
+  params: {
+    tenantId: string;
+    productId?: string;
+    ean?: string;
+    currentImageUrl?: string | null;
+    productName?: string;
+    manufacturer?: string;
+    presentation?: string;
+    drugType?: string;
+    searchReplacements?: boolean;
+  }
+): Promise<{
+  success: boolean;
+  cacheInvalidated: boolean;
+  ean?: string;
+  candidates: EanCandidatePreview[];
+  reason: string;
+}> {
+  // 1. Remove a imagem errada do produto imediatamente
+  if (params.tenantId && params.productId) {
+    await persistProductImageUpdate(supabaseAdmin, {
+      tenantId: params.tenantId,
+      productId: params.productId,
+      imageUrl: null,
+      verified: false,
+      confidence: null,
+      source: null,
+    });
+  }
+
+  const gtin = isValidGtin(params.ean);
+  const cleanEan = gtin.valid && gtin.cleanEan ? gtin.cleanEan : null;
+  let cacheInvalidated = false;
+
+  if (cleanEan) {
+    const prevMeta = await readEanImageMeta(supabaseAdmin, cleanEan, true);
+    const rejectedUrls = new Set<string>(prevMeta?.rejectedUrls || []);
+    const rejectedHashes = new Set<string>(prevMeta?.rejectedHashes || []);
+
+    const currentUrl = String(params.currentImageUrl || "").trim();
+    if (currentUrl && currentUrl !== "IGNORE") {
+      rejectedUrls.add(currentUrl);
+      rejectedUrls.add(currentUrl.split("?")[0]);
+    }
+    if (prevMeta?.sourceUrl) {
+      rejectedUrls.add(prevMeta.sourceUrl);
+    }
+    if (prevMeta?.sha256) {
+      rejectedHashes.add(prevMeta.sha256);
+    }
+
+    // Tenta calcular o SHA-256 da imagem atual antes de removê-la do Storage para bloquear re-download idêntico
+    if (currentUrl && /^https?:\/\//i.test(currentUrl)) {
+      try {
+        const res = await fetchWithTimeout(currentUrl, {}, 4000);
+        if (res.ok) {
+          const buf = Buffer.from(await res.arrayBuffer());
+          if (buf.length > 0 && buf.length <= MAX_VALID_IMAGE_BYTES) {
+            rejectedHashes.add(crypto.createHash("sha256").update(buf).digest("hex"));
+          }
+        }
+      } catch {
+        // segue normalmente
+      }
+    }
+
+    // 2. Grava metadados invalidados com lista de rejeição atualizada
+    await writeEanImageMeta(supabaseAdmin, {
+      ean: cleanEan,
+      verified: false,
+      confidence: 0,
+      source: "",
+      sourceUrl: undefined,
+      sha256: undefined,
+      reason: "Imagem reportada como incorreta pelo operador",
+      invalidatedAt: new Date().toISOString(),
+      rejectedUrls: Array.from(rejectedUrls).slice(-50),
+      rejectedHashes: Array.from(rejectedHashes).slice(-50),
+    });
+
+    // 3. Remove o arquivo do cache compartilhado no Supabase Storage
+    try {
+      await supabaseAdmin.storage
+        .from(STORAGE_BUCKET)
+        .remove([getEanImageStoragePath(cleanEan)]);
+      cacheInvalidated = true;
+    } catch {
+      // ignora se arquivo já não existir
+    }
+
+    // 4. Invalida registro em ean_master_catalog se existir
+    try {
+      await supabaseAdmin.from("ean_master_catalog").delete().eq("ean", cleanEan);
+    } catch {
+      // tabela opcional
+    }
+  }
+
+  // 5. Se solicitado e EAN for válido, busca até 3 candidatos alternativos
+  let candidates: EanCandidatePreview[] = [];
+  let reason = cleanEan
+    ? "Foto incorreta removida e bloqueada no cache deste EAN."
+    : "Foto removida do produto (EAN não é um GTIN válido para nova busca automática).";
+
+  if (params.searchReplacements !== false && cleanEan) {
+    const searchRes = await searchEanImageCandidates(supabaseAdmin, {
+      ean: cleanEan,
+      productName: params.productName,
+      manufacturer: params.manufacturer,
+      presentation: params.presentation,
+      drugType: params.drugType,
+    });
+    candidates = searchRes.candidates || [];
+    if (candidates.length > 0) {
+      reason = `Foto incorreta removida e bloqueada. Encontramos ${candidates.length} opção(ões) alternativa(s) para você escolher.`;
+    } else {
+      reason =
+        "Foto incorreta removida e bloqueada no cache. Nenhum candidato alternativo seguro foi encontrado — você pode fazer upload manual.";
+    }
+  }
+
+  return {
+    success: true,
+    cacheInvalidated,
+    ean: cleanEan || undefined,
+    candidates,
+    reason,
+  };
+}
+
+// ============================================================================
+// CAMADA 5: PROCESSAMENTO EM LOTE COM CONCORRÊNCIA SEGURA E RELATÓRIO DETALHADO
+// ============================================================================
+
+export async function syncEanImagesBatch(
+  supabaseAdmin: SupabaseClient,
+  tenantId: string,
+  options?: {
+    limit?: number;
+    concurrency?: number;
+    productIds?: string[];
+    items?: Array<{
+      id: string;
+      barcode: string;
+      name?: string;
+      manufacturer?: string;
+      presentation?: string;
+      drugType?: string;
+      drug_type?: string;
+    }>;
+  }
+): Promise<BatchSyncSummary> {
+  const limit = Math.min(options?.limit || 50, 200);
+  // Concorrência segura (2 a 3 simultâneos) para proteger memória do Node e RPM do Gemini
+  const concurrency = Math.max(1, Math.min(options?.concurrency || 2, 3));
+
+  let targetProducts: Array<{
+    id: string;
+    barcode: string;
+    name: string;
+    manufacturer?: string;
+    presentation?: string;
+    drug_type?: string;
+  }> = [];
+
+  if (options?.items && options.items.length > 0) {
+    targetProducts = options.items.slice(0, limit).map((it) => ({
+      id: it.id,
+      barcode: it.barcode,
+      name: it.name || "",
+      manufacturer: it.manufacturer,
+      presentation: it.presentation,
+      drug_type: it.drug_type || it.drugType,
+    }));
+  } else {
+    let query = supabaseAdmin
+      .from("products")
+      .select("id, name, barcode, image, drug_type, manufacturer, presentation, category")
+      .eq("tenant_id", tenantId)
+      .not("barcode", "is", null)
+      .neq("barcode", "");
+
+    if (options?.productIds && options.productIds.length > 0) {
+      query = query.in("id", options.productIds);
+    }
+
+    const { data, error } = await query.limit(500);
+    if (error || !data) {
+      return {
+        total: 0,
+        processed: 0,
+        updated: 0,
+        updatedHighConfidence: 0,
+        reusedVerifiedCache: 0,
+        cached: 0,
+        invalidEan: 0,
+        rejectedLowConfidence: 0,
+        skippedGeneric: 0,
+        failed: 0,
+        rejectedDetails: [],
+        results: [],
+      };
+    }
+
+    targetProducts = data
+      .filter((p: any) => !p.image || isPlaceholderImageUrl(p.image))
+      .slice(0, limit)
+      .map((p: any) => ({
+        id: p.id,
+        barcode: String(p.barcode || ""),
+        name: String(p.name || ""),
+        manufacturer: p.manufacturer || undefined,
+        presentation: p.presentation || undefined,
+        drug_type: p.drug_type || undefined,
+      }));
+  }
+
+  const summary: BatchSyncSummary = {
+    total: targetProducts.length,
+    processed: 0,
+    updated: 0,
+    updatedHighConfidence: 0,
+    reusedVerifiedCache: 0,
+    cached: 0,
+    invalidEan: 0,
+    rejectedLowConfidence: 0,
+    skippedGeneric: 0,
+    failed: 0,
+    rejectedDetails: [],
+    results: [],
+  };
+
+  if (targetProducts.length === 0) return summary;
+
+  let index = 0;
+  const worker = async () => {
+    while (index < targetProducts.length) {
+      const currentIdx = index++;
+      const prod = targetProducts[currentIdx];
+
+      const res = await fetchAndStoreProductImageByEan(
+        supabaseAdmin,
+        prod.barcode,
+        tenantId,
+        prod.id,
+        undefined,
+        prod.name,
+        {
+          manufacturer: prod.manufacturer,
+          presentation: prod.presentation,
+          drugType: prod.drug_type,
+        }
+      );
+
+      summary.processed++;
+
+      if (res.status === "reused_verified_cache") {
+        summary.reusedVerifiedCache++;
+        summary.cached++;
+        summary.updated++;
+      } else if (res.status === "updated_high_confidence") {
+        summary.updatedHighConfidence++;
+        summary.updated++;
+      } else if (res.status === "invalid_ean") {
+        summary.invalidEan++;
+        summary.rejectedDetails.push({
+          productId: prod.id,
+          name: prod.name || prod.barcode,
+          ean: prod.barcode,
+          status: "invalid_ean",
+          reason: res.reason || "EAN fora do padrão GTIN",
+        });
+      } else if (res.status === "rejected_low_confidence") {
+        summary.rejectedLowConfidence++;
+        summary.rejectedDetails.push({
+          productId: prod.id,
+          name: prod.name || prod.barcode,
+          ean: prod.barcode,
+          status: "rejected_low_confidence",
+          reason: res.reason || "Baixa confiança visual — foto não salva para evitar erro",
+          confidence: res.confidence,
+        });
+      } else if (res.status === "skipped_generic") {
+        summary.skippedGeneric++;
+        summary.rejectedDetails.push({
+          productId: prod.id,
+          name: prod.name || prod.barcode,
+          ean: prod.barcode,
+          status: "skipped_generic",
+          reason: res.reason || "Genérico sem laboratório identificado",
+        });
+      } else {
+        summary.failed++;
+        summary.rejectedDetails.push({
+          productId: prod.id,
+          name: prod.name || prod.barcode,
+          ean: prod.barcode,
+          status: res.status === "not_found" ? "not_found" : "error",
+          reason: res.reason || res.error || "Não encontrada",
+        });
+      }
+
+      summary.results.push({
+        productId: prod.id,
+        ean: prod.barcode,
+        name: prod.name,
+        status: res.status,
+        imageUrl: res.imageUrl,
+        source: res.source,
+        confidence: res.confidence,
+        reason: res.reason || res.error,
+      });
+    }
+  };
+
+  const workers = Array.from({ length: Math.min(concurrency, targetProducts.length) }, () => worker());
+  await Promise.all(workers);
+
+  return summary;
+}
+
+// ============================================================================
+// AUDITORIA E LIMPEZA DE IMAGENS CORROMPIDAS NO STORAGE (MANTIDA E APRIMORADA)
+// ============================================================================
+
 export async function cleanupCorruptedEanImages(
   supabaseAdmin: SupabaseClient,
   tenantId?: string
-): Promise<CleanupCorruptedImagesSummary> {
-  const summary: CleanupCorruptedImagesSummary = {
-    success: true,
-    scannedProducts: 0,
-    cleanedTotal: 0,
-    cleanedGenericOverwrites: 0,
-    cleanedPlaceholdersAndIcons: 0,
-    cleanedBannersInStorage: 0,
-    deletedStorageFiles: [],
-    cleanedProductIds: []
-  };
+): Promise<{
+  checked: number;
+  corrupted: number;
+  cleanedProducts: number;
+  cleanedStorageFiles: number;
+  details: Array<{ ean: string; url: string; reason: string }>;
+}> {
+  const details: Array<{ ean: string; url: string; reason: string }> = [];
+  let checked = 0;
+  let corrupted = 0;
+  let cleanedProducts = 0;
+  let cleanedStorageFiles = 0;
 
   try {
-    // 1. Carrega configurações de fabricantes dos tenants
-    const tenantLogosMap = new Map<string, Record<string, string>>();
-    const tenantCustomMfgsMap = new Map<string, string[]>();
-    try {
-      let tQuery = supabaseAdmin.from('tenants').select('id, manufacturer_logos, custom_manufacturers');
-      if (tenantId) tQuery = tQuery.eq('id', tenantId);
-      const { data: tenantsData } = await tQuery;
-      if (tenantsData) {
-        for (const t of tenantsData) {
-          if (t.id) {
-            tenantLogosMap.set(t.id, t.manufacturer_logos || {});
-            tenantCustomMfgsMap.set(t.id, t.custom_manufacturers || []);
+    let query = supabaseAdmin
+      .from("products")
+      .select("id, tenant_id, barcode, image")
+      .not("image", "is", null)
+      .neq("image", "");
+
+    if (tenantId) {
+      query = query.eq("tenant_id", tenantId);
+    }
+
+    const { data: products, error } = await query.limit(2000);
+    if (error || !products) {
+      return { checked, corrupted, cleanedProducts, cleanedStorageFiles, details };
+    }
+
+    const uniqueUrlMap = new Map<string, { ean: string; productIds: string[] }>();
+    for (const p of products) {
+      const url = String(p.image || "").trim();
+      if (!url || !url.includes("/storage/v1/object/public/products/ean/")) continue;
+      const eanMatch = url.match(/\/ean\/(\d+)\.jpg/i);
+      const ean = eanMatch ? eanMatch[1] : String(p.barcode || "").replace(/\D/g, "");
+      if (!uniqueUrlMap.has(url)) {
+        uniqueUrlMap.set(url, { ean, productIds: [] });
+      }
+      uniqueUrlMap.get(url)!.productIds.push(p.id);
+    }
+
+    const entries = Array.from(uniqueUrlMap.entries());
+    const CONCURRENCY = 5;
+    let idx = 0;
+
+    const auditWorker = async () => {
+      while (idx < entries.length) {
+        const current = entries[idx++];
+        const [url, info] = current;
+        checked++;
+
+        let badReason: string | null = null;
+        try {
+          const dl = await downloadAndValidateImageTechnical(url);
+          if (!dl.ok) {
+            badReason = dl.reason;
+          }
+        } catch (err: any) {
+          badReason = err?.message || "Erro ao auditar imagem";
+        }
+
+        if (badReason) {
+          corrupted++;
+          details.push({ ean: info.ean, url, reason: badReason });
+
+          const { error: updErr } = await supabaseAdmin
+            .from("products")
+            .update({ image: null })
+            .in("id", info.productIds);
+          if (!updErr) {
+            cleanedProducts += info.productIds.length;
+          }
+
+          if (info.ean) {
+            const { error: rmErr } = await supabaseAdmin.storage
+              .from(STORAGE_BUCKET)
+              .remove([getEanImageStoragePath(info.ean), getEanMetaStoragePath(info.ean)]);
+            if (!rmErr) cleanedStorageFiles++;
+
+            try {
+              await supabaseAdmin.from("ean_master_catalog").delete().eq("ean", info.ean);
+            } catch {
+              // tabela opcional
+            }
           }
         }
       }
-    } catch (_) {}
+    };
 
-    // 2. Busca todos os produtos que possuem alguma imagem preenchida
-    let allProductsWithImage: any[] = [];
-    let from = 0;
-    const step = 1000;
-    let hasMore = true;
+    const workers = Array.from({ length: Math.min(CONCURRENCY, entries.length) }, () => auditWorker());
+    await Promise.all(workers);
 
-    while (hasMore) {
-      let pQuery = supabaseAdmin
-        .from('products')
-        .select('id, tenant_id, barcode, name, image, drug_type, category, manufacturer')
-        .not('image', 'is', null)
-        .neq('image', '')
-        .order('id', { ascending: true })
-        .range(from, from + step - 1);
-
-      if (tenantId) {
-        pQuery = pQuery.eq('tenant_id', tenantId);
-      }
-
-      const { data, error } = await pQuery;
-      if (error || !data || data.length === 0) {
-        hasMore = false;
-      } else {
-        allProductsWithImage = allProductsWithImage.concat(data);
-        if (data.length < step) {
-          hasMore = false;
-        } else {
-          from += step;
-        }
-      }
-    }
-
-    summary.scannedProducts = allProductsWithImage.length;
-    if (allProductsWithImage.length === 0) {
-      return summary;
-    }
-
-    const idsToResetNull = new Set<string>();
-    const storageUrlsToInspect = new Map<string, { ean: string; productIds: string[] }>();
-
-    for (const prod of allProductsWithImage) {
-      const imgUrl = String(prod.image || '').trim();
-      if (!imgUrl) continue;
-
-      const tLogos = tenantLogosMap.get(prod.tenant_id) || null;
-      const tCustomMfgs = tenantCustomMfgsMap.get(prod.tenant_id) || null;
-
-      // Verifica se a imagem atual é exatamente um logo oficial de fabricante cadastrado pelo lojista
-      const isRegisteredMfgLogo =
-        tLogos &&
-        Object.values(tLogos)
-          .filter(Boolean)
-          .some(logoUrl => String(logoUrl).trim() === imgUrl);
-
-      if (isRegisteredMfgLogo) {
-        continue;
-      }
-
-      // Regra A: URL contém termos de placeholder, flaticon, gavel/martelo, meli+, banner, svg, etc.
-      if (isPlaceholderImageUrl(imgUrl)) {
-        idsToResetNull.add(prod.id);
-        summary.cleanedPlaceholdersAndIcons++;
-        continue;
-      }
-
-      // Regra B: Produto é Medicamento Genérico e teve sua foto sobrescrita por busca de EAN
-      // (qualquer foto em /products/ean/ ou externa que não seja o logo oficial do fabricante)
-      const isEanScrapedOrExternal =
-        imgUrl.includes('/products/ean/') ||
-        imgUrl.includes('mlstatic.com') ||
-        imgUrl.includes('cosmos.bluesoft') ||
-        imgUrl.includes('openbeautyfacts') ||
-        imgUrl.includes('openfoodfacts') ||
-        imgUrl.includes('bing.com') ||
-        imgUrl.includes('flaticon.com');
-
-      if (isEanScrapedOrExternal && isGenericMedicationProduct(prod, tLogos, tCustomMfgs)) {
-        idsToResetNull.add(prod.id);
-        summary.cleanedGenericOverwrites++;
-        continue;
-      }
-
-      // Regra C: Se a imagem aponta para `/products/ean/{ean}.jpg` no Supabase Storage, agenda inspeção binária
-      // para detectar e expurgar banners horizontais do Meli+ ("meli+ Por apenas R$ 74,90/mês")
-      const eanStorageMatch = imgUrl.match(/\/products\/ean\/(\d{8,14})\.(?:jpg|jpeg|png|webp)/i);
-      if (eanStorageMatch) {
-        const baseCleanUrl = imgUrl.split('?')[0];
-        const eanDigits = eanStorageMatch[1];
-        const entry = storageUrlsToInspect.get(baseCleanUrl) || { ean: eanDigits, productIds: [] };
-        entry.productIds.push(prod.id);
-        storageUrlsToInspect.set(baseCleanUrl, entry);
-      }
-    }
-
-    // 3. Inspeciona os arquivos únicos no Supabase Storage em lotes paralelos rápidos
-    const storageEntries = Array.from(storageUrlsToInspect.entries());
-    const INSPECT_CONCURRENCY = 8;
-
-    for (let i = 0; i < storageEntries.length; i += INSPECT_CONCURRENCY) {
-      const batch = storageEntries.slice(i, i + INSPECT_CONCURRENCY);
-      await Promise.all(
-        batch.map(async ([url, info]) => {
-          try {
-            const controller = new AbortController();
-            const timeout = setTimeout(() => controller.abort(), 4000);
-            const res = await fetch(url, { method: 'GET', signal: controller.signal });
-            clearTimeout(timeout);
-
-            if (!res.ok) {
-              // Arquivo quebrado (404/400) no Storage -> limpa do banco
-              info.productIds.forEach(id => idsToResetNull.add(id));
-              summary.cleanedBannersInStorage += info.productIds.length;
-              return;
-            }
-
-            const arr = await res.arrayBuffer();
-            const buf = Buffer.from(arr);
-            const check = isValidProductImageBuffer(buf);
-
-            if (!check.valid) {
-              console.log(
-                `[EanCleanup] Expurgando imagem inválida do Storage (ean/${info.ean}.jpg): ${check.reason}`
-              );
-              info.productIds.forEach(id => idsToResetNull.add(id));
-              summary.cleanedBannersInStorage += info.productIds.length;
-              summary.deletedStorageFiles.push(`ean/${info.ean}.jpg`);
-
-              try {
-                await supabaseAdmin.storage.from('products').remove([`ean/${info.ean}.jpg`]);
-              } catch (_) {}
-
-              try {
-                await supabaseAdmin.from('ean_master_catalog').delete().eq('ean', info.ean);
-              } catch (_) {}
-            }
-          } catch (_) {}
-        })
-      );
-    }
-
-    // 4. Também limpa entradas corrompidas na tabela ean_master_catalog (se existir)
-    try {
-      const { data: masterRows } = await supabaseAdmin
-        .from('ean_master_catalog')
-        .select('ean, image_url')
-        .limit(1000);
-      if (masterRows && masterRows.length > 0) {
-        const badEans = masterRows
-          .filter((r: any) => isPlaceholderImageUrl(r.image_url))
-          .map((r: any) => r.ean);
-        if (badEans.length > 0) {
-          await supabaseAdmin.from('ean_master_catalog').delete().in('ean', badEans);
-        }
-      }
-    } catch (_) {}
-
-    // 5. Atualiza em lote os produtos afetados definindo `image: null`
-    const allIdsToClean = Array.from(idsToResetNull);
-    summary.cleanedProductIds = allIdsToClean;
-    summary.cleanedTotal = allIdsToClean.length;
-
-    const UPDATE_CHUNK = 100;
-    for (let i = 0; i < allIdsToClean.length; i += UPDATE_CHUNK) {
-      const chunkIds = allIdsToClean.slice(i, i + UPDATE_CHUNK);
-      const { error: updErr } = await supabaseAdmin
-        .from('products')
-        .update({
-          image: null,
-          updated_at: new Date().toISOString()
-        })
-        .in('id', chunkIds);
-
-      if (updErr) {
-        console.warn('[EanCleanup] Aviso ao limpar lote de produtos:', updErr.message);
-      }
-    }
-
-    if (summary.cleanedTotal > 0) {
-      console.log(
-        `[EanCleanup] Limpeza concluída: ${summary.cleanedTotal} produtos restaurados (${summary.cleanedGenericOverwrites} genéricos, ${summary.cleanedPlaceholdersAndIcons} ícones/placeholders, ${summary.cleanedBannersInStorage} banners Meli+/Storage).`
-      );
-    }
+    return { checked, corrupted, cleanedProducts, cleanedStorageFiles, details };
   } catch (err: any) {
-    console.error('[EanCleanup] Erro durante limpeza de imagens corrompidas:', err);
-    summary.success = false;
+    console.error("[Cleanup EAN] Erro na auditoria:", err?.message);
+    return { checked, corrupted, cleanedProducts, cleanedStorageFiles, details };
   }
-
-  return summary;
 }

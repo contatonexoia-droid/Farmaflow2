@@ -833,17 +833,49 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
   const [eanHydrateImportFeedback, setEanHydrateImportFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
   const [importSummary, setImportSummary] = useState<ImportSummary | null>(null);
 
-  // Estados de enriquecimento de fotos por EAN (Supabase Storage)
+  // Estados de enriquecimento de fotos por EAN (Supabase Storage + Validação Visual)
   const [isSearchingEanForEdit, setIsSearchingEanForEdit] = useState(false);
+  const [isReportingWrongImage, setIsReportingWrongImage] = useState(false);
+  const [approvingCandidateId, setApprovingCandidateId] = useState<string | null>(null);
   const [eanEditFeedback, setEanEditFeedback] = useState<{ type: 'success' | 'error' | 'info'; message: string } | null>(null);
+  const [eanImageCandidates, setEanImageCandidates] = useState<Array<{
+    id: string;
+    url: string;
+    source: string;
+    title?: string;
+    brand?: string;
+    eanMatched?: boolean;
+    approved?: boolean;
+    rejectionReason?: string;
+    vision?: {
+      confidence: number;
+      reason: string;
+      isProductPhoto: boolean;
+      matchesProduct: boolean;
+      matchesDosageAndQuantity: string;
+      matchesBrandOrLab: string;
+    };
+  }>>([]);
   const [isBatchSyncModalOpen, setIsBatchSyncModalOpen] = useState(false);
   const [isBatchSyncingEan, setIsBatchSyncingEan] = useState(false);
   const [batchSyncProgress, setBatchSyncProgress] = useState<{
     total: number;
     processed: number;
     updated: number;
+    updatedHighConfidence: number;
+    reusedVerifiedCache: number;
     cached: number;
+    invalidEan: number;
+    rejectedLowConfidence: number;
     failed: number;
+    rejectedDetails: Array<{
+      productId: string;
+      name: string;
+      ean: string;
+      status: string;
+      reason: string;
+      confidence?: number;
+    }>;
     isDone: boolean;
     error?: string;
   } | null>(null);
@@ -857,6 +889,8 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
 
   useEffect(() => {
       setAiFeedback(null);
+      setEanEditFeedback(null);
+      setEanImageCandidates([]);
   }, [editingProduct?.id]);
 
   useEffect(() => {
@@ -1573,6 +1607,45 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
     }
   };
 
+  const validateClientGtin = (rawEan?: string | null): { valid: boolean; cleanEan: string | null; reason?: string } => {
+    const digits = String(rawEan || '').replace(/\D/g, '').trim();
+    if (!digits) return { valid: false, cleanEan: null, reason: 'EAN não informado' };
+    if (![8, 12, 13, 14].includes(digits.length)) {
+      return { valid: false, cleanEan: null, reason: `EAN fora do padrão GTIN (${digits.length} dígitos; aceito 8, 12, 13 ou 14)` };
+    }
+    if (/^(\d)\1+$/.test(digits)) {
+      return { valid: false, cleanEan: null, reason: 'EAN fictício (dígitos repetidos)' };
+    }
+    if (/^7890{7,}/.test(digits) || /^7900{7,}/.test(digits) || /0{8,}/.test(digits)) {
+      return { valid: false, cleanEan: null, reason: 'EAN fictício ou de teste (sequência de zeros)' };
+    }
+    if (['01234567', '12345678', '23456789', '98765432', '87654321'].some(seq => digits.includes(seq))) {
+      return { valid: false, cleanEan: null, reason: 'EAN fictício (sequência numérica)' };
+    }
+    if (digits.length === 13 && (digits.startsWith('2') || digits.startsWith('02'))) {
+      return { valid: false, cleanEan: null, reason: 'Código interno de loja/balança (prefixo 2 ou 02)' };
+    }
+    if (digits.length === 8 && (digits.startsWith('0') || digits.startsWith('2'))) {
+      return { valid: false, cleanEan: null, reason: 'Código EAN-8 interno/restrito' };
+    }
+    if (digits.length === 12 && (digits.startsWith('2') || digits.startsWith('4'))) {
+      return { valid: false, cleanEan: null, reason: 'Código UPC-12 interno/restrito' };
+    }
+    // GS1 Modulo-10 check digit
+    let sum = 0;
+    let weight = 3;
+    for (let i = digits.length - 2; i >= 0; i--) {
+      sum += Number(digits[i]) * weight;
+      weight = weight === 3 ? 1 : 3;
+    }
+    const expected = (10 - (sum % 10)) % 10;
+    const actual = Number(digits[digits.length - 1]);
+    if (expected !== actual) {
+      return { valid: false, cleanEan: null, reason: `Dígito verificador GS1 inválido (esperado ${expected}, recebido ${actual})` };
+    }
+    return { valid: true, cleanEan: digits };
+  };
+
   const handleSearchEanImageForEdit = async () => {
     if (!effectiveIsSuperAdmin) {
       setEanEditFeedback({ type: 'error', message: 'Apenas o Super Admin pode buscar fotos por EAN.' });
@@ -1582,22 +1655,21 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
       setEanEditFeedback({ type: 'error', message: 'Preencha o Código de Barras (EAN) primeiro.' });
       return;
     }
-    if (isGenericOrManufacturerProduct(editingProduct)) {
+
+    const gtinCheck = validateClientGtin(editingProduct.barcode);
+    if (!gtinCheck.valid || !gtinCheck.cleanEan) {
+      setEanImageCandidates([]);
       setEanEditFeedback({
         type: 'error',
-        message: 'Medicamentos genéricos utilizam automaticamente a foto padrão do fabricante cadastrado.'
+        message: `EAN inválido: ${gtinCheck.reason || 'verifique o código de barras antes de buscar.'}`
       });
       return;
     }
 
-    const cleanEan = String(editingProduct.barcode).replace(/\D/g, '');
-    if (cleanEan.length < 8 || cleanEan.length > 14) {
-      setEanEditFeedback({ type: 'error', message: 'O EAN deve ter entre 8 e 14 dígitos numéricos.' });
-      return;
-    }
-
+    const cleanEan = gtinCheck.cleanEan;
     setIsSearchingEanForEdit(true);
-    setEanEditFeedback({ type: 'info', message: 'Buscando foto oficial e salvando no Supabase Storage...' });
+    setEanImageCandidates([]);
+    setEanEditFeedback({ type: 'info', message: 'Validando foto oficial nas redes farmacêuticas + verificação visual por IA...' });
 
     try {
       const response = await fetch('/api/products/search-ean-image', {
@@ -1607,6 +1679,7 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
           ean: cleanEan,
           productName: editingProduct.name,
           drugType: editingProduct.drugType,
+          presentation: editingProduct.presentation,
           category: editingProduct.category,
           manufacturer: editingProduct.manufacturer,
           tenantId: tenant.id,
@@ -1615,14 +1688,15 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
       });
 
       const data = await response.json();
-
-      let finalUrl = (response.ok && data.success && data.url) ? data.url : null;
+      let finalUrl = (response.ok && data.success && (data.imageUrl || data.url)) ? (data.imageUrl || data.url) : null;
+      let finalStatus = data?.status;
+      let finalConfidence = data?.confidence;
       let finalSource = data?.source;
+      let returnedCandidates = Array.isArray(data?.candidates) ? data.candidates : [];
 
-      // 3. FALLBACK DO NAVEGADOR: Se o backend (Vercel/AWS) não encontrou por bloqueio de IP,
-      // consulta diretamente via navegador do lojista (IP residencial no Brasil)
-      if (!finalUrl && data?.source !== 'skipped_generic_or_existing') {
-        setEanEditFeedback({ type: 'info', message: 'Buscando foto via conexão direta do navegador (Brasil)...' });
+      // Fallback do navegador APENAS se não houve candidato algum (not_found), sempre passando pela validação visual do servidor!
+      if (!finalUrl && finalStatus === 'not_found') {
+        setEanEditFeedback({ type: 'info', message: 'Consultando redes via conexão direta e validando visualmente no servidor...' });
         const clientFound = await searchImageClientSide(cleanEan);
         if (clientFound) {
           const saveRes = await fetch('/api/products/save-external-image', {
@@ -1632,36 +1706,55 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
               ean: cleanEan,
               imageUrl: clientFound,
               productName: editingProduct.name,
+              manufacturer: editingProduct.manufacturer,
+              presentation: editingProduct.presentation,
+              drugType: editingProduct.drugType,
               tenantId: tenant.id,
               productId: editingProduct.id
             })
           });
           const saveData = await saveRes.json();
-          if (saveRes.ok && saveData.success && saveData.url) {
-            finalUrl = saveData.url;
-            finalSource = 'client_browser_fallback';
+          if (saveRes.ok && saveData.success && (saveData.imageUrl || saveData.url)) {
+            finalUrl = saveData.imageUrl || saveData.url;
+            finalStatus = saveData.status;
+            finalConfidence = saveData.confidence;
+            finalSource = saveData.source || 'Conexão Direta Validada';
+          } else if (Array.isArray(saveData?.candidates) && saveData.candidates.length > 0) {
+            returnedCandidates = saveData.candidates;
+            finalStatus = saveData.status;
           }
         }
       }
 
       if (finalUrl) {
         setEditingProduct(prev => prev ? ({ ...prev, image: finalUrl }) : null);
-        const sourceLabel = finalSource === 'supabase_cache' || finalSource === 'supabase_cross_tenant'
-          ? 'Reaproveitada instantaneamente do Supabase' 
-          : 'Baixada e salva no Supabase Storage';
+        setEanImageCandidates([]);
+        const sourceLabel = finalStatus === 'reused_verified_cache'
+          ? 'Reaproveitada do cache EAN verificado'
+          : `Validada por IA (${finalConfidence || 90}% confiança • ${finalSource || 'Storage'})`;
         setEanEditFeedback({
           type: 'success',
-          message: `Foto encontrada com sucesso! (${sourceLabel})`
+          message: `Foto aprovada e salva! ${sourceLabel}`
         });
 
-        // Atualiza imediatamente na lista do estado global
         if (editingProduct.id) {
           onProductsStateUpdate([{ ...editingProduct, image: finalUrl } as Product]);
         }
+      } else if (finalStatus === 'invalid_ean') {
+        setEanEditFeedback({
+          type: 'error',
+          message: `EAN inválido: ${data?.reason || data?.error || 'fora do padrão GTIN.'}`
+        });
+      } else if (finalStatus === 'rejected_low_confidence') {
+        setEanImageCandidates(returnedCandidates.slice(0, 3));
+        setEanEditFeedback({
+          type: 'error',
+          message: `Foto recusada automaticamente para evitar erro: ${data?.reason || 'confiança abaixo de 80%'}.${returnedCandidates.length > 0 ? ' Veja abaixo as opções encontradas para conferência manual.' : ''}`
+        });
       } else {
         setEanEditFeedback({
           type: 'error',
-          message: data?.error || 'Nenhuma foto encontrada nas bases de código de barras para este EAN.'
+          message: data?.reason || data?.error || 'Nenhuma foto elegível encontrada para este EAN.'
         });
       }
     } catch (err: any) {
@@ -1674,28 +1767,133 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
     }
   };
 
+  const handleReportWrongImageForEdit = async () => {
+    if (!editingProduct) return;
+    setIsReportingWrongImage(true);
+    setEanImageCandidates([]);
+    setEanEditFeedback({
+      type: 'info',
+      message: 'Removendo foto incorreta, invalidando cache EAN e buscando até 3 opções alternativas...'
+    });
+
+    try {
+      const response = await fetch('/api/products/report-wrong-image', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          tenantId: tenant.id,
+          productId: editingProduct.id,
+          ean: editingProduct.barcode,
+          currentImageUrl: editingProduct.image,
+          productName: editingProduct.name,
+          manufacturer: editingProduct.manufacturer,
+          presentation: editingProduct.presentation,
+          drugType: editingProduct.drugType,
+          searchReplacements: true
+        })
+      });
+
+      const data = await response.json();
+      if (!response.ok || !data?.success) {
+        setEanEditFeedback({
+          type: 'error',
+          message: data?.error || 'Não foi possível reportar a foto incorreta.'
+        });
+        return;
+      }
+
+      // Remove imediatamente a imagem errada da tela e da lista local
+      const clearedProduct = { ...editingProduct, image: '' };
+      setEditingProduct(clearedProduct);
+      if (editingProduct.id) {
+        onProductsStateUpdate([clearedProduct as Product]);
+      }
+
+      const newCandidates = Array.isArray(data.candidates) ? data.candidates.slice(0, 3) : [];
+      setEanImageCandidates(newCandidates);
+      setEanEditFeedback({
+        type: newCandidates.length > 0 ? 'info' : 'success',
+        message: data.reason || 'Foto incorreta removida e bloqueada no cache deste EAN.'
+      });
+    } catch {
+      setEanEditFeedback({
+        type: 'error',
+        message: 'Erro de comunicação ao invalidar foto incorreta.'
+      });
+    } finally {
+      setIsReportingWrongImage(false);
+    }
+  };
+
+  const handleApproveEanCandidate = async (candidate: { id: string; url: string; source: string }) => {
+    if (!editingProduct) return;
+    setApprovingCandidateId(candidate.id);
+    setEanEditFeedback({ type: 'info', message: 'Baixando e salvando foto selecionada no Supabase Storage...' });
+
+    try {
+      const response = await fetch('/api/products/approve-ean-image', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          tenantId: tenant.id,
+          productId: editingProduct.id,
+          ean: editingProduct.barcode,
+          candidateUrl: candidate.url,
+          source: candidate.source
+        })
+      });
+
+      const data = await response.json();
+      const savedUrl = data?.imageUrl || data?.url;
+      if (response.ok && data?.success && savedUrl) {
+        const updatedProduct = { ...editingProduct, image: savedUrl };
+        setEditingProduct(updatedProduct);
+        setEanImageCandidates([]);
+        if (editingProduct.id) {
+          onProductsStateUpdate([updatedProduct as Product]);
+        }
+        setEanEditFeedback({
+          type: 'success',
+          message: 'Foto confirmada e salva permanentemente no Supabase Storage como verificada!'
+        });
+      } else {
+        setEanEditFeedback({
+          type: 'error',
+          message: data?.reason || data?.error || 'A imagem selecionada não passou na validação técnica.'
+        });
+      }
+    } catch {
+      setEanEditFeedback({
+        type: 'error',
+        message: 'Erro ao salvar a imagem selecionada no Supabase Storage.'
+      });
+    } finally {
+      setApprovingCandidateId(null);
+    }
+  };
+
   const isNoPhotoImage = (img: string | undefined | null) => {
     return isCorruptedOrPlaceholderUrl(img);
   };
 
   /**
-   * 3. FALLBACK DE BUSCA PELO NAVEGADOR DO USUÁRIO (IP RESIDENCIAL BRASILEIRO):
-   * Caso o backend na Vercel/AWS sofra bloqueio de IP por WAF ou Cloudflare, o próprio
-   * navegador do lojista (com IP brasileiro) consulta diretamente os catálogos públicos.
+   * Fallback pelo navegador do operador (IP brasileiro) — SEMPRE enviado ao servidor
+   * para passar por filtro técnico + lexical + Gemini Vision >= 80 antes de salvar.
    */
   const searchImageClientSide = async (ean: string): Promise<string | null> => {
-    const cleanEan = String(ean).replace(/\D/g, '');
-    if (cleanEan.length < 8 || cleanEan.length > 14) return null;
+    const gtin = validateClientGtin(ean);
+    if (!gtin.valid || !gtin.cleanEan) return null;
+    const cleanEan = gtin.cleanEan;
 
     const endpoints = [
       `https://www.drogariasaopaulo.com.br/api/catalog_system/pub/products/search?fq=alternateIds_Ean:${cleanEan}`,
       `https://www.drogariaspacheco.com.br/api/catalog_system/pub/products/search?fq=alternateIds_Ean:${cleanEan}`,
       `https://www.paguemenos.com.br/api/catalog_system/pub/products/search?fq=alternateIds_Ean:${cleanEan}`,
-      `https://www.drogariaaraujo.com.br/api/catalog_system/pub/products/search?fq=alternateIds_Ean:${cleanEan}`,
-      `https://www.drogariasvenancio.com.br/api/catalog_system/pub/products/search?fq=alternateIds_Ean:${cleanEan}`,
+      `https://www.araujo.com.br/api/catalog_system/pub/products/search?fq=alternateIds_Ean:${cleanEan}`,
+      `https://www.drogariavenancio.com.br/api/catalog_system/pub/products/search?fq=alternateIds_Ean:${cleanEan}`,
       `https://www.farmaciasnissei.com.br/api/catalog_system/pub/products/search?fq=alternateIds_Ean:${cleanEan}`,
-      `https://world.openbeautyfacts.org/api/v2/product/${cleanEan}.json`,
-      `https://br.openfoodfacts.org/api/v2/product/${cleanEan}.json`
+      `https://world.openbeautyfacts.org/api/v0/product/${cleanEan}.json`,
+      `https://world.openfoodfacts.org/api/v0/product/${cleanEan}.json`
     ];
 
     for (const url of endpoints) {
@@ -1708,14 +1906,19 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
           const contentType = res.headers.get('content-type') || '';
           if (contentType.includes('application/json')) {
             const data = await res.json();
-            // Formato de retorno VTEX (Drogaria SP, Pacheco, Pague Menos, Araujo, Venancio, Nissei)
-            if (Array.isArray(data) && data[0]?.items?.[0]?.images?.[0]?.imageUrl) {
-              const img = data[0].items[0].images[0].imageUrl;
-              if (img && typeof img === 'string' && img.startsWith('http') && !isNoPhotoImage(img)) {
-                return img;
+            // VTEX: localiza exatamente o SKU com ean === cleanEan
+            if (Array.isArray(data)) {
+              for (const prod of data) {
+                const exactItem = Array.isArray(prod?.items)
+                  ? prod.items.find((it: any) => String(it?.ean || '').replace(/\D/g, '') === cleanEan)
+                  : null;
+                const img = exactItem?.images?.[0]?.imageUrl;
+                if (img && typeof img === 'string' && img.startsWith('http') && !isNoPhotoImage(img)) {
+                  return img;
+                }
               }
             }
-            // Formato OpenBeautyFacts / OpenFoodFacts
+            // OpenBeautyFacts / OpenFoodFacts
             const obfImg = data?.product?.image_front_url || data?.product?.image_url;
             if (obfImg && typeof obfImg === 'string' && obfImg.startsWith('http') && !isNoPhotoImage(obfImg)) {
               return obfImg;
@@ -1727,8 +1930,6 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
     return null;
   };
 
-
-
   const handleCleanupCorruptedImages = async () => {
     if (!effectiveIsSuperAdmin || isCleaningCorruptedImages) return;
     setIsCleaningCorruptedImages(true);
@@ -1739,12 +1940,10 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
         body: JSON.stringify({ tenantId: tenant.id })
       });
       const data = await res.json();
-      if (res.ok && data.success) {
-        const cleanedIds = new Set<string>(Array.isArray(data.cleanedProductIds) ? data.cleanedProductIds : []);
+      if (res.ok) {
         const restoredItems: Product[] = [];
         products.forEach(p => {
           if (
-            cleanedIds.has(p.id) ||
             isCorruptedOrPlaceholderUrl(p.image) ||
             (isGenericOrManufacturerProduct(p) && p.image && p.image.includes('/products/ean/'))
           ) {
@@ -1754,16 +1953,15 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
         if (restoredItems.length > 0) {
           onProductsStateUpdate(restoredItems);
         }
-        alert(
-          `Limpeza concluída!\n` +
-          `• Produtos limpos/restaurados no banco: ${data.cleanedProducts || restoredItems.length}\n` +
-          `• Banners Meli+ / ícones removidos do Storage: ${data.deletedStorageFiles || 0}`
-        );
+        setEanEditFeedback({
+          type: 'success',
+          message: `Auditoria concluída: ${data.cleanedProducts || restoredItems.length} produto(s) limpos e ${data.cleanedStorageFiles || 0} arquivo(s) corrompidos removidos.`
+        });
       } else {
-        alert(data?.error || 'Falha ao executar limpeza de imagens inválidas.');
+        setEanEditFeedback({ type: 'error', message: data?.error || 'Falha ao executar limpeza de imagens inválidas.' });
       }
     } catch (err: any) {
-      alert('Erro ao conectar com o servidor para limpar imagens inválidas.');
+      setEanEditFeedback({ type: 'error', message: 'Erro ao conectar com o servidor para limpar imagens inválidas.' });
     } finally {
       setIsCleaningCorruptedImages(false);
     }
@@ -1773,23 +1971,51 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
     if (!effectiveIsSuperAdmin) return;
     stopBatchSyncRef.current = false;
 
-    // Identifica produtos com EAN válido, sem foto válida e que NÃO sejam medicamentos genéricos / com imagem automática de fabricante
-    const eligibleProducts = products.filter(p => {
-      const cleanEan = String(p.barcode || '').replace(/\D/g, '');
-      const hasValidEan = cleanEan.length >= 8 && cleanEan.length <= 14;
-      if (!hasValidEan) return false;
+    // Separa produtos sem foto que possuem algum barcode informado (excluindo genéricos com foto padrão de fabricante)
+    const candidatesWithoutPhoto = products.filter(p => {
+      const rawBc = String(p.barcode || '').trim();
+      if (!rawBc) return false;
       if (isGenericOrManufacturerProduct(p)) return false;
       return isNoPhotoImage(p.image);
     });
 
+    const invalidEanDetails: Array<{
+      productId: string;
+      name: string;
+      ean: string;
+      status: string;
+      reason: string;
+      confidence?: number;
+    }> = [];
+    const eligibleProducts: Product[] = [];
+
+    for (const p of candidatesWithoutPhoto) {
+      const check = validateClientGtin(p.barcode);
+      if (!check.valid) {
+        invalidEanDetails.push({
+          productId: p.id,
+          name: p.name,
+          ean: String(p.barcode || ''),
+          status: 'invalid_ean',
+          reason: check.reason || 'EAN fora do padrão GTIN'
+        });
+      } else {
+        eligibleProducts.push(p);
+      }
+    }
+
     setIsBatchSyncModalOpen(true);
     setIsBatchSyncingEan(true);
 
-    const CHUNK_SIZE = 8;
-    let totalProcessed = 0;
-    let totalUpdated = 0;
-    let totalCached = 0;
+    const CHUNK_SIZE = 6;
+    const totalToAnalyze = eligibleProducts.length + invalidEanDetails.length;
+    let totalProcessed = invalidEanDetails.length;
+    let totalUpdatedHighConfidence = 0;
+    let totalReusedVerifiedCache = 0;
+    let totalInvalidEan = invalidEanDetails.length;
+    let totalRejectedLowConfidence = 0;
     let totalFailed = 0;
+    const allRejectedDetails = [...invalidEanDetails];
 
     const safeParseJson = async (response: Response) => {
       const contentType = response.headers.get('content-type') || '';
@@ -1800,16 +2026,25 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
       return JSON.parse(text);
     };
 
-    // Se temos itens elegíveis na memória local da tabela
-    if (eligibleProducts.length > 0) {
+    if (totalToAnalyze > 0) {
       setBatchSyncProgress({
-        total: eligibleProducts.length,
-        processed: 0,
+        total: totalToAnalyze,
+        processed: totalProcessed,
         updated: 0,
+        updatedHighConfidence: 0,
+        reusedVerifiedCache: 0,
         cached: 0,
+        invalidEan: totalInvalidEan,
+        rejectedLowConfidence: 0,
         failed: 0,
-        isDone: false
+        rejectedDetails: allRejectedDetails,
+        isDone: eligibleProducts.length === 0
       });
+
+      if (eligibleProducts.length === 0) {
+        setIsBatchSyncingEan(false);
+        return;
+      }
 
       try {
         for (let i = 0; i < eligibleProducts.length; i += CHUNK_SIZE) {
@@ -1819,7 +2054,14 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
           }
 
           const currentChunk = eligibleProducts.slice(i, i + CHUNK_SIZE);
-          const chunkIds = currentChunk.map(p => p.id);
+          const chunkItems = currentChunk.map(p => ({
+            id: p.id,
+            barcode: String(p.barcode || ''),
+            name: p.name,
+            manufacturer: p.manufacturer,
+            presentation: p.presentation,
+            drugType: p.drugType
+          }));
 
           let attempt = 0;
           let successResponse: any = null;
@@ -1832,9 +2074,9 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                   tenantId: tenant.id,
-                  productIds: chunkIds,
+                  items: chunkItems,
                   limit: CHUNK_SIZE,
-                  concurrency: 3
+                  concurrency: 2
                 })
               });
 
@@ -1843,8 +2085,7 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
               break;
             } catch (netErr) {
               if (attempt < 2) {
-                // Aguarda 2 segundos antes de tentar novamente (backoff)
-                await new Promise(resolve => setTimeout(resolve, 2000));
+                await new Promise(resolve => setTimeout(resolve, 1800));
               }
             }
           }
@@ -1852,31 +2093,37 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
           if (successResponse && successResponse.success && Array.isArray(successResponse.results)) {
             const data = successResponse;
             totalProcessed += currentChunk.length;
-            totalUpdated += (data.updated || 0);
-            totalCached += (data.cached || 0);
+            totalUpdatedHighConfidence += (data.updatedHighConfidence || 0);
+            totalReusedVerifiedCache += (data.reusedVerifiedCache ?? data.cached ?? 0);
+            totalInvalidEan += (data.invalidEan || 0);
+            totalRejectedLowConfidence += (data.rejectedLowConfidence || 0);
             totalFailed += (data.failed || 0);
 
-            // Notifica App.tsx com os produtos enriquecidos
+            if (Array.isArray(data.rejectedDetails) && data.rejectedDetails.length > 0) {
+              allRejectedDetails.push(...data.rejectedDetails);
+            }
+
             const updatedItems: Product[] = [];
             data.results.forEach((r: any) => {
-              if (r.success && r.url && r.productId) {
+              const imgUrl = r.imageUrl || r.url;
+              if ((r.status === 'updated_high_confidence' || r.status === 'reused_verified_cache') && imgUrl && r.productId) {
                 const match = eligibleProducts.find(p => p.id === r.productId);
                 if (match) {
-                  updatedItems.push({ ...match, image: r.url });
+                  updatedItems.push({ ...match, image: imgUrl });
                 }
               }
             });
 
-            // 3. FALLBACK DO NAVEGADOR PARA ITENS QUE O SERVIDOR CLOUD NÃO ENCONTROU
-            const failedProducts = currentChunk.filter(p => {
+            // Fallback do navegador SOMENTE para itens not_found (jamais ignora recusa por baixa confiança!)
+            const notFoundProducts = currentChunk.filter(p => {
               const result = data.results.find((r: any) => r.productId === p.id);
-              return !result || !result.success;
+              return result && result.status === 'not_found';
             });
 
-            if (failedProducts.length > 0 && !stopBatchSyncRef.current) {
-              for (const failedProd of failedProducts) {
+            if (notFoundProducts.length > 0 && !stopBatchSyncRef.current) {
+              for (const nfProd of notFoundProducts) {
                 if (stopBatchSyncRef.current) break;
-                const cleanEan = String(failedProd.barcode || '').replace(/\D/g, '');
+                const cleanEan = String(nfProd.barcode || '').replace(/\D/g, '');
                 const clientUrl = await searchImageClientSide(cleanEan);
                 if (clientUrl) {
                   try {
@@ -1886,16 +2133,31 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
                       body: JSON.stringify({
                         ean: cleanEan,
                         imageUrl: clientUrl,
-                        productName: failedProd.name,
+                        productName: nfProd.name,
+                        manufacturer: nfProd.manufacturer,
+                        presentation: nfProd.presentation,
+                        drugType: nfProd.drugType,
                         tenantId: tenant.id,
-                        productId: failedProd.id
+                        productId: nfProd.id
                       })
                     });
                     const saveData = await safeParseJson(saveRes);
-                    if (saveData.success && saveData.url) {
-                      updatedItems.push({ ...failedProd, image: saveData.url });
-                      totalUpdated++;
+                    const savedUrl = saveData.imageUrl || saveData.url;
+                    if (saveData.success && savedUrl) {
+                      updatedItems.push({ ...nfProd, image: savedUrl });
+                      totalUpdatedHighConfidence++;
                       totalFailed = Math.max(0, totalFailed - 1);
+                    } else if (saveData.status === 'rejected_low_confidence') {
+                      totalRejectedLowConfidence++;
+                      totalFailed = Math.max(0, totalFailed - 1);
+                      allRejectedDetails.push({
+                        productId: nfProd.id,
+                        name: nfProd.name,
+                        ean: cleanEan,
+                        status: 'rejected_low_confidence',
+                        reason: saveData.reason || 'Recusada por baixa confiança visual',
+                        confidence: saveData.confidence
+                      });
                     }
                   } catch (_) {}
                 }
@@ -1907,19 +2169,36 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
             }
 
             setBatchSyncProgress({
-              total: eligibleProducts.length,
+              total: totalToAnalyze,
               processed: totalProcessed,
-              updated: totalUpdated,
-              cached: totalCached,
+              updated: totalUpdatedHighConfidence + totalReusedVerifiedCache,
+              updatedHighConfidence: totalUpdatedHighConfidence,
+              reusedVerifiedCache: totalReusedVerifiedCache,
+              cached: totalReusedVerifiedCache,
+              invalidEan: totalInvalidEan,
+              rejectedLowConfidence: totalRejectedLowConfidence,
               failed: totalFailed,
-              isDone: totalProcessed >= eligibleProducts.length
+              rejectedDetails: [...allRejectedDetails],
+              isDone: totalProcessed >= totalToAnalyze
             });
           } else {
             totalProcessed += currentChunk.length;
             totalFailed += currentChunk.length;
+            setBatchSyncProgress({
+              total: totalToAnalyze,
+              processed: totalProcessed,
+              updated: totalUpdatedHighConfidence + totalReusedVerifiedCache,
+              updatedHighConfidence: totalUpdatedHighConfidence,
+              reusedVerifiedCache: totalReusedVerifiedCache,
+              cached: totalReusedVerifiedCache,
+              invalidEan: totalInvalidEan,
+              rejectedLowConfidence: totalRejectedLowConfidence,
+              failed: totalFailed,
+              rejectedDetails: [...allRejectedDetails],
+              isDone: totalProcessed >= totalToAnalyze
+            });
           }
 
-          // Pequena pausa entre lotes para evitar sobrecarga
           await new Promise(resolve => setTimeout(resolve, 150));
         }
       } finally {
@@ -1927,92 +2206,73 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
         setBatchSyncProgress(prev => prev ? ({ ...prev, isDone: true }) : null);
       }
     } else {
-      // Caso a listagem local não possua itens pendentes, sincroniza diretamente do banco de dados
+      // Nenhum produto sem foto com EAN na lista local — consulta direto no banco
       setBatchSyncProgress({
-        total: 100,
+        total: 50,
         processed: 0,
         updated: 0,
+        updatedHighConfidence: 0,
+        reusedVerifiedCache: 0,
         cached: 0,
+        invalidEan: 0,
+        rejectedLowConfidence: 0,
         failed: 0,
+        rejectedDetails: [],
         isDone: false
       });
 
       try {
-        let hasMore = true;
-        let batchCount = 0;
-        const maxBatches = 8; // Processa até 8 lotes de 25 por clique para resposta rápida
+        const response = await fetch('/api/products/sync-ean-images', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            tenantId: tenant.id,
+            limit: 40,
+            concurrency: 2
+          })
+        });
 
-        while (hasMore && batchCount < maxBatches && !stopBatchSyncRef.current) {
-          batchCount++;
-          let attempt = 0;
-          let data: any = null;
-
-          while (attempt < 2 && !stopBatchSyncRef.current) {
-            attempt++;
-            try {
-              const response = await fetch('/api/products/sync-ean-images', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                  tenantId: tenant.id,
-                  limit: CHUNK_SIZE,
-                  concurrency: 2
-                })
-              });
-
-              data = await safeParseJson(response);
-              break;
-            } catch (err) {
-              if (attempt < 2) {
-                await new Promise(resolve => setTimeout(resolve, 2000));
+        const data = await safeParseJson(response);
+        if (data && data.success && Array.isArray(data.results) && data.results.length > 0) {
+          const updatedItems: Product[] = [];
+          data.results.forEach((r: any) => {
+            const imgUrl = r.imageUrl || r.url;
+            if ((r.status === 'updated_high_confidence' || r.status === 'reused_verified_cache') && imgUrl && r.productId) {
+              const match = products.find(p => p.id === r.productId);
+              if (match) {
+                updatedItems.push({ ...match, image: imgUrl });
               }
             }
+          });
+          if (updatedItems.length > 0) {
+            onProductsStateUpdate(updatedItems);
           }
 
-          if (data && data.success && Array.isArray(data.results) && data.results.length > 0) {
-            totalProcessed += data.processed || data.results.length;
-            totalUpdated += (data.updated || 0);
-            totalCached += (data.cached || 0);
-            totalFailed += (data.failed || 0);
-
-              const updatedItems: Product[] = [];
-              data.results.forEach((r: any) => {
-                if (r.success && r.url && r.productId) {
-                  const match = products.find(p => p.id === r.productId);
-                  if (match) {
-                    updatedItems.push({ ...match, image: r.url });
-                  }
-                }
-              });
-
-              if (updatedItems.length > 0) {
-                onProductsStateUpdate(updatedItems);
-              }
-
-              setBatchSyncProgress({
-                total: totalProcessed + (data.results.length === CHUNK_SIZE ? 25 : 0),
-                processed: totalProcessed,
-                updated: totalUpdated,
-                cached: totalCached,
-                failed: totalFailed,
-                isDone: data.results.length < CHUNK_SIZE
-              });
-
-              if (data.results.length < CHUNK_SIZE) {
-                hasMore = false;
-              }
-            } else {
-              hasMore = false;
-            }
-          }
-
-        if (totalProcessed === 0) {
+          setBatchSyncProgress({
+            total: data.total || data.results.length,
+            processed: data.processed || data.results.length,
+            updated: data.updated || 0,
+            updatedHighConfidence: data.updatedHighConfidence || 0,
+            reusedVerifiedCache: data.reusedVerifiedCache ?? data.cached ?? 0,
+            cached: data.reusedVerifiedCache ?? data.cached ?? 0,
+            invalidEan: data.invalidEan || 0,
+            rejectedLowConfidence: data.rejectedLowConfidence || 0,
+            failed: data.failed || 0,
+            rejectedDetails: Array.isArray(data.rejectedDetails) ? data.rejectedDetails : [],
+            isDone: true
+          });
+        } else {
           setBatchSyncProgress({
             total: 0,
             processed: 0,
             updated: 0,
+            updatedHighConfidence: 0,
+            reusedVerifiedCache: 0,
             cached: 0,
+            invalidEan: 0,
+            rejectedLowConfidence: 0,
             failed: 0,
+            rejectedDetails: [],
             isDone: true,
             error: 'Todos os produtos com código de barras cadastrado já possuem fotos na loja!'
           });
@@ -4663,13 +4923,37 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
                     
                     <div className="p-8 grid grid-cols-1 md:grid-cols-2 gap-8">
                         <div className="space-y-6">
-                            <InputLabel label="Imagem do Produto" />
+                            <div className="flex items-center justify-between gap-2">
+                                <InputLabel label="Imagem do Produto" />
+                                {getProductDisplayImage(editingProduct) && (
+                                    <button
+                                        type="button"
+                                        onClick={handleReportWrongImageForEdit}
+                                        disabled={isReportingWrongImage || isSearchingEanForEdit}
+                                        className="text-[11px] font-bold text-rose-600 hover:text-rose-800 hover:bg-rose-50 px-2.5 py-1 rounded-lg transition-colors flex items-center gap-1.5 disabled:opacity-40"
+                                        title="Remover foto incorreta, bloquear no cache deste EAN e buscar até 3 alternativas"
+                                    >
+                                        {isReportingWrongImage ? <Loader2 size={12} className="animate-spin" /> : <ImageOff size={12} />}
+                                        Foto errada / Refazer busca
+                                    </button>
+                                )}
+                            </div>
                             <div className="aspect-square bg-gray-50 rounded-[2rem] border-2 border-dashed border-gray-200 flex flex-col items-center justify-center relative overflow-hidden group">
                                 {getProductDisplayImage(editingProduct) ? (
                                     <>
                                         <img src={getProductDisplayImage(editingProduct)!} className="w-full h-full object-contain p-4" referrerPolicy="no-referrer" onError={(e) => { e.currentTarget.onerror = null; e.currentTarget.src = GENERIC_PLACEHOLDER; }} />
-                                        <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 flex items-center justify-center gap-2">
+                                        <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 flex items-center justify-center gap-2 transition-opacity">
                                                 <button onClick={(e) => { e.preventDefault(); e.stopPropagation(); setEditingProduct({...editingProduct, image: 'IGNORE'}); }} className="p-3 bg-red-500 text-white rounded-xl z-10 relative" title="Remover Imagem"><Trash2 size={20}/></button>
+                                                <button
+                                                    type="button"
+                                                    onClick={(e) => { e.preventDefault(); e.stopPropagation(); handleReportWrongImageForEdit(); }}
+                                                    disabled={isReportingWrongImage}
+                                                    className="px-3 py-2.5 bg-white text-rose-600 rounded-xl z-10 relative text-xs font-black flex items-center gap-1.5 shadow-lg hover:bg-rose-50"
+                                                    title="Reportar foto errada e buscar alternativas"
+                                                >
+                                                    {isReportingWrongImage ? <Loader2 size={14} className="animate-spin" /> : <RefreshCw size={14} />}
+                                                    Foto errada
+                                                </button>
                                         </div>
                                     </>
                                 ) : (
@@ -4683,9 +4967,9 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
                                         <button 
                                             type="button"
                                             onClick={handleSearchEanImageForEdit} 
-                                            disabled={isSearchingEanForEdit || !editingProduct.barcode} 
+                                            disabled={isSearchingEanForEdit || isReportingWrongImage || !editingProduct.barcode} 
                                             className="flex-1 py-3 bg-indigo-50 text-indigo-700 rounded-xl font-black text-xs uppercase hover:bg-indigo-100 transition-all flex items-center justify-center gap-2 disabled:opacity-40"
-                                            title="Buscar foto oficial pelo código EAN e salvar no Supabase Storage"
+                                            title="Buscar foto oficial pelo código EAN com validação visual IA e salvar no Supabase Storage"
                                         >
                                             {isSearchingEanForEdit ? <Loader2 className="animate-spin" size={14}/> : <Barcode size={14}/>} 
                                             Foto via EAN
@@ -4705,6 +4989,65 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
                                         {eanEditFeedback.type === 'info' && <Loader2 size={14} className="animate-spin shrink-0" />}
                                         <span className="flex-1 leading-snug">{eanEditFeedback.message}</span>
                                         <button type="button" onClick={() => setEanEditFeedback(null)} className="text-gray-400 hover:text-gray-600"><X size={12}/></button>
+                                    </div>
+                                )}
+                                {eanImageCandidates.length > 0 && (
+                                    <div className="bg-slate-50 border border-slate-200 rounded-2xl p-3 space-y-2.5">
+                                        <div className="flex items-center justify-between">
+                                            <span className="text-[11px] font-black uppercase tracking-wider text-slate-700">
+                                                Escolha visual ({eanImageCandidates.length} candidato{eanImageCandidates.length > 1 ? 's' : ''})
+                                            </span>
+                                            <button
+                                                type="button"
+                                                onClick={() => setEanImageCandidates([])}
+                                                className="text-[11px] font-bold text-slate-400 hover:text-slate-600"
+                                            >
+                                                Fechar
+                                            </button>
+                                        </div>
+                                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                                            {eanImageCandidates.map((cand) => {
+                                                const conf = cand.vision?.confidence ?? 0;
+                                                const isHigh = cand.approved || conf >= 80;
+                                                const isBusy = approvingCandidateId === cand.id;
+                                                return (
+                                                    <div key={cand.id} className="bg-white border border-slate-200 rounded-xl p-2 flex flex-col justify-between gap-2 shadow-sm">
+                                                        <div className="aspect-square bg-slate-50 rounded-lg overflow-hidden flex items-center justify-center relative">
+                                                            <img
+                                                                src={cand.url}
+                                                                alt={cand.title || editingProduct.name}
+                                                                referrerPolicy="no-referrer"
+                                                                className="w-full h-full object-contain p-1.5"
+                                                            />
+                                                            {cand.vision && (
+                                                                <span className={`absolute top-1.5 right-1.5 text-[10px] font-black px-1.5 py-0.5 rounded-md ${
+                                                                    isHigh ? 'bg-emerald-600 text-white' : 'bg-amber-500 text-white'
+                                                                }`}>
+                                                                    {conf}%
+                                                                </span>
+                                                            )}
+                                                        </div>
+                                                        <div className="space-y-1">
+                                                            <p className="text-[10px] font-black text-slate-700 truncate" title={cand.source}>
+                                                                {cand.source}
+                                                            </p>
+                                                            <p className="text-[10px] text-slate-500 leading-tight line-clamp-2" title={cand.vision?.reason || cand.rejectionReason || cand.title}>
+                                                                {cand.vision?.reason || cand.rejectionReason || cand.title || 'Clique para confirmar'}
+                                                            </p>
+                                                        </div>
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => handleApproveEanCandidate(cand)}
+                                                            disabled={Boolean(approvingCandidateId)}
+                                                            className="w-full py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-[10px] font-black uppercase tracking-wide flex items-center justify-center gap-1 disabled:opacity-50 transition-colors"
+                                                        >
+                                                            {isBusy ? <Loader2 size={11} className="animate-spin" /> : <CheckCircle size={11} />}
+                                                            Usar esta foto
+                                                        </button>
+                                                    </div>
+                                                );
+                                            })}
+                                        </div>
                                     </div>
                                 )}
                                 <div className="relative group">
@@ -5796,7 +6139,7 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
         {/* Modal de Busca e Sincronização de Fotos por EAN em Lote */}
         {isBatchSyncModalOpen && (
             <div className="fixed inset-0 z-[160] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-                <div className="bg-white w-full max-w-lg rounded-[2.5rem] p-8 shadow-2xl animate-in zoom-in-95 flex flex-col">
+                <div className="bg-white w-full max-w-xl rounded-[2.5rem] p-8 shadow-2xl animate-in zoom-in-95 flex flex-col max-h-[90vh] overflow-y-auto">
                     <div className="flex justify-between items-center mb-6">
                         <div className="flex items-center gap-3">
                             <div className="w-12 h-12 bg-indigo-100 text-indigo-600 rounded-2xl flex items-center justify-center">
@@ -5804,7 +6147,7 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
                             </div>
                             <div>
                                 <h3 className="text-xl font-black text-gray-900 leading-tight">Buscar Fotos por EAN</h3>
-                                <p className="text-xs font-bold text-gray-400 uppercase tracking-widest">Supabase Storage • Bucket products</p>
+                                <p className="text-xs font-bold text-gray-400 uppercase tracking-widest">GTIN GS1 • Validação Visual IA • Storage</p>
                             </div>
                         </div>
                         {!isBatchSyncingEan && (
@@ -5826,10 +6169,10 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
                             </div>
                             <div className="space-y-2">
                                 <h4 className="text-lg font-black text-gray-900">
-                                    Buscando e salvando fotos no Supabase...
+                                    Validando e salvando fotos com alta precisão...
                                 </h4>
                                 <p className="text-xs font-medium text-gray-500 max-w-sm">
-                                    Consultando bases farmacêuticas oficiais (Drogaria São Paulo, Pacheco, Pague Menos, CDN Cosmos, OpenBeautyFacts) e salvando definitivamente no Supabase Storage.
+                                    Validando GTIN Módulo-10, comparando nome/dosagem/laboratório e conferindo cada embalagem com IA visual antes de salvar no Supabase Storage.
                                 </p>
                             </div>
 
@@ -5854,11 +6197,21 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
                             {/* Contadores em tempo real */}
                             <div className="flex gap-2 justify-center flex-wrap">
                                 <span className="text-xs font-black text-emerald-700 bg-emerald-50 px-3 py-1.5 rounded-xl border border-emerald-200">
-                                    ✓ {batchSyncProgress?.updated || 0} fotos salvas
+                                    ✓ {batchSyncProgress?.updatedHighConfidence || 0} alta confiança
                                 </span>
-                                {(batchSyncProgress?.cached || 0) > 0 && (
+                                {(batchSyncProgress?.reusedVerifiedCache || 0) > 0 && (
                                     <span className="text-xs font-black text-blue-700 bg-blue-50 px-3 py-1.5 rounded-xl border border-blue-200">
-                                        ⚡ {batchSyncProgress?.cached} do cache
+                                        ⚡ {batchSyncProgress?.reusedVerifiedCache} cache verificado
+                                    </span>
+                                )}
+                                {(batchSyncProgress?.invalidEan || 0) > 0 && (
+                                    <span className="text-xs font-black text-slate-600 bg-slate-100 px-3 py-1.5 rounded-xl border border-slate-200">
+                                        ⊘ {batchSyncProgress?.invalidEan} EAN inválido
+                                    </span>
+                                )}
+                                {(batchSyncProgress?.rejectedLowConfidence || 0) > 0 && (
+                                    <span className="text-xs font-black text-amber-700 bg-amber-50 px-3 py-1.5 rounded-xl border border-amber-200">
+                                        ⚠ {batchSyncProgress?.rejectedLowConfidence} recusados (evitando erro)
                                     </span>
                                 )}
                             </div>
@@ -5875,7 +6228,7 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
                             </button>
                         </div>
                     ) : (
-                        <div className="flex flex-col space-y-6">
+                        <div className="flex flex-col space-y-5">
                             {batchSyncProgress?.error && (
                                 <div className="p-4 bg-amber-50 border border-amber-200 rounded-2xl text-amber-800 text-xs font-bold flex items-start gap-3">
                                     <AlertCircle size={18} className="shrink-0 text-amber-600 mt-0.5" />
@@ -5887,38 +6240,90 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
                                 <div className="space-y-4">
                                     <div className="p-4 bg-emerald-50 border border-emerald-200 rounded-2xl text-emerald-800 text-xs font-bold flex items-center gap-3">
                                         <CheckCircle2 size={20} className="text-emerald-600 shrink-0" />
-                                        <span>Processamento concluído com persistência no Supabase Storage!</span>
+                                        <span>Processamento concluído com blindagem contra fotos erradas e persistência no Supabase Storage!</span>
                                     </div>
 
-                                    <div className="grid grid-cols-3 gap-3">
-                                        <div className="p-4 bg-indigo-50 rounded-2xl border border-indigo-100 text-center">
-                                            <span className="text-2xl font-black text-indigo-700 block">
-                                                {batchSyncProgress.updated}
+                                    <div className="grid grid-cols-2 gap-3">
+                                        <div className="p-3.5 bg-emerald-50 rounded-2xl border border-emerald-100 text-center">
+                                            <span className="text-2xl font-black text-emerald-700 block">
+                                                {batchSyncProgress.updatedHighConfidence}
                                             </span>
-                                            <span className="text-[10px] font-black uppercase text-indigo-900 tracking-wider">
-                                                Fotos Salvas
+                                            <span className="text-[10px] font-black uppercase text-emerald-900 tracking-wider leading-tight block mt-0.5">
+                                                Atualizados com alta confiança
                                             </span>
                                         </div>
-                                        <div className="p-4 bg-blue-50 rounded-2xl border border-blue-100 text-center">
+                                        <div className="p-3.5 bg-blue-50 rounded-2xl border border-blue-100 text-center">
                                             <span className="text-2xl font-black text-blue-700 block">
-                                                {batchSyncProgress.cached}
+                                                {batchSyncProgress.reusedVerifiedCache}
                                             </span>
-                                            <span className="text-[10px] font-black uppercase text-blue-900 tracking-wider">
-                                                Do Cache Global
+                                            <span className="text-[10px] font-black uppercase text-blue-900 tracking-wider leading-tight block mt-0.5">
+                                                Reaproveitados do cache EAN verificado
                                             </span>
                                         </div>
-                                        <div className="p-4 bg-gray-50 rounded-2xl border border-gray-100 text-center">
-                                            <span className="text-2xl font-black text-gray-500 block">
-                                                {batchSyncProgress.failed}
+                                        <div className="p-3.5 bg-slate-50 rounded-2xl border border-slate-200 text-center">
+                                            <span className="text-2xl font-black text-slate-600 block">
+                                                {batchSyncProgress.invalidEan}
                                             </span>
-                                            <span className="text-[10px] font-black uppercase text-gray-600 tracking-wider">
-                                                Sem Foto
+                                            <span className="text-[10px] font-black uppercase text-slate-700 tracking-wider leading-tight block mt-0.5">
+                                                Ignorados por EAN inválido
+                                            </span>
+                                        </div>
+                                        <div className="p-3.5 bg-amber-50 rounded-2xl border border-amber-200 text-center">
+                                            <span className="text-2xl font-black text-amber-700 block">
+                                                {batchSyncProgress.rejectedLowConfidence}
+                                            </span>
+                                            <span className="text-[10px] font-black uppercase text-amber-900 tracking-wider leading-tight block mt-0.5">
+                                                Recusados por baixa confiança (evitando foto errada)
                                             </span>
                                         </div>
                                     </div>
 
-                                    <p className="text-xs font-medium text-gray-500 text-center">
-                                        As fotos encontradas foram baixadas e gravadas permanentemente no bucket <strong className="text-gray-800">products/ean/</strong> do Supabase Storage.
+                                    {batchSyncProgress.failed > 0 && (
+                                        <p className="text-[11px] font-bold text-gray-500 text-center">
+                                            Outros itens sem foto encontrada nas bases: <strong className="text-gray-700">{batchSyncProgress.failed}</strong>
+                                        </p>
+                                    )}
+
+                                    {batchSyncProgress.rejectedDetails && batchSyncProgress.rejectedDetails.length > 0 && (
+                                        <div className="bg-gray-50 border border-gray-200 rounded-2xl p-3 space-y-2">
+                                            <div className="text-[11px] font-black uppercase tracking-wider text-gray-600">
+                                                Motivos resumidos ({batchSyncProgress.rejectedDetails.length})
+                                            </div>
+                                            <div className="max-h-40 overflow-y-auto space-y-1.5 pr-1">
+                                                {batchSyncProgress.rejectedDetails.slice(0, 30).map((item, idx) => (
+                                                    <div key={`${item.productId}_${idx}`} className="bg-white border border-gray-100 rounded-xl px-2.5 py-1.5 text-[11px] flex flex-col gap-0.5">
+                                                        <div className="flex items-center justify-between gap-2">
+                                                            <span className="font-bold text-gray-800 truncate">{item.name}</span>
+                                                            <span className={`text-[9px] font-black uppercase px-1.5 py-0.5 rounded shrink-0 ${
+                                                                item.status === 'rejected_low_confidence'
+                                                                    ? 'bg-amber-100 text-amber-800'
+                                                                    : item.status === 'invalid_ean'
+                                                                    ? 'bg-slate-200 text-slate-700'
+                                                                    : 'bg-gray-100 text-gray-600'
+                                                            }`}>
+                                                                {item.status === 'rejected_low_confidence'
+                                                                    ? `Recusado${typeof item.confidence === 'number' ? ` (${item.confidence}%)` : ''}`
+                                                                    : item.status === 'invalid_ean'
+                                                                    ? 'EAN inválido'
+                                                                    : 'Sem foto'}
+                                                            </span>
+                                                        </div>
+                                                        <span className="text-[10px] text-gray-500 leading-snug">
+                                                            {item.ean ? `EAN ${item.ean} • ` : ''}{item.reason}
+                                                        </span>
+                                                    </div>
+                                                ))}
+                                                {batchSyncProgress.rejectedDetails.length > 30 && (
+                                                    <p className="text-[10px] font-bold text-gray-400 text-center pt-1">
+                                                        + {batchSyncProgress.rejectedDetails.length - 30} itens adicionais omitidos neste resumo.
+                                                    </p>
+                                                )}
+                                            </div>
+                                        </div>
+                                    )}
+
+                                    <p className="text-[11px] font-medium text-gray-500 text-center">
+                                        Apenas fotos aprovadas (confiança ≥ 80% ou aprovação manual) foram gravadas no bucket <strong className="text-gray-800">products/ean/</strong> do Supabase Storage.
                                     </p>
                                 </div>
                             )}

@@ -112,9 +112,14 @@ import {
   fetchAndStoreProductImageByEan,
   syncEanImagesBatch,
   validateAndCleanEan,
+  isValidGtin,
   cleanupCorruptedEanImages,
   isGenericMedicationProduct,
   isPlaceholderImageUrl,
+  searchEanImageCandidates,
+  approveSelectedEanCandidate,
+  reportWrongProductImage,
+  resolveVerifiedEanImagesBatch,
 } from "./services/eanImageService.js";
 import {
   syncInovafarmaProductsToSupabase,
@@ -6822,116 +6827,294 @@ app.get("/api/products/export", checkTenantAccess, handleProductsExport);
 // ==============================================================================
 app.post("/api/products/sync-ean-images", async (req, res) => {
   try {
-    const { productId, ean, tenantId, productIds, limit, concurrency, externalImageUrl } = req.body || {};
+    const {
+      productId,
+      ean,
+      tenantId,
+      productIds,
+      items,
+      limit,
+      concurrency,
+      externalImageUrl,
+      productName,
+      manufacturer,
+      presentation,
+      drugType,
+      forceRefresh,
+    } = req.body || {};
 
-    // 1. Sincronização de um único produto ou persistência direta de URL externa
+    // 1. Sincronização de um único produto ou validação/persistência de URL externa
     if (productId || ean || externalImageUrl) {
       if (!ean && productId) {
-        // Se foi enviado apenas o ID, busca os dados do produto no Supabase
         const { data: prod, error } = await supabaseAdmin
           .from("products")
-          .select("id, name, barcode, tenant_id")
+          .select("id, name, barcode, tenant_id, manufacturer, presentation, drug_type")
           .eq("id", productId)
           .maybeSingle();
 
         if (error || !prod || !prod.barcode) {
           return res.status(400).json({
             success: false,
-            error: "Produto não encontrado ou sem código de barras (EAN) cadastrado."
+            status: "invalid_ean",
+            error: "Produto não encontrado ou sem código de barras (EAN) cadastrado.",
           });
         }
 
         const result = await fetchAndStoreProductImageByEan(
           supabaseAdmin,
           prod.barcode,
-          prod.name,
           prod.tenant_id,
           prod.id,
-          externalImageUrl
+          externalImageUrl,
+          prod.name,
+          {
+            manufacturer: prod.manufacturer,
+            presentation: prod.presentation,
+            drugType: prod.drug_type,
+            forceRefresh: Boolean(forceRefresh),
+          }
         );
         return res.json(result);
       }
 
-      // Se forneceu o EAN diretamente
       const result = await fetchAndStoreProductImageByEan(
         supabaseAdmin,
         ean,
-        req.body?.productName,
         tenantId,
         productId,
-        externalImageUrl
+        externalImageUrl,
+        productName,
+        {
+          manufacturer,
+          presentation,
+          drugType,
+          forceRefresh: Boolean(forceRefresh),
+        }
       );
       return res.json(result);
     }
 
-    // 2. Processamento em lote
-    const batchSummary = await syncEanImagesBatch(supabaseAdmin, {
-      tenantId,
+    // 2. Processamento em lote com concorrência segura (2-3) e relatório detalhado
+    if (!tenantId) {
+      return res.status(400).json({
+        success: false,
+        error: "Parâmetro 'tenantId' é obrigatório para sincronização em lote.",
+      });
+    }
+
+    const batchSummary = await syncEanImagesBatch(supabaseAdmin, tenantId, {
       productIds,
-      limit: typeof limit === "number" ? Math.min(limit, 500) : 100,
-      concurrency: typeof concurrency === "number" ? Math.min(concurrency, 5) : 3
+      items,
+      limit: typeof limit === "number" ? Math.min(limit, 200) : 50,
+      concurrency: typeof concurrency === "number" ? Math.max(1, Math.min(concurrency, 3)) : 2,
     });
 
     return res.json({
       success: true,
-      ...batchSummary
+      ...batchSummary,
     });
   } catch (error: any) {
     console.error("[API sync-ean-images] Erro inesperado:", error);
     return res.status(500).json({
       success: false,
-      error: error?.message || "Erro interno ao sincronizar fotos por EAN."
+      error: error?.message || "Erro interno ao sincronizar fotos por EAN.",
     });
   }
 });
 
 app.post("/api/products/search-ean-image", async (req, res) => {
   try {
-    const { ean, productName, tenantId, productId, externalImageUrl } = req.body || {};
+    const {
+      ean,
+      productName,
+      manufacturer,
+      presentation,
+      drugType,
+      tenantId,
+      productId,
+      externalImageUrl,
+      forceRefresh,
+      returnCandidates,
+    } = req.body || {};
+
     if (!ean) {
-      return res.status(400).json({ success: false, error: "Parâmetro 'ean' é obrigatório." });
+      return res.status(400).json({
+        success: false,
+        status: "invalid_ean",
+        error: "Parâmetro 'ean' é obrigatório.",
+      });
     }
 
     const result = await fetchAndStoreProductImageByEan(
       supabaseAdmin,
       ean,
-      productName,
       tenantId,
       productId,
-      externalImageUrl
+      externalImageUrl,
+      productName,
+      {
+        manufacturer,
+        presentation,
+        drugType,
+        forceRefresh: Boolean(forceRefresh),
+        skipGenericCheck: true,
+        returnCandidates: Boolean(returnCandidates),
+      }
     );
     return res.json(result);
   } catch (error: any) {
     console.error("[API search-ean-image] Erro inesperado:", error);
     return res.status(500).json({
       success: false,
-      error: error?.message || "Erro ao consultar foto do produto por EAN."
+      error: error?.message || "Erro ao consultar foto do produto por EAN.",
     });
   }
 });
 
-// Endpoint dedicado para persistir fotos encontradas pelo navegador do lojista (IP residencial brasileiro)
+// Endpoint para validar e persistir URL externa (exige GTIN válido + filtros técnicos/lexicais + Gemini Vision >= 80)
 app.post("/api/products/save-external-image", async (req, res) => {
   try {
-    const { ean, imageUrl, productName, tenantId, productId } = req.body || {};
+    const {
+      ean,
+      imageUrl,
+      productName,
+      manufacturer,
+      presentation,
+      drugType,
+      tenantId,
+      productId,
+    } = req.body || {};
+
     if (!ean || !imageUrl) {
-      return res.status(400).json({ success: false, error: "Parâmetros 'ean' e 'imageUrl' são obrigatórios." });
+      return res.status(400).json({
+        success: false,
+        error: "Parâmetros 'ean' e 'imageUrl' são obrigatórios.",
+      });
     }
 
     const result = await fetchAndStoreProductImageByEan(
       supabaseAdmin,
       ean,
-      productName,
       tenantId,
       productId,
-      imageUrl
+      imageUrl,
+      productName,
+      {
+        manufacturer,
+        presentation,
+        drugType,
+        skipGenericCheck: true,
+      }
     );
     return res.json(result);
   } catch (error: any) {
     console.error("[API save-external-image] Erro inesperado:", error);
     return res.status(500).json({
       success: false,
-      error: error?.message || "Erro ao salvar imagem externa no Supabase Storage."
+      error: error?.message || "Erro ao salvar imagem externa no Supabase Storage.",
+    });
+  }
+});
+
+// Endpoint "Foto errada / Refazer busca": remove foto do produto, invalida e bloqueia no cache EAN, e retorna até 3 candidatos novos
+app.post("/api/products/report-wrong-image", async (req, res) => {
+  try {
+    const {
+      tenantId,
+      productId,
+      ean,
+      currentImageUrl,
+      productName,
+      manufacturer,
+      presentation,
+      drugType,
+      searchReplacements,
+    } = req.body || {};
+
+    if (!tenantId) {
+      return res.status(400).json({
+        success: false,
+        error: "Parâmetro 'tenantId' é obrigatório.",
+      });
+    }
+
+    const reportResult = await reportWrongProductImage(supabaseAdmin, {
+      tenantId,
+      productId,
+      ean,
+      currentImageUrl,
+      productName,
+      manufacturer,
+      presentation,
+      drugType,
+      searchReplacements: searchReplacements !== false,
+    });
+
+    return res.json(reportResult);
+  } catch (error: any) {
+    console.error("[API report-wrong-image] Erro inesperado:", error);
+    return res.status(500).json({
+      success: false,
+      error: error?.message || "Erro ao reportar foto incorreta e refazer busca.",
+    });
+  }
+});
+
+// Endpoint para listar até 3 candidatos validados visualmente para escolha em 1 clique (sem auto-salvar)
+app.post("/api/products/ean-image-candidates", async (req, res) => {
+  try {
+    const { ean, productName, manufacturer, presentation, drugType } = req.body || {};
+    if (!ean) {
+      return res.status(400).json({
+        success: false,
+        status: "invalid_ean",
+        error: "Parâmetro 'ean' é obrigatório.",
+      });
+    }
+
+    const result = await searchEanImageCandidates(supabaseAdmin, {
+      ean,
+      productName,
+      manufacturer,
+      presentation,
+      drugType,
+    });
+
+    return res.json(result);
+  } catch (error: any) {
+    console.error("[API ean-image-candidates] Erro inesperado:", error);
+    return res.status(500).json({
+      success: false,
+      error: error?.message || "Erro ao buscar candidatos de imagem por EAN.",
+    });
+  }
+});
+
+// Endpoint para aprovar manualmente 1 candidato escolhido pelo gestor e gravar no Supabase Storage como verificado
+app.post("/api/products/approve-ean-image", async (req, res) => {
+  try {
+    const { tenantId, productId, ean, candidateUrl, source } = req.body || {};
+    if (!tenantId || !candidateUrl) {
+      return res.status(400).json({
+        success: false,
+        error: "Parâmetros 'tenantId' e 'candidateUrl' são obrigatórios.",
+      });
+    }
+
+    const result = await approveSelectedEanCandidate(supabaseAdmin, {
+      tenantId,
+      productId,
+      ean,
+      candidateUrl,
+      source,
+    });
+
+    return res.json(result);
+  } catch (error: any) {
+    console.error("[API approve-ean-image] Erro inesperado:", error);
+    return res.status(500).json({
+      success: false,
+      error: error?.message || "Erro ao aprovar e salvar imagem selecionada.",
     });
   }
 });
@@ -15495,28 +15678,18 @@ const handleProductIntegration = async (req: express.Request, res: express.Respo
       const crossStoreImageMap = new Map<string, string>();
       if (newBarcodesNeedingImage.length > 0) {
         try {
-          const { data: siblingProducts } = await supabaseAdmin
-            .from('products')
-            .select('barcode, image')
-            .in('barcode', newBarcodesNeedingImage)
-            .not('image', 'is', null)
-            .neq('image', '')
-            .limit(newBarcodesNeedingImage.length * 2);
-
-          if (siblingProducts && siblingProducts.length > 0) {
-            siblingProducts.forEach((sp: any) => {
-              if (
-                sp.barcode &&
-                sp.image &&
-                !isPlaceholderImageUrl(sp.image) &&
-                !crossStoreImageMap.has(sp.barcode)
-              ) {
-                crossStoreImageMap.set(sp.barcode, sp.image);
-              }
-            });
-          }
+          // Blindagem do cache compartilhado: só propaga imagens de GTIN válido com verificação confirmada
+          const verifiedMap = await resolveVerifiedEanImagesBatch(
+            supabaseAdmin,
+            newBarcodesNeedingImage.filter((b: any) => isValidGtin(b).valid)
+          );
+          verifiedMap.forEach((imgUrl, bc) => {
+            if (!crossStoreImageMap.has(bc)) {
+              crossStoreImageMap.set(bc, imgUrl);
+            }
+          });
         } catch (siblingImgErr: any) {
-          console.warn("[Integration] Aviso ao buscar foto de barcode em outra drogaria:", siblingImgErr?.message);
+          console.warn("[Integration] Aviso ao buscar foto verificada de barcode:", siblingImgErr?.message);
         }
       }
 
