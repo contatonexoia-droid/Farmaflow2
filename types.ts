@@ -94,6 +94,8 @@ export interface CustomerMaskedFields {
   complement?: boolean;
 }
 
+export type PixPaymentMode = "pix_paid" | "pix_on_delivery";
+
 export interface CustomerInfo {
   name: string;
   phone: string;
@@ -104,6 +106,7 @@ export interface CustomerInfo {
   cep?: string;
   complement?: string;
   paymentMethod: "Pix" | "Cartão" | "Dinheiro" | "Mercado Pago";
+  pixPaymentMode?: PixPaymentMode;
   changeFor?: string;
   locationUrl?: string;
   marketingOptIn?: boolean;
@@ -189,6 +192,8 @@ export interface Order {
   assigned_courier_name?: string;
   deliveryFailureReason?: string;
   delivery_failure_reason?: string;
+  pixPaymentMode?: PixPaymentMode;
+  pix_payment_mode?: PixPaymentMode;
 }
 
 export const isOrderDelivered = (order?: Partial<Order> | Record<string, any> | null): boolean => {
@@ -1649,6 +1654,7 @@ export interface DeliveryLiveMapOrder {
   address?: string;
   total: number;
   paymentMethod?: string;
+  pixPaymentMode?: PixPaymentMode;
   requiresPrescription: boolean;
   assignedRouteId?: string | null;
   assignedCourierId?: string | null;

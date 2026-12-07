@@ -326,6 +326,24 @@ export const Cart: React.FC<CartProps> = ({
     fetchGatewaysConfig();
   }, [tenant?.id]);
 
+  const [copiedPixKey, setCopiedPixKey] = useState(false);
+
+  const storePixKey = useMemo(() => {
+    const tAny = tenant as any;
+    const direct = String(
+      tAny?.pixKey ||
+        tAny?.pix_key ||
+        tAny?.smartBanners?._pix?.key ||
+        tAny?.smart_banners?._pix?.key ||
+        ""
+    ).trim();
+    if (direct) return direct;
+    const gw = (gateways || []).find(
+      (g: any) => g?.credentials?.pixKey || g?.credentials?.pix_key || g?.pixKey
+    );
+    return String(gw?.credentials?.pixKey || gw?.credentials?.pix_key || gw?.pixKey || "").trim();
+  }, [tenant, gateways]);
+
   const [customer, setCustomer] = useState<CustomerInfo>({
     name: "",
     phone: "",
@@ -335,6 +353,7 @@ export const Cart: React.FC<CartProps> = ({
     city: "",
     cep: "",
     paymentMethod: "Pix",
+    pixPaymentMode: "pix_paid",
   });
 
   type MaskedFieldKey = "name" | "cep" | "address" | "addressNumber" | "complement";
@@ -1314,6 +1333,10 @@ export const Cart: React.FC<CartProps> = ({
       neighborhood: deliveryMode === "pickup" ? "Retirada na Loja" : cNeighborhood,
       complement: deliveryMode === "pickup" ? "" : cComplement,
       locationUrl: finalLocationUrl,
+      pixPaymentMode:
+        customer.paymentMethod === "Pix"
+          ? customer.pixPaymentMode || "pix_paid"
+          : undefined,
       ...(hasAnyMaskedField
         ? {
             useSavedCustomerData: true,
@@ -2715,7 +2738,13 @@ export const Cart: React.FC<CartProps> = ({
                     key={m}
                     type="button"
                     onClick={() =>
-                      setCustomer({ ...customer, paymentMethod: m as any })
+                      setCustomer({
+                        ...customer,
+                        paymentMethod: m as any,
+                        ...(m === "Pix" && !customer.pixPaymentMode
+                          ? { pixPaymentMode: "pix_paid" }
+                          : {}),
+                      })
                     }
                     className={`py-4 rounded-2xl text-[10px] font-black border-2 transition-all ${customer.paymentMethod === m ? "bg-emerald-600 text-white border-emerald-600" : "bg-white border-gray-50 text-gray-400 hover:border-emerald-100"}`}
                   >
@@ -2723,6 +2752,94 @@ export const Cart: React.FC<CartProps> = ({
                   </button>
                 ))}
               </div>
+              {customer.paymentMethod === "Pix" && (() => {
+                const selectedPixMode = customer.pixPaymentMode || "pix_paid";
+                return (
+                  <div className="space-y-3 mt-2 animate-in fade-in slide-in-from-top-2 duration-200">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setCustomer({ ...customer, pixPaymentMode: "pix_paid" })
+                        }
+                        className={`p-3.5 rounded-2xl border-2 text-left transition-all cursor-pointer ${
+                          selectedPixMode === "pix_paid"
+                            ? "bg-emerald-50 border-emerald-500 text-emerald-950 shadow-xs"
+                            : "bg-white border-gray-100 text-gray-600 hover:border-emerald-200"
+                        }`}
+                      >
+                        <div className="text-xs font-black flex items-center gap-1.5">
+                          <CheckCircle size={15} className={selectedPixMode === "pix_paid" ? "text-emerald-600" : "text-gray-300"} />
+                          <span>Pagar via Pix agora</span>
+                        </div>
+                        <p className="text-[11px] font-semibold text-gray-500 mt-1">
+                          Faça o Pix agora e envie o comprovante no WhatsApp para o balcão conferir.
+                        </p>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setCustomer({ ...customer, pixPaymentMode: "pix_on_delivery" })
+                        }
+                        className={`p-3.5 rounded-2xl border-2 text-left transition-all cursor-pointer ${
+                          selectedPixMode === "pix_on_delivery"
+                            ? "bg-amber-50 border-amber-500 text-amber-950 shadow-xs"
+                            : "bg-white border-gray-100 text-gray-600 hover:border-amber-200"
+                        }`}
+                      >
+                        <div className="text-xs font-black flex items-center gap-1.5">
+                          <Truck size={15} className={selectedPixMode === "pix_on_delivery" ? "text-amber-600" : "text-gray-300"} />
+                          <span>Fazer o Pix na entrega</span>
+                        </div>
+                        <p className="text-[11px] font-semibold text-gray-500 mt-1">
+                          Não precisa pagar agora — faça o Pix na hora ao motoboy.
+                        </p>
+                      </button>
+                    </div>
+
+                    {selectedPixMode === "pix_paid" ? (
+                      <div className="bg-emerald-50 rounded-2xl p-4 border border-emerald-100 space-y-2">
+                        {storePixKey ? (
+                          <div className="flex flex-wrap items-center justify-between gap-2 bg-white rounded-xl px-3 py-2 border border-emerald-200">
+                            <div className="min-w-0">
+                              <p className="text-[10px] font-black uppercase text-emerald-700">
+                                Chave Pix da farmácia
+                              </p>
+                              <p className="text-xs font-mono font-bold text-gray-900 break-all">
+                                {storePixKey}
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                navigator.clipboard?.writeText(storePixKey);
+                                setCopiedPixKey(true);
+                                toast.success("Chave Pix copiada!");
+                                setTimeout(() => setCopiedPixKey(false), 2500);
+                              }}
+                              className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-[11px] font-black flex items-center gap-1 shrink-0 cursor-pointer"
+                            >
+                              {copiedPixKey ? <Check size={13} /> : <Copy size={13} />}
+                              {copiedPixKey ? "Copiada" : "Copiar"}
+                            </button>
+                          </div>
+                        ) : null}
+                        <p className="text-[11px] text-emerald-800 leading-relaxed font-semibold">
+                          Após concluir o Pix, envie o comprovante no WhatsApp da loja para conferência rápida pelo balcão.
+                        </p>
+                      </div>
+                    ) : (
+                      <div className="bg-amber-50 rounded-2xl p-4 border border-amber-200 flex items-start gap-2.5">
+                        <Truck size={16} className="text-amber-600 shrink-0 mt-0.5" />
+                        <p className="text-[11px] text-amber-900 leading-relaxed font-bold">
+                          Seu pedido será registrado como <strong>Pix na entrega</strong>. O motoboy levará a orientação para conferência do Pix no ato da entrega.
+                        </p>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
               {customer.paymentMethod === "Mercado Pago" && (
                 <div className="bg-emerald-50 rounded-2xl p-5 border border-emerald-100 flex items-start gap-3 mt-3 animate-in fade-in slide-in-from-top-2 duration-300">
                   <div className="bg-emerald-500 text-white rounded-full p-2 mt-0.5 shrink-0">

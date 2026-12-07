@@ -36,6 +36,8 @@ interface BranchSummary {
   failedCount: number;
   pendingCount: number;
   pixTotal: number;
+  pixPaidTotal?: number;
+  pixOnDeliveryTotal?: number;
   cardTotal: number;
   cashTotal: number;
   mercadoPagoTotal: number;
@@ -54,6 +56,8 @@ interface ReconciliationStop {
   orderId: string;
   customerName: string;
   paymentMethod: string;
+  pixPaymentMode?: string | null;
+  paymentLabel?: string;
   orderTotal: number;
   courierFee: number;
   status: string;
@@ -173,7 +177,8 @@ export const DeliveryReconciliationTab: React.FC<DeliveryReconciliationTabProps>
       `Entregas concluídas: ${summary.deliveredCount || 0} | Ocorrências: ${summary.failedCount || 0}`,
       `💵 Dinheiro em mãos p/ caixa: ${formatBRL(summary.cashTotal || 0)}`,
       `💳 Cartão / Maquininha: ${formatBRL(summary.cardTotal || 0)}`,
-      `⚡ Pix / Online: ${formatBRL((summary.pixTotal || 0) + (summary.mercadoPagoTotal || 0))}`,
+      `📲 Pix na entrega (conferir conta): ${formatBRL(summary.pixOnDeliveryTotal || 0)}`,
+      `⚡ Pix já pago / Online (loja): ${formatBRL((summary.pixTotal || 0) + (summary.mercadoPagoTotal || 0))}`,
       `⚠️ Receitas SNGPC recolhidas: ${summary.prescriptionsCollected || 0}`,
       `🏍️ Total Taxas Motoboy: ${formatBRL(summary.courierFeeTotal || 0)}`,
       "",
@@ -181,7 +186,7 @@ export const DeliveryReconciliationTab: React.FC<DeliveryReconciliationTabProps>
     ];
     for (const b of branchSummaries) {
       lines.push(
-        `• *${b.branchName}*: ${b.deliveredCount} ent. | Dinheiro: ${formatBRL(b.cashTotal)} | Cartão: ${formatBRL(b.cardTotal)} | Pix: ${formatBRL(b.pixTotal + b.mercadoPagoTotal)} | Repasse Motoboy: ${formatBRL(b.courierFeeTotal)}`
+        `• *${b.branchName}*: ${b.deliveredCount} ent. | Dinheiro: ${formatBRL(b.cashTotal)} | Cartão: ${formatBRL(b.cardTotal)} | Pix na entrega (conferir): ${formatBRL(b.pixOnDeliveryTotal || 0)} | Pix já pago: ${formatBRL(b.pixTotal + b.mercadoPagoTotal)} | Repasse Motoboy: ${formatBRL(b.courierFeeTotal)}`
       );
     }
     try {
@@ -290,7 +295,7 @@ export const DeliveryReconciliationTab: React.FC<DeliveryReconciliationTabProps>
       )}
 
       {/* KPI Totals */}
-      <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3">
+      <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-7 gap-3">
         <div className="bg-white rounded-2xl border border-gray-100 p-4 shadow-2xs">
           <div className="flex items-center justify-between text-gray-400 text-[11px] font-black uppercase">
             <span>Entregas</span>
@@ -330,16 +335,29 @@ export const DeliveryReconciliationTab: React.FC<DeliveryReconciliationTabProps>
           </p>
         </div>
 
+        <div className="bg-orange-50/80 rounded-2xl border border-orange-200 p-4 shadow-2xs">
+          <div className="flex items-center justify-between text-orange-800 text-[11px] font-black uppercase">
+            <span>Pix na Entrega</span>
+            <QrCode size={15} />
+          </div>
+          <p className="text-2xl font-black text-orange-950 mt-1 tabular-nums">
+            {formatBRL(summary.pixOnDeliveryTotal || 0)}
+          </p>
+          <p className="text-[11px] text-orange-700 font-semibold mt-0.5">
+            Conferir na conta
+          </p>
+        </div>
+
         <div className="bg-emerald-50/70 rounded-2xl border border-emerald-200 p-4 shadow-2xs">
           <div className="flex items-center justify-between text-emerald-800 text-[11px] font-black uppercase">
-            <span>Pix / Online</span>
+            <span>Pix Já Pago</span>
             <QrCode size={15} />
           </div>
           <p className="text-2xl font-black text-emerald-900 mt-1 tabular-nums">
             {formatBRL((summary.pixTotal || 0) + (summary.mercadoPagoTotal || 0))}
           </p>
           <p className="text-[11px] text-emerald-700 font-semibold mt-0.5">
-            Já quitados
+            Pagos na loja / Online
           </p>
         </div>
 
@@ -412,11 +430,19 @@ export const DeliveryReconciliationTab: React.FC<DeliveryReconciliationTabProps>
                       {formatBRL(b.cardTotal)}
                     </span>
                   </div>
-                  <div className="bg-gray-50 rounded-xl p-2.5 border border-gray-100">
-                    <span className="text-gray-500 font-bold block text-[10px] uppercase">
-                      Pix / Online
+                  <div className="bg-orange-50 rounded-xl p-2.5 border border-orange-200 col-span-2 flex items-center justify-between gap-2">
+                    <span className="text-orange-800 font-black text-[10px] uppercase">
+                      Pix na entrega (conferir conta)
                     </span>
-                    <span className="font-black text-gray-900 text-sm tabular-nums">
+                    <span className="font-black text-orange-950 text-sm tabular-nums">
+                      {formatBRL(b.pixOnDeliveryTotal || 0)}
+                    </span>
+                  </div>
+                  <div className="bg-emerald-50/60 rounded-xl p-2.5 border border-emerald-100">
+                    <span className="text-emerald-700 font-bold block text-[10px] uppercase">
+                      Pix Já Pago / Online
+                    </span>
+                    <span className="font-black text-emerald-950 text-sm tabular-nums">
                       {formatBRL(b.pixTotal + b.mercadoPagoTotal)}
                     </span>
                   </div>
@@ -486,7 +512,19 @@ export const DeliveryReconciliationTab: React.FC<DeliveryReconciliationTabProps>
                     </td>
                     <td className="py-3 px-4 font-bold text-gray-800">{st.customerName}</td>
                     <td className="py-3 px-4 text-xs font-bold text-gray-700">{st.courierName}</td>
-                    <td className="py-3 px-4 text-xs font-bold text-gray-700">{st.paymentMethod}</td>
+                    <td className="py-3 px-4 text-xs font-bold text-gray-700">
+                      {st.pixPaymentMode === "pix_on_delivery" ? (
+                        <span className="inline-flex items-center text-[10px] font-black uppercase bg-amber-100 text-amber-900 border border-amber-300 px-2 py-0.5 rounded-md whitespace-nowrap">
+                          PIX NA ENTREGA
+                        </span>
+                      ) : st.pixPaymentMode === "pix_paid" ? (
+                        <span className="inline-flex items-center text-[10px] font-black uppercase bg-emerald-100 text-emerald-800 border border-emerald-200 px-2 py-0.5 rounded-md whitespace-nowrap">
+                          PIX • PAGO
+                        </span>
+                      ) : (
+                        st.paymentLabel || st.paymentMethod
+                      )}
+                    </td>
                     <td className="py-3 px-4">
                       <div className="flex flex-wrap items-center gap-1.5">
                         {st.status === "DELIVERED" ? (

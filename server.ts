@@ -19,6 +19,11 @@ import { calculateDeliveryDistance } from "./lib/maps.js";
 import { sanitizeCpf, isValidCpf, formatCpf, DEFAULT_PEC_LOYALTY_NAME } from "./utils/cpf.js";
 import { normalizeOrderOrigin } from "./lib/orderOrigin.js";
 import {
+  getOrderPixPaymentState,
+  isPixPaymentMethod,
+  normalizePixPaymentMode,
+} from "./utils/pixPayment.js";
+import {
   registerDeliveryHubRoutes,
   isTenantDeliveryHubEnabled,
   getTenantDeliverySlaMinutes,
@@ -921,9 +926,30 @@ app.put("/api/v1/tenants/:id/orders", async (req, res) => {
       return copy;
     };
 
+    const normalizeOrderPixPersistence = (row: any): any => {
+      if (!row || typeof row !== "object") return row;
+      const cust = row.customer && typeof row.customer === "object" ? { ...row.customer } : {};
+      const pm = cust.paymentMethod ?? row.payment_method;
+      if (isPixPaymentMethod(pm)) {
+        const mode =
+          normalizePixPaymentMode(row.pix_payment_mode ?? row.pixPaymentMode ?? cust.pixPaymentMode) ??
+          "pix_paid";
+        cust.pixPaymentMode = mode;
+        const copy = { ...row, customer: cust, pix_payment_mode: mode };
+        delete (copy as any).pixPaymentMode;
+        return copy;
+      }
+      if ("pixPaymentMode" in cust) {
+        delete cust.pixPaymentMode;
+      }
+      const copy = { ...row, customer: cust, pix_payment_mode: null };
+      delete (copy as any).pixPaymentMode;
+      return copy;
+    };
+
     const guardedDbOrders = Array.isArray(dbOrders)
-      ? dbOrders.map(protectDeliveredOrder)
-      : protectDeliveredOrder(dbOrders);
+      ? dbOrders.map((r: any) => normalizeOrderPixPersistence(protectDeliveredOrder(r)))
+      : normalizeOrderPixPersistence(protectDeliveredOrder(dbOrders));
 
     const stripMissingOrderCols = (
       row: any,
@@ -931,6 +957,7 @@ app.put("/api/v1/tenants/:id/orders", async (req, res) => {
       removeMarketingOptIn: boolean,
       removePecCols: boolean,
       removeDeliveryCols: boolean,
+      removePixModeCol: boolean,
       removeDeliveredStatus: boolean
     ) => {
       if (!row || typeof row !== "object") return row;
@@ -945,6 +972,9 @@ app.put("/api/v1/tenants/:id/orders", async (req, res) => {
         delete copy.delivered_at;
         delete copy.delivery_status;
         delete copy.entrega_finalizada;
+      }
+      if (removePixModeCol) {
+        delete copy.pix_payment_mode;
       }
       if (removeDeliveredStatus && String(copy.status || "").toLowerCase() === "delivered") {
         copy.status = "dispatched";
@@ -968,7 +998,8 @@ app.put("/api/v1/tenants/:id/orders", async (req, res) => {
           msg.includes("pec_loyalty_requested") ||
           msg.includes("delivered_at") ||
           msg.includes("delivery_status") ||
-          msg.includes("entrega_finalizada")) &&
+          msg.includes("entrega_finalizada") ||
+          msg.includes("pix_payment_mode")) &&
           (msg.includes("column") || msg.includes("schema cache") || msg.includes("does not exist")));
       const isStatusCheckErr =
         code === "23514" || msg.includes("check constraint");
@@ -987,6 +1018,8 @@ app.put("/api/v1/tenants/:id/orders", async (req, res) => {
           msg.includes("entrega_finalizada") ||
           code === "42703" ||
           code === "PGRST204";
+        const removePixModeCol =
+          msg.includes("pix_payment_mode") || code === "42703" || code === "PGRST204";
         const sanitizedPayload = Array.isArray(guardedDbOrders)
           ? guardedDbOrders.map((r: any) =>
               stripMissingOrderCols(
@@ -995,6 +1028,7 @@ app.put("/api/v1/tenants/:id/orders", async (req, res) => {
                 removeMarketing,
                 removePecCols,
                 removeDeliveryCols,
+                removePixModeCol,
                 isStatusCheckErr
               )
             )
@@ -1004,6 +1038,7 @@ app.put("/api/v1/tenants/:id/orders", async (req, res) => {
               removeMarketing,
               removePecCols,
               removeDeliveryCols,
+              removePixModeCol,
               isStatusCheckErr
             );
         const { error: retryError } = await supabaseAdmin
@@ -1110,6 +1145,162 @@ app.put("/api/v1/tenants/:id/orders", async (req, res) => {
     });
   } catch (e: any) {
     res.status(500).json({ error: e.message });
+  }
+});
+
+// Ação rápida autenticada para atualizar modalidade do Pix (pix_paid vs pix_on_delivery)
+app.patch("/api/v1/tenants/:id/orders/:orderId/pix-mode", async (req, res) => {
+  try {
+    const tenantId = String(req.params.id || "").trim();
+    const orderId = String(req.params.orderId || "").trim();
+    const nextMode = normalizePixPaymentMode(req.body?.pixPaymentMode ?? req.body?.pix_payment_mode);
+
+    if (!tenantId || !orderId || orderId.length > 80) {
+      return res.status(400).json({ success: false, error: "Parâmetros do pedido inválidos." });
+    }
+    if (!nextMode) {
+      return res.status(400).json({
+        success: false,
+        error: "Modalidade Pix inválida. Use 'pix_paid' ou 'pix_on_delivery'.",
+      });
+    }
+
+    // Verifica autenticação server-side e pertencimento ao tenant
+    const authHeader = String(req.headers.authorization || "");
+    const bearerToken = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+    if (!bearerToken) {
+      return res.status(401).json({ success: false, error: "Sessão expirada ou não autenticada." });
+    }
+
+    const { data: userData, error: authErr } = await supabaseAdmin.auth.getUser(bearerToken);
+    if (authErr || !userData?.user) {
+      return res.status(401).json({ success: false, error: "Token de sessão inválido ou expirado." });
+    }
+
+    const authUser = userData.user;
+    const emailLower = String(authUser.email || "").toLowerCase().trim();
+    const superAdmins = new Set(["contato.nexoia@gmail.com", "admin@drogaria.com"]);
+    let hasTenantAccess = superAdmins.has(emailLower);
+
+    if (!hasTenantAccess) {
+      const metaTenant = String(
+        authUser.user_metadata?.tenant_id || authUser.user_metadata?.store_id || ""
+      ).trim();
+      const metaRole = String(authUser.user_metadata?.role || "").toLowerCase().trim();
+      if (metaRole === "courier") {
+        return res.status(403).json({
+          success: false,
+          error: "Apenas operadores da drogaria podem alterar o status do Pix.",
+        });
+      }
+      if (metaTenant && metaTenant === tenantId) {
+        hasTenantAccess = true;
+      }
+    }
+
+    if (!hasTenantAccess) {
+      const [{ data: tenantRow }, { data: tuRows }] = await Promise.all([
+        supabaseAdmin
+          .from("tenants")
+          .select("id, admin_email, network_id, is_network_master")
+          .eq("id", tenantId)
+          .maybeSingle(),
+        supabaseAdmin
+          .from("tenant_users")
+          .select("tenant_id, role, is_active, allowed_branch_ids")
+          .or(`supabase_user_id.eq.${authUser.id},email.eq.${emailLower}`),
+      ]);
+
+      if (tenantRow && String(tenantRow.admin_email || "").toLowerCase().trim() === emailLower) {
+        hasTenantAccess = true;
+      } else if (Array.isArray(tuRows)) {
+        for (const tu of tuRows) {
+          if (tu.is_active === false) continue;
+          const r = String(tu.role || "").toLowerCase().trim();
+          if (r === "courier") continue;
+          const allowed = Array.isArray(tu.allowed_branch_ids)
+            ? tu.allowed_branch_ids.map((x: any) => String(x))
+            : [];
+          if (String(tu.tenant_id) === tenantId || allowed.includes(tenantId)) {
+            hasTenantAccess = true;
+            break;
+          }
+        }
+      }
+    }
+
+    if (!hasTenantAccess) {
+      return res.status(403).json({ success: false, error: "Sem permissão para alterar este pedido." });
+    }
+
+    const { data: existingOrder, error: fetchErr } = await supabaseAdmin
+      .from("orders")
+      .select("id, tenant_id, customer")
+      .eq("tenant_id", tenantId)
+      .eq("id", orderId)
+      .maybeSingle();
+
+    if (fetchErr) throw fetchErr;
+    if (!existingOrder) {
+      return res.status(404).json({ success: false, error: "Pedido não encontrado." });
+    }
+
+    const existingCust =
+      existingOrder.customer && typeof existingOrder.customer === "object"
+        ? { ...existingOrder.customer }
+        : {};
+    if (!isPixPaymentMethod(existingCust.paymentMethod)) {
+      return res.status(400).json({
+        success: false,
+        error: "Este pedido não está configurado com pagamento via Pix.",
+      });
+    }
+
+    const updatedCustomer = {
+      ...existingCust,
+      pixPaymentMode: nextMode,
+    };
+
+    const { error: updateErr } = await supabaseAdmin
+      .from("orders")
+      .update({
+        customer: updatedCustomer,
+        pix_payment_mode: nextMode,
+      })
+      .eq("tenant_id", tenantId)
+      .eq("id", orderId);
+
+    if (updateErr) {
+      const code = String((updateErr as any)?.code || "");
+      const msg = `${(updateErr as any)?.message || ""} ${(updateErr as any)?.details || ""}`.toLowerCase();
+      if (
+        code === "42703" ||
+        code === "PGRST204" ||
+        (msg.includes("pix_payment_mode") &&
+          (msg.includes("column") || msg.includes("schema cache") || msg.includes("does not exist")))
+      ) {
+        const { error: fallbackErr } = await supabaseAdmin
+          .from("orders")
+          .update({ customer: updatedCustomer })
+          .eq("tenant_id", tenantId)
+          .eq("id", orderId);
+        if (fallbackErr) throw fallbackErr;
+      } else {
+        throw updateErr;
+      }
+    }
+
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+    return res.json({
+      success: true,
+      orderId,
+      tenantId,
+      pixPaymentMode: nextMode,
+      customer: updatedCustomer,
+    });
+  } catch (e: any) {
+    console.error("[Orders Pix Mode PATCH Error]:", e?.message || e);
+    return res.status(500).json({ success: false, error: e?.message || "Erro ao atualizar status do Pix." });
   }
 });
 
@@ -13445,7 +13636,8 @@ const isMissingOptionalOrderColumnErrorServer = (error: any): boolean => {
     ((msg.includes("origin") ||
       msg.includes("marketing_opt_in") ||
       msg.includes("customer_cpf") ||
-      msg.includes("pec_loyalty_requested")) &&
+      msg.includes("pec_loyalty_requested") ||
+      msg.includes("pix_payment_mode")) &&
       (msg.includes("column") || msg.includes("schema cache") || msg.includes("does not exist")))
   );
 };
@@ -13607,6 +13799,14 @@ app.post(["/api/checkout/orders", "/api/orders"], async (req, res) => {
       ...cleanIncomingCustomer
     } = incomingCustomer;
 
+    const resolvedCheckoutPixMode = isPixPaymentMethod(cleanIncomingCustomer.paymentMethod)
+      ? normalizePixPaymentMode(
+          order.pixPaymentMode ??
+            order.pix_payment_mode ??
+            cleanIncomingCustomer.pixPaymentMode
+        ) ?? "pix_paid"
+      : undefined;
+
     const finalCustomerPayload = {
       ...cleanIncomingCustomer,
       name: resolvedName,
@@ -13621,6 +13821,7 @@ app.post(["/api/checkout/orders", "/api/orders"], async (req, res) => {
       marketingOptIn: resolvedMarketingOptIn,
       couponDiscount: order.couponDiscount,
       orderOrigin: safeOrigin,
+      ...(resolvedCheckoutPixMode ? { pixPaymentMode: resolvedCheckoutPixMode } : { pixPaymentMode: undefined }),
       ...(resolvedPecRequested
         ? { cpf: cleanCpf, pecLoyaltyRequested: true }
         : { cpf: undefined, pecLoyaltyRequested: false }),
@@ -13646,6 +13847,7 @@ app.post(["/api/checkout/orders", "/api/orders"], async (req, res) => {
       marketing_opt_in: resolvedMarketingOptIn,
       customer_cpf: resolvedPecRequested ? cleanCpf : null,
       pec_loyalty_requested: resolvedPecRequested,
+      pix_payment_mode: resolvedCheckoutPixMode ?? null,
     };
 
     const insertCandidate: Record<string, any> = { ...payloadWithExtendedCols };
@@ -13660,6 +13862,7 @@ app.post(["/api/checkout/orders", "/api/orders"], async (req, res) => {
       const errText = `${error.message || ""} ${error.details || ""} ${error.hint || ""}`.toLowerCase();
       let removedAny = false;
       for (const optCol of [
+        "pix_payment_mode",
         "customer_cpf",
         "pec_loyalty_requested",
         "marketing_opt_in",
@@ -13947,7 +14150,16 @@ app.post(["/api/checkout/orders", "/api/orders"], async (req, res) => {
           autoMsg += `*🚚 Taxa de Entrega:* ${feeDisplay}\n`;
         }
         autoMsg += `*💰 TOTAL: R$ ${Number(order.total || 0).toFixed(2)}*\n`;
-        autoMsg += `💳 *Pagamento:* ${finalCustomerPayload.paymentMethod || ""}\n`;
+        const checkoutPixState = getOrderPixPaymentState({
+          customer: finalCustomerPayload,
+          pixPaymentMode: resolvedCheckoutPixMode,
+        });
+        const checkoutPaymentDisplay = checkoutPixState.isPix
+          ? checkoutPixState.isOnDelivery
+            ? "Pix na entrega"
+            : "Pix (Pagar agora)"
+          : finalCustomerPayload.paymentMethod || "";
+        autoMsg += `💳 *Pagamento:* ${checkoutPaymentDisplay}\n`;
         if (finalCustomerPayload.changeFor) {
           autoMsg += `💵 *Troco para:* ${finalCustomerPayload.changeFor}\n`;
         }
@@ -27336,6 +27548,15 @@ app.post("/api/v1/chat/orders", requireChatEnabled, async (req, res) => {
       .filter(Boolean)
       .join(" | ");
 
+    const resolvedChatPixMode = isPixPaymentMethod(paymentMethod)
+      ? normalizePixPaymentMode(
+          body.pixPaymentMode ??
+            body.pix_payment_mode ??
+            incomingCustomer.pixPaymentMode ??
+            incomingCustomer.pix_payment_mode
+        ) ?? "pix_paid"
+      : undefined;
+
     const customerPayload: Record<string, any> = {
       name: custName,
       phone: custPhoneRaw,
@@ -27346,6 +27567,7 @@ app.post("/api/v1/chat/orders", requireChatEnabled, async (req, res) => {
       neighborhood,
       city,
       paymentMethod,
+      ...(resolvedChatPixMode ? { pixPaymentMode: resolvedChatPixMode } : {}),
       changeFor: changeFor || undefined,
       locationUrl: locationUrl || undefined,
       couponDiscount: totalDiscount > 0 ? totalDiscount : undefined,
@@ -27374,6 +27596,7 @@ app.post("/api/v1/chat/orders", requireChatEnabled, async (req, res) => {
       origin: "chat",
       customer_cpf: resolvedPecRequested ? cleanCpf : null,
       pec_loyalty_requested: resolvedPecRequested,
+      pix_payment_mode: resolvedChatPixMode ?? null,
     };
 
     const insertCandidate: Record<string, any> = { ...extendedPayload };
@@ -27385,7 +27608,7 @@ app.post("/api/v1/chat/orders", requireChatEnabled, async (req, res) => {
       if (!isMissingOptionalOrderColumnErrorServer(error)) break;
       const errText = `${error.message || ""} ${error.details || ""} ${error.hint || ""}`.toLowerCase();
       let removedAny = false;
-      for (const optCol of ["customer_cpf", "pec_loyalty_requested", "origin"]) {
+      for (const optCol of ["pix_payment_mode", "customer_cpf", "pec_loyalty_requested", "origin"]) {
         if (optCol in insertCandidate && errText.includes(optCol)) {
           delete insertCandidate[optCol];
           removedAny = true;
@@ -27501,12 +27724,23 @@ app.post("/api/v1/chat/orders", requireChatEnabled, async (req, res) => {
           msgText += `🏪 *Modalidade:* Retirada na Loja\n`;
         }
         msgText += `💰 *TOTAL: R$ ${finalTotal.toFixed(2).replace(".", ",")}*\n`;
-        msgText += `💳 *Pagamento:* ${paymentMethod}\n`;
+        const chatPixState = getOrderPixPaymentState({
+          customer: customerPayload,
+          pixPaymentMode: resolvedChatPixMode,
+        });
+        const chatPaymentDisplay = chatPixState.isPix
+          ? chatPixState.isOnDelivery
+            ? "Pix na entrega"
+            : "Pix (Já pago)"
+          : paymentMethod;
+        msgText += `💳 *Pagamento:* ${chatPaymentDisplay}\n`;
         if (changeFor) {
           msgText += `💵 *Troco para:* ${changeFor}\n`;
         }
-        if (paymentMethod.toLowerCase().includes("pix") && pixKey) {
-          msgText += `🔑 *Chave Pix da loja:* ${pixKey}\n`;
+        if (chatPixState.isPix && pixKey) {
+          msgText += chatPixState.isOnDelivery
+            ? `🔑 *Chave Pix da loja (para pagamento na entrega):* ${pixKey}\n`
+            : `🔑 *Chave Pix da loja:* ${pixKey}\n`;
         }
         if (resolvedPecRequested) {
           msgText += `🏷️ *${pecProgramName}:* CPF ${formatCpf(cleanCpf)} registrado para conferência.\n`;

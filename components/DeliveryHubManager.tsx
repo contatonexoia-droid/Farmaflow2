@@ -42,6 +42,7 @@ import { supabase } from "../services/supabase";
 import { deliveryHubFetch, forceDeliveryHubRelogin } from "../hooks/useCourierGps";
 import { DeliveryReconciliationTab } from "./DeliveryReconciliationTab";
 import { DeliveryPwaInstallControl } from "./DeliveryPwaInstall";
+import { getOrderPixPaymentState } from "../utils/pixPayment";
 import { toast } from "sonner";
 
 const DeliveryLiveMap = React.lazy(() =>
@@ -221,21 +222,90 @@ function getDeliveredBadgeInfo(
   return { label: "Entregue", timeLabel: null };
 }
 
+interface DeliveryHubOverviewCacheEntry {
+  branches: DeliveryHubBranch[];
+  couriers: DeliveryHubCourier[];
+  orders: DeliveryHubOrder[];
+  routes: DeliveryRoute[];
+  liveMap: DeliveryLiveMapData | null;
+  slaMinutes: number;
+  savedAt: number;
+  periodKey: string;
+}
+
+const DELIVERY_HUB_SWR_MAX_STALE_MS = 10 * 60_000;
+const deliveryHubOverviewCache = new Map<string, DeliveryHubOverviewCacheEntry>();
+const deliveryHubLatestByTenant = new Map<string, DeliveryHubOverviewCacheEntry>();
+
+function buildOverviewPeriodKey(
+  period: "today" | "yesterday" | "7d" | "custom",
+  customDate: string
+): string {
+  const todaySp = getSpDateKey();
+  if (period === "today") return `today:${todaySp}`;
+  if (period === "yesterday") return `yesterday:${getSpOffsetDateKey(-1)}`;
+  if (period === "7d") return `7d:${todaySp}`;
+  const target = /^\d{4}-\d{2}-\d{2}$/.test(customDate) ? customDate : todaySp;
+  return `custom:${target}`;
+}
+
+function readOverviewCache(
+  tenantId: string,
+  periodKey: string
+): DeliveryHubOverviewCacheEntry | null {
+  const exact = deliveryHubOverviewCache.get(`${tenantId}::${periodKey}`);
+  const candidate = exact || deliveryHubLatestByTenant.get(tenantId) || null;
+  if (!candidate) return null;
+  if (Date.now() - candidate.savedAt > DELIVERY_HUB_SWR_MAX_STALE_MS) return null;
+  return candidate;
+}
+
+function writeOverviewCache(
+  tenantId: string,
+  periodKey: string,
+  entry: DeliveryHubOverviewCacheEntry
+): void {
+  deliveryHubOverviewCache.set(`${tenantId}::${periodKey}`, entry);
+  deliveryHubLatestByTenant.set(tenantId, entry);
+  if (deliveryHubOverviewCache.size > 40) {
+    const oldestKey = deliveryHubOverviewCache.keys().next().value;
+    if (oldestKey) deliveryHubOverviewCache.delete(oldestKey);
+  }
+}
+
 export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
   tenant,
   session,
   initialSubTab = "tower",
   isDeliveryManagerOnly = false,
 }) => {
+  const initialTodaySp = getSpDateKey();
+  const initialCache = readOverviewCache(
+    tenant.id,
+    buildOverviewPeriodKey("today", initialTodaySp)
+  );
+
   const [subTab, setSubTab] = useState<"tower" | "reconciliation">(initialSubTab);
   const [towerMode, setTowerMode] = useState<"queue" | "map">("queue");
-  const [branches, setBranches] = useState<DeliveryHubBranch[]>([]);
-  const [couriers, setCouriers] = useState<DeliveryHubCourier[]>([]);
-  const [orders, setOrders] = useState<DeliveryHubOrder[]>([]);
-  const [routes, setRoutes] = useState<DeliveryRoute[]>([]);
-  const [liveMap, setLiveMap] = useState<DeliveryLiveMapData | null>(null);
+  const [branches, setBranches] = useState<DeliveryHubBranch[]>(
+    () => initialCache?.branches || []
+  );
+  const [couriers, setCouriers] = useState<DeliveryHubCourier[]>(
+    () => initialCache?.couriers || []
+  );
+  const [orders, setOrders] = useState<DeliveryHubOrder[]>(
+    () => initialCache?.orders || []
+  );
+  const [routes, setRoutes] = useState<DeliveryRoute[]>(
+    () => initialCache?.routes || []
+  );
+  const [liveMap, setLiveMap] = useState<DeliveryLiveMapData | null>(
+    () => initialCache?.liveMap || null
+  );
   const [liveMapLoading, setLiveMapLoading] = useState<boolean>(false);
-  const [liveMapLastUpdatedAt, setLiveMapLastUpdatedAt] = useState<number | null>(null);
+  const [liveMapLastUpdatedAt, setLiveMapLastUpdatedAt] = useState<number | null>(
+    () => initialCache?.savedAt || null
+  );
   const [geocodingBranches, setGeocodingBranches] = useState<boolean>(false);
   const [nearestCouriers, setNearestCouriers] = useState<NearestCourierItem[]>([]);
   const [nearestOriginName, setNearestOriginName] = useState<string>("");
@@ -243,21 +313,39 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
   const [reassignRoute, setReassignRoute] = useState<DeliveryRoute | null>(null);
   const [reassignCourierId, setReassignCourierId] = useState<string>("");
   const [reassignBusy, setReassignBusy] = useState<boolean>(false);
-  const [slaMinutes, setSlaMinutes] = useState<number>(tenant.deliverySlaMinutes || 45);
+  const [slaMinutes, setSlaMinutes] = useState<number>(
+    () => initialCache?.slaMinutes || tenant.deliverySlaMinutes || 45
+  );
   const [hubDisabledNotice, setHubDisabledNotice] = useState<string | null>(null);
 
   const [selectedBranchId, setSelectedBranchId] = useState<string>("all");
   const [statusFilter, setStatusFilter] = useState<string>("preparing");
   const [searchTerm, setSearchTerm] = useState<string>("");
-  const [loading, setLoading] = useState<boolean>(true);
+  const [hasHydratedData, setHasHydratedData] = useState<boolean>(() => Boolean(initialCache));
+  const [loading, setLoading] = useState<boolean>(() => !initialCache);
+  const [revalidating, setRevalidating] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [authExpired, setAuthExpired] = useState<boolean>(false);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
   // Route builder state
   const [draftStops, setDraftStops] = useState<DraftStop[]>([]);
-  const [originTenantId, setOriginTenantId] = useState<string>(tenant.id);
-  const [courierUserId, setCourierUserId] = useState<string>("");
+  const [originTenantId, setOriginTenantId] = useState<string>(() => {
+    if (
+      initialCache?.branches &&
+      initialCache.branches.length > 0 &&
+      !initialCache.branches.some((b) => b.id === tenant.id)
+    ) {
+      return initialCache.branches[0].id;
+    }
+    return tenant.id;
+  });
+  const [courierUserId, setCourierUserId] = useState<string>(() => {
+    const firstActive =
+      initialCache?.couriers?.find((c) => c.isActive !== false) ||
+      initialCache?.couriers?.[0];
+    return firstActive ? firstActive.supabaseUserId || firstActive.id : "";
+  });
   const [routeNotes, setRouteNotes] = useState<string>("");
   const [optimizing, setOptimizing] = useState<boolean>(false);
   const [creatingRoute, setCreatingRoute] = useState<boolean>(false);
@@ -275,7 +363,7 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
 
   // Recent Routes filters (default: Hoje em America/Sao_Paulo)
   const [routePeriod, setRoutePeriod] = useState<"today" | "yesterday" | "7d" | "custom">("today");
-  const [routeCustomDate, setRouteCustomDate] = useState<string>(() => getSpDateKey());
+  const [routeCustomDate, setRouteCustomDate] = useState<string>(() => initialTodaySp);
   const [routeStatusFilter, setRouteStatusFilter] = useState<"all" | "active" | "completed">("all");
   const [routeCourierFilter, setRouteCourierFilter] = useState<string>("all");
   const [routesLoading, setRoutesLoading] = useState<boolean>(false);
@@ -284,36 +372,94 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
     setSubTab(initialSubTab);
   }, [initialSubTab]);
 
+  const prevTenantIdRef = useRef<string>(tenant.id);
   useEffect(() => {
+    if (prevTenantIdRef.current === tenant.id) return;
+    prevTenantIdRef.current = tenant.id;
+    const todaySp = getSpDateKey();
+    const cached = readOverviewCache(tenant.id, buildOverviewPeriodKey("today", todaySp));
+
     setSelectedBranchId("all");
     setStatusFilter("preparing");
     setDraftStops([]);
-    setOriginTenantId(tenant.id);
-    setCourierUserId("");
     setOptimizationMeta(null);
-    setOrders([]);
-    setRoutes([]);
-    setLiveMap(null);
-    setLiveMapLastUpdatedAt(null);
     setNearestCouriers([]);
     setReassignRoute(null);
     setCouriersModalOpen(false);
     setRoutePeriod("today");
-    setRouteCustomDate(getSpDateKey());
+    setRouteCustomDate(todaySp);
     setRouteStatusFilter("all");
     setRouteCourierFilter("all");
     setHubDisabledNotice(null);
     setAuthExpired(false);
     setError(null);
+
+    if (cached) {
+      setBranches(cached.branches);
+      setCouriers(cached.couriers);
+      setOrders(cached.orders);
+      setRoutes(cached.routes);
+      setLiveMap(cached.liveMap);
+      setLiveMapLastUpdatedAt(cached.savedAt);
+      setSlaMinutes(cached.slaMinutes);
+      setOriginTenantId(
+        cached.branches.length > 0 && !cached.branches.some((b) => b.id === tenant.id)
+          ? cached.branches[0].id
+          : tenant.id
+      );
+      const firstActive =
+        cached.couriers.find((c) => c.isActive !== false) || cached.couriers[0];
+      setCourierUserId(firstActive ? firstActive.supabaseUserId || firstActive.id : "");
+      setHasHydratedData(true);
+      setLoading(false);
+    } else {
+      setBranches([]);
+      setCouriers([]);
+      setOrders([]);
+      setRoutes([]);
+      setLiveMap(null);
+      setLiveMapLastUpdatedAt(null);
+      setOriginTenantId(tenant.id);
+      setCourierUserId("");
+      setHasHydratedData(false);
+      setLoading(true);
+    }
   }, [tenant.id]);
 
   const liveMapInFlightRef = useRef<boolean>(false);
-  const branchesRef = useRef<DeliveryHubBranch[]>([]);
+  const overviewInFlightRef = useRef<boolean>(false);
+  const overviewQueuedRef = useRef<boolean>(false);
+  const branchesRef = useRef<DeliveryHubBranch[]>(branches);
+  const selectedBranchIdRef = useRef<string>(selectedBranchId);
+  const originTenantIdRef = useRef<string>(originTenantId);
+  const courierUserIdRef = useRef<string>(courierUserId);
+  const hasHydratedDataRef = useRef<boolean>(hasHydratedData);
+  const draftStopsRef = useRef<DraftStop[]>(draftStops);
+  const reassignRouteRef = useRef<DeliveryRoute | null>(reassignRoute);
   const routePeriodRef = useRef(routePeriod);
   const routeCustomDateRef = useRef(routeCustomDate);
+
   useEffect(() => {
     branchesRef.current = branches;
   }, [branches]);
+  useEffect(() => {
+    selectedBranchIdRef.current = selectedBranchId;
+  }, [selectedBranchId]);
+  useEffect(() => {
+    originTenantIdRef.current = originTenantId;
+  }, [originTenantId]);
+  useEffect(() => {
+    courierUserIdRef.current = courierUserId;
+  }, [courierUserId]);
+  useEffect(() => {
+    hasHydratedDataRef.current = hasHydratedData;
+  }, [hasHydratedData]);
+  useEffect(() => {
+    draftStopsRef.current = draftStops;
+  }, [draftStops]);
+  useEffect(() => {
+    reassignRouteRef.current = reassignRoute;
+  }, [reassignRoute]);
   useEffect(() => {
     routePeriodRef.current = routePeriod;
   }, [routePeriod]);
@@ -335,24 +481,36 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
     [tenant.id, session?.access_token]
   );
 
-  const buildRoutesEndpoint = useCallback(
+  const buildPeriodQueryParams = useCallback(
     (period: "today" | "yesterday" | "7d" | "custom", customDate: string) => {
       const todaySp = getSpDateKey();
       if (period === "today") {
-        return `/api/v1/delivery-hub/routes?from=${encodeURIComponent(todaySp)}&to=${encodeURIComponent(todaySp)}&includeActive=true`;
+        return `from=${encodeURIComponent(todaySp)}&to=${encodeURIComponent(todaySp)}&includeActive=true`;
       }
       if (period === "yesterday") {
         const yest = getSpOffsetDateKey(-1);
-        return `/api/v1/delivery-hub/routes?from=${encodeURIComponent(yest)}&to=${encodeURIComponent(yest)}`;
+        return `from=${encodeURIComponent(yest)}&to=${encodeURIComponent(yest)}`;
       }
       if (period === "7d") {
         const from7 = getSpOffsetDateKey(-6);
-        return `/api/v1/delivery-hub/routes?from=${encodeURIComponent(from7)}&to=${encodeURIComponent(todaySp)}&includeActive=true`;
+        return `from=${encodeURIComponent(from7)}&to=${encodeURIComponent(todaySp)}&includeActive=true`;
       }
       const target = /^\d{4}-\d{2}-\d{2}$/.test(customDate) ? customDate : todaySp;
-      return `/api/v1/delivery-hub/routes?from=${encodeURIComponent(target)}&to=${encodeURIComponent(target)}`;
+      return `from=${encodeURIComponent(target)}&to=${encodeURIComponent(target)}`;
     },
     []
+  );
+
+  const buildRoutesEndpoint = useCallback(
+    (period: "today" | "yesterday" | "7d" | "custom", customDate: string) =>
+      `/api/v1/delivery-hub/routes?${buildPeriodQueryParams(period, customDate)}`,
+    [buildPeriodQueryParams]
+  );
+
+  const buildOverviewEndpoint = useCallback(
+    (period: "today" | "yesterday" | "7d" | "custom", customDate: string) =>
+      `/api/v1/delivery-hub/overview?${buildPeriodQueryParams(period, customDate)}`,
+    [buildPeriodQueryParams]
   );
 
   const loadRoutesOnly = useCallback(
@@ -367,89 +525,130 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
           return;
         }
         if (res.ok && json?.success) {
-          setRoutes(json.routes || []);
+          const nextRoutes: DeliveryRoute[] = json.routes || [];
+          setRoutes(nextRoutes);
+          const pKey = buildOverviewPeriodKey(period, customDate);
+          const existing = readOverviewCache(tenant.id, pKey);
+          if (existing) {
+            writeOverviewCache(tenant.id, pKey, {
+              ...existing,
+              routes: nextRoutes,
+              periodKey: pKey,
+              savedAt: Date.now(),
+            });
+          }
         }
       } catch (_) {
       } finally {
         setRoutesLoading(false);
       }
     },
-    [hubFetch, hubDisabledNotice, buildRoutesEndpoint]
+    [hubFetch, hubDisabledNotice, buildRoutesEndpoint, tenant.id]
   );
 
-  const loadAll = useCallback(async () => {
-    setError(null);
-    try {
-      const bootRes = await hubFetch("/api/v1/delivery-hub/bootstrap");
-      const bootData = await bootRes.json();
-      if (!bootRes.ok || bootData?.success === false) {
-        if (bootRes.status === 403 && bootData?.code === "DELIVERY_HUB_DISABLED") {
-          setHubDisabledNotice(bootData.error);
-          setLoading(false);
-          return;
-        }
-        if (bootRes.status === 401) {
-          setAuthExpired(true);
-          throw new Error(bootData?.error || "Sua sessão expirou. Faça login novamente.");
-        }
-        throw new Error(bootData?.error || "Erro ao carregar Gestor de Entregas.");
+  const loadAll = useCallback(
+    async (opts?: { force?: boolean }) => {
+      if (overviewInFlightRef.current) {
+        if (opts?.force) overviewQueuedRef.current = true;
+        return;
+      }
+      overviewInFlightRef.current = true;
+      setError(null);
+
+      const isCold = !hasHydratedDataRef.current;
+      if (isCold) {
+        setLoading(true);
+      } else {
+        setRevalidating(true);
       }
 
-      setAuthExpired(false);
-      setHubDisabledNotice(null);
-      const loadedBranches: DeliveryHubBranch[] = bootData.branches || [];
-      const loadedCouriers: DeliveryHubCourier[] = bootData.couriers || [];
-      setBranches(loadedBranches);
-      setCouriers(loadedCouriers);
-      if (bootData.slaMinutes) setSlaMinutes(Number(bootData.slaMinutes));
+      const period = routePeriodRef.current;
+      const customDate = routeCustomDateRef.current;
+      const periodKey = buildOverviewPeriodKey(period, customDate);
 
-      if (selectedBranchId !== "all" && !loadedBranches.some((b) => b.id === selectedBranchId)) {
-        setSelectedBranchId("all");
-      }
-      if (loadedBranches.length > 0 && !loadedBranches.some((b) => b.id === originTenantId)) {
-        setOriginTenantId(loadedBranches[0].id);
-      }
-      if (loadedCouriers.length > 0 && !courierUserId) {
-        const firstActive = loadedCouriers.find((c) => c.isActive !== false) || loadedCouriers[0];
-        if (firstActive) setCourierUserId(firstActive.supabaseUserId || firstActive.id);
-      }
-
-      const [ordersRes, routesRes, liveMapRes] = await Promise.all([
-        hubFetch(
-          `/api/v1/delivery-hub/orders?branchId=${encodeURIComponent(selectedBranchId)}&status=all`,
-          { cache: "no-store" }
-        ),
-        hubFetch(buildRoutesEndpoint(routePeriodRef.current, routeCustomDateRef.current), {
+      try {
+        // 1 ÚNICA chamada HTTP agregada: filiais + motoboys + fila + rotas + liveMap/KPIs
+        const res = await hubFetch(buildOverviewEndpoint(period, customDate), {
           cache: "no-store",
-        }),
-        hubFetch(`/api/v1/delivery-hub/live-map?_t=${Date.now()}`, { cache: "no-store" }),
-      ]);
+        });
+        const data = await res.json();
+        if (!res.ok || data?.success === false) {
+          if (res.status === 403 && data?.code === "DELIVERY_HUB_DISABLED") {
+            setHubDisabledNotice(data.error);
+            setLoading(false);
+            return;
+          }
+          if (res.status === 401) {
+            setAuthExpired(true);
+            throw new Error(data?.error || "Sua sessão expirou. Faça login novamente.");
+          }
+          throw new Error(data?.error || "Erro ao carregar Gestor de Entregas.");
+        }
 
-      const ordersJson = await ordersRes.json();
-      const routesJson = await routesRes.json();
-      const liveMapJson = await liveMapRes.json();
+        setAuthExpired(false);
+        setHubDisabledNotice(null);
 
-      if (ordersRes.status === 401 || routesRes.status === 401 || liveMapRes.status === 401) {
-        setAuthExpired(true);
-        throw new Error("Sua sessão expirou. Faça login novamente.");
-      }
+        const loadedBranches: DeliveryHubBranch[] = data.branches || [];
+        const loadedCouriers: DeliveryHubCourier[] = data.couriers || [];
+        const loadedOrders: DeliveryHubOrder[] = data.orders || [];
+        const loadedRoutes: DeliveryRoute[] = data.routes || [];
+        const loadedLiveMap: DeliveryLiveMapData | null = data.liveMap || null;
+        const resolvedSla = data.slaMinutes ? Number(data.slaMinutes) : tenant.deliverySlaMinutes || 45;
+        const nowTs = Date.now();
 
-      if (ordersRes.ok && ordersJson?.success) {
-        setOrders(ordersJson.orders || []);
+        setBranches(loadedBranches);
+        setCouriers(loadedCouriers);
+        setOrders(loadedOrders);
+        setRoutes(loadedRoutes);
+        if (loadedLiveMap) {
+          setLiveMap(loadedLiveMap);
+          setLiveMapLastUpdatedAt(nowTs);
+        }
+        if (data.slaMinutes) setSlaMinutes(resolvedSla);
+        setHasHydratedData(true);
+
+        writeOverviewCache(tenant.id, periodKey, {
+          branches: loadedBranches,
+          couriers: loadedCouriers,
+          orders: loadedOrders,
+          routes: loadedRoutes,
+          liveMap: loadedLiveMap,
+          slaMinutes: resolvedSla,
+          savedAt: nowTs,
+          periodKey,
+        });
+
+        if (
+          selectedBranchIdRef.current !== "all" &&
+          !loadedBranches.some((b) => b.id === selectedBranchIdRef.current)
+        ) {
+          setSelectedBranchId("all");
+        }
+        if (
+          loadedBranches.length > 0 &&
+          !loadedBranches.some((b) => b.id === originTenantIdRef.current)
+        ) {
+          setOriginTenantId(loadedBranches[0].id);
+        }
+        if (loadedCouriers.length > 0 && !courierUserIdRef.current) {
+          const firstActive =
+            loadedCouriers.find((c) => c.isActive !== false) || loadedCouriers[0];
+          if (firstActive) setCourierUserId(firstActive.supabaseUserId || firstActive.id);
+        }
+      } catch (err: any) {
+        setError(err?.message || "Erro ao atualizar dados do Gestor de Entregas.");
+      } finally {
+        overviewInFlightRef.current = false;
+        setLoading(false);
+        setRevalidating(false);
+        if (overviewQueuedRef.current) {
+          overviewQueuedRef.current = false;
+          void loadAllRef.current();
+        }
       }
-      if (routesRes.ok && routesJson?.success) {
-        setRoutes(routesJson.routes || []);
-      }
-      if (liveMapRes.ok && liveMapJson?.success) {
-        setLiveMap(liveMapJson);
-        setLiveMapLastUpdatedAt(Date.now());
-      }
-    } catch (err: any) {
-      setError(err?.message || "Erro ao atualizar dados do Gestor de Entregas.");
-    } finally {
-      setLoading(false);
-    }
-  }, [hubFetch, selectedBranchId, originTenantId, courierUserId, buildRoutesEndpoint]);
+    },
+    [hubFetch, tenant.id, tenant.deliverySlaMinutes, buildOverviewEndpoint]
+  );
 
   const refreshLiveMapOnly = useCallback(async () => {
     if (hubDisabledNotice || liveMapInFlightRef.current) return;
@@ -508,8 +707,9 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
     void loadAll();
   }, [loadAll]);
 
+  // Busca sugestão de motoboys mais próximos sob demanda (apenas quando o operador está montando rota)
   useEffect(() => {
-    if (originTenantId && branches.length > 0 && !hubDisabledNotice) {
+    if (originTenantId && branches.length > 0 && draftStops.length > 0 && !hubDisabledNotice) {
       void loadNearestCouriers(originTenantId);
     }
   }, [originTenantId, branches.length, draftStops.length, hubDisabledNotice, loadNearestCouriers]);
@@ -517,7 +717,6 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
   const loadAllRef = useRef(loadAll);
   const refreshLiveMapOnlyRef = useRef(refreshLiveMapOnly);
   const loadNearestCouriersRef = useRef(loadNearestCouriers);
-  const originTenantIdRef = useRef(originTenantId);
   useEffect(() => {
     loadAllRef.current = loadAll;
   }, [loadAll]);
@@ -527,9 +726,6 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
   useEffect(() => {
     loadNearestCouriersRef.current = loadNearestCouriers;
   }, [loadNearestCouriers]);
-  useEffect(() => {
-    originTenantIdRef.current = originTenantId;
-  }, [originTenantId]);
 
   // Loop dedicado de 5s (encadeado com anti-empilhamento) + foco/visibilidade enquanto Mapa ao Vivo estiver montado
   useEffect(() => {
@@ -575,25 +771,45 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
     };
   }, [tenant.id, hubDisabledNotice, subTab, towerMode]);
 
-  // Realtime (acelerador instantâneo com patch direto) + 15s polling da torre (somente quando hub ativo)
+  // Realtime (acelerador instantâneo com patch direto + coalesce) + 15s polling leve da torre
   useEffect(() => {
     if (hubDisabledNotice) return;
+    let realtimeDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleOverviewRefresh = (includeNearest = false) => {
+      if (realtimeDebounceTimer) clearTimeout(realtimeDebounceTimer);
+      realtimeDebounceTimer = setTimeout(() => {
+        void loadAllRef.current({ force: true });
+        if (
+          includeNearest &&
+          originTenantIdRef.current &&
+          (draftStopsRef.current.length > 0 || reassignRouteRef.current !== null)
+        ) {
+          void loadNearestCouriersRef.current(originTenantIdRef.current);
+        }
+      }, 250);
+    };
+
     const poll = setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
       void loadAllRef.current();
-      if (originTenantIdRef.current) void loadNearestCouriersRef.current(originTenantIdRef.current);
+      if (
+        originTenantIdRef.current &&
+        (draftStopsRef.current.length > 0 || reassignRouteRef.current !== null)
+      ) {
+        void loadNearestCouriersRef.current(originTenantIdRef.current);
+      }
     }, 15000);
 
     const channel = supabase
       .channel(`delivery-hub-tower-${tenant.id}`)
       .on("postgres_changes", { event: "*", schema: "public", table: "orders" }, () => {
-        void loadAllRef.current();
+        scheduleOverviewRefresh(false);
       })
       .on("postgres_changes", { event: "*", schema: "public", table: "delivery_routes" }, () => {
-        void loadAllRef.current();
-        if (originTenantIdRef.current) void loadNearestCouriersRef.current(originTenantIdRef.current);
+        scheduleOverviewRefresh(true);
       })
       .on("postgres_changes", { event: "*", schema: "public", table: "delivery_route_stops" }, () => {
-        void loadAllRef.current();
+        scheduleOverviewRefresh(false);
       })
       .on(
         "postgres_changes",
@@ -694,8 +910,10 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
             }
           }
 
-          void refreshLiveMapOnlyRef.current();
-          if (originTenantIdRef.current) {
+          if (
+            originTenantIdRef.current &&
+            (draftStopsRef.current.length > 0 || reassignRouteRef.current !== null)
+          ) {
             void loadNearestCouriersRef.current(originTenantIdRef.current);
           }
         }
@@ -703,6 +921,7 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
       .subscribe();
 
     return () => {
+      if (realtimeDebounceTimer) clearTimeout(realtimeDebounceTimer);
       clearInterval(poll);
       supabase.removeChannel(channel);
     };
@@ -1044,7 +1263,7 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
       setAuthExpired(false);
       setSuccessMsg(`Pedido #${String(order.id).slice(-6)} marcado como Pronto para Coleta.`);
       setTimeout(() => setSuccessMsg(null), 3500);
-      await loadAll();
+      await loadAll({ force: true });
     } catch (err: any) {
       setError(err?.message || "Erro ao atualizar pedido.");
     }
@@ -1191,7 +1410,7 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
       setOptimizationMeta(null);
       setSuccessMsg(feedback.message);
       setTimeout(() => setSuccessMsg(null), 5000);
-      await loadAll();
+      await loadAll({ force: true });
     } catch (err: any) {
       setError(err?.message || "Erro ao criar rota.");
     } finally {
@@ -1213,7 +1432,7 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
         throw new Error(data?.error || "Não foi possível cancelar a rota.");
       }
       setAuthExpired(false);
-      await loadAll();
+      await loadAll({ force: true });
     } catch (err: any) {
       setError(err?.message || "Erro ao cancelar rota.");
     }
@@ -1257,7 +1476,7 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
       setReassignCourierId("");
       setSuccessMsg(feedback.message);
       setTimeout(() => setSuccessMsg(null), 5000);
-      await loadAll();
+      await loadAll({ force: true });
     } catch (err: any) {
       setError(err?.message || "Erro ao reatribuir motoboy.");
     } finally {
@@ -1281,7 +1500,7 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
         }
       }
       setAuthExpired(false);
-      await loadAll();
+      await loadAll({ force: true });
       setSuccessMsg("Coordenadas das filiais atualizadas no mapa!");
       setTimeout(() => setSuccessMsg(null), 3500);
     } catch (err: any) {
@@ -1327,7 +1546,11 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
             mapOrd.paymentMethod === "Pix"
               ? mapOrd.paymentMethod
               : "Pix",
+          ...(mapOrd.pixPaymentMode ? { pixPaymentMode: mapOrd.pixPaymentMode } : {}),
         },
+        ...(mapOrd.pixPaymentMode
+          ? { pixPaymentMode: mapOrd.pixPaymentMode, pix_payment_mode: mapOrd.pixPaymentMode }
+          : {}),
         lat: mapOrd.lat,
         lng: mapOrd.lng,
       };
@@ -1433,10 +1656,10 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
           {subTab === "tower" && (
             <button
               type="button"
-              onClick={() => void loadAll()}
-              className="px-4 py-2.5 bg-gray-100 hover:bg-gray-200 text-gray-700 rounded-xl text-xs font-black uppercase tracking-wider flex items-center gap-2 transition-colors"
+              onClick={() => void loadAll({ force: true })}
+              className="px-4 py-2.5 bg-gray-100 hover:bg-gray-200 text-gray-700 rounded-xl text-xs font-black uppercase tracking-wider flex items-center gap-2 transition-colors cursor-pointer"
             >
-              <RefreshCw size={14} className={loading ? "animate-spin" : ""} /> Atualizar
+              <RefreshCw size={14} className={loading || revalidating ? "animate-spin" : ""} /> Atualizar
             </button>
           )}
 
@@ -1492,109 +1715,138 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
       ) : (
         <div className="space-y-5">
           {/* KPIs Operacionais Ao Vivo (clicáveis como filtro rápido) */}
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-            <button
-              type="button"
-              onClick={() => setCouriersModalOpen(true)}
-              className="bg-white hover:border-emerald-300 hover:shadow-sm border border-gray-100 rounded-2xl p-4 text-left shadow-2xs transition-all cursor-pointer group"
-            >
-              <div className="flex items-center justify-between gap-1 text-xs font-bold text-gray-500">
-                <span className="truncate">Motoboys Online</span>
-                <span className="inline-flex items-center gap-1 text-[10px] font-black text-emerald-700 bg-emerald-50 group-hover:bg-emerald-100 px-1.5 py-0.5 rounded-md shrink-0 transition-colors">
-                  Ver lista ▾
-                </span>
-              </div>
-              <div className="flex items-baseline gap-2 mt-1">
-                <p className="text-2xl font-black text-gray-900 tabular-nums">
-                  {liveMap?.kpis.couriersOnline ?? courierDirectory.free.length + courierDirectory.inRoute.length}
-                </p>
-                <span className="text-[11px] font-bold text-gray-400 tabular-nums">
-                  {courierDirectory.free.length} livre{courierDirectory.free.length === 1 ? "" : "s"}
-                  {courierDirectory.inRoute.length > 0 ? ` · ${courierDirectory.inRoute.length} em rota` : ""}
-                </span>
-              </div>
-              <div className="mt-1.5 flex flex-wrap items-center gap-1 min-h-[18px]">
-                {courierDirectory.free.length > 0 ? (
-                  <>
-                    <span className="text-[10px] font-black text-emerald-700">
-                      {courierDirectory.free.length === 1 ? "Livre:" : "Livres:"}
+          {(() => {
+            const showColdSkeleton = loading && !hasHydratedData;
+            const liveAlerts =
+              (liveMap?.kpis.slaBreachedCount ?? 0) + (liveMap?.kpis.failedCount ?? 0);
+            const alertsCount = Math.max(liveAlerts, statusCounts.sla_alerts ?? 0);
+            const isSelectedAlerts = towerMode === "queue" && statusFilter === "sla_alerts";
+
+            return (
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+                <button
+                  type="button"
+                  onClick={() => setCouriersModalOpen(true)}
+                  className="bg-white hover:border-emerald-300 hover:shadow-sm border border-gray-100 rounded-2xl p-4 text-left shadow-2xs transition-all cursor-pointer group"
+                >
+                  <div className="flex items-center justify-between gap-1 text-xs font-bold text-gray-500">
+                    <span className="truncate">Motoboys Online</span>
+                    <span className="inline-flex items-center gap-1 text-[10px] font-black text-emerald-700 bg-emerald-50 group-hover:bg-emerald-100 px-1.5 py-0.5 rounded-md shrink-0 transition-colors">
+                      Ver lista ▾
                     </span>
-                    {courierDirectory.free.slice(0, 2).map((c) => (
-                      <span
-                        key={c.id}
-                        className="text-[10px] font-black bg-emerald-50 text-emerald-800 border border-emerald-200 px-1.5 py-0.5 rounded-md truncate max-w-[92px]"
-                      >
-                        {formatFirstName(c.name)}
-                      </span>
-                    ))}
-                    {courierDirectory.free.length > 2 && (
-                      <span className="text-[10px] font-black text-emerald-700 bg-emerald-50 px-1.5 py-0.5 rounded-md">
-                        +{courierDirectory.free.length - 2}
-                      </span>
-                    )}
-                  </>
-                ) : courierDirectory.inRoute.length > 0 ? (
-                  <span className="text-[11px] font-bold text-blue-700">
-                    Todos online estão em rota
-                  </span>
-                ) : (
-                  <span className="text-[11px] font-bold text-gray-400">
-                    Nenhum motoboy online agora
-                  </span>
-                )}
-              </div>
-            </button>
+                  </div>
+                  {showColdSkeleton ? (
+                    <>
+                      <div className="h-7 w-20 bg-gray-200 rounded-lg animate-pulse mt-1.5" />
+                      <div className="h-4 w-32 bg-gray-100 rounded-md animate-pulse mt-2" />
+                    </>
+                  ) : (
+                    <>
+                      <div className="flex items-baseline gap-2 mt-1">
+                        <p className="text-2xl font-black text-gray-900 tabular-nums">
+                          {liveMap?.kpis.couriersOnline ?? courierDirectory.free.length + courierDirectory.inRoute.length}
+                        </p>
+                        <span className="text-[11px] font-bold text-gray-400 tabular-nums">
+                          {courierDirectory.free.length} livre{courierDirectory.free.length === 1 ? "" : "s"}
+                          {courierDirectory.inRoute.length > 0 ? ` · ${courierDirectory.inRoute.length} em rota` : ""}
+                        </span>
+                      </div>
+                      <div className="mt-1.5 flex flex-wrap items-center gap-1 min-h-[18px]">
+                        {courierDirectory.free.length > 0 ? (
+                          <>
+                            <span className="text-[10px] font-black text-emerald-700">
+                              {courierDirectory.free.length === 1 ? "Livre:" : "Livres:"}
+                            </span>
+                            {courierDirectory.free.slice(0, 2).map((c) => (
+                              <span
+                                key={c.id}
+                                className="text-[10px] font-black bg-emerald-50 text-emerald-800 border border-emerald-200 px-1.5 py-0.5 rounded-md truncate max-w-[92px]"
+                              >
+                                {formatFirstName(c.name)}
+                              </span>
+                            ))}
+                            {courierDirectory.free.length > 2 && (
+                              <span className="text-[10px] font-black text-emerald-700 bg-emerald-50 px-1.5 py-0.5 rounded-md">
+                                +{courierDirectory.free.length - 2}
+                              </span>
+                            )}
+                          </>
+                        ) : courierDirectory.inRoute.length > 0 ? (
+                          <span className="text-[11px] font-bold text-blue-700">
+                            Todos online estão em rota
+                          </span>
+                        ) : (
+                          <span className="text-[11px] font-bold text-gray-400">
+                            Nenhum motoboy online agora
+                          </span>
+                        )}
+                      </div>
+                    </>
+                  )}
+                </button>
 
-            <button
-              type="button"
-              onClick={() => {
-                setStatusFilter("ready");
-                setTowerMode("queue");
-              }}
-              className={`bg-white hover:border-emerald-300 border rounded-2xl p-4 text-left shadow-2xs transition-all cursor-pointer ${
-                towerMode === "queue" && statusFilter === "ready"
-                  ? "border-emerald-400 ring-2 ring-emerald-100"
-                  : "border-gray-100"
-              }`}
-            >
-              <div className="flex items-center justify-between text-xs font-bold text-gray-500">
-                <span>Prontos p/ Coleta</span>
-                <Package size={15} className="text-amber-600" />
-              </div>
-              <p className="text-2xl font-black text-gray-900 mt-1 tabular-nums">
-                {liveMap?.kpis.readyCount ?? statusCounts.ready ?? 0}
-              </p>
-              <p className="text-[11px] font-bold text-gray-500 mt-0.5">Aguardando despacho</p>
-            </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setStatusFilter("ready");
+                    setTowerMode("queue");
+                  }}
+                  className={`bg-white hover:border-emerald-300 border rounded-2xl p-4 text-left shadow-2xs transition-all cursor-pointer ${
+                    towerMode === "queue" && statusFilter === "ready"
+                      ? "border-emerald-400 ring-2 ring-emerald-100"
+                      : "border-gray-100"
+                  }`}
+                >
+                  <div className="flex items-center justify-between text-xs font-bold text-gray-500">
+                    <span>Prontos p/ Coleta</span>
+                    <Package size={15} className="text-amber-600" />
+                  </div>
+                  {showColdSkeleton ? (
+                    <>
+                      <div className="h-7 w-12 bg-gray-200 rounded-lg animate-pulse mt-1.5" />
+                      <div className="h-3.5 w-28 bg-gray-100 rounded-md animate-pulse mt-2" />
+                    </>
+                  ) : (
+                    <>
+                      <p className="text-2xl font-black text-gray-900 mt-1 tabular-nums">
+                        {liveMap?.kpis.readyCount ?? statusCounts.ready ?? 0}
+                      </p>
+                      <p className="text-[11px] font-bold text-gray-500 mt-0.5">Aguardando despacho</p>
+                    </>
+                  )}
+                </button>
 
-            <button
-              type="button"
-              onClick={() => {
-                setStatusFilter("in_route");
-                setTowerMode("queue");
-              }}
-              className={`bg-white hover:border-blue-300 border rounded-2xl p-4 text-left shadow-2xs transition-all cursor-pointer ${
-                towerMode === "queue" && statusFilter === "in_route"
-                  ? "border-blue-400 ring-2 ring-blue-100"
-                  : "border-gray-100"
-              }`}
-            >
-              <div className="flex items-center justify-between text-xs font-bold text-gray-500">
-                <span>Em Rota</span>
-                <Bike size={15} className="text-blue-600" />
-              </div>
-              <p className="text-2xl font-black text-gray-900 mt-1 tabular-nums">
-                {liveMap?.kpis.inRouteCount ?? statusCounts.in_route ?? 0}
-              </p>
-              <p className="text-[11px] font-bold text-gray-500 mt-0.5">Pedidos na rua</p>
-            </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setStatusFilter("in_route");
+                    setTowerMode("queue");
+                  }}
+                  className={`bg-white hover:border-blue-300 border rounded-2xl p-4 text-left shadow-2xs transition-all cursor-pointer ${
+                    towerMode === "queue" && statusFilter === "in_route"
+                      ? "border-blue-400 ring-2 ring-blue-100"
+                      : "border-gray-100"
+                  }`}
+                >
+                  <div className="flex items-center justify-between text-xs font-bold text-gray-500">
+                    <span>Em Rota</span>
+                    <Bike size={15} className="text-blue-600" />
+                  </div>
+                  {showColdSkeleton ? (
+                    <>
+                      <div className="h-7 w-12 bg-gray-200 rounded-lg animate-pulse mt-1.5" />
+                      <div className="h-3.5 w-24 bg-gray-100 rounded-md animate-pulse mt-2" />
+                    </>
+                  ) : (
+                    <>
+                      <p className="text-2xl font-black text-gray-900 mt-1 tabular-nums">
+                        {liveMap?.kpis.inRouteCount ?? statusCounts.in_route ?? 0}
+                      </p>
+                      <p className="text-[11px] font-bold text-gray-500 mt-0.5">Pedidos na rua</p>
+                    </>
+                  )}
+                </button>
 
-            {(() => {
-              const liveAlerts =
-                (liveMap?.kpis.slaBreachedCount ?? 0) + (liveMap?.kpis.failedCount ?? 0);
-              const alertsCount = Math.max(liveAlerts, statusCounts.sla_alerts ?? 0);
-              const isSelectedAlerts = towerMode === "queue" && statusFilter === "sla_alerts";
-              return (
                 <button
                   type="button"
                   onClick={() => {
@@ -1602,7 +1854,7 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
                     setTowerMode("queue");
                   }}
                   className={`rounded-2xl p-4 text-left shadow-2xs transition-all cursor-pointer border-2 ${
-                    alertsCount > 0
+                    !showColdSkeleton && alertsCount > 0
                       ? isSelectedAlerts
                         ? "bg-red-50 border-red-500 ring-2 ring-red-200"
                         : "bg-red-50 border-red-300 hover:border-red-400"
@@ -1612,26 +1864,37 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
                   }`}
                 >
                   <div className="flex items-center justify-between text-xs font-bold text-gray-600">
-                    <span className={alertsCount > 0 ? "text-red-800" : ""}>SLA / Ocorrências</span>
+                    <span className={!showColdSkeleton && alertsCount > 0 ? "text-red-800" : ""}>
+                      SLA / Ocorrências
+                    </span>
                     <AlertTriangle
                       size={15}
-                      className={alertsCount > 0 ? "text-red-600" : "text-gray-400"}
+                      className={!showColdSkeleton && alertsCount > 0 ? "text-red-600" : "text-gray-400"}
                     />
                   </div>
-                  <p
-                    className={`text-2xl font-black mt-1 tabular-nums ${
-                      alertsCount > 0 ? "text-red-700" : "text-gray-900"
-                    }`}
-                  >
-                    {alertsCount}
-                  </p>
-                  <p className="text-[11px] font-bold text-gray-500 mt-0.5 tabular-nums">
-                    {liveMap?.kpis.slaBreachedCount ?? 0} SLA · {liveMap?.kpis.failedCount ?? statusCounts.failed ?? 0} ocorr.
-                  </p>
+                  {showColdSkeleton ? (
+                    <>
+                      <div className="h-7 w-12 bg-gray-200 rounded-lg animate-pulse mt-1.5" />
+                      <div className="h-3.5 w-24 bg-gray-100 rounded-md animate-pulse mt-2" />
+                    </>
+                  ) : (
+                    <>
+                      <p
+                        className={`text-2xl font-black mt-1 tabular-nums ${
+                          alertsCount > 0 ? "text-red-700" : "text-gray-900"
+                        }`}
+                      >
+                        {alertsCount}
+                      </p>
+                      <p className="text-[11px] font-bold text-gray-500 mt-0.5 tabular-nums">
+                        {liveMap?.kpis.slaBreachedCount ?? 0} SLA · {liveMap?.kpis.failedCount ?? statusCounts.failed ?? 0} ocorr.
+                      </p>
+                    </>
+                  )}
                 </button>
-              );
-            })()}
-          </div>
+              </div>
+            );
+          })()}
 
           {/* Seletor de Modo: Fila & Roteirizador vs Mapa ao Vivo */}
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1840,9 +2103,24 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
           <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
             {/* Queue */}
             <div className="xl:col-span-7 space-y-3">
-              {loading ? (
-                <div className="bg-white rounded-3xl border border-gray-100 py-16 flex items-center justify-center text-gray-400">
-                  <Loader2 className="animate-spin mr-2" size={22} /> Carregando fila logística...
+              {loading && !hasHydratedData ? (
+                <div className="space-y-3">
+                  {[0, 1, 2].map((idx) => (
+                    <div
+                      key={idx}
+                      className="bg-white rounded-3xl border border-gray-100 p-4 shadow-2xs animate-pulse space-y-2.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <div className="h-5 w-16 bg-gray-200 rounded-lg" />
+                          <div className="h-5 w-28 bg-gray-100 rounded-lg" />
+                        </div>
+                        <div className="h-5 w-20 bg-gray-200 rounded-lg" />
+                      </div>
+                      <div className="h-4 w-48 bg-gray-200 rounded-md" />
+                      <div className="h-3.5 w-3/4 bg-gray-100 rounded-md" />
+                    </div>
+                  ))}
                 </div>
               ) : filteredOrders.length === 0 ? (
                 <div className="bg-white rounded-3xl border border-gray-100 py-16 text-center text-gray-400 space-y-2">
@@ -1949,9 +2227,28 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
                             </div>
 
                             <div className="flex flex-wrap items-center gap-2 pt-1 text-xs">
-                              <span className="bg-gray-100 text-gray-800 font-bold px-2.5 py-1 rounded-lg">
-                                {order.customer?.paymentMethod || "Pix"} · {formatBRL(order.total)}
-                              </span>
+                              {(() => {
+                                const pixState = getOrderPixPaymentState(order);
+                                if (pixState.isPix && pixState.isOnDelivery) {
+                                  return (
+                                    <span className="bg-amber-100 text-amber-950 border border-amber-300 font-black px-2.5 py-1 rounded-lg">
+                                      PIX NA ENTREGA • COBRAR · {formatBRL(order.total)}
+                                    </span>
+                                  );
+                                }
+                                if (pixState.isPix && pixState.isPaid) {
+                                  return (
+                                    <span className="bg-emerald-100 text-emerald-900 border border-emerald-200 font-black px-2.5 py-1 rounded-lg">
+                                      PIX • PAGO · {formatBRL(order.total)}
+                                    </span>
+                                  );
+                                }
+                                return (
+                                  <span className="bg-gray-100 text-gray-800 font-bold px-2.5 py-1 rounded-lg">
+                                    {order.customer?.paymentMethod || "Pix"} · {formatBRL(order.total)}
+                                  </span>
+                                );
+                              })()}
                               {order.customer?.changeFor && (
                                 <span className="bg-amber-100 text-amber-900 font-black px-2.5 py-1 rounded-lg">
                                   Troco p/ {order.customer.changeFor}
@@ -2412,9 +2709,20 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
                   </select>
                 </div>
 
-                {routesLoading && routes.length === 0 ? (
-                  <div className="py-8 flex items-center justify-center text-xs font-bold text-gray-400">
-                    <Loader2 size={16} className="animate-spin mr-2" /> Carregando rotas...
+                {(loading && !hasHydratedData) || (routesLoading && routes.length === 0) ? (
+                  <div className="space-y-2.5">
+                    {[0, 1].map((idx) => (
+                      <div
+                        key={idx}
+                        className="rounded-2xl border border-gray-100 bg-gray-50/70 p-3.5 animate-pulse space-y-2"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="h-4 w-28 bg-gray-200 rounded-md" />
+                          <div className="h-4 w-16 bg-gray-200 rounded-md" />
+                        </div>
+                        <div className="h-3 w-40 bg-gray-100 rounded-md" />
+                      </div>
+                    ))}
                   </div>
                 ) : filteredSortedRoutes.length === 0 ? (
                   <p className="text-xs text-gray-400 font-medium text-center py-6">

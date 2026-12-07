@@ -11,7 +11,9 @@ import {
   isOrderDelivered,
   getOrderDeliveredAt,
   getOrderCourierName,
+  PixPaymentMode,
 } from "../types";
+import { getOrderPixPaymentState, isPixPaymentMethod } from "../utils/pixPayment";
 import {
   Search,
   Eye,
@@ -110,6 +112,55 @@ export const AdminOrderManager: React.FC<AdminOrderManagerProps> = ({
   const [prescriptionsMap, setPrescriptionsMap] = useState<Record<string, string>>({});
   const [copiedCpfOrderId, setCopiedCpfOrderId] = useState<string | null>(null);
   const [markingReadyOrderId, setMarkingReadyOrderId] = useState<string | null>(null);
+  const [markingPixPaidOrderId, setMarkingPixPaidOrderId] = useState<string | null>(null);
+
+  const handleMarkPixAsPaid = async (order: Order) => {
+    if (!tenant?.id) return;
+    setMarkingPixPaidOrderId(order.id);
+    try {
+      let token = "";
+      try {
+        const raw = localStorage.getItem("ff_session");
+        if (raw) token = JSON.parse(raw)?.access_token || "";
+      } catch (_) {}
+      if (!token) {
+        try {
+          const { supabase } = await import("../services/supabase");
+          const { data } = await supabase.auth.getSession();
+          token = data?.session?.access_token || "";
+        } catch (_) {}
+      }
+
+      const res = await fetch(
+        `/api/v1/tenants/${encodeURIComponent(tenant.id)}/orders/${encodeURIComponent(order.id)}/pix-mode`,
+        {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+          body: JSON.stringify({ pixPaymentMode: "pix_paid" }),
+        },
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data?.success === false) {
+        throw new Error(data?.error || "Erro ao marcar Pix como pago.");
+      }
+
+      onUpdateOrderCustomer(order.id, {
+        pixPaymentMode: "pix_paid",
+        pix_payment_mode: "pix_paid",
+        customer: {
+          ...(order.customer as any),
+          pixPaymentMode: "pix_paid",
+        },
+      });
+    } catch (err: any) {
+      alert(err?.message || "Erro ao marcar Pix como pago.");
+    } finally {
+      setMarkingPixPaidOrderId(null);
+    }
+  };
 
   const handleMarkReadyForPickup = async (order: Order) => {
     if (!tenant?.deliveryHubEnabled) return;
@@ -1074,7 +1125,10 @@ export const AdminOrderManager: React.FC<AdminOrderManagerProps> = ({
                 Valor Total: R$ ${order.total.toFixed(2)}
             </div>
             <div style="text-align: right; font-size: 12px; margin-top: 5px;">
-                Condição de Pagamento: <strong>${order.customer?.paymentMethod}</strong>
+                Condição de Pagamento: <strong>${(() => {
+                  const pix = getOrderPixPaymentState(order);
+                  return pix.isPix ? pix.badgeLabel : (order.customer?.paymentMethod || "Pix");
+                })()}</strong>
             </div>
 
             ${
@@ -1596,14 +1650,51 @@ export const AdminOrderManager: React.FC<AdminOrderManagerProps> = ({
                       <p className="text-3xl font-black text-emerald-600 tracking-tight whitespace-nowrap">
                         R$ {(order.total || 0).toFixed(2)}
                       </p>
-                      <div className="flex items-center lg:justify-end gap-2 text-[10px] text-gray-500 font-black uppercase mt-1">
+                      <div className="flex flex-wrap items-center lg:justify-end gap-1.5 text-[10px] text-gray-500 font-black uppercase mt-1">
                         <span className="bg-white px-2 py-0.5 rounded-md border border-gray-100 whitespace-nowrap">
                           {(order.items || []).length} ITENS
                         </span>
-                        <span className="bg-white px-2 py-0.5 rounded-md border border-gray-100 whitespace-nowrap">
-                          {order.customer?.paymentMethod || "PIX"}
-                        </span>
+                        {(() => {
+                          const pix = getOrderPixPaymentState(order);
+                          if (pix.isPix && pix.isOnDelivery) {
+                            return (
+                              <span className="bg-amber-100 text-amber-900 border border-amber-300 px-2 py-0.5 rounded-md whitespace-nowrap">
+                                PIX NA ENTREGA • COBRAR R$ {(order.total || 0).toFixed(2).replace(".", ",")}
+                              </span>
+                            );
+                          }
+                          if (pix.isPix && pix.isPaid) {
+                            return (
+                              <span className="bg-emerald-100 text-emerald-800 border border-emerald-200 px-2 py-0.5 rounded-md whitespace-nowrap">
+                                PIX • PAGO
+                              </span>
+                            );
+                          }
+                          return (
+                            <span className="bg-white px-2 py-0.5 rounded-md border border-gray-100 whitespace-nowrap">
+                              {order.customer?.paymentMethod || "PIX"}
+                            </span>
+                          );
+                        })()}
                       </div>
+                      {!isDelivererMode &&
+                        order.status !== "cancelled" &&
+                        getOrderPixPaymentState(order).isOnDelivery && (
+                          <div className="mt-2 flex lg:justify-end">
+                            <button
+                              type="button"
+                              disabled={markingPixPaidOrderId === order.id}
+                              onClick={() => void handleMarkPixAsPaid(order)}
+                              className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-[10px] font-black uppercase tracking-wider flex items-center gap-1 transition-all active:scale-95 disabled:opacity-50 cursor-pointer"
+                              title="Confirmar recebimento do comprovante Pix no WhatsApp"
+                            >
+                              <CheckCircle size={12} />
+                              {markingPixPaidOrderId === order.id
+                                ? "Salvando..."
+                                : "Marcar Pix como Pago"}
+                            </button>
+                          </div>
+                        )}
                     </div>
 
                     {isPdvPreSaleEnabled && getEffectiveOrderStatus(order) === "erro_integracao_pdv" && getOrderErpError(order) && (
@@ -2148,10 +2239,29 @@ export const AdminOrderManager: React.FC<AdminOrderManagerProps> = ({
                   </p>
                 )}
               </div>
-              <div className="flex flex-col items-end">
-                <span className="text-[10px] font-bold text-gray-500 uppercase">
-                  {viewingOrder.customer?.paymentMethod}
-                </span>
+              <div className="flex flex-col items-end gap-1">
+                {(() => {
+                  const pix = getOrderPixPaymentState(viewingOrder);
+                  if (pix.isPix && pix.isOnDelivery) {
+                    return (
+                      <span className="text-[10px] font-black uppercase bg-amber-100 text-amber-900 border border-amber-300 px-2.5 py-1 rounded-lg">
+                        PIX NA ENTREGA • COBRAR R$ {(viewingOrder.total || 0).toFixed(2).replace(".", ",")}
+                      </span>
+                    );
+                  }
+                  if (pix.isPix && pix.isPaid) {
+                    return (
+                      <span className="text-[10px] font-black uppercase bg-emerald-100 text-emerald-800 border border-emerald-200 px-2.5 py-1 rounded-lg">
+                        PIX • PAGO
+                      </span>
+                    );
+                  }
+                  return (
+                    <span className="text-[10px] font-bold text-gray-500 uppercase">
+                      {viewingOrder.customer?.paymentMethod}
+                    </span>
+                  );
+                })()}
                 {viewingOrder.customer?.changeFor && (
                   <span className="text-[10px] text-gray-400">
                     Troco para: {viewingOrder.customer.changeFor}
@@ -2269,6 +2379,129 @@ export const AdminOrderManager: React.FC<AdminOrderManagerProps> = ({
                     </div>
                   </div>
                 </div>
+              </div>
+
+              <div className="border-t border-gray-100 my-4"></div>
+
+              <div className="space-y-3">
+                <h4 className="text-sm font-black uppercase text-gray-400 tracking-widest flex items-center gap-2">
+                  <DollarSign size={16} /> Forma de Pagamento
+                </h4>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  {(["Pix", "Cartão", "Dinheiro", "Mercado Pago"] as const).map((pm) => {
+                    const currentPm = String(editingOrder.customer?.paymentMethod || "Pix");
+                    const isSelected =
+                      pm === "Cartão"
+                        ? currentPm.toLowerCase().includes("cart")
+                        : currentPm.toLowerCase() === pm.toLowerCase();
+                    return (
+                      <button
+                        key={pm}
+                        type="button"
+                        onClick={() => {
+                          const nextPixMode: PixPaymentMode | undefined =
+                            pm === "Pix"
+                              ? getOrderPixPaymentState(editingOrder).mode || "pix_paid"
+                              : undefined;
+                          const nextCustomer: any = {
+                            ...editingOrder.customer,
+                            paymentMethod: pm,
+                          };
+                          if (nextPixMode) {
+                            nextCustomer.pixPaymentMode = nextPixMode;
+                          } else {
+                            delete nextCustomer.pixPaymentMode;
+                          }
+                          setEditingOrder({
+                            ...editingOrder,
+                            pixPaymentMode: nextPixMode,
+                            pix_payment_mode: nextPixMode,
+                            customer: nextCustomer,
+                          });
+                        }}
+                        className={`py-2.5 px-3 rounded-xl text-xs font-black border-2 transition-all cursor-pointer ${
+                          isSelected
+                            ? "bg-emerald-600 text-white border-emerald-600"
+                            : "bg-gray-50 text-gray-600 border-gray-100 hover:border-emerald-200"
+                        }`}
+                      >
+                        {pm}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {isPixPaymentMethod(editingOrder.customer?.paymentMethod) && (() => {
+                  const editPix = getOrderPixPaymentState(editingOrder);
+                  return (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 p-1.5 rounded-2xl bg-gray-100 border border-gray-200">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setEditingOrder({
+                            ...editingOrder,
+                            pixPaymentMode: "pix_paid",
+                            pix_payment_mode: "pix_paid",
+                            customer: {
+                              ...editingOrder.customer,
+                              pixPaymentMode: "pix_paid",
+                            },
+                          })
+                        }
+                        className={`py-2.5 px-3 rounded-xl text-xs font-black transition-all cursor-pointer ${
+                          editPix.isPaid
+                            ? "bg-emerald-600 text-white shadow-xs"
+                            : "text-gray-600 hover:bg-white/70"
+                        }`}
+                      >
+                        ✓ Já fez o Pix (Pago)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setEditingOrder({
+                            ...editingOrder,
+                            pixPaymentMode: "pix_on_delivery",
+                            pix_payment_mode: "pix_on_delivery",
+                            customer: {
+                              ...editingOrder.customer,
+                              pixPaymentMode: "pix_on_delivery",
+                            },
+                          })
+                        }
+                        className={`py-2.5 px-3 rounded-xl text-xs font-black transition-all cursor-pointer ${
+                          editPix.isOnDelivery
+                            ? "bg-amber-500 text-white shadow-xs"
+                            : "text-gray-600 hover:bg-white/70"
+                        }`}
+                      >
+                        🛵 Pix na entrega (Cobrar)
+                      </button>
+                    </div>
+                  );
+                })()}
+
+                {String(editingOrder.customer?.paymentMethod || "").toLowerCase().includes("dinheiro") && (
+                  <div>
+                    <label className="text-[10px] font-black uppercase text-gray-400 tracking-widest pl-1">
+                      Troco para
+                    </label>
+                    <input
+                      className="w-full bg-gray-50 border-2 border-transparent focus:bg-white focus:border-brand rounded-xl p-3 outline-none font-bold text-gray-800 transition-all"
+                      placeholder="Ex: R$ 100,00"
+                      value={editingOrder.customer?.changeFor || ""}
+                      onChange={(e) =>
+                        setEditingOrder({
+                          ...editingOrder,
+                          customer: {
+                            ...editingOrder.customer,
+                            changeFor: e.target.value,
+                          },
+                        })
+                      }
+                    />
+                  </div>
+                )}
               </div>
 
               <div className="border-t border-gray-100 my-4"></div>

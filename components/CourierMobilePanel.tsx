@@ -31,6 +31,7 @@ import {
   useCourierGps,
 } from "../hooks/useCourierGps";
 import { DeliveryPwaInstallControl } from "./DeliveryPwaInstall";
+import { getOrderPixPaymentState } from "../utils/pixPayment";
 
 interface CourierMobilePanelProps {
   tenant: PharmacyConfig;
@@ -344,10 +345,32 @@ export const CourierMobilePanel: React.FC<CourierMobilePanelProps> = ({ tenant, 
         </div>
       );
     }
+    const pixState = getOrderPixPaymentState(stop.order);
+    if (pixState.isPix && pixState.isOnDelivery) {
+      return (
+        <div className="bg-amber-100 border-2 border-amber-400 rounded-2xl p-3.5 text-amber-950 space-y-1">
+          <div className="flex items-center gap-2 font-black text-sm uppercase">
+            <QrCode size={18} className="shrink-0 text-amber-700" />
+            <span>COBRAR PIX NA ENTREGA — {formatBRL(total)}</span>
+          </div>
+          <p className="text-xs font-bold text-amber-900">
+            Conferir comprovante do Pix na porta do cliente antes de finalizar.
+          </p>
+        </div>
+      );
+    }
+    if (pixState.isPix) {
+      return (
+        <div className="bg-emerald-100 border-2 border-emerald-300 rounded-2xl p-3.5 text-emerald-950 flex items-center gap-2 font-black text-sm uppercase">
+          <QrCode size={18} className="shrink-0" />
+          <span>Pix já pago — Não cobrar</span>
+        </div>
+      );
+    }
     return (
       <div className="bg-emerald-100 border-2 border-emerald-300 rounded-2xl p-3.5 text-emerald-950 flex items-center gap-2 font-black text-sm uppercase">
         <QrCode size={18} className="shrink-0" />
-        <span>JÁ PAGO ({stop.order?.customer?.paymentMethod || "PIX"})</span>
+        <span>JÁ PAGO ({stop.order?.customer?.paymentMethod || "ONLINE"})</span>
       </div>
     );
   };
@@ -609,6 +632,19 @@ export const CourierMobilePanel: React.FC<CourierMobilePanelProps> = ({ tenant, 
               </p>
               <span className="text-[11px] font-bold text-blue-700">Total passado</span>
             </div>
+            <div className="bg-orange-50 rounded-3xl border border-orange-200 p-4 col-span-2 flex items-center justify-between gap-2">
+              <div>
+                <span className="text-[11px] font-black uppercase text-orange-800 block">
+                  Pix na Entrega (Conferir Conta)
+                </span>
+                <span className="text-[11px] font-bold text-orange-700">
+                  Separado do dinheiro em espécie
+                </span>
+              </div>
+              <p className="text-2xl font-black text-orange-950 tabular-nums">
+                {formatBRL(reconciliation?.summary?.pixOnDeliveryTotal || 0)}
+              </p>
+            </div>
           </div>
 
           {(reconciliation?.branches || []).map((b: any) => (
@@ -632,6 +668,14 @@ export const CourierMobilePanel: React.FC<CourierMobilePanelProps> = ({ tenant, 
                 <span>Dinheiro p/ caixa: {formatBRL(b.cashTotal)}</span>
                 <span>·</span>
                 <span>Cartão: {formatBRL(b.cardTotal)}</span>
+                {(b.pixOnDeliveryTotal || 0) > 0 && (
+                  <>
+                    <span>·</span>
+                    <span className="text-orange-800">
+                      Pix na entrega (conferir): {formatBRL(b.pixOnDeliveryTotal)}
+                    </span>
+                  </>
+                )}
                 <span>·</span>
                 <span>Taxas: {formatBRL(b.courierFeeTotal)}</span>
               </div>

@@ -17,7 +17,7 @@ import {
   FileText,
 } from 'lucide-react';
 import { toast } from 'sonner';
-import { PharmacyConfig } from '../types';
+import { PharmacyConfig, PixPaymentMode } from '../types';
 import {
   DEFAULT_PEC_LOYALTY_NAME,
   formatCpf,
@@ -44,6 +44,7 @@ export interface ChatOrderDraft {
   deliveryFee: string;
   deliveryFeeManualOverride: boolean;
   paymentMethod: 'Pix' | 'Cartão na Entrega' | 'Dinheiro';
+  pixPaymentMode?: PixPaymentMode;
   changeFor: string;
   discountMode: 'none' | 'coupon' | 'manual';
   couponCode: string;
@@ -77,6 +78,7 @@ export const createEmptyChatOrderDraft = (
   deliveryFee: '0.00',
   deliveryFeeManualOverride: false,
   paymentMethod: 'Pix',
+  pixPaymentMode: 'pix_paid',
   changeFor: '',
   discountMode: 'none',
   couponCode: '',
@@ -792,6 +794,10 @@ export const ChatOrderTab: React.FC<ChatOrderTabProps> = ({
             neighborhood: draft.neighborhood.trim(),
             city: draft.city.trim(),
             paymentMethod: draft.paymentMethod,
+            pixPaymentMode:
+              draft.paymentMethod === 'Pix'
+                ? draft.pixPaymentMode || 'pix_paid'
+                : undefined,
             changeFor: draft.paymentMethod === 'Dinheiro' ? draft.changeFor.trim() : undefined,
             pecLoyaltyRequested: effectivePecEnabled ? draft.pecLoyaltyRequested : false,
             cpf:
@@ -1227,7 +1233,13 @@ export const ChatOrderTab: React.FC<ChatOrderTabProps> = ({
             <button
               key={method}
               type="button"
-              onClick={() => onUpdateDraft((p) => ({ ...p, paymentMethod: method }))}
+              onClick={() =>
+                onUpdateDraft((p) => ({
+                  ...p,
+                  paymentMethod: method,
+                  ...(method === 'Pix' && !p.pixPaymentMode ? { pixPaymentMode: 'pix_paid' } : {}),
+                }))
+              }
               className={`py-1.5 px-2 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer ${
                 draft.paymentMethod === method
                   ? 'bg-emerald-600 text-white border-emerald-600'
@@ -1239,12 +1251,58 @@ export const ChatOrderTab: React.FC<ChatOrderTabProps> = ({
           ))}
         </div>
 
-        {draft.paymentMethod === 'Pix' && storeConfig?.pixKey && (
-          <div className="p-2 rounded-lg bg-emerald-50 border border-emerald-200 text-[11px] text-emerald-900">
-            <span className="font-bold">Chave Pix da loja: </span>
-            <span className="font-mono break-all">{storeConfig.pixKey}</span>
-          </div>
-        )}
+        {draft.paymentMethod === 'Pix' && (() => {
+          const activePixMode: PixPaymentMode = draft.pixPaymentMode || 'pix_paid';
+          return (
+            <div className="space-y-1.5 pt-0.5">
+              <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-gray-100 border border-gray-200">
+                <button
+                  type="button"
+                  onClick={() => onUpdateDraft((p) => ({ ...p, pixPaymentMode: 'pix_paid' }))}
+                  className={`py-1.5 px-2 rounded-lg text-[11px] font-black transition-all cursor-pointer flex items-center justify-center gap-1 ${
+                    activePixMode === 'pix_paid'
+                      ? 'bg-emerald-600 text-white shadow-xs'
+                      : 'text-gray-600 hover:text-gray-900 hover:bg-white/60'
+                  }`}
+                >
+                  <span>✓ Já fez o Pix (Pago)</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onUpdateDraft((p) => ({ ...p, pixPaymentMode: 'pix_on_delivery' }))}
+                  className={`py-1.5 px-2 rounded-lg text-[11px] font-black transition-all cursor-pointer flex items-center justify-center gap-1 ${
+                    activePixMode === 'pix_on_delivery'
+                      ? 'bg-amber-500 text-white shadow-xs'
+                      : 'text-gray-600 hover:text-gray-900 hover:bg-white/60'
+                  }`}
+                >
+                  <span>🛵 Pix na entrega (Cobrar)</span>
+                </button>
+              </div>
+
+              <div
+                className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-bold flex items-center justify-between ${
+                  activePixMode === 'pix_on_delivery'
+                    ? 'bg-amber-50 border-amber-200 text-amber-900'
+                    : 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                }`}
+              >
+                <span>
+                  {activePixMode === 'pix_on_delivery'
+                    ? '🛵 Motoboy será avisado para COBRAR o Pix na entrega.'
+                    : '✓ Pedido marcado como PIX PAGO (motoboy não cobra).'}
+                </span>
+              </div>
+
+              {storeConfig?.pixKey && (
+                <div className="p-2 rounded-lg bg-emerald-50/70 border border-emerald-200 text-[11px] text-emerald-900">
+                  <span className="font-bold">Chave Pix da loja: </span>
+                  <span className="font-mono break-all">{storeConfig.pixKey}</span>
+                </div>
+              )}
+            </div>
+          );
+        })()}
 
         {draft.paymentMethod === 'Dinheiro' && (
           <div>

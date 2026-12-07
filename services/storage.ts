@@ -19,6 +19,7 @@ import {
   isValidCpf,
   sanitizeCpf,
 } from "../utils/cpf";
+import { isPixPaymentMethod, normalizePixPaymentMode } from "../utils/pixPayment";
 
 /**
  * SQL DEFINITIVO PARA CORREÇÃO DO BANCO (Execute no SQL Editor do Supabase):
@@ -1310,11 +1311,20 @@ export const mapDbOrderToApp = (o: any): Order => {
     pdvMeta.codigoVendaInova ??
     cust?.codigoVendaInova;
 
+  const resolvedPixMode = isPixPaymentMethod(cust?.paymentMethod)
+    ? normalizePixPaymentMode(o.pix_payment_mode ?? o.pixPaymentMode ?? cust?.pixPaymentMode) ?? "pix_paid"
+    : undefined;
+  const normalizedCustomer = resolvedPixMode
+    ? { ...cust, pixPaymentMode: resolvedPixMode }
+    : cust;
+
   return {
     id: o.id,
     tenantId: o.tenant_id || o.tenantid,
     items: o.items || [],
-    customer: cust,
+    customer: normalizedCustomer,
+    pixPaymentMode: resolvedPixMode,
+    pix_payment_mode: resolvedPixMode,
     total: Number(o.total) || 0,
     date: o.date || new Date().toISOString(),
     status: o.status || "pending",
@@ -2108,7 +2118,8 @@ const isMissingOptionalOrderColumnError = (error: any): boolean => {
       msg.includes("pec_loyalty_requested") ||
       msg.includes("delivered_at") ||
       msg.includes("delivery_status") ||
-      msg.includes("entrega_finalizada")) &&
+      msg.includes("entrega_finalizada") ||
+      msg.includes("pix_payment_mode")) &&
       (msg.includes("column") || msg.includes("schema cache") || msg.includes("does not exist")))
   );
 };
@@ -2160,12 +2171,21 @@ export const saveOrdersByTenant = async (tenantId: string, orders: Order[]) => {
       (o.pecLoyaltyRequested ?? o.pec_loyalty_requested ?? o.customer?.pecLoyaltyRequested ?? false) &&
         hasValidCpf
     );
+    const resolvedPixMode = isPixPaymentMethod(o.customer?.paymentMethod)
+      ? normalizePixPaymentMode(o.pixPaymentMode ?? o.pix_payment_mode ?? o.customer?.pixPaymentMode) ?? "pix_paid"
+      : undefined;
+    const customerWithoutStalePix = { ...(o.customer || {}) };
+    if (resolvedPixMode) {
+      customerWithoutStalePix.pixPaymentMode = resolvedPixMode;
+    } else {
+      delete customerWithoutStalePix.pixPaymentMode;
+    }
     return {
       id: o.id,
       tenant_id: tenantId,
       status: o.status,
       customer: {
-        ...o.customer,
+        ...customerWithoutStalePix,
         marketingOptIn: resolvedMarketingOptIn,
         couponDiscount: o.couponDiscount,
         orderOrigin: safeOrigin,
@@ -2203,6 +2223,9 @@ export const saveOrdersByTenant = async (tenantId: string, orders: Order[]) => {
           String(resolvedDeliveryStatus || "").toLowerCase() === "delivered" ||
           Boolean(resolvedDeliveredAt))
     );
+    const resolvedPixMode = isPixPaymentMethod(o?.customer?.paymentMethod)
+      ? normalizePixPaymentMode(o?.pixPaymentMode ?? o?.pix_payment_mode ?? o?.customer?.pixPaymentMode) ?? "pix_paid"
+      : null;
     return {
       ...row,
       origin:
@@ -2216,6 +2239,7 @@ export const saveOrdersByTenant = async (tenantId: string, orders: Order[]) => {
       ),
       customer_cpf: resolvedPecRequested ? cleanCpf : null,
       pec_loyalty_requested: resolvedPecRequested,
+      pix_payment_mode: resolvedPixMode,
       ...(resolvedEntregaFinalizada ? { entrega_finalizada: true } : {}),
       ...(resolvedDeliveryStatus ? { delivery_status: String(resolvedDeliveryStatus).toLowerCase() } : {}),
       ...(resolvedDeliveredAt ? { delivered_at: resolvedDeliveredAt } : {}),
