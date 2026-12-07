@@ -2246,6 +2246,7 @@ export const saveOrdersByTenant = async (tenantId: string, orders: Order[]) => {
     };
   });
 
+  let lockedDeliveredError: Error | null = null;
   try {
     const res = await fetch(`/api/v1/tenants/${encodeURIComponent(tenantId)}/orders`, {
       method: "PUT",
@@ -2253,8 +2254,17 @@ export const saveOrdersByTenant = async (tenantId: string, orders: Order[]) => {
       body: JSON.stringify(dbOrdersWithExtendedCols),
     });
     if (res.ok) return;
+    if (res.status === 409) {
+      const errBody = await res.json().catch(() => ({}));
+      lockedDeliveredError = new Error(
+        errBody?.message || "Pedidos já entregues não podem ser editados.",
+      );
+    }
   } catch (apiError) {
     console.warn("API fallback failed for saveOrdersByTenant:", apiError);
+  }
+  if (lockedDeliveredError) {
+    throw lockedDeliveredError;
   }
   try {
     await retryRequest(async () => {
@@ -2275,13 +2285,23 @@ export const saveOrdersByTenant = async (tenantId: string, orders: Order[]) => {
 
 export const deleteOrder = async (orderId: string) => {
   if (!isSupabaseConfigured()) return;
+  let lockedDeliveredError: Error | null = null;
   try {
     const res = await fetch(`/api/v1/orders/admin/${encodeURIComponent(orderId)}`, {
       method: "DELETE",
     });
     if (res.ok) return;
+    if (res.status === 409) {
+      const errBody = await res.json().catch(() => ({}));
+      lockedDeliveredError = new Error(
+        errBody?.message || "Pedidos já entregues não podem ser excluídos.",
+      );
+    }
   } catch (apiError) {
     console.warn("API fallback failed for deleteOrder:", apiError);
+  }
+  if (lockedDeliveredError) {
+    throw lockedDeliveredError;
   }
   try {
     await retryRequest(async () => {

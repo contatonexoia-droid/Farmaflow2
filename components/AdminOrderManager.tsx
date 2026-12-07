@@ -15,6 +15,10 @@ import {
 } from "../types";
 import { getOrderPixPaymentState, isPixPaymentMethod } from "../utils/pixPayment";
 import {
+  isOrderLockedDelivered,
+  ORDER_LOCKED_DELIVERED_TOAST_MESSAGE,
+} from "../utils/orderLock";
+import {
   Search,
   Eye,
   Edit3,
@@ -42,6 +46,7 @@ import {
   Tag,
   Copy,
   Check,
+  Lock,
 } from "lucide-react";
 import { OrderConferenceModal } from "./OrderConferenceModal";
 import { SmartNumberInput } from "./SmartNumberInput";
@@ -113,6 +118,43 @@ export const AdminOrderManager: React.FC<AdminOrderManagerProps> = ({
   const [copiedCpfOrderId, setCopiedCpfOrderId] = useState<string | null>(null);
   const [markingReadyOrderId, setMarkingReadyOrderId] = useState<string | null>(null);
   const [markingPixPaidOrderId, setMarkingPixPaidOrderId] = useState<string | null>(null);
+  const [lockToastMessage, setLockToastMessage] = useState<string | null>(null);
+  const lockToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const showLockToast = (message: string = ORDER_LOCKED_DELIVERED_TOAST_MESSAGE) => {
+    setLockToastMessage(message);
+    if (lockToastTimerRef.current) {
+      clearTimeout(lockToastTimerRef.current);
+    }
+    lockToastTimerRef.current = setTimeout(() => {
+      setLockToastMessage(null);
+    }, 4000);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (lockToastTimerRef.current) {
+        clearTimeout(lockToastTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (editingOrder) {
+      const liveOrder = (orders || []).find((o) => o.id === editingOrder.id);
+      if (isOrderLockedDelivered(liveOrder) || isOrderLockedDelivered(editingOrder)) {
+        setEditingOrder(null);
+        showLockToast();
+      }
+    }
+    if (deleteTargetId) {
+      const liveOrder = (orders || []).find((o) => o.id === deleteTargetId);
+      if (liveOrder && isOrderLockedDelivered(liveOrder)) {
+        setDeleteTargetId(null);
+        showLockToast();
+      }
+    }
+  }, [orders, editingOrder, deleteTargetId]);
 
   const handleMarkPixAsPaid = async (order: Order) => {
     if (!tenant?.id) return;
@@ -727,6 +769,10 @@ export const AdminOrderManager: React.FC<AdminOrderManagerProps> = ({
   };
 
   const handleStatusChangeWrapper = (order: Order, newStatus: OrderStatus) => {
+    if (isOrderLockedDelivered(order)) {
+      showLockToast();
+      return;
+    }
     onUpdateOrderStatus(order.id, newStatus);
     if (newStatus === "enviado_ao_pdv") {
       sendOrderToInovafarmaErp(order, false).catch((err) => {
@@ -843,11 +889,15 @@ export const AdminOrderManager: React.FC<AdminOrderManagerProps> = ({
     const thirtyDaysAgo = new Date();
     thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
     return (orders || []).filter(
-      (o) => o.date && new Date(o.date) < thirtyDaysAgo,
+      (o) => o.date && !isOrderLockedDelivered(o) && new Date(o.date) < thirtyDaysAgo,
     ).length;
   }, [orders]);
 
-  const handleEditClick = (order: Order) => {
+  const handleEditOrder = (order: Order) => {
+    if (isOrderLockedDelivered(order)) {
+      showLockToast();
+      return;
+    }
     try {
       setEditingOrder(JSON.parse(JSON.stringify(order)));
     } catch (e) {
@@ -985,6 +1035,12 @@ export const AdminOrderManager: React.FC<AdminOrderManagerProps> = ({
 
   const handleSaveEdit = () => {
     if (editingOrder) {
+      const liveOrder = (orders || []).find((o) => o.id === editingOrder.id);
+      if (isOrderLockedDelivered(liveOrder) || isOrderLockedDelivered(editingOrder)) {
+        setEditingOrder(null);
+        showLockToast();
+        return;
+      }
       if (!editingOrder.items || editingOrder.items.length === 0) {
         alert("O pedido não pode ficar sem itens.");
         return;
@@ -994,9 +1050,27 @@ export const AdminOrderManager: React.FC<AdminOrderManagerProps> = ({
     }
   };
 
-  const handleDeleteClick = (id: string) => setDeleteTargetId(id);
+  const handleDeleteOrder = (orderOrId: Order | string) => {
+    const targetId = typeof orderOrId === "string" ? orderOrId : orderOrId.id;
+    const targetOrder =
+      typeof orderOrId === "string"
+        ? (orders || []).find((o) => o.id === orderOrId)
+        : orderOrId;
+    if (targetOrder && isOrderLockedDelivered(targetOrder)) {
+      showLockToast();
+      return;
+    }
+    setDeleteTargetId(targetId);
+  };
+
   const confirmDelete = () => {
     if (deleteTargetId) {
+      const targetOrder = (orders || []).find((o) => o.id === deleteTargetId);
+      if (targetOrder && isOrderLockedDelivered(targetOrder)) {
+        setDeleteTargetId(null);
+        showLockToast();
+        return;
+      }
       onDeleteOrder(deleteTargetId);
       setDeleteTargetId(null);
     }
@@ -1402,7 +1476,9 @@ export const AdminOrderManager: React.FC<AdminOrderManagerProps> = ({
       <div className="grid grid-cols-1 gap-4 pb-10">
         {filteredOrders.length > 0 ? (
           filteredOrders.map((order) => {
+            const isLockedDelivered = isOrderLockedDelivered(order);
             const isPendingLongTime =
+              !isLockedDelivered &&
               order.status === "pending" &&
               new Date().getTime() - new Date(order.date).getTime() >
                 30 * 60 * 1000;
@@ -1572,18 +1648,22 @@ export const AdminOrderManager: React.FC<AdminOrderManagerProps> = ({
                       >
                         <Eye size={14} className="shrink-0" /> Ver Detalhes
                       </button>
-                      <button
-                        onClick={() => handleEditClick(order)}
-                        className="px-4 py-2 bg-blue-50 hover:bg-blue-100 text-blue-600 rounded-xl text-xs font-black uppercase tracking-widest transition-all flex items-center gap-2 active:scale-95 border border-blue-100 whitespace-nowrap shrink-0"
-                      >
-                        <Edit3 size={14} className="shrink-0" /> Editar
-                      </button>
-                      <button
-                        onClick={() => onDeleteOrder(order.id)}
-                        className="px-4 py-2 bg-red-50 hover:bg-red-100 text-red-600 rounded-xl text-xs font-black uppercase tracking-widest transition-all flex items-center gap-2 active:scale-95 border border-red-100 whitespace-nowrap shrink-0"
-                      >
-                        <Trash2 size={14} className="shrink-0" /> Excluir
-                      </button>
+                      {!isDelivererMode && !isLockedDelivered && (
+                        <button
+                          onClick={() => handleEditOrder(order)}
+                          className="px-4 py-2 bg-blue-50 hover:bg-blue-100 text-blue-600 rounded-xl text-xs font-black uppercase tracking-widest transition-all flex items-center gap-2 active:scale-95 border border-blue-100 whitespace-nowrap shrink-0"
+                        >
+                          <Edit3 size={14} className="shrink-0" /> Editar
+                        </button>
+                      )}
+                      {!isDelivererMode && !isLockedDelivered && (
+                        <button
+                          onClick={() => handleDeleteOrder(order)}
+                          className="px-4 py-2 bg-red-50 hover:bg-red-100 text-red-600 rounded-xl text-xs font-black uppercase tracking-widest transition-all flex items-center gap-2 active:scale-95 border border-red-100 whitespace-nowrap shrink-0"
+                        >
+                          <Trash2 size={14} className="shrink-0" /> Excluir
+                        </button>
+                      )}
 
                       {isPendingLongTime && order.customer?.phone && (
                         <a
@@ -1750,7 +1830,7 @@ export const AdminOrderManager: React.FC<AdminOrderManagerProps> = ({
                         return null;
                       })()}
 
-                      {isOrderDelivered(order) ? (
+                      {isLockedDelivered ? (
                         <div className="w-full sm:w-auto px-6 py-4 bg-emerald-600 text-white rounded-2xl text-[11px] font-black uppercase tracking-widest shadow-md shadow-emerald-200 border border-emerald-700 flex items-center justify-center gap-2 whitespace-nowrap shrink-0">
                           <CheckCircle size={16} className="shrink-0" />
                           <span>Pedido Entregue</span>
@@ -1867,20 +1947,20 @@ export const AdminOrderManager: React.FC<AdminOrderManagerProps> = ({
                         >
                           <Eye size={20} />
                         </button>
-                        {!isDelivererMode && (
+                        {!isDelivererMode && !isLockedDelivered && (
                           <button
                             type="button"
-                            onClick={() => handleEditClick(order)}
+                            onClick={() => handleEditOrder(order)}
                             className="flex-1 sm:flex-none p-4 bg-white border border-gray-200 text-gray-600 rounded-2xl hover:bg-amber-50 hover:text-amber-600 transition-all shadow-sm active:scale-90 flex justify-center"
                             title="Editar Pedido"
                           >
                             <Edit3 size={20} />
                           </button>
                         )}
-                        {!isDelivererMode && (
+                        {!isDelivererMode && !isLockedDelivered && (
                           <button
                             type="button"
-                            onClick={() => handleDeleteClick(order.id)}
+                            onClick={() => handleDeleteOrder(order)}
                             className="flex-1 sm:flex-none p-4 bg-white border border-gray-200 text-red-400 rounded-2xl hover:bg-red-50 hover:text-red-600 transition-all shadow-sm active:scale-90 flex justify-center"
                             title="Excluir"
                           >
@@ -2062,11 +2142,15 @@ export const AdminOrderManager: React.FC<AdminOrderManagerProps> = ({
               </button>
             </div>
             <div className="p-6 overflow-y-auto overflow-x-hidden flex-1 space-y-6 scrollbar-thin">
-              {isOrderDelivered(viewingOrder) && (
+              {isOrderLockedDelivered(viewingOrder) && (
                 <div className="bg-emerald-600 text-white px-4 py-3 rounded-2xl flex flex-wrap items-center justify-between gap-2 shadow-sm">
                   <div className="flex items-center gap-2 font-black text-xs uppercase tracking-wider">
                     <CheckCircle size={16} className="shrink-0" />
                     <span>Pedido Entregue</span>
+                    <span className="inline-flex items-center gap-1 bg-white/15 px-2 py-0.5 rounded-md text-[10px] font-bold tracking-normal normal-case">
+                      <Lock size={11} className="shrink-0" />
+                      Somente leitura
+                    </span>
                   </div>
                   <span className="text-xs font-bold text-emerald-50">
                     {[
@@ -2771,6 +2855,27 @@ export const AdminOrderManager: React.FC<AdminOrderManagerProps> = ({
             }
           }}
         />
+      )}
+
+      {lockToastMessage && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-6 right-6 z-[140] max-w-md bg-gray-900 text-white px-4 py-3.5 rounded-2xl shadow-2xl border border-white/10 flex items-center gap-3 animate-in fade-in slide-in-from-bottom-2"
+        >
+          <div className="w-8 h-8 rounded-xl bg-amber-500/20 text-amber-300 flex items-center justify-center shrink-0">
+            <Lock size={16} />
+          </div>
+          <p className="text-xs font-bold leading-snug flex-1">{lockToastMessage}</p>
+          <button
+            type="button"
+            onClick={() => setLockToastMessage(null)}
+            className="p-1 text-gray-400 hover:text-white rounded-lg transition-colors shrink-0"
+            aria-label="Fechar aviso"
+          >
+            <X size={15} />
+          </button>
+        </div>
       )}
     </div>
   );

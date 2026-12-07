@@ -24,6 +24,13 @@ import {
   normalizePixPaymentMode,
 } from "./utils/pixPayment.js";
 import {
+  isOrderLockedDelivered,
+  hasDeliveredOrderProtectedFieldChange,
+  ORDER_LOCKED_DELIVERED_ERROR,
+  ORDER_LOCKED_DELIVERED_EDIT_MESSAGE,
+  ORDER_LOCKED_DELIVERED_DELETE_MESSAGE,
+} from "./utils/orderLock.js";
+import {
   registerDeliveryHubRoutes,
   isTenantDeliveryHubEnabled,
   getTenantDeliverySlaMinutes,
@@ -861,31 +868,12 @@ app.put("/api/v1/tenants/:id/orders", async (req, res) => {
       } catch (_) {}
     }
 
-    const isExistingRowDelivered = (row: any): boolean => {
-      if (!row) return false;
-      const st = String(row.status || "").toLowerCase().trim();
-      if (st === "cancelled" || st === "canceled" || st === "cancelado") return false;
-      if (st === "delivered" || st === "entregue") return true;
-      const ds = String(row.delivery_status || row.customer?._deliveryHub?.deliveryStatus || "")
-        .toLowerCase()
-        .trim();
-      if (ds === "delivered" || ds === "entregue") return true;
-      if (row.delivered_at || row.customer?._deliveryHub?.deliveredAt) return true;
-      if (row.entrega_finalizada === true) return true;
-      return false;
-    };
-
-    const protectDeliveredOrder = (incoming: any): any => {
-      if (!incoming || typeof incoming !== "object" || !incoming.id) return incoming;
-      const existing = existingRowMap.get(String(incoming.id));
-      if (!existing || !isExistingRowDelivered(existing)) return incoming;
-
-      const incStatus = String(incoming.status || "").toLowerCase().trim();
-      const isRevertingToInRoute =
-        incStatus === "dispatched" || incStatus === "sent" || incStatus === "in_route";
+    const preserveDeliveredOrderImmutableFields = (existing: any, incoming: any): any => {
+      const existingCust =
+        existing.customer && typeof existing.customer === "object" ? existing.customer : {};
       const existingHub =
-        existing.customer && typeof existing.customer === "object" && existing.customer._deliveryHub
-          ? existing.customer._deliveryHub
+        existingCust._deliveryHub && typeof existingCust._deliveryHub === "object"
+          ? existingCust._deliveryHub
           : {};
       const incomingCust =
         incoming.customer && typeof incoming.customer === "object" ? incoming.customer : {};
@@ -894,36 +882,50 @@ app.put("/api/v1/tenants/:id/orders", async (req, res) => {
           ? incomingCust._deliveryHub
           : {};
 
-      const mergedCust = {
-        ...incomingCust,
+      const mergedCust: any = {
+        ...existingCust,
+        ...("pixPaymentMode" in incomingCust
+          ? { pixPaymentMode: incomingCust.pixPaymentMode }
+          : {}),
         _deliveryHub: {
           ...existingHub,
           ...incomingHub,
           deliveryStatus: "DELIVERED",
           ...(existingHub.deliveredAt || existing.delivered_at
-            ? { deliveredAt: incomingHub.deliveredAt || existingHub.deliveredAt || existing.delivered_at }
+            ? {
+                deliveredAt:
+                  incomingHub.deliveredAt ||
+                  existingHub.deliveredAt ||
+                  existing.delivered_at,
+              }
             : {}),
         },
       };
 
-      const copy: any = {
-        ...incoming,
+      const preservedStatus =
+        String(existing.status || "").toLowerCase().trim() === "delivered"
+          ? "delivered"
+          : existing.status || "delivered";
+
+      const preserved: any = {
+        ...existing,
         customer: mergedCust,
+        status: preservedStatus,
         entrega_finalizada: true,
+        ...(existing.delivered_at ? { delivered_at: existing.delivered_at } : {}),
+        ...(existing.delivery_status ? { delivery_status: existing.delivery_status } : {}),
       };
-      if (existing.delivered_at && !copy.delivered_at) {
-        copy.delivered_at = existing.delivered_at;
+
+      if (incoming.pix_payment_mode !== undefined) {
+        preserved.pix_payment_mode = incoming.pix_payment_mode;
+      } else if (incoming.pixPaymentMode !== undefined) {
+        preserved.pix_payment_mode = incoming.pixPaymentMode;
       }
-      if (existing.delivery_status && !copy.delivery_status) {
-        copy.delivery_status = existing.delivery_status;
+      if (incoming.receipt_file !== undefined) {
+        preserved.receipt_file = incoming.receipt_file;
       }
-      if (isRevertingToInRoute) {
-        copy.status =
-          String(existing.status || "").toLowerCase().trim() === "delivered"
-            ? "delivered"
-            : existing.status || "delivered";
-      }
-      return copy;
+
+      return preserved;
     };
 
     const normalizeOrderPixPersistence = (row: any): any => {
@@ -947,9 +949,37 @@ app.put("/api/v1/tenants/:id/orders", async (req, res) => {
       return copy;
     };
 
-    const guardedDbOrders = Array.isArray(dbOrders)
-      ? dbOrders.map((r: any) => normalizeOrderPixPersistence(protectDeliveredOrder(r)))
-      : normalizeOrderPixPersistence(protectDeliveredOrder(dbOrders));
+    const lockedDeliveredAttemptIds: string[] = [];
+    const allowedOrders: any[] = [];
+
+    for (const incoming of orderList) {
+      if (!incoming || typeof incoming !== "object") continue;
+      const existing = incoming.id ? existingRowMap.get(String(incoming.id)) : undefined;
+      if (existing && isOrderLockedDelivered(existing)) {
+        if (hasDeliveredOrderProtectedFieldChange(existing, incoming)) {
+          lockedDeliveredAttemptIds.push(String(incoming.id));
+          continue;
+        }
+        allowedOrders.push(
+          normalizeOrderPixPersistence(preserveDeliveredOrderImmutableFields(existing, incoming)),
+        );
+        continue;
+      }
+      allowedOrders.push(normalizeOrderPixPersistence(incoming));
+    }
+
+    if (lockedDeliveredAttemptIds.length > 0 && allowedOrders.length === 0) {
+      return res.status(409).json({
+        error: ORDER_LOCKED_DELIVERED_ERROR,
+        message: ORDER_LOCKED_DELIVERED_EDIT_MESSAGE,
+      });
+    }
+
+    if (allowedOrders.length === 0) {
+      return res.json({ success: true });
+    }
+
+    const guardedDbOrders = Array.isArray(dbOrders) ? allowedOrders : allowedOrders[0];
 
     const stripMissingOrderCols = (
       row: any,
@@ -1053,7 +1083,7 @@ app.put("/api/v1/tenants/:id/orders", async (req, res) => {
     // Dispara Web Push assíncrono apenas na transição para "dispatched" (e nunca para pedidos já entregues)
     const newlyDispatched = dispatchedCandidates.filter((o: any) => {
       const existing = existingRowMap.get(String(o.id));
-      if (isExistingRowDelivered(existing)) return false;
+      if (isOrderLockedDelivered(existing)) return false;
       return previousStatusMap.get(String(o.id)) !== "dispatched";
     });
     if (newlyDispatched.length > 0 && tenantId) {
@@ -1109,6 +1139,8 @@ app.put("/api/v1/tenants/:id/orders", async (req, res) => {
     if (courierAssignedCandidates.length > 0 && tenantId) {
       const newlyAssignedByCourier = new Map<string, any[]>();
       for (const ord of courierAssignedCandidates) {
+        const existing = existingRowMap.get(String(ord.id));
+        if (isOrderLockedDelivered(existing)) continue;
         const nextCid = String(
           ord.assigned_courier_id ||
             ord.assignedCourierId ||
@@ -1141,6 +1173,9 @@ app.put("/api/v1/tenants/:id/orders", async (req, res) => {
 
     res.json({
       success: true,
+      ...(lockedDeliveredAttemptIds.length > 0
+        ? { skippedLockedDeliveredOrderIds: lockedDeliveredAttemptIds }
+        : {}),
       ...(courierNotification ? { courierNotification } : {}),
     });
   } catch (e: any) {
@@ -1306,12 +1341,31 @@ app.patch("/api/v1/tenants/:id/orders/:orderId/pix-mode", async (req, res) => {
 
 app.delete("/api/v1/orders/admin/:orderId", async (req, res) => {
   try {
-    const orderId = req.params.orderId;
+    const orderId = String(req.params.orderId || "").trim();
+    if (!orderId || orderId.length > 120) {
+      return res.status(400).json({ error: "invalid_order_id", message: "ID do pedido inválido." });
+    }
+
+    const { data: existingOrder, error: fetchError } = await supabaseAdmin
+      .from("orders")
+      .select("*")
+      .eq("id", orderId)
+      .maybeSingle();
+
+    if (fetchError) throw fetchError;
+
+    if (existingOrder && isOrderLockedDelivered(existingOrder)) {
+      return res.status(409).json({
+        error: ORDER_LOCKED_DELIVERED_ERROR,
+        message: ORDER_LOCKED_DELIVERED_DELETE_MESSAGE,
+      });
+    }
+
     const { error } = await supabaseAdmin
       .from("orders")
       .delete()
       .eq("id", orderId);
-    
+
     if (error) throw error;
     res.json({ success: true });
   } catch (e: any) {
