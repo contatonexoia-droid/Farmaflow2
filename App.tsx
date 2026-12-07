@@ -61,6 +61,7 @@ import { ChatCentral } from "./components/ChatCentral";
 import {
   getTenants,
   getTenantByHostname,
+  resolvePublicTenant,
   getProductsByTenant,
   saveProductsByTenant,
   clearProductsCache,
@@ -778,10 +779,74 @@ const App: React.FC = () => {
   });
   const [isLoading, setIsLoading] = useState(true);
 
+  const clearLocalTenantCache = useCallback(
+    (identifier?: string | null, tenantId?: string | null) => {
+      try {
+        localStorage.removeItem("ff_tenant");
+        sessionStorage.removeItem("farmaflow_current_slug");
+        if (localStorage.getItem("ff_view") === ViewMode.CATALOG) {
+          localStorage.removeItem("ff_view");
+        }
+        const needles = [identifier, tenantId]
+          .map((v) =>
+            String(v || "")
+              .trim()
+              .toLowerCase(),
+          )
+          .filter((v) => v.length >= 3);
+        if (needles.length > 0) {
+          for (const store of [localStorage, sessionStorage]) {
+            const keysToRemove: string[] = [];
+            for (let i = 0; i < store.length; i++) {
+              const k = store.key(i);
+              if (!k || k === "ff_session") continue;
+              const kl = k.toLowerCase();
+              if (needles.some((n) => kl.includes(n))) {
+                keysToRemove.push(k);
+              }
+            }
+            for (const k of keysToRemove) {
+              store.removeItem(k);
+            }
+          }
+        }
+      } catch (_) {}
+    },
+    [],
+  );
+
+  const [storeNotFound, setStoreNotFound] = useState(false);
+
   const [currentTenant, setCurrentTenant] = useState<PharmacyConfig | null>(
     () => {
-      const saved = localStorage.getItem("ff_tenant");
-      return saved ? JSON.parse(saved) : null;
+      try {
+        const hostname = window.location.hostname.toLowerCase();
+        const path = window.location.pathname;
+        const params = new URLSearchParams(window.location.search);
+        const isMain =
+          hostname === "farmaflow.online" ||
+          hostname === "www.farmaflow.online" ||
+          hostname === "nexoia.online" ||
+          hostname === "farmaflow.nexoia.online" ||
+          hostname === "localhost" ||
+          hostname === "127.0.0.1" ||
+          hostname.includes("run.app");
+        const isPublicStoreUrl =
+          !isMain ||
+          path.startsWith("/loja/") ||
+          Boolean(
+            params.get("store") ||
+              params.get("loja") ||
+              params.get("p") ||
+              params.get("tenant"),
+          );
+        // Nunca renderizar vitrine pública a partir de localStorage sem validação no servidor
+        if (isPublicStoreUrl) return null;
+        const saved = localStorage.getItem("ff_tenant");
+        return saved ? JSON.parse(saved) : null;
+      } catch (_) {
+        return null;
+      }
     },
   );
 
@@ -3097,6 +3162,13 @@ const App: React.FC = () => {
           view === ViewMode.ADMIN_PHARMACY ||
           view === ViewMode.ADMIN_SUPER));
 
+    if (storeNotFound) {
+      document.title = "Loja não encontrada ou indisponível";
+      setMeta("name", "robots", "noindex, nofollow");
+      setMeta("name", "description", "Esta loja não está mais disponível.");
+      return;
+    }
+
     if (isPrivateOrCheckoutRoute) {
       setMeta("name", "robots", "noindex, nofollow");
       const cleanPath = pathname.replace(/\/+$/, "");
@@ -3230,7 +3302,7 @@ const App: React.FC = () => {
       setCanonical(CANONICAL_PUBLIC_ORIGIN);
       setMeta("name", "robots", hasSearchOrFilterQueryParams(search) ? "noindex, follow" : "index, follow");
     }
-  }, [currentTenant, selectedProduct, view, seoLocationVersion]);
+  }, [currentTenant, selectedProduct, view, seoLocationVersion, storeNotFound]);
 
   useEffect(() => {
     const init = async () => {
@@ -3275,23 +3347,18 @@ const App: React.FC = () => {
           hostname === "nexoia.online" ||
           hostname === "farmaflow.nexoia.online" ||
           hostname === "localhost" ||
+          hostname === "127.0.0.1" ||
           hostname.includes("run.app");
         const path = window.location.pathname;
         const hasLojaSubpath =
           path.startsWith("/loja/") || path.includes("/loja");
 
-        let targetTenant = null;
+        let targetTenant: PharmacyConfig | null = null;
 
-        // 1º: Tenta resolver o tenant pelo hostname dinamicamente via backend
-        if (!isMainDomain || hostname.includes("run.app")) {
-          // Permite resolver no run.app por flexibilidade local
-          targetTenant = await getTenantByHostname(hostname);
-        }
-
-        // 2º: Se falhou e identificamos um subdomínio válido no hostname
+        // Identifica subdomínio, domínio próprio, /loja/:slug ou query (?store/?loja/?p/?tenant)
         const parts = hostname.split(".");
         let extractedSubdomain = "";
-        if (parts.length >= 3) {
+        if (parts.length >= 3 && !hostname.includes("run.app")) {
           const firstPart = parts[0];
           if (
             firstPart !== "www" &&
@@ -3319,52 +3386,71 @@ const App: React.FC = () => {
           }
         }
 
-        if (!targetTenant && extractedSubdomain) {
-          targetTenant = await getTenantByHostname(extractedSubdomain);
-          if (!targetTenant) {
-            const tenants = await getTenants();
-            targetTenant =
-              tenants.find((t) => {
-                const cleanSlug = (t.slug || t.id || "")
-                  .toLowerCase()
-                  .normalize("NFD")
-                  .replace(/[\u0300-\u036f]/g, "")
-                  .replace(/[^a-z0-9\s-]/g, "")
-                  .trim()
-                  .replace(/\s+/g, "-");
-                const cleanSubdomain = extractedSubdomain
-                  .toLowerCase()
-                  .normalize("NFD")
-                  .replace(/[\u0300-\u036f]/g, "")
-                  .replace(/[^a-z0-9\s-]/g, "")
-                  .trim()
-                  .replace(/\s+/g, "-");
-                return (
-                  t.id === extractedSubdomain ||
-                  t.slug === extractedSubdomain ||
-                  cleanSlug === cleanSubdomain
-                );
-              }) || null;
-          }
-        }
-
-        // 3º: Como fallback, tenta obter pelo caminho /loja/:slug ou parâmetros de URL "?store", "?loja", "?p", "?tenant"
         const params = new URLSearchParams(window.location.search);
-        const queryParam = params.get("store") || params.get("loja") || params.get("p") || params.get("tenant");
+        const queryParam =
+          params.get("store") ||
+          params.get("loja") ||
+          params.get("p") ||
+          params.get("tenant");
         const lojaMatch = path.match(/^\/loja\/([^/?#]+)/);
         const lojaParam = lojaMatch ? decodeURIComponent(lojaMatch[1]) : null;
         const targetSearch = queryParam || lojaParam;
+        const isCustomStoreHost = !isMainDomain && !hostname.includes("run.app");
+        const explicitStoreIdentifier =
+          extractedSubdomain ||
+          (isCustomStoreHost ? hostname : "") ||
+          targetSearch ||
+          "";
 
-        if (!targetTenant && targetSearch) {
-          targetTenant = await getTenantByHostname(targetSearch);
-          if (!targetTenant) {
+        const markStoreConfirmedNotFound = (missingId: string) => {
+          clearLocalTenantCache(missingId, currentTenant?.id);
+          setCurrentTenant(null);
+          setProducts([]);
+          setPromotions([]);
+          setCoupons([]);
+          setStoreNotFound(true);
+          try {
+            document.title = "Loja não encontrada ou indisponível";
+            let robotsEl = document.querySelector('meta[name="robots"]') as HTMLMetaElement | null;
+            if (!robotsEl) {
+              robotsEl = document.createElement("meta");
+              robotsEl.setAttribute("name", "robots");
+              document.head.appendChild(robotsEl);
+            }
+            robotsEl.setAttribute("content", "noindex, nofollow");
+          } catch (_) {}
+          setIsLoading(false);
+        };
+
+        // 1º: Validação estrita no servidor para qualquer URL pública de loja (subdomínio, domínio próprio ou /loja/:slug)
+        if (explicitStoreIdentifier) {
+          let resolution = await resolvePublicTenant(
+            isCustomStoreHost ? hostname : explicitStoreIdentifier,
+          );
+          if (
+            resolution.status === "not_found" &&
+            isCustomStoreHost &&
+            extractedSubdomain &&
+            extractedSubdomain !== hostname
+          ) {
+            resolution = await resolvePublicTenant(extractedSubdomain);
+          }
+
+          if (resolution.status === "found") {
+            setStoreNotFound(false);
+            targetTenant = resolution.tenant;
+          } else if (resolution.status === "not_found") {
+            // Confirmado inexistente ou excluído pelo servidor (404/410): bloqueia imediatamente e limpa cache local
+            markStoreConfirmedNotFound(explicitStoreIdentifier);
+            return;
+          } else {
+            // Apenas em erro transitório de rede/5xx tenta fallback local resiliente para não derrubar lojas ativas
             const tenants = await getTenants();
-            const cleanTarget = targetSearch
+            const cleanTarget = explicitStoreIdentifier
               .toLowerCase()
               .normalize("NFD")
               .replace(/[\u0300-\u036f]/g, "")
               .replace(/[^a-z0-9]/g, "");
-
             targetTenant =
               tenants.find((t) => {
                 const cleanSlug = (t.slug || "")
@@ -3382,15 +3468,21 @@ const App: React.FC = () => {
                   .normalize("NFD")
                   .replace(/[\u0300-\u036f]/g, "")
                   .replace(/[^a-z0-9]/g, "");
-
                 return (
-                  t.id === targetSearch ||
-                  t.slug === targetSearch ||
+                  t.id === explicitStoreIdentifier ||
+                  t.slug === explicitStoreIdentifier ||
                   cleanSlug === cleanTarget ||
                   cleanId === cleanTarget ||
-                  cleanName === cleanTarget
+                  cleanName === cleanTarget ||
+                  t.custom_domain === hostname
                 );
               }) || null;
+          }
+        } else if (hostname.includes("run.app")) {
+          const runAppRes = await resolvePublicTenant(hostname);
+          if (runAppRes.status === "found") {
+            setStoreNotFound(false);
+            targetTenant = runAppRes.tenant;
           }
         }
 
@@ -3711,7 +3803,13 @@ const App: React.FC = () => {
           setIsLoading(false);
           return;
         } else if (tenantIdentifier && tenantIdentifier !== "") {
-          let tenant = await getTenantByHostname(tenantIdentifier);
+          const fallbackRes = await resolvePublicTenant(tenantIdentifier);
+          if (fallbackRes.status === "not_found") {
+            markStoreConfirmedNotFound(tenantIdentifier);
+            return;
+          }
+          let tenant: PharmacyConfig | null =
+            fallbackRes.status === "found" ? fallbackRes.tenant : null;
           if (!tenant) {
             const tenants = await getTenants();
             tenant =
@@ -3735,6 +3833,7 @@ const App: React.FC = () => {
           }
 
           if (tenant) {
+            setStoreNotFound(false);
             setCurrentTenant(tenant);
 
             const isLicenseExpired =
@@ -3785,7 +3884,8 @@ const App: React.FC = () => {
                   : ViewMode.ADMIN_PHARMACY,
               );
             } else if (hasLojaSubpath || path.startsWith("/produto/")) {
-              setView(ViewMode.CATALOG);
+              markStoreConfirmedNotFound(tenantIdentifier);
+              return;
             } else {
               setView(ViewMode.LOGIN);
             }
@@ -3962,7 +4062,9 @@ const App: React.FC = () => {
     try {
       setIsLoading(true);
       await deleteTenant(tenantId);
+      clearLocalTenantCache(null, tenantId);
       if (currentTenant?.id === tenantId) {
+        setCurrentTenant(null);
         handleViewChange(ViewMode.LOGIN);
       }
     } catch (error: any) {
@@ -4657,6 +4759,32 @@ const App: React.FC = () => {
     return (
       <div className="min-h-screen flex items-center justify-center bg-white">
         <Loader2 size={48} className="animate-spin text-brand" />
+      </div>
+    );
+  }
+
+  if (storeNotFound) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-slate-50 p-6">
+        <div className="max-w-md w-full bg-white p-10 rounded-[2.5rem] shadow-2xl border border-slate-100 text-center space-y-6">
+          <div className="w-20 h-20 bg-red-50 text-red-500 rounded-full flex items-center justify-center mx-auto">
+            <ShieldAlert size={42} />
+          </div>
+          <div className="space-y-2.5">
+            <h1 className="text-2xl font-black text-slate-900 tracking-tight">
+              Esta loja não está mais disponível
+            </h1>
+            <p className="text-slate-500 text-sm font-medium leading-relaxed">
+              O endereço acessado não corresponde a nenhuma farmácia ativa no FarmaFlow no momento.
+            </p>
+          </div>
+          <a
+            href="https://farmaflow.online"
+            className="inline-block w-full py-4 bg-slate-900 text-white rounded-2xl font-bold text-base hover:bg-slate-800 active:scale-95 transition-all shadow-lg shadow-slate-200"
+          >
+            Ir para FarmaFlow
+          </a>
+        </div>
       </div>
     );
   }

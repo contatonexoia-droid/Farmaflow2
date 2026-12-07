@@ -281,64 +281,50 @@ app.use(async (req, res, next) => {
     }
 
     if (!identifier) {
-      identifier = 'drogaria-esplendido';
+      // Sem identificador explícito de loja, deixa o roteador principal responder normalmente
+      return next();
     }
 
-    // 2. Consulta à drogaria no Supabase utilizando SUPABASE_SERVICE_ROLE_KEY (supabaseAdmin) para contornar RLS
-    let tenant: any = null;
-    const cleanIdentifier = identifier.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]/g, '');
-
-    // Busca direta por ID ou Slug
-    try {
-      const { data } = await supabaseAdmin
-        .from('tenants')
-        .select('*')
-        .or(`id.eq.${identifier},slug.eq.${identifier}`)
-        .maybeSingle();
-
-      if (data) {
-        tenant = data;
-      }
-    } catch (_) {}
-
-    // Busca ampla com normalização e tolerância fonética/ortográfica
-    if (!tenant) {
-      try {
-        const { data: allTenants } = await supabaseAdmin
-          .from('tenants')
-          .select('*');
-
-        if (allTenants && allTenants.length > 0) {
-          tenant = allTenants.find((t: any) => {
-            const s = (t.slug || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]/g, '');
-            const i = (t.id || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]/g, '');
-            const n = (t.name || t.nome_loja || t.razao_social || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]/g, '');
-            const tn = (t.trade_name || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]/g, '');
-            const c = (t.custom_domain || '').toLowerCase().trim();
-
-            if (s === cleanIdentifier || i === cleanIdentifier || n === cleanIdentifier || tn === cleanIdentifier || c === identifier.toLowerCase().trim()) return true;
-            if (cleanIdentifier.replace(/x/g, 's') === s.replace(/x/g, 's') || cleanIdentifier.replace(/x/g, 's') === n.replace(/x/g, 's') || cleanIdentifier.replace(/x/g, 's') === tn.replace(/x/g, 's')) return true;
-            return false;
-          }) || null;
-        }
-      } catch (_) {}
+    // 2. Resolução estrita da drogaria no Supabase (sem fallback para outra loja caso excluída/inexistente)
+    const lookup = await resolveTenantWithStatus(identifier);
+    if (lookup.status === 'error') {
+      return next();
+    }
+    const tenant = lookup.tenant;
+    if (!tenant || isTenantDeletedRecord(tenant)) {
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate, max-age=0, s-maxage=0');
+      res.setHeader('CDN-Cache-Control', 'no-store');
+      res.setHeader('Vercel-CDN-Cache-Control', 'no-store');
+      res.setHeader('Pragma', 'no-cache');
+      res.setHeader('Expires', '0');
+      return res.status(404).send(renderStoreUnavailableHtml());
     }
 
-    if (!tenant) {
-      tenant = {
-        name: 'Drogaria Explendido',
-        trade_name: 'Drogaria Explendido',
-        logo_url: DEFAULT_FALLBACK_OG_LOGO
-      };
+    const startOfToday = new Date().setHours(0, 0, 0, 0);
+    const isBlockedOrExpired = Boolean(
+      tenant.is_blocked === true ||
+        tenant.isblocked === true ||
+        tenant.is_active === false ||
+        tenant.active === false ||
+        (tenant.license_expiration && new Date(tenant.license_expiration).getTime() < startOfToday)
+    );
+    if (isBlockedOrExpired) {
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate, max-age=0, s-maxage=0');
+      res.setHeader('CDN-Cache-Control', 'no-store');
+      return res.status(404).send(renderStoreUnavailableHtml());
     }
 
     const proto = (req.headers['x-forwarded-proto'] || (req.secure ? 'https' : 'https')).toString();
-    const currentHost = (!host || host === 'localhost' || host === '127.0.0.1') ? 'drogaria-esplendido.farmaflow.online' : host;
+    const currentHost = (!host || host === 'localhost' || host === '127.0.0.1') ? 'farmaflow.online' : host;
     const currentUrl = `${proto}://${currentHost}${req.originalUrl || req.url || '/'}`;
 
-    const title = tenant.trade_name || tenant.name || tenant.razao_social || 'Drogaria Explendido';
-    const description = `Faça seu pedido online com rapidez e comodidade na ${tenant.trade_name || 'nossa drogaria'}.`;
-    let logoUrl = (tenant.logo_url || tenant.logo || tenant.smart_banners?._regulatoryData?.logo_url || DEFAULT_FALLBACK_OG_LOGO).trim();
+    const title = String(tenant.trade_name || tenant.name || tenant.razao_social || 'FarmaFlow').trim();
+    const description = `Faça seu pedido online com rapidez e comodidade na ${tenant.trade_name || tenant.name || 'nossa drogaria'}.`;
+    let logoUrl = String(tenant.logo_url || tenant.logo || tenant.smart_banners?._regulatoryData?.logo_url || DEFAULT_FALLBACK_OG_LOGO).trim();
     if (logoUrl.startsWith('http://')) {
       logoUrl = logoUrl.replace('http://', 'https://');
     }
@@ -349,29 +335,34 @@ app.use(async (req, res, next) => {
 
     console.log(`[CRAWLER_OG] 🤖 Scraper detectado (${userAgent.substring(0, 30)}...). Retornando meta tags para "${title}": logo=${logoUrl} (${imageType})`);
 
+    const escTitle = escapeHtmlAttr(title);
+    const escDesc = escapeHtmlAttr(description);
+    const escLogo = escapeHtmlAttr(logoUrl);
+    const escUrl = escapeHtmlAttr(currentUrl);
+
     const html = `<!DOCTYPE html>
 <html lang="pt-BR">
 <head>
   <meta charset="UTF-8">
-  <title>${title}</title>
-  <meta name="description" content="${description}" />
+  <title>${escTitle}</title>
+  <meta name="description" content="${escDesc}" />
   <meta property="og:type" content="website" />
-  <meta property="og:site_name" content="${title}" />
-  <meta property="og:title" content="${title}" />
-  <meta property="og:description" content="${description}" />
-  <meta property="og:image" content="${logoUrl}" />
-  <meta property="og:image:secure_url" content="${logoUrl}" />
+  <meta property="og:site_name" content="${escTitle}" />
+  <meta property="og:title" content="${escTitle}" />
+  <meta property="og:description" content="${escDesc}" />
+  <meta property="og:image" content="${escLogo}" />
+  <meta property="og:image:secure_url" content="${escLogo}" />
   <meta property="og:image:type" content="${imageType}" />
   <meta property="og:image:width" content="600" />
   <meta property="og:image:height" content="600" />
-  <meta property="og:image:alt" content="${title}" />
-  <meta property="og:url" content="${currentUrl}" />
+  <meta property="og:image:alt" content="${escTitle}" />
+  <meta property="og:url" content="${escUrl}" />
   <meta name="twitter:card" content="summary_large_image" />
-  <meta name="twitter:title" content="${title}" />
-  <meta name="twitter:description" content="${description}" />
-  <meta name="twitter:image" content="${logoUrl}" />
-  <link rel="icon" href="${logoUrl}" />
-  <link rel="apple-touch-icon" href="${logoUrl}" />
+  <meta name="twitter:title" content="${escTitle}" />
+  <meta name="twitter:description" content="${escDesc}" />
+  <meta name="twitter:image" content="${escLogo}" />
+  <link rel="icon" href="${escLogo}" />
+  <link rel="apple-touch-icon" href="${escLogo}" />
 </head>
 <body></body>
 </html>`;
@@ -395,51 +386,35 @@ const handleSharePreviewRoute = async (req: express.Request, res: express.Respon
   try {
     const paramSlug = Array.isArray(req.params.slug) ? req.params.slug[0] : req.params.slug;
     const rawSlug = String(paramSlug || req.query?.slug || req.query?.store || '').trim();
-    const cleanSlug = (rawSlug || 'drogaria-esplendido')
+    const cleanSlug = rawSlug
       .toLowerCase()
       .normalize('NFD')
       .replace(/[\u0300-\u036f]/g, '')
       .replace(/[^a-z0-9-]/g, '');
 
-    let tenant: any = null;
-
-    // 1. Buscar a drogaria no Supabase pelo id ou slug usando SUPABASE_SERVICE_ROLE_KEY (supabaseAdmin)
-    try {
-      const { data } = await supabaseAdmin
-        .from('tenants')
-        .select('*')
-        .or(`id.eq.${cleanSlug},slug.eq.${cleanSlug},slug.ilike.%${cleanSlug}%`)
-        .limit(1)
-        .maybeSingle();
-
-      if (data) {
-        tenant = data;
-      }
-    } catch (_) {}
-
-    // Busca ampla de tolerância se não encontrar diretamente
-    if (!tenant) {
-      try {
-        const { data: allTenants } = await supabaseAdmin
-          .from('tenants')
-          .select('*');
-        if (allTenants && allTenants.length > 0) {
-          const norm = cleanSlug.replace(/-/g, '').replace(/x/g, 's');
-          tenant = allTenants.find((t: any) => {
-            const i = (t.id || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]/g, '').replace(/x/g, 's');
-            const s = (t.slug || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]/g, '').replace(/x/g, 's');
-            const n = (t.trade_name || t.name || t.razao_social || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]/g, '').replace(/x/g, 's');
-            if (i && (i === norm || i.includes(norm) || norm.includes(i))) return true;
-            if (s && (s === norm || s.includes(norm) || norm.includes(s))) return true;
-            if (n && (n === norm || n.includes(norm))) return true;
-            return false;
-          });
-        }
-      } catch (_) {}
+    if (!cleanSlug) {
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate, max-age=0, s-maxage=0');
+      return res.status(404).send(renderStoreUnavailableHtml());
     }
 
-    const storeName = tenant?.trade_name || tenant?.name || tenant?.razao_social || 'Drogaria Explendido';
-    let logoUrl = (tenant?.logo_url || tenant?.logo || tenant?.smart_banners?._regulatoryData?.logo_url || '').trim();
+    const lookup = await resolveTenantWithStatus(cleanSlug);
+    const tenant = lookup.tenant;
+
+    if (lookup.status === 'not_found' || !tenant || isTenantDeletedRecord(tenant)) {
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate, max-age=0, s-maxage=0');
+      res.setHeader('CDN-Cache-Control', 'no-store');
+      res.setHeader('Vercel-CDN-Cache-Control', 'no-store');
+      res.setHeader('Pragma', 'no-cache');
+      res.setHeader('Expires', '0');
+      return res.status(404).send(renderStoreUnavailableHtml());
+    }
+
+    const storeName = tenant.trade_name || tenant.name || tenant.razao_social || 'FarmaFlow';
+    let logoUrl = (tenant.logo_url || tenant.logo || tenant.smart_banners?._regulatoryData?.logo_url || '').trim();
     if (logoUrl.startsWith('http://')) {
       logoUrl = logoUrl.replace('http://', 'https://');
     }
@@ -448,16 +423,16 @@ const handleSharePreviewRoute = async (req: express.Request, res: express.Respon
     }
     const imageType = detectOgImageType(logoUrl);
 
-    const baseDomain = tenant?.slug || tenant?.id || cleanSlug || 'drogaria-esplendido';
+    const baseDomain = tenant.slug || tenant.id || cleanSlug;
     const prodSlug = req.query?.p || req.query?.produto;
-    let targetUrl = tenant?.custom_domain 
+    let targetUrl = tenant.custom_domain 
       ? `https://${tenant.custom_domain.replace(/^https?:\/\//, '')}` 
       : `https://${baseDomain}.farmaflow.online`;
 
     if (prodSlug) {
       targetUrl = `${targetUrl}/produto/${encodeURIComponent(String(prodSlug))}`;
     }
-    const cleanShareSlug = getSeoTenantSlug(tenant || { id: baseDomain, slug: baseDomain });
+    const cleanShareSlug = getSeoTenantSlug(tenant);
     const canonicalShareTarget = prodSlug
       ? `https://farmaflow.online/loja/${encodeURIComponent(cleanShareSlug)}/produto/${encodeURIComponent(String(prodSlug))}`
       : `https://farmaflow.online/loja/${encodeURIComponent(cleanShareSlug)}`;
@@ -512,7 +487,10 @@ const handleSharePreviewRoute = async (req: express.Request, res: express.Respon
 </html>`);
   } catch (err: any) {
     console.error('[SHARE_OG_PREVIEW] Erro na rota /s/:slug:', err);
-    return res.redirect('https://drogaria-esplendido.farmaflow.online');
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    return res.status(404).send(renderStoreUnavailableHtml());
   }
 };
 
@@ -1019,11 +997,13 @@ app.delete("/api/v1/orders/admin/:orderId", async (req, res) => {
 
 app.get("/api/v1/tenants/admin", async (req, res) => {
   try {
-    const { data, error } = await supabase.from("tenants").select("*");
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+    const { data, error } = await supabaseAdmin.from("tenants").select("*");
     if (error) throw error;
-    const sanitized = Array.isArray(data)
-      ? data.map((row) => sanitizeTenantErpCredentialsForClient(row))
-      : data;
+    const activeRows = Array.isArray(data)
+      ? data.filter((row) => !isTenantDeletedRecord(row))
+      : [];
+    const sanitized = activeRows.map((row) => sanitizeTenantErpCredentialsForClient(row));
     res.json({ data: sanitized });
   } catch (e: any) {
     res.status(500).json({ error: e.message });
@@ -1175,8 +1155,140 @@ function normalizeTenantCacheKey(raw: string): string {
     .replace(/[^a-z0-9.\-_]/g, "");
 }
 
+function isTenantDeletedRecord(t: any): boolean {
+  if (!t || typeof t !== "object") return true;
+  if (t.deleted_at || t.deletedAt || t.is_deleted === true || t.isDeleted === true) return true;
+  const st = String(t.status || "").trim().toLowerCase();
+  if (st === "deleted" || st === "removed" || st === "excluido" || st === "excluida") return true;
+  return false;
+}
+
+const tenantCacheInvalidationCallbacks: Array<(tenantId: string, tenantObj?: any | null) => void> = [];
+
+function registerTenantCacheInvalidator(fn: (tenantId: string, tenantObj?: any | null) => void): void {
+  tenantCacheInvalidationCallbacks.push(fn);
+}
+
+function invalidateTenantCaches(tenantId: string, tenantObj?: any | null): void {
+  const cleanId = String(tenantId || "").trim();
+  const cleanIdLower = cleanId.toLowerCase();
+  const cleanSlugLower = String(tenantObj?.slug || "").trim().toLowerCase();
+
+  // Limpa completamente os caches de resolução de tenants, sitemaps e feeds
+  tenantRamCacheByIdentifier.clear();
+  allTenantsRamCache = null;
+
+  try {
+    for (const key of Array.from(seoProductRamCache.keys())) {
+      const kLower = key.toLowerCase();
+      if (
+        (cleanIdLower && kLower.startsWith(`${cleanIdLower}|`)) ||
+        (cleanSlugLower && kLower.startsWith(`${cleanSlugLower}|`))
+      ) {
+        seoProductRamCache.delete(key);
+      }
+    }
+  } catch (_) {}
+
+  try {
+    sitemapIndexRamCache.clear();
+  } catch (_) {}
+  try {
+    storeSitemapRamCache.clear();
+  } catch (_) {}
+  try {
+    googleShoppingRamCache.clear();
+  } catch (_) {}
+
+  for (const cb of tenantCacheInvalidationCallbacks) {
+    try {
+      cb(cleanId, tenantObj);
+    } catch (_) {}
+  }
+}
+
+function renderStoreUnavailableHtml(): string {
+  return `<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Loja não encontrada ou indisponível</title>
+  <meta name="robots" content="noindex, nofollow" />
+  <meta name="description" content="Esta loja não está mais disponível." />
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      background: #f8fafc;
+      color: #0f172a;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+    }
+    .card {
+      max-width: 440px;
+      width: 100%;
+      background: #ffffff;
+      border: 1px solid #e2e8f0;
+      border-radius: 24px;
+      padding: 40px 32px;
+      text-align: center;
+      box-shadow: 0 20px 45px rgba(15, 23, 42, 0.08);
+    }
+    .icon {
+      width: 64px;
+      height: 64px;
+      border-radius: 9999px;
+      background: #fef2f2;
+      color: #dc2626;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      margin: 0 auto 20px;
+      font-size: 28px;
+      font-weight: 800;
+    }
+    h1 { font-size: 22px; font-weight: 800; margin-bottom: 10px; color: #0f172a; }
+    p { font-size: 15px; line-height: 1.55; color: #475569; margin-bottom: 24px; }
+    a.btn {
+      display: inline-block;
+      background: #0f172a;
+      color: #ffffff;
+      text-decoration: none;
+      font-weight: 700;
+      font-size: 14px;
+      padding: 13px 24px;
+      border-radius: 14px;
+    }
+  </style>
+  <script>
+    (function () {
+      try {
+        localStorage.removeItem("ff_tenant");
+        sessionStorage.removeItem("farmaflow_current_slug");
+        if (localStorage.getItem("ff_view") === "CATALOG") {
+          localStorage.removeItem("ff_view");
+        }
+      } catch (e) {}
+    })();
+  </script>
+</head>
+<body>
+  <main class="card">
+    <div class="icon" aria-hidden="true">!</div>
+    <h1>Loja não encontrada ou indisponível</h1>
+    <p>Esta farmácia não está mais ativa ou o endereço informado não existe.</p>
+    <a class="btn" href="https://farmaflow.online">Ir para FarmaFlow</a>
+  </main>
+</body>
+</html>`;
+}
+
 function storeTenantInRamCache(tenant: any, extraKeys: string[] = []): void {
-  if (!tenant) return;
+  if (!tenant || isTenantDeletedRecord(tenant)) return;
   const expiresAt = Date.now() + TENANT_RAM_CACHE_TTL_MS;
   const keys = new Set<string>(extraKeys.map(normalizeTenantCacheKey).filter(Boolean));
   if (tenant.id) keys.add(normalizeTenantCacheKey(tenant.id));
@@ -1196,54 +1308,79 @@ function getTenantFromRamCacheSync(identifier: string): any | null {
   const key = normalizeTenantCacheKey(identifier);
   const direct = tenantRamCacheByIdentifier.get(key);
   if (direct && direct.expiresAt > now) {
-    return direct.tenant;
+    return isTenantDeletedRecord(direct.tenant) ? null : direct.tenant;
   }
   const alphaKey = key.replace(/[^a-z0-9]/g, "");
   const alphaDirect = tenantRamCacheByIdentifier.get(alphaKey);
   if (alphaDirect && alphaDirect.expiresAt > now) {
-    return alphaDirect.tenant;
+    return isTenantDeletedRecord(alphaDirect.tenant) ? null : alphaDirect.tenant;
   }
   return null;
 }
 
-async function getTenantCachedOrFetch(identifier: string): Promise<any | null> {
-  if (!identifier) return null;
-  const cached = getTenantFromRamCacheSync(identifier);
-  if (cached !== null) return cached;
+type TenantLookupStatusResult =
+  | { status: "found"; tenant: any }
+  | { status: "not_found"; tenant: null }
+  | { status: "error"; tenant: null };
 
-  const cleanReq = identifier
+async function resolveTenantWithStatus(identifier: string): Promise<TenantLookupStatusResult> {
+  const rawIdentifier = String(identifier || "").trim();
+  if (!rawIdentifier) return { status: "not_found", tenant: null };
+
+  const cached = getTenantFromRamCacheSync(rawIdentifier);
+  if (cached !== null) {
+    return { status: "found", tenant: cached };
+  }
+
+  const cleanReq = rawIdentifier
     .toLowerCase()
     .normalize("NFD")
     .replace(/[\u0300-\u036f]/g, "")
     .replace(/[^a-z0-9]/g, "");
 
   let tenant: any = null;
+  let directQuerySucceeded = false;
+  let allQuerySucceeded = false;
+  const isSafeFilterValue = /^[a-zA-Z0-9._-]+$/.test(rawIdentifier);
 
-  // 1. Busca direta por ID, Slug ou Custom Domain
-  try {
-    const { data, error } = await supabaseAdmin
-      .from("tenants")
-      .select("*")
-      .or(`id.eq.${identifier},slug.eq.${identifier},custom_domain.eq.${identifier}`)
-      .maybeSingle();
-
-    if (!error && data) {
-      tenant = data;
-    }
-  } catch (_) {
+  // 1. Busca direta por ID, Slug ou Custom Domain (somente com caracteres seguros para PostgREST)
+  if (isSafeFilterValue) {
     try {
       const { data, error } = await supabaseAdmin
         .from("tenants")
         .select("*")
-        .or(`id.eq.${identifier},slug.eq.${identifier}`)
+        .or(`id.eq.${rawIdentifier},slug.eq.${rawIdentifier},custom_domain.eq.${rawIdentifier}`)
         .maybeSingle();
-      if (!error && data) {
-        tenant = data;
+
+      if (!error) {
+        directQuerySucceeded = true;
+        if (data) {
+          if (isTenantDeletedRecord(data)) {
+            return { status: "not_found", tenant: null };
+          }
+          tenant = data;
+        }
+      } else if (error.code === "42703") {
+        // Fallback se a coluna custom_domain não existir neste schema
+        const retry = await supabaseAdmin
+          .from("tenants")
+          .select("*")
+          .or(`id.eq.${rawIdentifier},slug.eq.${rawIdentifier}`)
+          .maybeSingle();
+        if (!retry.error) {
+          directQuerySucceeded = true;
+          if (retry.data) {
+            if (isTenantDeletedRecord(retry.data)) {
+              return { status: "not_found", tenant: null };
+            }
+            tenant = retry.data;
+          }
+        }
       }
     } catch (_) {}
   }
 
-  // 2. Fallback: lista em cache de 10 minutos
+  // 2. Fallback: lista em cache de 10 minutos (ou consulta fresca via supabaseAdmin)
   if (!tenant) {
     try {
       const now = Date.now();
@@ -1252,15 +1389,19 @@ async function getTenantCachedOrFetch(identifier: string): Promise<any | null> {
           ? allTenantsRamCache.list
           : null;
 
-      if (!allTenants) {
-        const { data } = await supabaseAdmin.from("tenants").select("*");
-        if (Array.isArray(data)) {
-          allTenants = data;
+      if (allTenants) {
+        allQuerySucceeded = true;
+      } else {
+        const { data, error } = await supabaseAdmin.from("tenants").select("*");
+        if (!error && Array.isArray(data)) {
+          allQuerySucceeded = true;
+          const activeList = data.filter((row: any) => !isTenantDeletedRecord(row));
+          allTenants = activeList;
           allTenantsRamCache = {
-            list: data,
+            list: activeList,
             expiresAt: now + TENANT_RAM_CACHE_TTL_MS,
           };
-          for (const t of data) {
+          for (const t of activeList) {
             storeTenantInRamCache(t);
           }
         }
@@ -1269,6 +1410,7 @@ async function getTenantCachedOrFetch(identifier: string): Promise<any | null> {
       if (allTenants) {
         tenant =
           allTenants.find((t: any) => {
+            if (isTenantDeletedRecord(t)) return false;
             const rawSlug = (t.slug || "")
               .toLowerCase()
               .normalize("NFD")
@@ -1284,22 +1426,31 @@ async function getTenantCachedOrFetch(identifier: string): Promise<any | null> {
               .normalize("NFD")
               .replace(/[\u0300-\u036f]/g, "")
               .replace(/[^a-z0-9]/g, "");
-            const rawCustom = (t.custom_domain || "").toLowerCase();
+            const rawCustom = (t.custom_domain || "").toLowerCase().trim();
             return (
-              rawSlug === cleanReq ||
-              rawId === cleanReq ||
-              rawName === cleanReq ||
-              rawCustom === identifier.toLowerCase()
+              (cleanReq.length > 0 && (rawSlug === cleanReq || rawId === cleanReq || rawName === cleanReq)) ||
+              (rawCustom.length > 0 && rawCustom === rawIdentifier.toLowerCase())
             );
           }) || null;
       }
     } catch (_) {}
   }
 
-  if (tenant) {
-    storeTenantInRamCache(tenant, [identifier, cleanReq]);
+  if (tenant && !isTenantDeletedRecord(tenant)) {
+    storeTenantInRamCache(tenant, [rawIdentifier, cleanReq]);
+    return { status: "found", tenant };
   }
-  return tenant;
+
+  if (directQuerySucceeded || allQuerySucceeded) {
+    return { status: "not_found", tenant: null };
+  }
+
+  return { status: "error", tenant: null };
+}
+
+async function getTenantCachedOrFetch(identifier: string): Promise<any | null> {
+  const res = await resolveTenantWithStatus(identifier);
+  return res.status === "found" ? res.tenant : null;
 }
 
 app.get("/api/v1/resolve-tenant", async (req, res) => {
@@ -1310,36 +1461,53 @@ app.get("/api/v1/resolve-tenant", async (req, res) => {
       req.query.hostname ||
       req.headers.host ||
       "";
-    const hostname = String(rawParam).trim().split(":")[0]; // Remove port if present
+    const hostname = String(rawParam).trim().split(":")[0].toLowerCase(); // Remove port if present
 
-    let tenantData = getTenantFromRamCacheSync(hostname);
+    if (!hostname) {
+      res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+      return res.status(404).json({ error: "store_not_found", deleted: true });
+    }
 
+    let lookupIdentifier = hostname;
     // Regra A (Subdomínio)
-    if (!tenantData && (hostname.endsWith(".farmaflow.online") || hostname.endsWith(".nexoia.online"))) {
+    if (hostname.endsWith(".farmaflow.online") || hostname.endsWith(".nexoia.online")) {
       const parts = hostname.split(".");
       const tenantSlug = parts[0];
-      
-      if (tenantSlug && tenantSlug !== "www" && tenantSlug !== "farmaflow" && tenantSlug !== "nexoia") {
-        tenantData = await getTenantCachedOrFetch(tenantSlug);
+      if (
+        tenantSlug &&
+        !["www", "farmaflow", "nexoia", "app", "admin", "api", "portal"].includes(tenantSlug)
+      ) {
+        lookupIdentifier = tenantSlug;
       }
-    } 
-    
-    // Regra B (Domínio Próprio, Slug ou ID direto)
-    if (!tenantData && hostname) {
-      tenantData = await getTenantCachedOrFetch(hostname);
     }
 
-    if (tenantData) {
-      storeTenantInRamCache(tenantData, [hostname]);
-      res.setHeader("Cache-Control", "public, max-age=60, stale-while-revalidate=300");
-      return res.json({ tenant: sanitizeTenantErpCredentialsForClient(tenantData) });
-    } else {
-      return res.status(404).json({ error: "Tenant not found for this domain" });
+    let lookup = await resolveTenantWithStatus(lookupIdentifier);
+    if (lookup.status === "not_found" && lookupIdentifier !== hostname) {
+      lookup = await resolveTenantWithStatus(hostname);
     }
+
+    if (lookup.status === "found" && lookup.tenant && !isTenantDeletedRecord(lookup.tenant)) {
+      storeTenantInRamCache(lookup.tenant, [hostname, lookupIdentifier]);
+      res.setHeader("Cache-Control", "no-cache, must-revalidate");
+      return res.json({ tenant: sanitizeTenantErpCredentialsForClient(lookup.tenant) });
+    }
+
+    if (lookup.status === "error") {
+      res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+      return res.status(503).json({ error: "tenant_lookup_unavailable" });
+    }
+
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+    res.setHeader("CDN-Cache-Control", "no-store");
+    res.setHeader("Pragma", "no-cache");
+    res.setHeader("Expires", "0");
+    return res.status(404).json({ error: "store_not_found", deleted: true });
   } catch (e: any) {
     if (e.code === "42703") {
-      return res.status(404).json({ error: "Tenant not found for this domain" });
+      res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+      return res.status(404).json({ error: "store_not_found", deleted: true });
     }
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
     res.status(500).json({ error: e.message });
   }
 });
@@ -2149,14 +2317,20 @@ function buildTenantMetaRecordFromTenant(
   };
 }
 
-async function getTenantMetaRecord(
+async function getTenantMetaRecordWithStatus(
   identifier: string,
   req: express.Request,
   options?: { isRootAliasQuery?: boolean }
-): Promise<TenantMetaRecord | null> {
-  if (!identifier) return null;
-  const tenant = await withSeoTimeout(getTenantCachedOrFetch(identifier), SEO_LOOKUP_TIMEOUT_MS);
-  if (!tenant) return null;
+): Promise<{ status: "found"; meta: TenantMetaRecord } | { status: "not_found"; meta: null } | { status: "error"; meta: null }> {
+  if (!identifier) return { status: "not_found", meta: null };
+  const tenantLookup = await withSeoTimeout(resolveTenantWithStatus(identifier), SEO_LOOKUP_TIMEOUT_MS);
+  if (!tenantLookup || tenantLookup.status === "error") {
+    return { status: "error", meta: null };
+  }
+  if (tenantLookup.status === "not_found" || !tenantLookup.tenant || isTenantDeletedRecord(tenantLookup.tenant)) {
+    return { status: "not_found", meta: null };
+  }
+  const tenant = tenantLookup.tenant;
 
   const targetProdIdentifier = extractProductIdentifierFromRequest(req);
   let productData: any | null = null;
@@ -2177,12 +2351,24 @@ async function getTenantMetaRecord(
     }
   }
 
-  return buildTenantMetaRecordFromTenant(tenant, req, productData, {
-    missingProduct,
-    productLookupTimedOut,
-    requestedProductIdentifier: targetProdIdentifier || undefined,
-    isRootAliasQuery: Boolean(options?.isRootAliasQuery),
-  });
+  return {
+    status: "found",
+    meta: buildTenantMetaRecordFromTenant(tenant, req, productData, {
+      missingProduct,
+      productLookupTimedOut,
+      requestedProductIdentifier: targetProdIdentifier || undefined,
+      isRootAliasQuery: Boolean(options?.isRootAliasQuery),
+    }),
+  };
+}
+
+async function getTenantMetaRecord(
+  identifier: string,
+  req: express.Request,
+  options?: { isRootAliasQuery?: boolean }
+): Promise<TenantMetaRecord | null> {
+  const res = await getTenantMetaRecordWithStatus(identifier, req, options);
+  return res.status === "found" ? res.meta : null;
 }
 
 function generateStoreOpenGraphHtml(meta: TenantMetaRecord): string {
@@ -2569,7 +2755,7 @@ app.get("/sitemap.xml", async (req, res) => {
     }
 
     activeTenants = activeTenants.filter((t: any) => {
-      if (!t || t.is_blocked === true || t.isblocked === true) return false;
+      if (!t || isTenantDeletedRecord(t) || t.is_blocked === true || t.isblocked === true) return false;
       if (t.is_active === false || t.active === false) return false;
       if (t.license_expiration && new Date(t.license_expiration).getTime() < startOfToday) {
         return false;
@@ -2616,6 +2802,7 @@ app.get("/loja/:tenantSlug/sitemap.xml", async (req, res) => {
       new Date(tenant.license_expiration).getTime() < startOfToday;
     const isTenantInactive =
       !tenant ||
+      isTenantDeletedRecord(tenant) ||
       tenant.is_blocked === true ||
       tenant.isblocked === true ||
       tenant.is_active === false ||
@@ -2623,6 +2810,7 @@ app.get("/loja/:tenantSlug/sitemap.xml", async (req, res) => {
       Boolean(isTenantExpired);
 
     if (isTenantInactive) {
+      res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
       const emptyXml = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"></urlset>\n`;
       return res.status(404).send(emptyXml);
     }
@@ -2881,7 +3069,14 @@ async function handleGoogleShoppingFeedRequest(
       tenant?.license_expiration &&
       new Date(tenant.license_expiration).getTime() < startOfToday;
 
-    if (!tenant || tenant.is_blocked === true || tenant.isblocked === true || isTenantExpired) {
+    if (
+      !tenant ||
+      isTenantDeletedRecord(tenant) ||
+      tenant.is_blocked === true ||
+      tenant.isblocked === true ||
+      isTenantExpired
+    ) {
+      res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
       return res.status(404).send(buildEmptyMerchantFeedXml("Loja não encontrada", baseUrl));
     }
 
@@ -3152,7 +3347,21 @@ app.get(
       const isSocialOnly = isSocialPreviewBot(ua);
 
       if (identifier) {
-        const meta = await withSeoTimeout(getTenantMetaRecord(identifier, req), SEO_LOOKUP_TIMEOUT_MS);
+        const metaRes = await getTenantMetaRecordWithStatus(identifier, req);
+
+        if (metaRes.status === "not_found") {
+          res.setHeader("X-SEO-Injected", "store-404");
+          res.setHeader("X-Robots-Tag", "noindex, nofollow");
+          res.setHeader("Content-Type", "text/html; charset=utf-8");
+          res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate, max-age=0, s-maxage=0");
+          res.setHeader("CDN-Cache-Control", "no-store");
+          res.setHeader("Vercel-CDN-Cache-Control", "no-store");
+          res.setHeader("Pragma", "no-cache");
+          res.setHeader("Expires", "0");
+          return res.status(404).send(renderStoreUnavailableHtml());
+        }
+
+        const meta = metaRes.status === "found" ? metaRes.meta : null;
 
         if (meta) {
           // 1. Se a loja está bloqueada/expirada/inativa ou o produto foi confirmado como inexistente no banco -> HTTP 404
@@ -3214,28 +3423,6 @@ app.get(
             res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
             return res.status(200).send(injected);
           }
-        }
-
-        // Se o cache em RAM de todos os tenants já está carregado e o identificador não corresponde a nenhuma loja existente -> HTTP 404
-        const isConfirmedMissingTenant = Boolean(
-          allTenantsRamCache &&
-            allTenantsRamCache.expiresAt > Date.now() &&
-            !getTenantFromRamCacheSync(identifier)
-        );
-        if (isConfirmedMissingTenant) {
-          res.setHeader("X-SEO-Injected", "store-404");
-          res.setHeader("X-Robots-Tag", "noindex, nofollow");
-          res.setHeader("Content-Type", "text/html; charset=utf-8");
-          res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
-          if (htmlFromRam) {
-            return res.status(404).send(
-              injectHeadDirectivesIntoHtml(htmlFromRam, {
-                canonicalUrl: CANONICAL_PUBLIC_ORIGIN,
-                robotsContent: "noindex, nofollow",
-              })
-            );
-          }
-          return res.status(404).send("Loja não encontrada.");
         }
       }
 
@@ -3299,10 +3486,22 @@ app.get("/", async (req, res, next) => {
     const identifier =
       storeParam || (isSubdomain ? lowerHost.split(".")[0] : !isMainRootHost ? lowerHost : "");
     if (identifier) {
-      const meta = await withSeoTimeout(
-        getTenantMetaRecord(identifier, req, { isRootAliasQuery: Boolean(storeParam) }),
-        SEO_LOOKUP_TIMEOUT_MS
-      );
+      const metaRes = await getTenantMetaRecordWithStatus(identifier, req, {
+        isRootAliasQuery: Boolean(storeParam),
+      });
+      if (metaRes.status === "not_found") {
+        res.setHeader("X-SEO-Injected", "store-404");
+        res.setHeader("X-Robots-Tag", "noindex, nofollow");
+        res.setHeader("Content-Type", "text/html; charset=utf-8");
+        res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate, max-age=0, s-maxage=0");
+        res.setHeader("CDN-Cache-Control", "no-store");
+        res.setHeader("Vercel-CDN-Cache-Control", "no-store");
+        res.setHeader("Pragma", "no-cache");
+        res.setHeader("Expires", "0");
+        return res.status(404).send(renderStoreUnavailableHtml());
+      }
+
+      const meta = metaRes.status === "found" ? metaRes.meta : null;
       if (meta) {
         if (meta.isBlockedOrExpired || meta.isMissingProduct) {
           res.setHeader("X-SEO-Injected", meta.isMissingProduct ? "product-404" : "store-404");
@@ -3374,10 +3573,18 @@ app.get("/api/v1/store/:tenantId/init", async (req, res) => {
   try {
     const tenantId = req.params.tenantId;
 
-    const tenantRes = await supabase.from("tenants").select("*").eq("id", tenantId).single();
-    if (tenantRes.error) throw tenantRes.error;
+    const tenantLookup = await resolveTenantWithStatus(tenantId);
+    if (tenantLookup.status === "not_found" || (tenantLookup.status === "found" && isTenantDeletedRecord(tenantLookup.tenant))) {
+      res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+      return res.status(404).json({ error: "store_not_found", deleted: true });
+    }
+    if (tenantLookup.status === "error") {
+      res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+      return res.status(503).json({ error: "store_lookup_unavailable" });
+    }
 
-    const tenant = tenantRes.data;
+    const tenant = tenantLookup.tenant;
+    const tenantRes = { data: tenant, error: null as any };
     const networkId = tenant?.network_id;
 
     let promoQuery = supabase.from("promotions").select("*");
@@ -6983,26 +7190,30 @@ app.get(["/api/v1/tenants/:tenantId/products", "/api/products", "/api/store/:slu
 // Rota de Vitrine Pública por Slug (/api/store/:slug)
 app.get(["/api/store/:slug", "/api/v1/store/:slug"], async (req, res) => {
   try {
-    const slug = req.params.slug;
-    const { data: tenant, error: tErr } = await supabase
-      .from("tenants")
-      .select("*")
-      .or(`slug.eq.${slug},id.eq.${slug}`)
-      .maybeSingle();
+    const slug = String(req.params.slug || "").trim();
+    const lookup = await resolveTenantWithStatus(slug);
 
-    if (tErr || !tenant) {
-      return res.status(404).json({ error: "Loja não encontrada" });
+    if (lookup.status === "not_found" || (lookup.status === "found" && isTenantDeletedRecord(lookup.tenant))) {
+      res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+      return res.status(404).json({ error: "store_not_found", deleted: true });
+    }
+    if (lookup.status === "error" || !lookup.tenant) {
+      res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+      return res.status(503).json({ error: "store_lookup_unavailable" });
     }
 
-    const { data: products } = await supabase
+    const tenant = lookup.tenant;
+
+    const { data: products } = await supabaseAdmin
       .from("products")
       .select("id, tenant_id, internal_code, barcode, name, active_principle, drug_type, manufacturer, presentation, price, original_price, promotional_price, stock, category, grouping_slug, variant_attribute, image, is_featured, requires_prescription, promotion_type, buy_x, pay_y, discount_qty_threshold, discount_qty_percentage, video_uri, description, indications, usage, side_effects, contraindications, is_ai_enriched")
       .eq("tenant_id", tenant.id)
       .gt("price", 0)
       .order("is_featured", { ascending: false });
 
+    res.setHeader("Cache-Control", "no-cache, must-revalidate");
     return res.json({
-      tenant,
+      tenant: sanitizeTenantErpCredentialsForClient(tenant),
       products: products || []
     });
   } catch (err: any) {
@@ -8454,17 +8665,257 @@ app.post("/api/v1/tenants/admin", async (req, res) => {
 
 app.delete("/api/v1/tenants/admin/:id", async (req, res) => {
   try {
-    const id = req.params.id;
-    await supabase.from("products").delete().eq("tenant_id", id);
-    await supabase.from("orders").delete().eq("tenant_id", id);
-    const { data, error } = await supabase
+    const id = String(req.params.id || "").trim();
+    if (!id) {
+      return res.status(400).json({ error: "ID da empresa é obrigatório." });
+    }
+
+    // Verificação estrita de autenticação de Super Admin
+    const authHeader = String(req.headers.authorization || "");
+    const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+    let isCallerSuperAdmin = false;
+    if (token && token !== "undefined" && token !== "null") {
+      try {
+        const { data: authData, error: authErr } = await supabaseAdmin.auth.getUser(token);
+        if (!authErr && authData?.user) {
+          const uEmail = String(authData.user.email || "").toLowerCase().trim();
+          const uRole = String(authData.user.user_metadata?.role || "").toLowerCase().trim();
+          isCallerSuperAdmin = OPERATOR_SUPER_ADMIN_EMAILS.has(uEmail) || uRole === "super_admin";
+        }
+      } catch (_) {}
+    }
+
+    if (!isCallerSuperAdmin) {
+      return res.status(403).json({
+        error: "Apenas o Super Admin autenticado pode excluir uma empresa.",
+      });
+    }
+
+    const { data: existingTenant } = await supabaseAdmin
+      .from("tenants")
+      .select("*")
+      .eq("id", id)
+      .maybeSingle();
+
+    const isMissingRelationOrColErr = (err: any): boolean => {
+      if (!err) return false;
+      const code = String(err.code || "");
+      const msg = String(err.message || "");
+      return (
+        code === "42P01" ||
+        code === "42703" ||
+        code === "PGRST204" ||
+        code === "PGRST205" ||
+        /does not exist|Could not find the table|Could not find the '[^']+' column|schema cache/i.test(msg)
+      );
+    };
+
+    const safeDeleteEq = async (table: string, column: string, value: string) => {
+      try {
+        const { error } = await supabaseAdmin.from(table).delete().eq(column, value);
+        if (error && !isMissingRelationOrColErr(error)) {
+          console.warn(`[DELETE TENANT ${id}] Aviso ao limpar ${table}.${column}:`, error.message);
+        }
+      } catch (err: any) {
+        console.warn(`[DELETE TENANT ${id}] Exceção ao limpar ${table}.${column}:`, err?.message || err);
+      }
+    };
+
+    const safeDeleteIn = async (table: string, column: string, values: string[]) => {
+      if (!values.length) return;
+      const chunkSize = 200;
+      for (let i = 0; i < values.length; i += chunkSize) {
+        const chunk = values.slice(i, i + chunkSize);
+        try {
+          const { error } = await supabaseAdmin.from(table).delete().in(column, chunk);
+          if (error && !isMissingRelationOrColErr(error)) {
+            console.warn(`[DELETE TENANT ${id}] Aviso ao limpar ${table}.${column} IN:`, error.message);
+          }
+        } catch (err: any) {
+          console.warn(`[DELETE TENANT ${id}] Exceção ao limpar ${table}.${column} IN:`, err?.message || err);
+        }
+      }
+    };
+
+    const safeSelectIds = async (table: string, column: string, value: string): Promise<string[]> => {
+      try {
+        const { data, error } = await supabaseAdmin.from(table).select("id").eq(column, value);
+        if (error || !Array.isArray(data)) return [];
+        return data.map((r: any) => String(r?.id || "")).filter(Boolean);
+      } catch (_) {
+        return [];
+      }
+    };
+
+    // 1. Coletar IDs pais para remoção em cascata segura (netos -> filhos -> pai)
+    const [
+      orderIds,
+      routeIdsOrigin,
+      routeIdsTenant,
+      convIdsStore,
+      convIdsTenant,
+      inboxIdsStore,
+      inboxIdsTenant,
+      teamIdsStore,
+      teamIdsTenant,
+    ] = await Promise.all([
+      safeSelectIds("orders", "tenant_id", id),
+      safeSelectIds("delivery_routes", "origin_tenant_id", id),
+      safeSelectIds("delivery_routes", "tenant_id", id),
+      safeSelectIds("chat_conversations", "store_id", id),
+      safeSelectIds("chat_conversations", "tenant_id", id),
+      safeSelectIds("inboxes", "store_id", id),
+      safeSelectIds("inboxes", "tenant_id", id),
+      safeSelectIds("chat_teams", "store_id", id),
+      safeSelectIds("chat_teams", "tenant_id", id),
+    ]);
+
+    const routeIds = Array.from(new Set([...routeIdsOrigin, ...routeIdsTenant]));
+    const convIds = Array.from(new Set([...convIdsStore, ...convIdsTenant]));
+    const inboxIds = Array.from(new Set([...inboxIdsStore, ...inboxIdsTenant]));
+    const teamIds = Array.from(new Set([...teamIdsStore, ...teamIdsTenant]));
+
+    // 2. Remover registros netos
+    await safeDeleteIn("order_items", "order_id", orderIds);
+    await safeDeleteIn("delivery_route_stops", "order_id", orderIds);
+    await safeDeleteIn("delivery_route_stops", "route_id", routeIds);
+    await safeDeleteIn("chat_messages", "conversation_id", convIds);
+    await safeDeleteIn("chat_conversation_labels", "conversation_id", convIds);
+    await safeDeleteIn("chat_csat_surveys", "conversation_id", convIds);
+    await safeDeleteIn("inbox_members", "inbox_id", inboxIds);
+    await safeDeleteIn("inbox_teams", "inbox_id", inboxIds);
+    await safeDeleteIn("chat_inbox_members", "inbox_id", inboxIds);
+    await safeDeleteIn("chat_team_members", "team_id", teamIds);
+
+    // 3. Remover tabelas dependentes diretas (atendimento, entregas, vitrine, integrações, backups, logs e usuários)
+    const directCleanupPairs: Array<[string, string]> = [
+      // Atendimento / Chat / WhatsApp
+      ["chat_messages", "store_id"],
+      ["chat_messages", "tenant_id"],
+      ["chat_conversation_labels", "store_id"],
+      ["chat_csat_surveys", "store_id"],
+      ["chat_csat_surveys", "tenant_id"],
+      ["chat_conversations", "store_id"],
+      ["chat_conversations", "tenant_id"],
+      ["chat_contacts", "store_id"],
+      ["chat_contacts", "tenant_id"],
+      ["chat_team_members", "store_id"],
+      ["chat_teams", "store_id"],
+      ["chat_teams", "tenant_id"],
+      ["chat_labels", "store_id"],
+      ["chat_labels", "tenant_id"],
+      ["chat_inbox_members", "store_id"],
+      ["inbox_members", "store_id"],
+      ["inbox_teams", "store_id"],
+      ["inboxes", "store_id"],
+      ["inboxes", "tenant_id"],
+      ["canned_responses", "store_id"],
+      ["canned_responses", "tenant_id"],
+      ["chat_analytics_settings", "store_id"],
+      ["chat_analytics_settings", "tenant_id"],
+      ["chat_store_goals", "store_id"],
+      ["chat_store_goals", "tenant_id"],
+      ["csat_ratings", "store_id"],
+      ["csat_ratings", "tenant_id"],
+      ["whatsapp_instances", "store_id"],
+      ["whatsapp_instances", "tenant_id"],
+      // Entregas
+      ["delivery_route_stops", "tenant_id"],
+      ["delivery_routes", "origin_tenant_id"],
+      ["delivery_routes", "tenant_id"],
+      ["courier_locations", "tenant_id"],
+      ["delivery_addresses", "tenant_id"],
+      // Pedidos, Produtos, Promoções e Vitrine
+      ["order_items", "tenant_id"],
+      ["orders", "tenant_id"],
+      ["products", "tenant_id"],
+      ["product_price_rules", "tenant_id"],
+      ["promotions", "tenant_id"],
+      ["coupons", "tenant_id"],
+      ["medical_prescriptions", "tenant_id"],
+      ["push_subscriptions", "tenant_id"],
+      ["story_posts", "store_id"],
+      ["story_posts", "tenant_id"],
+      ["story_automation_settings", "store_id"],
+      ["story_automation_settings", "tenant_id"],
+      ["store_analytics", "tenant_id"],
+      // Gateways, Integrações, Backups, Logs e Usuários
+      ["tenant_payment_gateways", "tenant_id"],
+      ["agent_integrations", "tenant_id"],
+      ["integration_logs", "tenant_id"],
+      ["backupschedules", "tenant_id"],
+      ["backuplogs", "tenant_id"],
+      ["tenant_backups", "tenant_id"],
+      ["app_reviews", "tenant_id"],
+      ["pharmacy_stats", "tenant_id"],
+      ["search_logs", "tenant_id"],
+      ["access_logs", "tenant_id"],
+      ["contacts", "tenant_id"],
+      ["department_access", "tenant_id"],
+      ["tenant_users", "tenant_id"],
+      ["profiles", "tenant_id"],
+    ];
+
+    for (const [table, col] of directCleanupPairs) {
+      await safeDeleteEq(table, col, id);
+    }
+
+    // Desvincular filiais caso esta empresa fosse matriz de alguma rede
+    try {
+      await supabaseAdmin.from("tenants").update({ network_id: null }).eq("network_id", id);
+    } catch (_) {}
+
+    // 4. Excluir efetivamente o registro da empresa na tabela tenants via supabaseAdmin e validar deleção
+    const { data: deletedRows, error: tenantDeleteError } = await supabaseAdmin
       .from("tenants")
       .delete()
-      .eq("id", id);
-    if (error) throw error;
-    res.json({ success: true });
+      .eq("id", id)
+      .select("id");
+
+    if (tenantDeleteError) {
+      console.error(`[DELETE TENANT ${id}] Falha ao excluir registro em tenants:`, tenantDeleteError);
+      return res.status(500).json({
+        error: `Falha ao excluir empresa na tabela tenants: ${tenantDeleteError.message}`,
+        code: tenantDeleteError.code || undefined,
+      });
+    }
+
+    const { data: stillExists, error: verifyErr } = await supabaseAdmin
+      .from("tenants")
+      .select("id")
+      .eq("id", id)
+      .maybeSingle();
+
+    if (verifyErr) {
+      console.error(`[DELETE TENANT ${id}] Erro ao confirmar remoção em tenants:`, verifyErr);
+      return res.status(500).json({
+        error: `Não foi possível confirmar a remoção da empresa: ${verifyErr.message}`,
+      });
+    }
+
+    if (stillExists) {
+      console.error(`[DELETE TENANT ${id}] Registro ainda existe em tenants após delete!`);
+      return res.status(500).json({
+        error: "A empresa não pôde ser removida da tabela tenants. Verifique vínculos de chave estrangeira.",
+      });
+    }
+
+    // 5. Invalidar imediatamente todos os caches em memória do servidor (RAM, SSR, sitemaps, feeds, agente)
+    invalidateTenantCaches(id, existingTenant);
+
+    console.log(
+      `[DELETE TENANT] Empresa excluída com sucesso e caches invalidados: id=${id}, slug=${existingTenant?.slug || "-"}, deletedRows=${Array.isArray(deletedRows) ? deletedRows.length : 0}`
+    );
+
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+    res.json({
+      success: true,
+      deletedId: id,
+      deletedCount: Array.isArray(deletedRows) ? deletedRows.length : 0,
+    });
   } catch (e: any) {
-    res.status(500).json({ error: e.message });
+    console.error("[DELETE TENANT ERROR]:", e?.message || e);
+    res.status(500).json({ error: e?.message || "Erro interno ao excluir empresa." });
   }
 });
 
@@ -13771,6 +14222,16 @@ interface AgentTenantResolution {
 }
 
 const agentTenantResolutionCache = new Map<string, { tenant: any; matchedToken: string | null; expiresAt: number }>();
+registerTenantCacheInvalidator((tenantId, tenantObj) => {
+  if (tenantId) agentTenantResolutionCache.delete(tenantId);
+  if (tenantObj?.slug) agentTenantResolutionCache.delete(String(tenantObj.slug));
+  if (tenantObj?.integration_token) agentTenantResolutionCache.delete(String(tenantObj.integration_token));
+  for (const [k, v] of Array.from(agentTenantResolutionCache.entries())) {
+    if (String(v?.tenant?.id || "") === tenantId) {
+      agentTenantResolutionCache.delete(k);
+    }
+  }
+});
 const AGENT_TENANT_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutos
 const lastAgentHeartbeatDbWriteMap = new Map<string, number>();
 
@@ -14920,6 +15381,9 @@ interface CachedProductDeltaEntry {
 }
 
 const tenantProductHashCache = new Map<string, Map<string, CachedProductDeltaEntry>>();
+registerTenantCacheInvalidator((tenantId) => {
+  if (tenantId) tenantProductHashCache.delete(tenantId);
+});
 
 const normalizeDeltaPrice = (val: any): string => {
   if (val === null || val === undefined || val === "") return "0.00";
@@ -15256,6 +15720,9 @@ const tenantPriceRulesCache = new Map<
   string,
   { rules: ProductPriceDivisorRule[]; expiresAt: number }
 >();
+registerTenantCacheInvalidator((tenantId) => {
+  if (tenantId) tenantPriceRulesCache.delete(tenantId);
+});
 const PRICE_RULES_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutos
 
 const DEFAULT_GLOBAL_PRICE_DIVISOR_RULES: ProductPriceDivisorRule[] = [
@@ -29857,7 +30324,17 @@ async function startServer() {
             const hostIdentifier =
               pathSlug || (isSubdomain ? lowerHost.split(".")[0] : !isMainRootHost ? lowerHost : "");
             if (hostIdentifier) {
-              const meta = await withSeoTimeout(getTenantMetaRecord(hostIdentifier, req), SEO_LOOKUP_TIMEOUT_MS);
+              const metaRes = await getTenantMetaRecordWithStatus(hostIdentifier, req);
+              if (metaRes.status === "not_found") {
+                res.setHeader("X-SEO-Injected", "store-404");
+                res.setHeader("X-Robots-Tag", "noindex, nofollow");
+                res.setHeader("Content-Type", "text/html; charset=utf-8");
+                res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate, max-age=0, s-maxage=0");
+                res.setHeader("CDN-Cache-Control", "no-store");
+                res.setHeader("Vercel-CDN-Cache-Control", "no-store");
+                return res.status(404).send(renderStoreUnavailableHtml());
+              }
+              const meta = metaRes.status === "found" ? metaRes.meta : null;
               if (meta) {
                 if (meta.isBlockedOrExpired || meta.isMissingProduct) {
                   res.setHeader("X-SEO-Injected", meta.isMissingProduct ? "product-404" : "store-404");

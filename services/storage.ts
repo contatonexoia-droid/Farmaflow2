@@ -623,20 +623,46 @@ export const getTenants = async (): Promise<PharmacyConfig[]> => {
   }
 };
 
-export const getTenantByHostname = async (hostname: string): Promise<PharmacyConfig | null> => {
+export type PublicTenantResolutionResult =
+  | { status: "found"; tenant: PharmacyConfig }
+  | { status: "not_found"; deleted?: boolean }
+  | { status: "error" };
+
+export const resolvePublicTenant = async (
+  identifier: string,
+): Promise<PublicTenantResolutionResult> => {
+  const clean = String(identifier || "").trim();
+  if (!clean) return { status: "not_found", deleted: true };
   try {
-    const res = await fetch(`/api/v1/resolve-tenant?hostname=${encodeURIComponent(hostname)}`);
+    const res = await fetch(
+      `/api/v1/resolve-tenant?hostname=${encodeURIComponent(clean)}`,
+      { cache: "no-store" },
+    );
     if (res.ok) {
       const json = await res.json();
-      if (!json.error && json.tenant) {
-        return mapDbTenantToApp(json.tenant);
+      if (!json?.error && json?.tenant) {
+        return { status: "found", tenant: mapDbTenantToApp(json.tenant) };
       }
+      return { status: "not_found", deleted: true };
     }
-    return null;
+    if (res.status === 404 || res.status === 410) {
+      let deleted = true;
+      try {
+        const json = await res.json();
+        if (typeof json?.deleted === "boolean") deleted = json.deleted;
+      } catch (_) {}
+      return { status: "not_found", deleted };
+    }
+    return { status: "error" };
   } catch (e) {
-    console.warn("Failed to resolve tenant by hostname:", e);
-    return null;
+    console.warn("Failed to resolve public tenant:", e);
+    return { status: "error" };
   }
+};
+
+export const getTenantByHostname = async (hostname: string): Promise<PharmacyConfig | null> => {
+  const res = await resolvePublicTenant(hostname);
+  return res.status === "found" ? res.tenant : null;
 };
 
 export interface SearchLog {
@@ -1130,21 +1156,41 @@ export const saveTenant = async (
 export const deleteTenant = async (id: string) => {
   if (!isSupabaseConfigured()) throw new Error("CONFIG_MISSING");
   try {
+    let authToken = "";
     try {
-      const res = await fetch(`/api/v1/tenants/admin/${encodeURIComponent(id)}`, {
-        method: "DELETE",
-      });
-      const data = await res.json();
-      if (res.ok && !data.error) return;
-    } catch (err) {
-      console.warn("API proxy delete falhou, tentando fallback direto", err);
+      const { data: sessionData } = await supabase.auth.getSession();
+      authToken = sessionData?.session?.access_token || "";
+      if (!authToken && typeof localStorage !== "undefined") {
+        const rawSess = localStorage.getItem("ff_session");
+        if (rawSess) {
+          const parsedSess = JSON.parse(rawSess);
+          authToken = parsedSess?.access_token || "";
+        }
+      }
+    } catch (_) {}
+
+    const headers: Record<string, string> = {};
+    if (authToken) {
+      headers["Authorization"] = `Bearer ${authToken}`;
     }
 
-    // Fallback: Acesso direto
-    await supabase.from("products").delete().eq("tenant_id", id);
-    await supabase.from("orders").delete().eq("tenant_id", id);
-    const { error } = await supabase.from("tenants").delete().eq("id", id);
-    if (error) throw error;
+    const res = await fetch(`/api/v1/tenants/admin/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+      headers,
+      cache: "no-store",
+    });
+
+    let data: any = null;
+    try {
+      data = await res.json();
+    } catch (_) {}
+
+    if (!res.ok || data?.error || data?.success !== true) {
+      throw new Error(
+        data?.error ||
+          `Falha ao excluir empresa no servidor (HTTP ${res.status}). Nenhum registro foi ocultado localmente.`,
+      );
+    }
   } catch (e: any) {
     handleNetworkError(e, "Excluir Empresa");
     throw e;
