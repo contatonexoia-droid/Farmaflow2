@@ -24794,10 +24794,302 @@ const LIGHT_CHAT_MESSAGES_SELECT_FULL =
 const LIGHT_CHAT_MESSAGES_SELECT_CORE =
   "id, conversation_id, sender_type, content, media_type, is_private, created_at";
 
-app.get("/api/v1/chat/messages", async (req, res) => {
+let chatConvLastReadAtMissingUntil = 0;
+
+async function markConversationReadInDb(conversationId: string): Promise<{ ok: boolean; id: string; unread_count: number }> {
+  const cleanId = String(conversationId || "").trim();
+  if (!cleanId) return { ok: false, id: cleanId, unread_count: 0 };
+
+  const nowIso = new Date().toISOString();
+  const shouldTryLastReadAt = Date.now() >= chatConvLastReadAtMissingUntil;
+
+  if (shouldTryLastReadAt) {
+    const { error } = await supabaseAdmin
+      .from("chat_conversations")
+      .update({ unread_count: 0, last_read_at: nowIso })
+      .eq("id", cleanId);
+
+    if (!error) {
+      return { ok: true, id: cleanId, unread_count: 0 };
+    }
+
+    const code = String((error as any)?.code || "");
+    const msg = String(error.message || "");
+    const isMissingLastReadCol =
+      code === "42703" ||
+      code === "PGRST204" ||
+      (/last_read_at/i.test(msg) && /does not exist|Could not find|schema cache/i.test(msg));
+
+    if (isMissingLastReadCol) {
+      chatConvLastReadAtMissingUntil = Date.now() + 30 * 60 * 1000;
+    } else {
+      console.warn(`[Chat API][READ] Aviso ao atualizar unread_count/last_read_at (${cleanId}):`, msg);
+    }
+  }
+
+  const { error: fallbackErr } = await supabaseAdmin
+    .from("chat_conversations")
+    .update({ unread_count: 0 })
+    .eq("id", cleanId);
+
+  if (fallbackErr) {
+    throw fallbackErr;
+  }
+
+  return { ok: true, id: cleanId, unread_count: 0 };
+}
+
+async function authorizeChatReadOrMessagesAccess(
+  req: express.Request,
+  conversationId: string
+): Promise<{ allowed: boolean; status?: number; error?: string; convStoreId?: string }> {
+  const requestedStoreId = String(
+    req.query.tenantId ||
+      req.query.storeId ||
+      req.body?.tenantId ||
+      req.body?.storeId ||
+      req.headers["x-tenant-id"] ||
+      "default"
+  ).trim();
+  const userId = String(
+    req.query.userId || req.body?.userId || req.headers["x-user-id"] || ""
+  ).trim() || undefined;
+  const rawRole = String(
+    req.query.role || req.body?.role || req.headers["x-user-role"] || ""
+  ).trim().toLowerCase();
+  const authHeader = req.headers["authorization"] as string | undefined;
+
+  if (
+    rawRole.includes("courier") ||
+    rawRole.includes("entregador") ||
+    rawRole.includes("motoboy")
+  ) {
+    return {
+      allowed: false,
+      status: 403,
+      error: "Perfil de entregador não possui acesso à Central de Chat.",
+    };
+  }
+
+  // Busca leve da conversa via supabaseAdmin para validar store_id e existência
+  let convRow: any = null;
+  try {
+    const { data, error } = await supabaseAdmin
+      .from("chat_conversations")
+      .select("id, store_id, inbox_id, team_id, assigned_user_id, bot_handoff_reason")
+      .eq("id", conversationId)
+      .maybeSingle();
+    if (!error && data) convRow = data;
+  } catch (_) {}
+
+  if (!convRow) {
+    try {
+      convRow = await chatStore.getConversationById(conversationId);
+    } catch (_) {}
+  }
+
+  if (!convRow) {
+    return { allowed: false, status: 404, error: "Conversa não encontrada." };
+  }
+
+  const convStoreId = String(convRow.store_id || convRow.tenant_id || requestedStoreId || "default").trim();
+
+  // Identifica Super Admin pelo token/email ou role
+  let bearerActorEmail = "";
+  let isSuperAdminActor = rawRole === "super_admin" || rawRole === "superadmin";
+  if (authHeader && authHeader.toLowerCase().startsWith("bearer ")) {
+    const token = authHeader.slice(7).trim();
+    if (token && token !== "undefined" && token !== "null") {
+      try {
+        const { data: authUserData } = await supabaseAdmin.auth.getUser(token);
+        const u = authUserData?.user;
+        if (u) {
+          bearerActorEmail = String(u.email || "").toLowerCase().trim();
+          const metaRole = String(u.user_metadata?.role || "").toLowerCase().trim();
+          if (
+            metaRole.includes("courier") ||
+            metaRole.includes("entregador") ||
+            metaRole.includes("motoboy")
+          ) {
+            return {
+              allowed: false,
+              status: 403,
+              error: "Perfil de entregador não possui acesso à Central de Chat.",
+            };
+          }
+          if (OPERATOR_SUPER_ADMIN_EMAILS.has(bearerActorEmail) || metaRole === "super_admin") {
+            isSuperAdminActor = true;
+          }
+        }
+      } catch (_) {}
+    }
+  }
+
+  const [opCtx, convStoreCandidates, requestedStoreCandidates] = await Promise.all([
+    resolveOperatorAccessContext(
+      convStoreId,
+      userId,
+      rawRole || undefined,
+      authHeader,
+      req.headers["x-user-id"] as string | undefined,
+      req.headers["x-user-role"] as string | undefined
+    ),
+    convStoreId && convStoreId !== "default"
+      ? resolveStoreCandidateIdsCached(convStoreId)
+      : Promise.resolve([] as string[]),
+    requestedStoreId && requestedStoreId !== "default" && requestedStoreId.toUpperCase() !== "ALL"
+      ? resolveStoreCandidateIdsCached(requestedStoreId)
+      : Promise.resolve([] as string[]),
+  ]);
+
+  // Verifica isolamento multi-tenant (UUID + slug + rede autorizada)
+  if (
+    !isSuperAdminActor &&
+    requestedStoreId &&
+    requestedStoreId !== "default" &&
+    convStoreId !== requestedStoreId
+  ) {
+    const reqSet = new Set<string>();
+    for (const s of [requestedStoreId, ...requestedStoreCandidates]) {
+      if (!s) continue;
+      reqSet.add(s.toLowerCase());
+      reqSet.add(normalizeOperatorStoreKey(s));
+    }
+    const convSet = new Set<string>();
+    for (const s of [convStoreId, ...convStoreCandidates]) {
+      if (!s) continue;
+      convSet.add(s.toLowerCase());
+      convSet.add(normalizeOperatorStoreKey(s));
+    }
+
+    const sameStoreVariant = Array.from(convSet).some((c) => reqSet.has(c));
+
+    if (!sameStoreVariant) {
+      let sameNetworkAuthorized = false;
+
+      const opTenantNorms = new Set(
+        (opCtx.operatorTenantIds || []).map((t) => normalizeOperatorStoreKey(t)).filter(Boolean)
+      );
+      if (Array.from(convSet).some((c) => opTenantNorms.has(c))) {
+        sameNetworkAuthorized = true;
+      }
+
+      if (!sameNetworkAuthorized && requestedStoreId.toUpperCase() !== "ALL") {
+        const allTenantIdsToLookup = Array.from(
+          new Set([...requestedStoreCandidates, ...convStoreCandidates, requestedStoreId, convStoreId].filter(Boolean))
+        );
+
+        let tenantRows = await fetchTenantRowsLight((cols) =>
+          supabaseAdmin.from("tenants").select(cols).in("id", allTenantIdsToLookup)
+        );
+        if (tenantRows.length < 2) {
+          try {
+            const slugRows = await fetchTenantRowsLight((cols) =>
+              supabaseAdmin.from("tenants").select(cols).in("slug", allTenantIdsToLookup)
+            );
+            const seenIds = new Set(tenantRows.map((t) => t.id));
+            for (const sr of slugRows) {
+              if (!seenIds.has(sr.id)) {
+                tenantRows.push(sr);
+                seenIds.add(sr.id);
+              }
+            }
+          } catch (_) {}
+        }
+
+        const matchesReqTenant = (t: MatrixNetworkStoreRecord) =>
+          reqSet.has(t.id.toLowerCase()) ||
+          reqSet.has(normalizeOperatorStoreKey(t.id)) ||
+          (t.slug ? reqSet.has(t.slug.toLowerCase()) : false);
+
+        const matchesConvTenant = (t: MatrixNetworkStoreRecord) =>
+          convSet.has(t.id.toLowerCase()) ||
+          convSet.has(normalizeOperatorStoreKey(t.id)) ||
+          (t.slug ? convSet.has(t.slug.toLowerCase()) : false);
+
+        const reqTenantRow = tenantRows.find(matchesReqTenant);
+        const convTenantRow = tenantRows.find(matchesConvTenant);
+
+        if (reqTenantRow && convTenantRow) {
+          const reqMasterKey = normalizeOperatorStoreKey(reqTenantRow.network_id || reqTenantRow.id);
+          const convMasterKey = normalizeOperatorStoreKey(convTenantRow.network_id || convTenantRow.id);
+          const sharesNetwork = Boolean(reqMasterKey) && Boolean(convMasterKey) && reqMasterKey === convMasterKey;
+          const actorMatchesMasterEmail =
+            Boolean(bearerActorEmail) &&
+            (reqTenantRow.admin_email === bearerActorEmail || convTenantRow.admin_email === bearerActorEmail);
+          const isReqMasterOrMatrixAdmin =
+            !opCtx.isOperator &&
+            (reqTenantRow.is_network_master ||
+              normalizeOperatorStoreKey(convTenantRow.network_id || "") ===
+                normalizeOperatorStoreKey(reqTenantRow.id) ||
+              actorMatchesMasterEmail);
+
+          if (sharesNetwork && isReqMasterOrMatrixAdmin) {
+            sameNetworkAuthorized = true;
+          }
+        }
+      }
+
+      if (!sameNetworkAuthorized) {
+        return {
+          allowed: false,
+          status: 403,
+          error: "Acesso negado: esta conversa pertence a outra loja.",
+        };
+      }
+    }
+  }
+
+  // Para operadores restritos, valida também permissão de inbox/atribuição
+  if (opCtx.isOperator) {
+    const opCheck = await verifyOperatorConversationAccess({
+      storeId: convStoreId,
+      conversationId,
+      userId,
+      userRole: rawRole || undefined,
+      authHeader,
+      headerUserId: req.headers["x-user-id"] as string | undefined,
+      headerUserRole: req.headers["x-user-role"] as string | undefined,
+      deniedErrorMessage: "Permissão negada para acessar esta conversa.",
+    });
+    if (!opCheck.allowed) {
+      return {
+        allowed: false,
+        status: opCheck.status || 403,
+        error: opCheck.error || "Permissão negada para acessar esta conversa.",
+      };
+    }
+  }
+
+  return { allowed: true, convStoreId };
+}
+
+// Endpoint dedicado para marcar conversa como lida (persistência real via supabaseAdmin)
+app.post("/api/v1/chat/conversations/:id/read", async (req, res) => {
+  try {
+    const conversationId = String(req.params.id || "").trim();
+    if (!conversationId) {
+      return res.status(400).json({ error: "conversationId é obrigatório." });
+    }
+
+    const authCheck = await authorizeChatReadOrMessagesAccess(req, conversationId);
+    if (!authCheck.allowed) {
+      return res.status(authCheck.status || 403).json({ error: authCheck.error || "Permissão negada." });
+    }
+
+    const result = await markConversationReadInDb(conversationId);
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+    return res.json(result);
+  } catch (err: any) {
+    console.error("[Chat API][ERROR /conversations/:id/read]:", err?.message || err);
+    return res.status(500).json({ error: err?.message || "Erro ao marcar conversa como lida." });
+  }
+});
+
+const handleGetChatMessages = async (req: express.Request, res: express.Response) => {
   const tStart = Date.now();
   try {
-    const conversationId = String(req.query.conversationId || "").trim();
+    const conversationId = String(req.params.id || req.query.conversationId || "").trim();
     if (!conversationId) {
       return res.status(400).json({ error: "conversationId é obrigatório" });
     }
@@ -24805,29 +25097,55 @@ app.get("/api/v1/chat/messages", async (req, res) => {
     const storeId = (req.query.tenantId as string) || (req.query.storeId as string) || (req.headers["x-tenant-id"] as string) || "default";
     const userId = (req.query.userId as string) || (req.headers["x-user-id"] as string) || undefined;
     const userRole = (req.query.role as string) || (req.headers["x-user-role"] as string) || undefined;
+    const rawRoleLower = String(userRole || "").trim().toLowerCase();
+    if (
+      rawRoleLower.includes("courier") ||
+      rawRoleLower.includes("entregador") ||
+      rawRoleLower.includes("motoboy")
+    ) {
+      return res.status(403).json({ error: "Perfil de entregador não possui acesso à Central de Chat." });
+    }
+
     const authHeader = req.headers["authorization"] as string | undefined;
     const requestedLimitRaw = Number(req.query.limit || 80);
     const safeLimit = Number.isFinite(requestedLimitRaw)
       ? Math.max(20, Math.min(80, Math.floor(requestedLimitRaw)))
       : 80;
 
+    // Suporte opcional a sync incremental (?after=<ISO_TIMESTAMP>) e marcação de leitura (?markRead=true)
+    const rawAfter = String(req.query.after || "").trim();
+    let validAfterIso: string | null = null;
+    if (rawAfter) {
+      const parsedAfter = new Date(rawAfter);
+      if (!Number.isNaN(parsedAfter.getTime())) {
+        validAfterIso = parsedAfter.toISOString();
+      }
+    }
+    const shouldMarkRead =
+      String(req.query.markRead || "").trim().toLowerCase() === "true" ||
+      String(req.query.markRead || "").trim() === "1";
+
     // PROJEÇÃO LEVE OBRIGATÓRIA: NUNCA seleciona `media_url` no SELECT de listagem para evitar leitura TOAST
     // de dezenas de megabytes de Base64 (ex.: data:video/mp4;base64,...) no PostgreSQL.
     const fetchLightMessagesFromDb = async () => {
-      const firstTry = await supabaseAdmin
+      let q1 = supabaseAdmin
         .from("chat_messages")
         .select(LIGHT_CHAT_MESSAGES_SELECT_FULL)
-        .eq("conversation_id", conversationId)
-        .order("created_at", { ascending: false })
-        .limit(safeLimit);
+        .eq("conversation_id", conversationId);
+      if (validAfterIso) {
+        q1 = q1.gte("created_at", validAfterIso);
+      }
+      const firstTry = await q1.order("created_at", { ascending: false }).limit(safeLimit);
       if (!firstTry.error) return firstTry;
 
-      return supabaseAdmin
+      let q2 = supabaseAdmin
         .from("chat_messages")
         .select(LIGHT_CHAT_MESSAGES_SELECT_CORE)
-        .eq("conversation_id", conversationId)
-        .order("created_at", { ascending: false })
-        .limit(safeLimit);
+        .eq("conversation_id", conversationId);
+      if (validAfterIso) {
+        q2 = q2.gte("created_at", validAfterIso);
+      }
+      return q2.order("created_at", { ascending: false }).limit(safeLimit);
     };
 
     const [accessCheck, dbQuery] = await Promise.all([
@@ -24847,6 +25165,16 @@ app.get("/api/v1/chat/messages", async (req, res) => {
     if (!accessCheck.allowed) {
       return res.status(accessCheck.status || 403).json({ error: accessCheck.error });
     }
+
+    if (shouldMarkRead) {
+      try {
+        await markConversationReadInDb(conversationId);
+      } catch (readErr: any) {
+        console.warn(`[Chat API][messages markRead] Aviso (${conversationId}):`, readErr?.message || readErr);
+      }
+    }
+
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
 
     if (!dbQuery.error && Array.isArray(dbQuery.data)) {
       const chronological = [...dbQuery.data].reverse().map((row: any) => {
@@ -24917,11 +25245,17 @@ app.get("/api/v1/chat/messages", async (req, res) => {
       if (totalMs > 1000) {
         console.warn(`[Chat API][SLOW /messages] total=${totalMs}ms conv=${conversationId} count=${chronological.length}`);
       }
-      return res.json({ data: chronological });
+      return res.json({ data: chronological, incremental: Boolean(validAfterIso) });
     }
 
     const messages = await chatStore.getMessages(conversationId);
-    const sanitizedFallback = messages.slice(-safeLimit).map((m: any) => {
+    const filteredFallback = validAfterIso
+      ? messages.filter((m: any) => {
+          const ts = m?.created_at ? new Date(m.created_at).getTime() : 0;
+          return ts >= new Date(validAfterIso!).getTime();
+        })
+      : messages;
+    const sanitizedFallback = filteredFallback.slice(-safeLimit).map((m: any) => {
       const rawUrl = m.media_url || m.mediaUrl;
       const isLargeOrStreamMedia =
         typeof rawUrl === "string" &&
@@ -24935,14 +25269,17 @@ app.get("/api/v1/chat/messages", async (req, res) => {
         mediaUrl: cleanUrl,
       };
     });
-    return res.json({ data: sanitizedFallback });
+    return res.json({ data: sanitizedFallback, incremental: Boolean(validAfterIso) });
   } catch (err: any) {
     console.error("[Chat API][ERROR /messages]:", err?.message || err);
     if (!res.headersSent) {
       return res.status(500).json({ error: err?.message || "Erro ao carregar mensagens." });
     }
   }
-});
+};
+
+app.get("/api/v1/chat/messages", handleGetChatMessages);
+app.get("/api/v1/chat/conversations/:id/messages", handleGetChatMessages);
 
 // Endpoint autenticado para servir mídia de mensagem sob demanda (streaming binário com suporte a Range 206 ou JSON)
 app.get("/api/v1/chat/messages/:messageId/media", async (req, res) => {
@@ -25266,12 +25603,23 @@ app.post("/api/v1/chat/send", requireChatEnabled, async (req, res) => {
         timestampIso: (message as any)?.created_at || new Date().toISOString(),
         markReengaged: shouldMarkReengaged,
       });
-      if (conversation && slaTsPatch) {
-        (conversation as any).first_human_response_at =
-          (conversation as any).first_human_response_at || slaTsPatch.first_human_response_at;
-        (conversation as any).last_agent_message_at = slaTsPatch.last_agent_message_at;
-        if (slaTsPatch.reengaged_at) {
-          (conversation as any).reengaged_at = slaTsPatch.reengaged_at;
+
+      // Garante unread_count = 0 no banco via supabaseAdmin sempre que o atendente envia resposta real ao cliente
+      try {
+        await markConversationReadInDb(conversation_id);
+      } catch (readErr: any) {
+        console.warn(`[Chat API][SEND] Aviso ao zerar unread_count (${conversation_id}):`, readErr?.message || readErr);
+      }
+
+      if (conversation) {
+        (conversation as any).unread_count = 0;
+        if (slaTsPatch) {
+          (conversation as any).first_human_response_at =
+            (conversation as any).first_human_response_at || slaTsPatch.first_human_response_at;
+          (conversation as any).last_agent_message_at = slaTsPatch.last_agent_message_at;
+          if (slaTsPatch.reengaged_at) {
+            (conversation as any).reengaged_at = slaTsPatch.reengaged_at;
+          }
         }
       }
 

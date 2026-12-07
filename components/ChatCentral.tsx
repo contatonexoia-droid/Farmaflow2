@@ -359,10 +359,10 @@ const deduplicateChatMessages = (list: any[]): any[] => {
         content: mergedDeleted
           ? (item.is_private || existing.is_private ? '🚫 Nota interna apagada' : '🚫 Mensagem apagada')
           : item.content,
-        mediaUrl: mergedDeleted ? undefined : (item.mediaUrl || item.media_url || existing.mediaUrl || existing.media_url),
-        media_url: mergedDeleted ? undefined : (item.media_url || item.mediaUrl || existing.media_url || existing.mediaUrl),
-        url: mergedDeleted ? undefined : (item.url || existing.url),
-        file_url: mergedDeleted ? undefined : (item.file_url || existing.file_url),
+        mediaUrl: mergedDeleted ? undefined : (existing.mediaUrl || existing.media_url || item.mediaUrl || item.media_url),
+        media_url: mergedDeleted ? undefined : (existing.media_url || existing.mediaUrl || item.media_url || item.mediaUrl),
+        url: mergedDeleted ? undefined : (existing.url || item.url),
+        file_url: mergedDeleted ? undefined : (existing.file_url || item.file_url),
         media_type: mergedDeleted ? 'text' : (item.media_type || item.mediaType || existing.media_type || existing.mediaType),
         mediaType: mergedDeleted ? 'text' : (item.mediaType || item.media_type || existing.mediaType || existing.media_type),
         reaction: mergedDeleted ? null : (item.reaction !== undefined ? item.reaction : existing.reaction),
@@ -381,7 +381,15 @@ const deduplicateChatMessages = (list: any[]): any[] => {
     }
   }
 
-  return result;
+  return result
+    .map((m, idx) => ({ m, idx, ts: m?.created_at ? new Date(m.created_at).getTime() : 0 }))
+    .sort((a, b) => {
+      const tsA = Number.isFinite(a.ts) ? a.ts : 0;
+      const tsB = Number.isFinite(b.ts) ? b.ts : 0;
+      if (tsA !== tsB) return tsA - tsB;
+      return a.idx - b.idx;
+    })
+    .map((entry) => entry.m);
 };
 
 export const ChatCentral = ({
@@ -487,6 +495,69 @@ export const ChatCentral = ({
   const lastTransitionedConvIdRef = useRef<string | null>(null);
   const selectedConversationId = selectedConversation?.id ? String(selectedConversation.id) : null;
   const [messagesFetchError, setMessagesFetchError] = useState<string | null>(null);
+  const lastLoadedMessageAtRef = useRef<string | null>(null);
+  const lastLoadedMessageContentRef = useRef<string>('');
+  const pendingMessageSyncRef = useRef<boolean>(false);
+  const lastReadAckRef = useRef<Map<string, { readAtMs: number; lastMessageAt: string | null }>>(new Map());
+  const lastReadSentKeyRef = useRef<Map<string, string>>(new Map());
+  const readRequestInFlightRef = useRef<Set<string>>(new Set());
+  const isNearBottomRef = useRef<boolean>(true);
+  const [showNewMessageJumpBtn, setShowNewMessageJumpBtn] = useState(false);
+
+  const parseTimestampMs = (ts: any): number => {
+    if (!ts) return 0;
+    const ms = new Date(ts).getTime();
+    return Number.isFinite(ms) ? ms : 0;
+  };
+
+  const extractLatestMessageMeta = (list: any[]): { latestAt: string | null; latestContent: string } => {
+    if (!Array.isArray(list) || list.length === 0) {
+      return { latestAt: null, latestContent: '' };
+    }
+    let bestAt: string | null = null;
+    let bestMs = 0;
+    let bestContent = '';
+    for (const m of list) {
+      if (!m || isTempClientMessage(m)) continue;
+      const ms = parseTimestampMs(m.created_at);
+      if (ms >= bestMs && m.created_at) {
+        bestMs = ms;
+        bestAt = String(m.created_at);
+        bestContent = String(m.content || '').trim();
+      }
+    }
+    return { latestAt: bestAt, latestContent: bestContent };
+  };
+
+  const shouldSuppressUnreadFromPolling = (convId: string, incomingLastMessageAt?: string | null): boolean => {
+    const cleanId = String(convId || '').trim();
+    if (!cleanId) return false;
+    const isTabVisible = typeof document === 'undefined' || document.visibilityState === 'visible';
+    const isCurrentlyOpen = !userClosedChatRef.current && selectedChatIdRef.current === cleanId;
+    const ack = lastReadAckRef.current.get(cleanId);
+    const incomingMs = parseTimestampMs(incomingLastMessageAt);
+
+    if (ack) {
+      const ackMsgMs = parseTimestampMs(ack.lastMessageAt);
+      const isNotNewerThanAck =
+        incomingMs === 0 ||
+        ackMsgMs === 0 ||
+        incomingMs <= ackMsgMs + 500;
+      const withinGraceWindow = Date.now() - ack.readAtMs < 20000;
+      if (isNotNewerThanAck && ((isCurrentlyOpen && isTabVisible) || withinGraceWindow)) {
+        return true;
+      }
+    }
+
+    if (isCurrentlyOpen && isTabVisible) {
+      const loadedMs = parseTimestampMs(lastLoadedMessageAtRef.current);
+      if (loadedMs > 0 && (incomingMs === 0 || incomingMs <= loadedMs + 500)) {
+        return true;
+      }
+    }
+
+    return false;
+  };
 
   const getContactCacheKey = (conv: any): string => {
     if (!conv) return '';
@@ -499,7 +570,13 @@ export const ChatCentral = ({
   useEffect(() => {
     messagesCacheRef.current.clear();
     customerContextCacheRef.current.clear();
+    lastReadAckRef.current.clear();
+    lastReadSentKeyRef.current.clear();
+    readRequestInFlightRef.current.clear();
     lastTransitionedConvIdRef.current = null;
+    lastLoadedMessageAtRef.current = null;
+    lastLoadedMessageContentRef.current = '';
+    pendingMessageSyncRef.current = false;
   }, [tenantId]);
 
   useEffect(() => {
@@ -521,6 +598,9 @@ export const ChatCentral = ({
     lastTransitionedConvIdRef.current = conv.id;
     scrolledInitialConvIdRef.current = null;
     prevMessagesCountRef.current = 0;
+    pendingMessageSyncRef.current = false;
+    isNearBottomRef.current = true;
+    setShowNewMessageJumpBtn(false);
 
     setOtherUserViewing(null);
     setActiveReactionPickerMsgId(null);
@@ -546,9 +626,15 @@ export const ChatCentral = ({
 
     const cachedMsgs = messagesCacheRef.current.get(conv.id);
     if (cachedMsgs) {
-      setMessages(mergeWithPendingLocalMessages(conv.id, cachedMsgs));
+      const mergedCached = mergeWithPendingLocalMessages(conv.id, cachedMsgs);
+      const latestMeta = extractLatestMessageMeta(mergedCached);
+      lastLoadedMessageAtRef.current = latestMeta.latestAt;
+      lastLoadedMessageContentRef.current = latestMeta.latestContent;
+      setMessages(mergedCached);
       setIsLoadingMessages(false);
     } else {
+      lastLoadedMessageAtRef.current = null;
+      lastLoadedMessageContentRef.current = '';
       setMessages([]);
       setIsLoadingMessages(true);
     }
@@ -574,6 +660,11 @@ export const ChatCentral = ({
     lastTransitionedConvIdRef.current = null;
     scrolledInitialConvIdRef.current = null;
     prevMessagesCountRef.current = 0;
+    lastLoadedMessageAtRef.current = null;
+    lastLoadedMessageContentRef.current = '';
+    pendingMessageSyncRef.current = false;
+    isNearBottomRef.current = true;
+    setShowNewMessageJumpBtn(false);
     if (messagesAbortRef.current) {
       try { messagesAbortRef.current.abort(); } catch (_) {}
       messagesAbortRef.current = null;
@@ -980,7 +1071,8 @@ export const ChatCentral = ({
   };
 
   const fetchConversationsRef = useRef<(opts?: { background?: boolean }) => void>(() => {});
-  const fetchMessagesRef = useRef<(convId: string, opts?: { background?: boolean }) => void>(() => {});
+  const fetchMessagesRef = useRef<(convId: string, opts?: { background?: boolean; incremental?: boolean }) => void>(() => {});
+  const markConversationAsReadRef = useRef<(convId: string, lastMessageAt?: string | null) => Promise<void>>(async () => {});
 
   // Anti-collision state
   const [otherUserViewing, setOtherUserViewing] = useState<string | null>(null);
@@ -1281,18 +1373,32 @@ export const ChatCentral = ({
             }
 
             const currentOpenId = selectedChatIdRef.current;
-            if (
+            const isOpenConv =
               !userClosedChatRef.current &&
-              currentOpenId &&
-              row.conversation_id === currentOpenId
-            ) {
+              Boolean(currentOpenId) &&
+              String(row.conversation_id) === String(currentOpenId);
+            const isTabVisible =
+              typeof document === 'undefined' || document.visibilityState === 'visible';
+
+            if (isOpenConv) {
               setMessages((prev) => {
                 const nextMessages = applyMessageToList(prev);
-                if (messagesCacheRef.current.has(currentOpenId)) {
-                  messagesCacheRef.current.set(currentOpenId, nextMessages);
+                const latestMeta = extractLatestMessageMeta(nextMessages);
+                if (latestMeta.latestAt) {
+                  lastLoadedMessageAtRef.current = latestMeta.latestAt;
+                  lastLoadedMessageContentRef.current = latestMeta.latestContent;
+                }
+                if (messagesCacheRef.current.has(currentOpenId!)) {
+                  messagesCacheRef.current.set(currentOpenId!, nextMessages);
                 }
                 return nextMessages;
               });
+              if (payload.eventType === 'INSERT' && isTabVisible) {
+                void markConversationAsReadRef.current(
+                  String(currentOpenId),
+                  formattedMsg.created_at || new Date().toISOString()
+                );
+              }
             }
             // Atualiza preview local da conversa imediatamente sem disparar tempestade de GET /conversations
             if (row.conversation_id) {
@@ -1306,6 +1412,13 @@ export const ChatCentral = ({
                 last_message_content: previewText || c.last_message_content,
                 last_message_at: msgTime,
                 updated_at: msgTime,
+                ...(isOpenConv && isTabVisible
+                  ? { unread_count: 0 }
+                  : isCustomerMsg && payload.eventType === 'INSERT'
+                    ? { unread_count: (Number(c.unread_count) || 0) + 1 }
+                    : isHumanAgentMsg
+                      ? { unread_count: 0 }
+                      : {}),
                 ...(isCustomerMsg
                   ? { last_customer_message_at: msgTime, reengaged_at: null }
                   : {}),
@@ -1353,6 +1466,11 @@ export const ChatCentral = ({
             }
             if (updatedConv.updated_at !== undefined) {
               patch.updated_at = updatedConv.updated_at;
+            }
+            if (updatedConv.unread_count !== undefined) {
+              patch.unread_count = shouldSuppressUnreadFromPolling(convId, updatedConv.last_message_at)
+                ? 0
+                : Number(updatedConv.unread_count) || 0;
             }
             const hasAssignedField =
               'assigned_user_id' in updatedConv || 'bot_handoff_reason' in updatedConv;
@@ -1467,7 +1585,7 @@ export const ChatCentral = ({
         isRealtimeSubscribedRef.current = status === 'SUBSCRIBED';
       });
 
-    // 2. Fallback polling leve (25s) com trava inFlight obrigatória — evita competir com Realtime ou saturar as 6 conexões HTTP/1.1 do Chrome
+    // 2. Fallback polling leve (25s) com trava inFlight obrigatória — mantém lista sincronizada sem saturar o banco
     const intervalId = setInterval(() => {
       if (!isFetchingConversationsRef.current) {
         fetchConversationsRef.current({ background: true });
@@ -1479,7 +1597,7 @@ export const ChatCentral = ({
         !isFetchingMessagesRef.current &&
         !isRealtimeSubscribedRef.current
       ) {
-        fetchMessagesRef.current(currentOpenId, { background: true });
+        fetchMessagesRef.current(currentOpenId, { background: true, incremental: true });
       }
     }, 25000);
 
@@ -1948,6 +2066,24 @@ export const ChatCentral = ({
     });
   }, [conversations, nowTs, slaSettings]);
 
+  const activeConversationInList = useMemo(() => {
+    if (!selectedConversationId) return null;
+    return conversations.find((c) => String(c.id) === selectedConversationId) || null;
+  }, [conversations, selectedConversationId]);
+
+  const syncActiveConversationMessages = (conversationId: string, opts?: { full?: boolean }) => {
+    const cleanId = String(conversationId || '').trim();
+    if (!cleanId || userClosedChatRef.current) return;
+    if (selectedChatIdRef.current !== cleanId) return;
+    const hasExistingLoaded = Boolean(
+      lastLoadedMessageAtRef.current && (messagesCacheRef.current.get(cleanId)?.length || 0) > 0
+    );
+    void fetchMessagesRef.current(cleanId, {
+      background: true,
+      incremental: !opts?.full && hasExistingLoaded,
+    });
+  };
+
   // Busca mensagens dependendo exclusivamente do ID primitivo da conversa selecionada (selectedConversationId)
   useEffect(() => {
     if (!selectedConversationId || userClosedChatRef.current) return;
@@ -1959,19 +2095,129 @@ export const ChatCentral = ({
 
     const cachedMsgs = messagesCacheRef.current.get(selectedConversationId);
     if (cachedMsgs) {
-      setMessages(mergeWithPendingLocalMessages(selectedConversationId, cachedMsgs));
+      const mergedCached = mergeWithPendingLocalMessages(selectedConversationId, cachedMsgs);
+      const latestMeta = extractLatestMessageMeta(mergedCached);
+      lastLoadedMessageAtRef.current = latestMeta.latestAt;
+      lastLoadedMessageContentRef.current = latestMeta.latestContent;
+      setMessages(mergedCached);
       setIsLoadingMessages(false);
     }
 
     void fetchMessages(selectedConversationId, { background: Boolean(cachedMsgs) });
+
+    // Momento 1: ao abrir/selecionar uma conversa (incluindo deep-link) com aba visível e não lidas > 0
+    const openConv =
+      conversations.find((c) => String(c.id) === selectedConversationId) || selectedConversation;
+    if (
+      openConv &&
+      (Number(openConv.unread_count || 0) > 0 || Boolean(openConv.last_message_at)) &&
+      (typeof document === 'undefined' || document.visibilityState === 'visible')
+    ) {
+      if (Number(openConv.unread_count || 0) > 0) {
+        void markConversationAsReadRef.current(
+          selectedConversationId,
+          openConv.last_message_at || lastLoadedMessageAtRef.current
+        );
+      }
+    }
   }, [selectedConversationId]);
 
-  // Auto-scroll interno exclusivo do container de mensagens (sem nunca rolar a página inteira via scrollIntoView)
+  // Gatilho Reativo Imediato: observa a conversa ativa dentro de `conversations` (last_message_at, preview e unread_count)
+  useEffect(() => {
+    if (!selectedConversationId || userClosedChatRef.current || !activeConversationInList) return;
+
+    const convLastMsgAt = activeConversationInList.last_message_at || null;
+    const convLastMsgMs = parseTimestampMs(convLastMsgAt);
+    const loadedLastMsgMs = parseTimestampMs(lastLoadedMessageAtRef.current);
+    const convPreview = String(activeConversationInList.last_message_content || '').trim();
+    const hasUnread = Number(activeConversationInList.unread_count || 0) > 0;
+    const hasNewerTimestamp = convLastMsgMs > 0 && convLastMsgMs > loadedLastMsgMs + 250;
+    const hasDifferentPreviewAtSameTimestamp =
+      convLastMsgMs > 0 &&
+      loadedLastMsgMs > 0 &&
+      Math.abs(convLastMsgMs - loadedLastMsgMs) <= 1000 &&
+      convPreview.length > 0 &&
+      lastLoadedMessageContentRef.current.length > 0 &&
+      convPreview !== lastLoadedMessageContentRef.current;
+
+    if (hasNewerTimestamp || hasDifferentPreviewAtSameTimestamp || hasUnread) {
+      syncActiveConversationMessages(selectedConversationId);
+    }
+
+    if (
+      hasUnread &&
+      !hasNewerTimestamp &&
+      (typeof document === 'undefined' || document.visibilityState === 'visible')
+    ) {
+      void markConversationAsReadRef.current(
+        selectedConversationId,
+        convLastMsgAt || lastLoadedMessageAtRef.current
+      );
+    }
+  }, [
+    selectedConversationId,
+    activeConversationInList?.last_message_at,
+    activeConversationInList?.last_message_content,
+    activeConversationInList?.unread_count,
+  ]);
+
+  // Momento 3: ao retornar para a aba do navegador com uma conversa aberta, sincroniza e zera não lidas acumuladas
+  useEffect(() => {
+    const handleVisibilityChange = () => {
+      if (document.visibilityState !== 'visible') return;
+      const openId = selectedChatIdRef.current;
+      if (!openId || userClosedChatRef.current) return;
+
+      const latestAt =
+        activeConversationInList?.last_message_at || lastLoadedMessageAtRef.current || null;
+      const convMs = parseTimestampMs(activeConversationInList?.last_message_at);
+      const loadedMs = parseTimestampMs(lastLoadedMessageAtRef.current);
+      const hasUnread = Number(activeConversationInList?.unread_count || 0) > 0;
+
+      if (hasUnread || (convMs > 0 && convMs > loadedMs + 250)) {
+        syncActiveConversationMessages(openId);
+      }
+      if (hasUnread || latestAt) {
+        void markConversationAsReadRef.current(openId, latestAt);
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [activeConversationInList?.last_message_at, activeConversationInList?.unread_count]);
+
+  const handleMessagesScroll = () => {
+    const container = messagesContainerRef.current;
+    if (!container) return;
+    const distanceFromBottom = container.scrollHeight - container.scrollTop - container.clientHeight;
+    const nearBottom = distanceFromBottom <= 140;
+    isNearBottomRef.current = nearBottom;
+    if (nearBottom) {
+      setShowNewMessageJumpBtn(false);
+    }
+  };
+
+  const scrollMessagesToBottom = (smooth = true) => {
+    const container = messagesContainerRef.current;
+    if (!container) return;
+    isNearBottomRef.current = true;
+    setShowNewMessageJumpBtn(false);
+    if (smooth && typeof container.scrollTo === 'function') {
+      container.scrollTo({ top: container.scrollHeight, behavior: 'smooth' });
+    } else {
+      container.scrollTop = container.scrollHeight;
+    }
+  };
+
+  // Auto-scroll inteligente interno exclusivo do container de mensagens (sem nunca rolar a página inteira via scrollIntoView)
   useEffect(() => {
     const convId = selectedConversation?.id || null;
     if (!convId || userClosedChatRef.current) {
       scrolledInitialConvIdRef.current = null;
       prevMessagesCountRef.current = 0;
+      setShowNewMessageJumpBtn(false);
       return;
     }
 
@@ -1988,6 +2234,8 @@ export const ChatCentral = ({
         const container = messagesContainerRef.current;
         if (container && selectedChatIdRef.current === convId) {
           container.scrollTop = container.scrollHeight;
+          isNearBottomRef.current = true;
+          setShowNewMessageJumpBtn(false);
         }
       });
       scrolledInitialConvIdRef.current = convId;
@@ -1996,16 +2244,30 @@ export const ChatCentral = ({
     }
 
     if (hasNewMessages) {
-      requestAnimationFrame(() => {
-        const container = messagesContainerRef.current;
-        if (container && selectedChatIdRef.current === convId) {
-          if (typeof container.scrollTo === 'function') {
-            container.scrollTo({ top: container.scrollHeight, behavior: 'smooth' });
-          } else {
-            container.scrollTop = container.scrollHeight;
+      const newestMsg = messages[messages.length - 1];
+      const isOwnOutbound = newestMsg?.sender_type === 'USER';
+      const containerNow = messagesContainerRef.current;
+      const distNow = containerNow
+        ? containerNow.scrollHeight - containerNow.scrollTop - containerNow.clientHeight
+        : 0;
+      const shouldAutoScroll = isOwnOutbound || isNearBottomRef.current || distNow <= 140;
+
+      if (shouldAutoScroll) {
+        requestAnimationFrame(() => {
+          const container = messagesContainerRef.current;
+          if (container && selectedChatIdRef.current === convId) {
+            if (typeof container.scrollTo === 'function') {
+              container.scrollTo({ top: container.scrollHeight, behavior: 'smooth' });
+            } else {
+              container.scrollTop = container.scrollHeight;
+            }
+            isNearBottomRef.current = true;
+            setShowNewMessageJumpBtn(false);
           }
-        }
-      });
+        });
+      } else {
+        setShowNewMessageJumpBtn(true);
+      }
     }
 
     prevMessagesCountRef.current = messages.length;
@@ -2226,8 +2488,13 @@ export const ChatCentral = ({
           else if (c.is_bot_active !== false) stage = 'ia_atendendo';
           else stage = 'novos_triagem';
         }
+        const suppressedUnread = shouldSuppressUnreadFromPolling(
+          String(c.id),
+          c.last_message_at
+        );
         return {
           ...c,
+          unread_count: suppressedUnread ? 0 : (Number(c.unread_count) || 0),
           contact: c.contact || { name: 'Cliente sem nome', phone_number: '' },
           is_human_controlled: isHuman,
           is_bot_active: !isClosed && !isHuman && !isWaitingRouting && c.is_bot_active !== false,
@@ -2372,14 +2639,116 @@ export const ChatCentral = ({
     pendingLocalMessagesRef.current[conversationId] = current.filter(m => m.id !== tempId);
   };
 
-  const fetchMessages = async (conversationId: string, opts: { background?: boolean } = {}) => {
+  const markConversationAsRead = async (
+    conversationId: string,
+    lastMessageAt?: string | null
+  ) => {
+    const cleanConvId = String(conversationId || '').trim();
+    if (!cleanConvId || userClosedChatRef.current) return;
+    if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+
+    const normLastMsgAt = lastMessageAt ? String(lastMessageAt).trim() : null;
+    const dedupKey = `${cleanConvId}|${normLastMsgAt || 'initial'}`;
+
+    // Atualização otimista imediata no estado local + proteção contra polling restaurar badge antigo
+    lastReadAckRef.current.set(cleanConvId, {
+      readAtMs: Date.now(),
+      lastMessageAt: normLastMsgAt,
+    });
+    setConversations((prev) =>
+      prev.map((c) =>
+        String(c.id) === cleanConvId && Number(c.unread_count || 0) !== 0
+          ? { ...c, unread_count: 0 }
+          : c
+      )
+    );
+    setSelectedConversation((prev: any) =>
+      prev && String(prev.id) === cleanConvId && Number(prev.unread_count || 0) !== 0
+        ? { ...prev, unread_count: 0 }
+        : prev
+    );
+
+    // Guarda de deduplicação: nunca dispara POST /read em loop para o mesmo (conversationId, last_message_at)
+    if (
+      lastReadSentKeyRef.current.get(cleanConvId) === dedupKey ||
+      readRequestInFlightRef.current.has(dedupKey)
+    ) {
+      return;
+    }
+
+    lastReadSentKeyRef.current.set(cleanConvId, dedupKey);
+    readRequestInFlightRef.current.add(dedupKey);
+
+    try {
+      const currentTenantId =
+        tenantId ||
+        localUser?.tenant_id ||
+        currentUser?.tenant_id ||
+        localStorage.getItem('ff_tenant_id') ||
+        localStorage.getItem('farmaflow_current_tenant_id') ||
+        '';
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+      };
+      if (currentTenantId) headers['x-tenant-id'] = currentTenantId;
+      if (userId) headers['x-user-id'] = userId;
+      if (cleanRole) headers['x-user-role'] = cleanRole;
+
+      try {
+        const { data: sessionData } = await supabase.auth.getSession();
+        if (sessionData?.session?.access_token) {
+          headers['authorization'] = `Bearer ${sessionData.session.access_token}`;
+        }
+      } catch (_) {}
+
+      const res = await fetch(
+        `/api/v1/chat/conversations/${encodeURIComponent(cleanConvId)}/read`,
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            storeId: currentTenantId || tenantId || 'default',
+            tenantId: currentTenantId || tenantId || 'default',
+            userId: userId || undefined,
+            role: cleanRole || undefined,
+            lastMessageAt: normLastMsgAt || undefined,
+          }),
+          cache: 'no-store',
+        }
+      );
+
+      if (!res.ok) {
+        if (lastReadSentKeyRef.current.get(cleanConvId) === dedupKey) {
+          lastReadSentKeyRef.current.delete(cleanConvId);
+        }
+      } else {
+        lastReadAckRef.current.set(cleanConvId, {
+          readAtMs: Date.now(),
+          lastMessageAt: normLastMsgAt,
+        });
+      }
+    } catch (_) {
+      if (lastReadSentKeyRef.current.get(cleanConvId) === dedupKey) {
+        lastReadSentKeyRef.current.delete(cleanConvId);
+      }
+    } finally {
+      readRequestInFlightRef.current.delete(dedupKey);
+    }
+  };
+
+  const fetchMessages = async (
+    conversationId: string,
+    opts: { background?: boolean; incremental?: boolean } = {}
+  ) => {
     const cleanConvId = String(conversationId || '').trim();
     if (!cleanConvId) return;
 
     const isBackground = Boolean(opts.background);
+    const isIncrementalRequested = Boolean(opts.incremental);
 
-    // Trava inFlight obrigatória para background polling: nunca empilha chamadas paralelas de messages
+    // Trava inFlight obrigatória sem perder mensagens: marca pendingMessageSyncRef para rodar 1 sync no finally
     if (isBackground && isFetchingMessagesRef.current) {
+      pendingMessageSyncRef.current = true;
       return;
     }
 
@@ -2441,21 +2810,74 @@ export const ChatCentral = ({
         }
       } catch (_) {}
 
-      const queryParams = userId ? `&userId=${encodeURIComponent(userId)}&role=${encodeURIComponent(cleanRole)}&tenantId=${encodeURIComponent(currentTenantId || tenantId || 'default')}` : '';
-      const res = await fetch(`/api/v1/chat/messages?conversationId=${encodeURIComponent(cleanConvId)}&limit=80${queryParams}`, {
-        headers,
-        ...(controller ? { signal: controller.signal } : {})
-      });
+      const isTabVisible =
+        typeof document === 'undefined' || document.visibilityState === 'visible';
+      const shouldPassMarkRead =
+        isTabVisible &&
+        !userClosedChatRef.current &&
+        selectedChatIdRef.current === cleanConvId;
+
+      // Sync incremental leve com janela de segurança de 2s para não perder mensagens por clock skew
+      let afterQueryParam = '';
+      let usedIncremental = false;
+      if (isIncrementalRequested && cachedNow && cachedNow.length > 0 && lastLoadedMessageAtRef.current) {
+        const baseMs = parseTimestampMs(lastLoadedMessageAtRef.current);
+        if (baseMs > 0) {
+          const safeAfterIso = new Date(Math.max(0, baseMs - 2000)).toISOString();
+          afterQueryParam = `&after=${encodeURIComponent(safeAfterIso)}`;
+          usedIncremental = true;
+        }
+      }
+
+      const queryParams = [
+        `limit=80`,
+        `tenantId=${encodeURIComponent(currentTenantId || tenantId || 'default')}`,
+        userId ? `userId=${encodeURIComponent(userId)}` : '',
+        cleanRole ? `role=${encodeURIComponent(cleanRole)}` : '',
+        shouldPassMarkRead ? `markRead=true` : '',
+      ]
+        .filter(Boolean)
+        .join('&');
+
+      const res = await fetch(
+        `/api/v1/chat/conversations/${encodeURIComponent(cleanConvId)}/messages?${queryParams}${afterQueryParam}`,
+        {
+          headers,
+          cache: 'no-store',
+          ...(controller ? { signal: controller.signal } : {}),
+        }
+      );
       if (isStale()) return;
 
       if (res.ok) {
         const json = await res.json();
         if (isStale()) return;
         if (Array.isArray(json?.data)) {
-          const dedupedServer = deduplicateChatMessages(json.data);
-          messagesCacheRef.current.set(cleanConvId, dedupedServer);
+          const existingList = messagesCacheRef.current.get(cleanConvId) || [];
+          const combinedServer =
+            usedIncremental || json?.incremental === true
+              ? deduplicateChatMessages([...existingList, ...json.data])
+              : deduplicateChatMessages(
+                  existingList.length > 0 ? [...existingList, ...json.data] : json.data
+                );
+
+          messagesCacheRef.current.set(cleanConvId, combinedServer);
           setMessagesFetchError(null);
-          setMessages(mergeWithPendingLocalMessages(cleanConvId, dedupedServer));
+          const mergedForUi = mergeWithPendingLocalMessages(cleanConvId, combinedServer);
+          const latestMeta = extractLatestMessageMeta(mergedForUi);
+          if (latestMeta.latestAt) {
+            lastLoadedMessageAtRef.current = latestMeta.latestAt;
+            lastLoadedMessageContentRef.current = latestMeta.latestContent;
+          }
+          setMessages(mergedForUi);
+
+          // Momento 2: após sincronizar mensagens com a conversa aberta e aba visível, garante badge zerado
+          if (shouldPassMarkRead) {
+            void markConversationAsReadRef.current(
+              cleanConvId,
+              latestMeta.latestAt || lastLoadedMessageAtRef.current
+            );
+          }
           return;
         }
       }
@@ -2524,9 +2946,23 @@ export const ChatCentral = ({
           };
         }));
         if (isStale()) return;
-        messagesCacheRef.current.set(cleanConvId, formatted);
+        const existingFallback = messagesCacheRef.current.get(cleanConvId) || [];
+        const combinedFallback = deduplicateChatMessages([...existingFallback, ...formatted]);
+        messagesCacheRef.current.set(cleanConvId, combinedFallback);
         setMessagesFetchError(null);
-        setMessages(mergeWithPendingLocalMessages(cleanConvId, formatted));
+        const mergedFallbackUi = mergeWithPendingLocalMessages(cleanConvId, combinedFallback);
+        const latestMeta = extractLatestMessageMeta(mergedFallbackUi);
+        if (latestMeta.latestAt) {
+          lastLoadedMessageAtRef.current = latestMeta.latestAt;
+          lastLoadedMessageContentRef.current = latestMeta.latestContent;
+        }
+        setMessages(mergedFallbackUi);
+        if (shouldPassMarkRead) {
+          void markConversationAsReadRef.current(
+            cleanConvId,
+            latestMeta.latestAt || lastLoadedMessageAtRef.current
+          );
+        }
       }
     } catch (e: any) {
       if (isStale()) return;
@@ -2553,11 +2989,26 @@ export const ChatCentral = ({
       ) {
         setIsLoadingMessages(false);
       }
+
+      // Se chegou novo evento enquanto uma busca estava em voo, executa 1 sync complementar imediatamente
+      if (
+        pendingMessageSyncRef.current &&
+        !userClosedChatRef.current &&
+        selectedChatIdRef.current === cleanConvId
+      ) {
+        pendingMessageSyncRef.current = false;
+        setTimeout(() => {
+          if (!userClosedChatRef.current && selectedChatIdRef.current === cleanConvId) {
+            void fetchMessagesRef.current(cleanConvId, { background: true, incremental: true });
+          }
+        }, 60);
+      }
     }
   };
 
   fetchConversationsRef.current = fetchConversations;
   fetchMessagesRef.current = fetchMessages;
+  markConversationAsReadRef.current = markConversationAsRead;
 
   const dispatchChatSendRequest = async (
     targetMsg: any,
@@ -2668,6 +3119,13 @@ export const ChatCentral = ({
           json?.conversation?.last_agent_message_at ||
           json?.data?.created_at ||
           new Date().toISOString();
+        if (!targetMsg.is_private) {
+          lastReadAckRef.current.set(String(convId), {
+            readAtMs: Date.now(),
+            lastMessageAt: sentAtIso,
+          });
+          lastReadSentKeyRef.current.set(String(convId), `${convId}|${sentAtIso}`);
+        }
         const sentConvPatch: Record<string, any> = {
           last_message_content: targetMsg.content,
           last_message_at: sentAtIso,
@@ -2680,6 +3138,7 @@ export const ChatCentral = ({
           kanban_stage: 'em_atendimento',
           ...(!targetMsg.is_private
             ? {
+                unread_count: 0,
                 first_human_response_at:
                   json?.conversation?.first_human_response_at || sentAtIso,
                 last_agent_message_at: sentAtIso,
@@ -3689,12 +4148,23 @@ export const ChatCentral = ({
     userClosedChatRef.current = false;
     if (selectedConversation?.id === conv.id) {
       setActiveView('CHAT');
+      if (Number(conv.unread_count || 0) > 0) {
+        void markConversationAsReadRef.current(
+          String(conv.id),
+          conv.last_message_at || lastLoadedMessageAtRef.current
+        );
+      }
       return;
     }
     selectedChatIdRef.current = conv.id;
     prepareConversationTransition(conv);
-    setSelectedConversation(conv);
+    setSelectedConversation(
+      Number(conv.unread_count || 0) > 0 ? { ...conv, unread_count: 0 } : conv
+    );
     setActiveView('CHAT');
+    if (Number(conv.unread_count || 0) > 0) {
+      void markConversationAsReadRef.current(String(conv.id), conv.last_message_at || null);
+    }
   };
 
   const handleTransfer = async (transferData: {
@@ -5432,8 +5902,10 @@ export const ChatCentral = ({
                 )}
 
                 {/* Messages Container: Sem rolagem horizontal, fundo com padrão sutil do WhatsApp Web */}
+                <div className="relative flex-1 min-h-0 flex flex-col">
                 <div
                   ref={messagesContainerRef}
+                  onScroll={handleMessagesScroll}
                   style={{
                     backgroundImage: isDarkTheme
                       ? WA_BG_PATTERN_DARK
@@ -5947,6 +6419,20 @@ export const ChatCentral = ({
                       </div>
                     );
                   })}
+                </div>
+                {showNewMessageJumpBtn && (
+                  <button
+                    type="button"
+                    onClick={() => scrollMessagesToBottom(true)}
+                    className={`absolute bottom-3 left-1/2 -translate-x-1/2 z-20 px-3 py-1.5 rounded-full text-xs font-bold shadow-md border transition-all cursor-pointer flex items-center gap-1.5 ${
+                      isDarkTheme
+                        ? 'bg-[#202c33] border-[#2a3942] text-[#00a884] hover:bg-[#2a3942]'
+                        : 'bg-white border-emerald-200 text-emerald-700 hover:bg-emerald-50'
+                    }`}
+                  >
+                    <span>Nova mensagem ↓</span>
+                  </button>
+                )}
                 </div>
 
                 {/* Banner contextual de abandono (sem retorno humano) com botão Retomar conversa */}
