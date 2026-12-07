@@ -8,6 +8,9 @@ import {
   PromotionRule,
   CouponRule,
   checkProductMatchesRule,
+  isOrderDelivered,
+  getOrderDeliveredAt,
+  getOrderCourierName,
 } from "../types";
 import {
   Search,
@@ -254,6 +257,9 @@ export const AdminOrderManager: React.FC<AdminOrderManagerProps> = ({
   );
 
   const getEffectiveOrderStatus = (order: Order): OrderStatus => {
+    if (isOrderDelivered(order)) {
+      return "delivered";
+    }
     const rawStatus = livePdvMap[order.id]?.status || order.status;
     if (
       !isPdvPreSaleEnabled &&
@@ -266,6 +272,17 @@ export const AdminOrderManager: React.FC<AdminOrderManagerProps> = ({
       return "confirmed";
     }
     return rawStatus;
+  };
+
+  const formatDeliveredTime = (isoDate?: string): string => {
+    if (!isoDate) return "";
+    try {
+      const d = new Date(isoDate);
+      if (Number.isNaN(d.getTime())) return "";
+      return d.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
+    } catch {
+      return "";
+    }
   };
 
   const getOrderPdvLabel = (order: Order): string => {
@@ -681,9 +698,9 @@ export const AdminOrderManager: React.FC<AdminOrderManagerProps> = ({
     return () => clearTimeout(handler);
   }, [searchTerm]);
 
-  const filteredOrders = useMemo(() => {
+  const baseFilteredOrders = useMemo(() => {
     const term = debouncedSearchTerm.toLowerCase();
-    
+
     // Deduplicate orders by ID to prevent key collisions
     const uniqueMap = new Map<string, Order>();
     (orders || []).forEach((order) => {
@@ -698,8 +715,8 @@ export const AdminOrderManager: React.FC<AdminOrderManagerProps> = ({
         if (!order) return false;
         if (!order.date) return false;
 
-        // Se for entregador, só vê dispatched
-        if (isDelivererMode && order.status !== "dispatched") {
+        // Se for entregador, só vê pedidos em rota ainda não entregues
+        if (isDelivererMode && (order.status !== "dispatched" || isOrderDelivered(order))) {
           return false;
         }
 
@@ -716,20 +733,60 @@ export const AdminOrderManager: React.FC<AdminOrderManagerProps> = ({
           customerPhone.includes(debouncedSearchTerm) ||
           (pecInfo.requested && termDigits.length >= 3 && pecInfo.cleanCpf.includes(termDigits));
 
-        const matchesStatus =
-          statusFilter === "all" || order.status === statusFilter;
         const matchesDate =
           (!startDate || orderDateStr >= startDate) &&
           (!endDate || orderDateStr <= endDate);
 
-        return matchesSearch && matchesStatus && matchesDate;
+        return matchesSearch && matchesDate;
       })
       .sort((a, b) => {
         const dateA = a.date ? new Date(a.date).getTime() : 0;
         const dateB = b.date ? new Date(b.date).getTime() : 0;
         return dateB - dateA;
       });
-  }, [orders, debouncedSearchTerm, statusFilter, startDate, endDate]);
+  }, [orders, debouncedSearchTerm, startDate, endDate, isDelivererMode]);
+
+  const statusCounts = useMemo(() => {
+    const counts = {
+      all: baseFilteredOrders.length,
+      pending: 0,
+      confirmed: 0,
+      dispatched: 0,
+      delivered: 0,
+      cancelled: 0,
+    };
+    for (const order of baseFilteredOrders) {
+      if (isOrderDelivered(order)) {
+        counts.delivered += 1;
+      } else if (order.status === "cancelled") {
+        counts.cancelled += 1;
+      } else if (order.status === "dispatched") {
+        counts.dispatched += 1;
+      } else if (order.status === "confirmed") {
+        counts.confirmed += 1;
+      } else if (order.status === "pending") {
+        counts.pending += 1;
+      }
+    }
+    return counts;
+  }, [baseFilteredOrders]);
+
+  const filteredOrders = useMemo(() => {
+    if (statusFilter === "all") return baseFilteredOrders;
+    return baseFilteredOrders.filter((order) => {
+      const delivered = isOrderDelivered(order);
+      if (statusFilter === "delivered") {
+        return delivered;
+      }
+      if (statusFilter === "dispatched") {
+        return !delivered && order.status === "dispatched";
+      }
+      if (statusFilter === "cancelled") {
+        return order.status === "cancelled";
+      }
+      return !delivered && order.status === statusFilter;
+    });
+  }, [baseFilteredOrders, statusFilter]);
 
   const oldOrdersCount = useMemo(() => {
     const thirtyDaysAgo = new Date();
@@ -1075,6 +1132,28 @@ export const AdminOrderManager: React.FC<AdminOrderManagerProps> = ({
   };
 
   const getStatusBadge = (status: string, order?: Order) => {
+    if (status === "delivered" || (order && isOrderDelivered(order))) {
+      const deliveredTime = formatDeliveredTime(getOrderDeliveredAt(order));
+      const courierName = getOrderCourierName(order);
+      const detailParts = [
+        deliveredTime ? `Entregue às ${deliveredTime}` : "",
+        courierName || "",
+      ].filter(Boolean);
+
+      return (
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="bg-emerald-600 text-white px-3 py-1.5 rounded-full text-[10px] font-black uppercase flex items-center gap-1 w-fit border border-emerald-700 shadow-sm whitespace-nowrap">
+            <Check size={11} strokeWidth={3} /> Entregue
+          </span>
+          {detailParts.length > 0 && (
+            <span className="bg-emerald-50 text-emerald-800 px-2.5 py-1 rounded-full text-[10px] font-bold border border-emerald-200 whitespace-nowrap">
+              {detailParts.join(" • ")}
+            </span>
+          )}
+        </div>
+      );
+    }
+
     switch (status) {
       case "confirmed":
         return (
@@ -1233,14 +1312,11 @@ export const AdminOrderManager: React.FC<AdminOrderManagerProps> = ({
 
       <div className="flex flex-wrap bg-white p-2 rounded-3xl border border-gray-100 shadow-sm gap-2 w-full max-w-full">
         {(
-          ["all", "pending", "confirmed", "dispatched", "cancelled"] as const
-        ).map((status) => (
-          <button
-            key={status}
-            onClick={() => setStatusFilter(status as any)}
-            className={`flex-1 sm:flex-none px-4 md:px-5 py-2.5 rounded-2xl text-[10px] font-black uppercase tracking-wider transition-all whitespace-nowrap border-2 text-center flex justify-center ${statusFilter === status ? "bg-emerald-600 border-emerald-600 text-white shadow-lg" : "bg-transparent border-transparent text-gray-400 hover:text-gray-600 hover:bg-gray-50"}`}
-          >
-            {status === "all"
+          ["all", "pending", "confirmed", "dispatched", "delivered", "cancelled"] as const
+        ).map((status) => {
+          const count = statusCounts[status];
+          const label =
+            status === "all"
               ? "Ver Todos"
               : status === "pending"
                 ? "Pendentes"
@@ -1248,9 +1324,25 @@ export const AdminOrderManager: React.FC<AdminOrderManagerProps> = ({
                   ? "Confirmados"
                   : status === "dispatched"
                     ? "Enviados"
-                    : "Cancelados"}
-          </button>
-        ))}
+                    : status === "delivered"
+                      ? "Entregues"
+                      : "Cancelados";
+          const isActive = statusFilter === status;
+          return (
+            <button
+              key={status}
+              onClick={() => setStatusFilter(status as any)}
+              className={`flex-1 sm:flex-none px-4 md:px-5 py-2.5 rounded-2xl text-[10px] font-black uppercase tracking-wider transition-all whitespace-nowrap border-2 text-center flex items-center justify-center gap-1.5 ${isActive ? "bg-emerald-600 border-emerald-600 text-white shadow-lg" : "bg-transparent border-transparent text-gray-400 hover:text-gray-600 hover:bg-gray-50"}`}
+            >
+              <span>{label}</span>
+              <span
+                className={`px-1.5 py-0.5 rounded-full text-[9px] font-black leading-none ${isActive ? "bg-white/20 text-white" : status === "delivered" && count > 0 ? "bg-emerald-100 text-emerald-700" : "bg-gray-100 text-gray-500"}`}
+              >
+                {count}
+              </span>
+            </button>
+          );
+        })}
       </div>
 
       <div className="grid grid-cols-1 gap-4 pb-10">
@@ -1450,7 +1542,8 @@ export const AdminOrderManager: React.FC<AdminOrderManagerProps> = ({
                         </a>
                       )}
 
-                      {order.status === "dispatched" &&
+                      {!isOrderDelivered(order) &&
+                        order.status === "dispatched" &&
                         order.customer?.phone && (
                           <button
                             onClick={() =>
@@ -1464,6 +1557,7 @@ export const AdminOrderManager: React.FC<AdminOrderManagerProps> = ({
 
                       {tenant?.deliveryHubEnabled === true &&
                         !isDelivererMode &&
+                        !isOrderDelivered(order) &&
                         order.deliveryMode !== "pickup" &&
                         order.status !== "cancelled" &&
                         order.status !== "dispatched" &&
@@ -1565,7 +1659,12 @@ export const AdminOrderManager: React.FC<AdminOrderManagerProps> = ({
                         return null;
                       })()}
 
-                      {getEffectiveOrderStatus(order) === "confirmed" ? (
+                      {isOrderDelivered(order) ? (
+                        <div className="w-full sm:w-auto px-6 py-4 bg-emerald-600 text-white rounded-2xl text-[11px] font-black uppercase tracking-widest shadow-md shadow-emerald-200 border border-emerald-700 flex items-center justify-center gap-2 whitespace-nowrap shrink-0">
+                          <CheckCircle size={16} className="shrink-0" />
+                          <span>Pedido Entregue</span>
+                        </div>
+                      ) : getEffectiveOrderStatus(order) === "confirmed" ? (
                         <button
                           onClick={() => setConferenceOrder(order)}
                           className="w-full sm:w-auto px-6 py-4 bg-emerald-500 hover:bg-emerald-600 text-white rounded-2xl text-[11px] font-black uppercase tracking-widest transition-all shadow-lg active:scale-95 flex items-center justify-center gap-2 whitespace-nowrap shrink-0"
@@ -1607,6 +1706,9 @@ export const AdminOrderManager: React.FC<AdminOrderManagerProps> = ({
                             )}
                             <option value="dispatched">
                               Em Rota (Enviado)
+                            </option>
+                            <option value="delivered">
+                              Pedido Entregue
                             </option>
                             <option value="cancelled">Cancelar Pedido</option>
                           </select>
@@ -1869,6 +1971,26 @@ export const AdminOrderManager: React.FC<AdminOrderManagerProps> = ({
               </button>
             </div>
             <div className="p-6 overflow-y-auto overflow-x-hidden flex-1 space-y-6 scrollbar-thin">
+              {isOrderDelivered(viewingOrder) && (
+                <div className="bg-emerald-600 text-white px-4 py-3 rounded-2xl flex flex-wrap items-center justify-between gap-2 shadow-sm">
+                  <div className="flex items-center gap-2 font-black text-xs uppercase tracking-wider">
+                    <CheckCircle size={16} className="shrink-0" />
+                    <span>Pedido Entregue</span>
+                  </div>
+                  <span className="text-xs font-bold text-emerald-50">
+                    {[
+                      formatDeliveredTime(getOrderDeliveredAt(viewingOrder))
+                        ? `Entregue às ${formatDeliveredTime(getOrderDeliveredAt(viewingOrder))}`
+                        : "",
+                      getOrderCourierName(viewingOrder)
+                        ? `Motoboy: ${getOrderCourierName(viewingOrder)}`
+                        : "",
+                    ]
+                      .filter(Boolean)
+                      .join(" • ") || "Entrega confirmada"}
+                  </span>
+                </div>
+              )}
               <div className="bg-emerald-50/50 p-6 rounded-3xl border border-emerald-100 space-y-4">
                 <div className="flex items-center gap-3 mb-2">
                   <div className="w-10 h-10 bg-emerald-100 text-emerald-600 rounded-xl flex items-center justify-center shrink-0">

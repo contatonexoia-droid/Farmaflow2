@@ -113,7 +113,7 @@ export interface CustomerInfo {
   maskedFields?: CustomerMaskedFields;
 }
 
-export type OrderStatus = "pending" | "confirmed" | "dispatched" | "cancelled" | "pending_erp" | "enviado_ao_pdv" | "impresso_no_pdv" | "concluido_no_pdv" | "erro_integracao_pdv";
+export type OrderStatus = "pending" | "confirmed" | "dispatched" | "delivered" | "cancelled" | "pending_erp" | "enviado_ao_pdv" | "impresso_no_pdv" | "concluido_no_pdv" | "erro_integracao_pdv";
 
 export type PrescriptionStatus = "PENDING" | "APPROVED" | "REJECTED";
 
@@ -166,6 +166,11 @@ export interface Order {
   divergencia_nota_fiscal?: boolean;
   enviadoParaEntrega?: boolean;
   entregaFinalizada?: boolean;
+  entrega_finalizada?: boolean;
+  deliveryStatus?: string;
+  delivery_status?: string;
+  deliveredAt?: string;
+  delivered_at?: string;
   vendaEliminada?: boolean;
   origin?: string;
   marketingOptIn?: boolean;
@@ -185,6 +190,57 @@ export interface Order {
   deliveryFailureReason?: string;
   delivery_failure_reason?: string;
 }
+
+export const isOrderDelivered = (order?: Partial<Order> | Record<string, any> | null): boolean => {
+  if (!order) return false;
+  const status = String(order.status || "").toLowerCase().trim();
+  if (status === "cancelled" || status === "canceled" || status === "cancelado") {
+    return false;
+  }
+  if (status === "delivered" || status === "entregue") return true;
+
+  const deliveryStatus = String(
+    order.deliveryStatus ??
+      order.delivery_status ??
+      (order.customer as any)?._deliveryHub?.deliveryStatus ??
+      ""
+  )
+    .toLowerCase()
+    .trim();
+  if (deliveryStatus === "delivered" || deliveryStatus === "entregue") return true;
+
+  const deliveredAt =
+    order.deliveredAt ||
+    order.delivered_at ||
+    (order.customer as any)?._deliveryHub?.deliveredAt;
+  if (deliveredAt && String(deliveredAt).trim().length > 0) return true;
+
+  if (order.entregaFinalizada === true || order.entrega_finalizada === true) return true;
+
+  return false;
+};
+
+export const getOrderDeliveredAt = (
+  order?: Partial<Order> | Record<string, any> | null,
+): string | undefined => {
+  if (!order) return undefined;
+  const raw =
+    order.deliveredAt ||
+    order.delivered_at ||
+    (order.customer as any)?._deliveryHub?.deliveredAt;
+  return raw && String(raw).trim() ? String(raw).trim() : undefined;
+};
+
+export const getOrderCourierName = (
+  order?: Partial<Order> | Record<string, any> | null,
+): string | undefined => {
+  if (!order) return undefined;
+  const raw =
+    order.assignedCourierName ||
+    order.assigned_courier_name ||
+    (order.customer as any)?._deliveryHub?.assignedCourierName;
+  return raw && String(raw).trim() ? String(raw).trim() : undefined;
+};
 
 export interface AppReview {
   id: string;

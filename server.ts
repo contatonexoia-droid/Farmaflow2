@@ -622,6 +622,7 @@ app.get("/api/v1/tenants/:id/orders", async (req, res) => {
       prescription_status: prescriptionsMap[order.id] || null
     }));
 
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
     res.json(enhancedData);
   } catch (e: any) {
     res.status(500).json({ error: e.message });
@@ -721,6 +722,7 @@ app.get("/api/v1/dashboard/orders", async (req, res) => {
       };
     });
 
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
     return res.json({
       success: true,
       isNetworkCapable: access.isNetworkCapable,
@@ -748,12 +750,18 @@ app.get(
         return res.status(400).json({ error: "Parâmetros inválidos." });
       }
 
-      const { data, error } = await supabaseAdmin
+      res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+
+      let data: any = null;
+      let error: any = null;
+      const fullRes = await supabaseAdmin
         .from("orders")
-        .select("id, status, delivery_mode, date, created_at")
+        .select("*")
         .eq("tenant_id", tenantId)
         .eq("id", orderId)
         .maybeSingle();
+      data = fullRes.data;
+      error = fullRes.error;
 
       if (error) {
         if (error.code === "PGRST116") {
@@ -766,13 +774,26 @@ app.get(
         return res.status(404).json({ error: "Pedido não encontrado." });
       }
 
+      const rawStatus = String(data.status || "pending").toLowerCase().trim();
+      const hubMeta = (data.customer && typeof data.customer === "object") ? (data.customer as any)._deliveryHub : null;
+      const resolvedDeliveredAt = data.delivered_at || hubMeta?.deliveredAt || undefined;
+      const isDelivered =
+        rawStatus !== "cancelled" &&
+        rawStatus !== "cancelado" &&
+        (rawStatus === "delivered" ||
+          rawStatus === "entregue" ||
+          String(data.delivery_status || hubMeta?.deliveryStatus || "").toLowerCase().trim() === "delivered" ||
+          Boolean(resolvedDeliveredAt) ||
+          data.entrega_finalizada === true);
+
       return res.status(200).json({
         success: true,
         order: {
           id: data.id,
-          status: data.status || "pending",
+          status: isDelivered ? "delivered" : (data.status || "pending"),
           deliveryMode: data.delivery_mode === "pickup" ? "pickup" : "delivery",
           date: data.date || data.created_at || new Date().toISOString(),
+          ...(resolvedDeliveredAt ? { deliveredAt: resolvedDeliveredAt } : {}),
         },
       });
     } catch (e: any) {
@@ -801,41 +822,116 @@ app.put("/api/v1/tenants/:id/orders", async (req, res) => {
 
     const previousStatusMap = new Map<string, string>();
     const previousCourierMap = new Map<string, string>();
+    const existingRowMap = new Map<string, any>();
     const lookupIds = Array.from(
-      new Set([
-        ...dispatchedCandidates.map((o: any) => String(o.id)),
-        ...courierAssignedCandidates.map((o: any) => String(o.id)),
-      ])
+      new Set(
+        orderList
+          .map((o: any) => (o && o.id ? String(o.id) : ""))
+          .filter(Boolean)
+      )
     );
 
     if (lookupIds.length > 0 && tenantId) {
       try {
         const { data: existingRows } = await supabaseAdmin
           .from("orders")
-          .select("id, status, assigned_courier_id, customer")
+          .select("*")
           .eq("tenant_id", tenantId)
           .in("id", lookupIds);
         if (Array.isArray(existingRows)) {
           for (const row of existingRows) {
-            previousStatusMap.set(String(row.id), String(row.status || "").toLowerCase());
+            const rid = String(row.id);
+            existingRowMap.set(rid, row);
+            previousStatusMap.set(rid, String(row.status || "").toLowerCase());
             const prevCid = String(
               (row as any).assigned_courier_id ||
                 (row as any).customer?._deliveryHub?.assignedCourierId ||
                 ""
             ).trim();
             if (prevCid) {
-              previousCourierMap.set(String(row.id), prevCid);
+              previousCourierMap.set(rid, prevCid);
             }
           }
         }
       } catch (_) {}
     }
 
+    const isExistingRowDelivered = (row: any): boolean => {
+      if (!row) return false;
+      const st = String(row.status || "").toLowerCase().trim();
+      if (st === "cancelled" || st === "canceled" || st === "cancelado") return false;
+      if (st === "delivered" || st === "entregue") return true;
+      const ds = String(row.delivery_status || row.customer?._deliveryHub?.deliveryStatus || "")
+        .toLowerCase()
+        .trim();
+      if (ds === "delivered" || ds === "entregue") return true;
+      if (row.delivered_at || row.customer?._deliveryHub?.deliveredAt) return true;
+      if (row.entrega_finalizada === true) return true;
+      return false;
+    };
+
+    const protectDeliveredOrder = (incoming: any): any => {
+      if (!incoming || typeof incoming !== "object" || !incoming.id) return incoming;
+      const existing = existingRowMap.get(String(incoming.id));
+      if (!existing || !isExistingRowDelivered(existing)) return incoming;
+
+      const incStatus = String(incoming.status || "").toLowerCase().trim();
+      const isRevertingToInRoute =
+        incStatus === "dispatched" || incStatus === "sent" || incStatus === "in_route";
+      const existingHub =
+        existing.customer && typeof existing.customer === "object" && existing.customer._deliveryHub
+          ? existing.customer._deliveryHub
+          : {};
+      const incomingCust =
+        incoming.customer && typeof incoming.customer === "object" ? incoming.customer : {};
+      const incomingHub =
+        incomingCust._deliveryHub && typeof incomingCust._deliveryHub === "object"
+          ? incomingCust._deliveryHub
+          : {};
+
+      const mergedCust = {
+        ...incomingCust,
+        _deliveryHub: {
+          ...existingHub,
+          ...incomingHub,
+          deliveryStatus: "DELIVERED",
+          ...(existingHub.deliveredAt || existing.delivered_at
+            ? { deliveredAt: incomingHub.deliveredAt || existingHub.deliveredAt || existing.delivered_at }
+            : {}),
+        },
+      };
+
+      const copy: any = {
+        ...incoming,
+        customer: mergedCust,
+        entrega_finalizada: true,
+      };
+      if (existing.delivered_at && !copy.delivered_at) {
+        copy.delivered_at = existing.delivered_at;
+      }
+      if (existing.delivery_status && !copy.delivery_status) {
+        copy.delivery_status = existing.delivery_status;
+      }
+      if (isRevertingToInRoute) {
+        copy.status =
+          String(existing.status || "").toLowerCase().trim() === "delivered"
+            ? "delivered"
+            : existing.status || "delivered";
+      }
+      return copy;
+    };
+
+    const guardedDbOrders = Array.isArray(dbOrders)
+      ? dbOrders.map(protectDeliveredOrder)
+      : protectDeliveredOrder(dbOrders);
+
     const stripMissingOrderCols = (
       row: any,
       removeOrigin: boolean,
       removeMarketingOptIn: boolean,
-      removePecCols: boolean
+      removePecCols: boolean,
+      removeDeliveryCols: boolean,
+      removeDeliveredStatus: boolean
     ) => {
       if (!row || typeof row !== "object") return row;
       const copy = { ...row };
@@ -845,12 +941,20 @@ app.put("/api/v1/tenants/:id/orders", async (req, res) => {
         delete copy.customer_cpf;
         delete copy.pec_loyalty_requested;
       }
+      if (removeDeliveryCols) {
+        delete copy.delivered_at;
+        delete copy.delivery_status;
+        delete copy.entrega_finalizada;
+      }
+      if (removeDeliveredStatus && String(copy.status || "").toLowerCase() === "delivered") {
+        copy.status = "dispatched";
+      }
       return copy;
     };
 
     const { error } = await supabaseAdmin
       .from("orders")
-      .upsert(dbOrders);
+      .upsert(guardedDbOrders);
 
     if (error) {
       const code = String((error as any)?.code || "");
@@ -861,10 +965,15 @@ app.put("/api/v1/tenants/:id/orders", async (req, res) => {
         ((msg.includes("origin") ||
           msg.includes("marketing_opt_in") ||
           msg.includes("customer_cpf") ||
-          msg.includes("pec_loyalty_requested")) &&
+          msg.includes("pec_loyalty_requested") ||
+          msg.includes("delivered_at") ||
+          msg.includes("delivery_status") ||
+          msg.includes("entrega_finalizada")) &&
           (msg.includes("column") || msg.includes("schema cache") || msg.includes("does not exist")));
+      const isStatusCheckErr =
+        code === "23514" || msg.includes("check constraint");
 
-      if (isMissingCol) {
+      if (isMissingCol || isStatusCheckErr) {
         const removeOrigin = msg.includes("origin") || code === "42703" || code === "PGRST204";
         const removeMarketing = msg.includes("marketing_opt_in") || code === "42703" || code === "PGRST204";
         const removePecCols =
@@ -872,9 +981,31 @@ app.put("/api/v1/tenants/:id/orders", async (req, res) => {
           msg.includes("pec_loyalty_requested") ||
           code === "42703" ||
           code === "PGRST204";
-        const sanitizedPayload = Array.isArray(dbOrders)
-          ? dbOrders.map((r: any) => stripMissingOrderCols(r, removeOrigin, removeMarketing, removePecCols))
-          : stripMissingOrderCols(dbOrders, removeOrigin, removeMarketing, removePecCols);
+        const removeDeliveryCols =
+          msg.includes("delivered_at") ||
+          msg.includes("delivery_status") ||
+          msg.includes("entrega_finalizada") ||
+          code === "42703" ||
+          code === "PGRST204";
+        const sanitizedPayload = Array.isArray(guardedDbOrders)
+          ? guardedDbOrders.map((r: any) =>
+              stripMissingOrderCols(
+                r,
+                removeOrigin,
+                removeMarketing,
+                removePecCols,
+                removeDeliveryCols,
+                isStatusCheckErr
+              )
+            )
+          : stripMissingOrderCols(
+              guardedDbOrders,
+              removeOrigin,
+              removeMarketing,
+              removePecCols,
+              removeDeliveryCols,
+              isStatusCheckErr
+            );
         const { error: retryError } = await supabaseAdmin
           .from("orders")
           .upsert(sanitizedPayload);
@@ -884,10 +1015,12 @@ app.put("/api/v1/tenants/:id/orders", async (req, res) => {
       }
     }
 
-    // Dispara Web Push assíncrono apenas na transição para "dispatched"
-    const newlyDispatched = dispatchedCandidates.filter(
-      (o: any) => previousStatusMap.get(String(o.id)) !== "dispatched"
-    );
+    // Dispara Web Push assíncrono apenas na transição para "dispatched" (e nunca para pedidos já entregues)
+    const newlyDispatched = dispatchedCandidates.filter((o: any) => {
+      const existing = existingRowMap.get(String(o.id));
+      if (isExistingRowDelivered(existing)) return false;
+      return previousStatusMap.get(String(o.id)) !== "dispatched";
+    });
     if (newlyDispatched.length > 0 && tenantId) {
       void (async () => {
         try {

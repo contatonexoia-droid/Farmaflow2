@@ -662,7 +662,37 @@ function stripOrderHubCols(row: any): any {
   delete copy.assigned_courier_id;
   delete copy.assigned_courier_name;
   delete copy.delivery_failure_reason;
+  delete copy.delivered_at;
+  delete copy.delivery_status;
   return copy;
+}
+
+function isStatusCheckConstraintError(err: any): boolean {
+  if (!err) return false;
+  const code = String(err.code || "");
+  const msg = `${err.message || ""} ${err.details || ""} ${err.hint || ""}`.toLowerCase();
+  return (
+    code === "23514" ||
+    msg.includes("check constraint") ||
+    msg.includes("violates check constraint") ||
+    msg.includes("invalid input value for enum")
+  );
+}
+
+function isDbOrderAlreadyDelivered(ord: any): boolean {
+  if (!ord) return false;
+  const st = String(ord.status || "").toLowerCase().trim();
+  if (st === "cancelled" || st === "canceled" || st === "cancelado") return false;
+  if (st === "delivered" || st === "entregue") return true;
+  const ds = String(
+    ord.delivery_status ?? ord.customer?._deliveryHub?.deliveryStatus ?? ""
+  )
+    .toLowerCase()
+    .trim();
+  if (ds === "delivered" || ds === "entregue") return true;
+  if (ord.delivered_at || ord.customer?._deliveryHub?.deliveredAt) return true;
+  if (ord.entrega_finalizada === true) return true;
+  return false;
 }
 
 async function safeUpdateOrderHubRow(
@@ -670,43 +700,122 @@ async function safeUpdateOrderHubRow(
   orderId: string,
   tenantId: string,
   patchCols: Record<string, any>,
-  hubMetaPatch: Record<string, any>
-): Promise<void> {
+  hubMetaPatch: Record<string, any>,
+  options?: { allowRevertDelivered?: boolean }
+): Promise<{ statusUpdated: boolean; usedConstraintFallback: boolean }> {
   const { data: existing } = await supabaseAdmin
     .from("orders")
-    .select("id, customer")
+    .select("*")
     .eq("id", orderId)
     .eq("tenant_id", tenantId)
     .maybeSingle();
 
   const existingCust = (existing?.customer && typeof existing.customer === "object") ? existing.customer : {};
+  const existingHubMeta =
+    existingCust._deliveryHub && typeof existingCust._deliveryHub === "object"
+      ? existingCust._deliveryHub
+      : {};
+
+  // Proteção de coerência: se o pedido já foi entregue, impede que atualização tardia de rota/polling o reverta para dispatched/in_route
+  const alreadyDelivered = !options?.allowRevertDelivered && isDbOrderAlreadyDelivered(existing);
+  const safePatchCols: Record<string, any> = { ...patchCols };
+  const safeHubMetaPatch: Record<string, any> = { ...hubMetaPatch };
+
+  if (alreadyDelivered) {
+    const incomingStatus = String(safePatchCols.status || "").toLowerCase().trim();
+    if (incomingStatus && incomingStatus !== "delivered" && incomingStatus !== "cancelled") {
+      delete safePatchCols.status;
+    }
+    const incomingDeliveryStatus = String(
+      safePatchCols.delivery_status || safeHubMetaPatch.deliveryStatus || ""
+    )
+      .toLowerCase()
+      .trim();
+    if (incomingDeliveryStatus && incomingDeliveryStatus !== "delivered") {
+      delete safePatchCols.delivery_status;
+      delete safeHubMetaPatch.deliveryStatus;
+    }
+    if (safePatchCols.entrega_finalizada === false) {
+      delete safePatchCols.entrega_finalizada;
+    }
+  }
+
   const nextCust = {
     ...existingCust,
     _deliveryHub: {
-      ...(existingCust._deliveryHub && typeof existingCust._deliveryHub === "object" ? existingCust._deliveryHub : {}),
-      ...hubMetaPatch,
+      ...existingHubMeta,
+      ...safeHubMetaPatch,
     },
   };
 
-  const fullPatch = { ...patchCols, customer: nextCust };
-  const { error } = await supabaseAdmin
-    .from("orders")
-    .update(fullPatch)
-    .eq("id", orderId)
-    .eq("tenant_id", tenantId);
-
-  if (error && isMissingTableOrColError(error)) {
-    const safePatch = stripOrderHubCols(fullPatch);
-    delete safePatch.delivery_lat;
-    delete safePatch.delivery_lng;
-    await supabaseAdmin
+  const fullPatch: Record<string, any> = { ...safePatchCols, customer: nextCust };
+  const tryUpdate = async (payload: Record<string, any>) =>
+    supabaseAdmin
       .from("orders")
-      .update(safePatch)
+      .update(payload)
       .eq("id", orderId)
       .eq("tenant_id", tenantId);
-  } else if (error) {
+
+  let currentPayload = { ...fullPatch };
+  let usedConstraintFallback = false;
+
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const { error } = await tryUpdate(currentPayload);
+    if (!error) {
+      return {
+        statusUpdated: "status" in currentPayload && Boolean(currentPayload.status),
+        usedConstraintFallback,
+      };
+    }
+
+    if (isStatusCheckConstraintError(error) && "status" in currentPayload) {
+      console.warn(
+        `[DeliveryHub] CHECK constraint em public.orders.status rejeitou '${currentPayload.status}' no pedido ${orderId}. Aplicando fallback seguro com delivery_status/delivered_at/entrega_finalizada.`
+      );
+      usedConstraintFallback = true;
+      delete currentPayload.status;
+      continue;
+    }
+
+    if (isMissingTableOrColError(error)) {
+      const errMsg = `${error.message || ""} ${error.details || ""} ${error.hint || ""}`.toLowerCase();
+      const optionalCols = [
+        "delivered_at",
+        "delivery_status",
+        "entrega_finalizada",
+        "ready_for_pickup_at",
+        "assigned_route_id",
+        "assigned_courier_id",
+        "assigned_courier_name",
+        "delivery_failure_reason",
+        "delivery_lat",
+        "delivery_lng",
+      ];
+      let removedSpecific = false;
+      for (const col of optionalCols) {
+        if (col in currentPayload && errMsg.includes(col)) {
+          delete currentPayload[col];
+          removedSpecific = true;
+        }
+      }
+      if (!removedSpecific) {
+        currentPayload = stripOrderHubCols(currentPayload);
+        delete currentPayload.delivery_lat;
+        delete currentPayload.delivery_lng;
+        if (attempt >= 2) {
+          delete currentPayload.entrega_finalizada;
+        }
+      }
+      continue;
+    }
+
     throw error;
   }
+
+  // Último fallback garantido: persiste ao menos customer._deliveryHub
+  const { error: finalErr } = await tryUpdate({ customer: nextCust });
+  if (finalErr) throw finalErr;
+  return { statusUpdated: false, usedConstraintFallback };
 }
 
 async function persistBranchCoordsSafe(
@@ -1799,8 +1908,7 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
             undefined;
           const isDelivered =
             activeStop?.status === "DELIVERED" ||
-            o.entrega_finalizada === true ||
-            o.customer?._deliveryHub?.deliveryStatus === "DELIVERED";
+            isDbOrderAlreadyDelivered(o);
 
           let hubStage: "preparing" | "ready" | "in_route" | "delivered" | "failed" = "preparing";
           if (activeStop?.status === "FAILED" || (failureReason && !isDelivered && activeRoute?.status !== "IN_PROGRESS")) {
@@ -2655,6 +2763,10 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
           .maybeSingle();
 
         if (ord) {
+          if (st.status === "DELIVERED" || isDbOrderAlreadyDelivered(ord)) {
+            // Nunca reverte um pedido já entregue de volta para dispatched/em rota
+            continue;
+          }
           const prevStatus = String(ord.status || "").toLowerCase();
           await safeUpdateOrderHubRow(
             supabaseAdmin,
@@ -2662,6 +2774,7 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
             ord.tenant_id,
             {
               status: "dispatched",
+              delivery_status: "in_route",
               assigned_route_id: routeId,
               assigned_courier_id: route.courier_user_id || null,
               assigned_courier_name: route.courier_name || "Motoboy",
@@ -2793,15 +2906,36 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
         })
         .eq("id", stopId);
 
-      if (ord) {
-        await safeUpdateOrderHubRow(
+      const resolvedCourierName =
+        String(
+          route.courier_name ||
+            ord?.assigned_courier_name ||
+            ord?.customer?._deliveryHub?.assignedCourierName ||
+            ctx.user?.name ||
+            ""
+        ).trim() || undefined;
+
+      const resolvedOrderId = String(ord?.id || stop.order_id || "").trim();
+      const resolvedOrderTenantId = String(ord?.tenant_id || stop.tenant_id || "").trim();
+      let orderSyncResult = { statusUpdated: false, usedConstraintFallback: false };
+
+      if (resolvedOrderId && resolvedOrderTenantId) {
+        orderSyncResult = await safeUpdateOrderHubRow(
           supabaseAdmin,
-          ord.id,
-          ord.tenant_id,
-          { entrega_finalizada: true, delivery_failure_reason: null },
+          resolvedOrderId,
+          resolvedOrderTenantId,
+          {
+            status: "delivered",
+            delivery_status: "delivered",
+            delivered_at: nowIso,
+            entrega_finalizada: true,
+            delivery_failure_reason: null,
+            ...(resolvedCourierName ? { assigned_courier_name: resolvedCourierName } : {}),
+          },
           {
             deliveryStatus: "DELIVERED",
             deliveredAt: nowIso,
+            ...(resolvedCourierName ? { assignedCourierName: resolvedCourierName } : {}),
             prescriptionCollected,
             deliveryNotes,
             deliveryFailureReason: null,
@@ -2834,7 +2968,16 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
         );
       }
 
-      return res.json({ success: true, stopId, status: "DELIVERED", routeCompleted: allResolved });
+      res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+      return res.json({
+        success: true,
+        stopId,
+        orderId: resolvedOrderId || stop.order_id,
+        status: "DELIVERED",
+        orderStatus: orderSyncResult.statusUpdated ? "delivered" : (ord?.status || "delivered"),
+        deliveredAt: nowIso,
+        routeCompleted: allResolved,
+      });
     } catch (err: any) {
       console.error("[DeliveryHub CompleteStop Error]:", err);
       return res.status(500).json({ success: false, error: err?.message || "Erro ao confirmar entrega." });
@@ -2872,6 +3015,13 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
         .maybeSingle();
       if (!route || !branchSet.has(String(route.origin_tenant_id)) || !isOrderMatchesCourier(route, ctx)) {
         return res.status(403).json({ success: false, error: "Sem permissão para registrar ocorrência nesta parada." });
+      }
+
+      if (String(stop.status || "").toUpperCase() === "DELIVERED") {
+        return res.status(409).json({
+          success: false,
+          error: "Esta parada já foi confirmada como entregue e não pode receber ocorrência.",
+        });
       }
 
       const nowIso = new Date().toISOString();
@@ -3575,8 +3725,7 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
           undefined;
         const isDelivered =
           activeStop?.status === "DELIVERED" ||
-          o.entrega_finalizada === true ||
-          o.customer?._deliveryHub?.deliveryStatus === "DELIVERED";
+          isDbOrderAlreadyDelivered(o);
 
         let hubStage: "preparing" | "ready" | "in_route" | "delivered" | "failed" = "preparing";
         if (activeStop?.status === "FAILED" || (failureReason && !isDelivered && activeRoute?.status !== "IN_PROGRESS")) {

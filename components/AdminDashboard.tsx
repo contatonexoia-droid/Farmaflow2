@@ -1,5 +1,5 @@
 import React, { useState, useMemo, useRef, useEffect, useCallback } from 'react';
-import { Order, CouponRule, PromotionRule, PharmacyConfig } from '../types';
+import { Order, CouponRule, PromotionRule, PharmacyConfig, isOrderDelivered } from '../types';
 import { AreaChart, Area, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Cell } from 'recharts';
 import { Package, CalendarDays, TrendingUp, DollarSign, X, ExternalLink, Copy, CheckCircle, Clock, ShoppingBag, Globe, Info, Tag, Percent, Search, SearchX, Users, Plus, RefreshCw, AlertCircle } from 'lucide-react';
 import {
@@ -14,9 +14,21 @@ import { supabase } from '../services/supabase';
 import { StoreShareCard } from './StoreShareCard';
 import { SalesOriginRoiCard } from './SalesOriginRoiCard';
 
-const isConfirmedOrder = (status: string): boolean => {
-  const s = (status || "").toLowerCase();
-  return ["confirmed", "dispatched", "enviado_ao_pdv", "impresso_no_pdv", "concluido_no_pdv", "concluido", "pago"].includes(s);
+const isConfirmedOrder = (status: string, order?: Order): boolean => {
+  if (order && isOrderDelivered(order)) return true;
+  const s = (status || "").toLowerCase().trim();
+  return [
+    "confirmed",
+    "dispatched",
+    "delivered",
+    "entregue",
+    "sent",
+    "enviado_ao_pdv",
+    "impresso_no_pdv",
+    "concluido_no_pdv",
+    "concluido",
+    "pago",
+  ].includes(s);
 };
 
 const normalizeDashboardStoreKey = (val?: string | null): string =>
@@ -654,10 +666,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   }, [networkScopedOrders, startDate, endDate]);
 
   const stats = useMemo(() => {
-    const confirmedOrders = filteredOrders.filter(o => isConfirmedOrder(o.status));
+    const confirmedOrders = filteredOrders.filter(o => isConfirmedOrder(o.status, o));
     const totalRevenue = confirmedOrders.reduce((acc, curr) => acc + curr.total, 0);
     const totalItems = confirmedOrders.reduce((acc, curr) => acc + curr.items.reduce((a, c) => a + c.quantity, 0), 0);
-    const pendingOrders = filteredOrders.filter(o => o.status.toLowerCase() === 'pending' || o.status.toLowerCase() === 'pendente');
+    const pendingOrders = filteredOrders.filter(o => !isOrderDelivered(o) && (o.status.toLowerCase() === 'pending' || o.status.toLowerCase() === 'pendente'));
     const pendingCount = pendingOrders.length;
     const pendingValue = pendingOrders.reduce((acc, curr) => acc + curr.total, 0);
     const averageTicket = confirmedOrders.length > 0 ? totalRevenue / confirmedOrders.length : 0;
@@ -692,7 +704,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   const chartData = useMemo(() => {
     const map = new Map();
-    const confirmed = filteredOrders.filter(o => isConfirmedOrder(o.status));
+    const confirmed = filteredOrders.filter(o => isConfirmedOrder(o.status, o));
     const sorted = [...confirmed].sort((a,b) => new Date(a.date).getTime() - new Date(b.date).getTime());
     
     sorted.forEach(o => {
@@ -779,7 +791,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   const topProducts = useMemo(() => {
     const productMap = new Map<string, { id: string, name: string, quantity: number, revenue: number }>();
-    const confirmed = filteredOrders.filter(o => isConfirmedOrder(o.status));
+    const confirmed = filteredOrders.filter(o => isConfirmedOrder(o.status, o));
     confirmed.forEach(order => {
       order.items.forEach(item => {
         if (!productMap.has(item.id)) {
@@ -795,7 +807,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   const topCustomers = useMemo(() => {
     const customerMap = new Map<string, { id: string, name: string, phone: string, ordersCount: number, revenue: number }>();
-    const confirmed = filteredOrders.filter(o => isConfirmedOrder(o.status));
+    const confirmed = filteredOrders.filter(o => isConfirmedOrder(o.status, o));
     confirmed.forEach(order => {
       const cust = order.customer;
       if (!cust || !cust.phone) return;
@@ -810,19 +822,29 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     return Array.from(customerMap.values()).sort((a, b) => b.revenue - a.revenue).slice(0, 10);
   }, [filteredOrders]);
 
-  const getStatusColor = (status: string) => {
-    switch (status) {
+  const getStatusColor = (status: string, order?: Order) => {
+    if (order && isOrderDelivered(order)) {
+      return 'bg-emerald-600 text-white border-emerald-700';
+    }
+    switch (String(status || '').toLowerCase()) {
       case 'pending': return 'bg-amber-100 text-amber-700 border-amber-200';
-      case 'confirmed': return 'bg-emerald-100 text-emerald-700 border-emerald-200';
+      case 'confirmed': return 'bg-blue-100 text-blue-700 border-blue-200';
+      case 'dispatched': return 'bg-emerald-100 text-emerald-700 border-emerald-200';
+      case 'delivered':
+      case 'entregue': return 'bg-emerald-600 text-white border-emerald-700';
       case 'cancelled': return 'bg-red-100 text-red-700 border-red-200';
       default: return 'bg-gray-100 text-gray-700 border-gray-200';
     }
   };
 
-  const getStatusText = (status: string) => {
-    switch (status) {
+  const getStatusText = (status: string, order?: Order) => {
+    if (order && isOrderDelivered(order)) return 'Entregue';
+    switch (String(status || '').toLowerCase()) {
       case 'pending': return 'Pendente';
       case 'confirmed': return 'Confirmado';
+      case 'dispatched': return 'Em Rota';
+      case 'delivered':
+      case 'entregue': return 'Entregue';
       case 'cancelled': return 'Cancelado';
       default: return status;
     }
@@ -1074,8 +1096,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                         R$ {order.total.toFixed(2)}
                                     </td>
                                     <td className="px-4 py-3">
-                                        <span className={`px-2.5 py-1 rounded-full text-[10px] font-black border ${getStatusColor(order.status)}`}>
-                                            {getStatusText(order.status)}
+                                        <span className={`px-2.5 py-1 rounded-full text-[10px] font-black border ${getStatusColor(order.status, order)}`}>
+                                            {getStatusText(order.status, order)}
                                         </span>
                                     </td>
                                 </tr>

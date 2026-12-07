@@ -1392,8 +1392,27 @@ export const mapDbOrderToApp = (o: any): Order => {
       o.delivery_failure_reason || o.deliveryFailureReason || cust?._deliveryHub?.deliveryFailureReason || undefined,
     delivery_failure_reason:
       o.delivery_failure_reason || o.deliveryFailureReason || cust?._deliveryHub?.deliveryFailureReason || undefined,
+    deliveryStatus:
+      o.delivery_status || o.deliveryStatus || cust?._deliveryHub?.deliveryStatus || (o.entrega_finalizada === true ? "delivered" : undefined),
+    delivery_status:
+      o.delivery_status || o.deliveryStatus || cust?._deliveryHub?.deliveryStatus || (o.entrega_finalizada === true ? "delivered" : undefined),
+    deliveredAt:
+      o.delivered_at || o.deliveredAt || cust?._deliveryHub?.deliveredAt || undefined,
+    delivered_at:
+      o.delivered_at || o.deliveredAt || cust?._deliveryHub?.deliveredAt || undefined,
     entregaFinalizada: Boolean(
-      o.entrega_finalizada ?? o.entregaFinalizada ?? cust?._deliveryHub?.deliveryStatus === "DELIVERED",
+      o.entrega_finalizada ??
+        o.entregaFinalizada ??
+        (String(o.status || "").toLowerCase() === "delivered" ||
+          String(o.delivery_status || o.deliveryStatus || cust?._deliveryHub?.deliveryStatus || "").toLowerCase() === "delivered" ||
+          Boolean(o.delivered_at || o.deliveredAt || cust?._deliveryHub?.deliveredAt)),
+    ),
+    entrega_finalizada: Boolean(
+      o.entrega_finalizada ??
+        o.entregaFinalizada ??
+        (String(o.status || "").toLowerCase() === "delivered" ||
+          String(o.delivery_status || o.deliveryStatus || cust?._deliveryHub?.deliveryStatus || "").toLowerCase() === "delivered" ||
+          Boolean(o.delivered_at || o.deliveredAt || cust?._deliveryHub?.deliveredAt)),
     ),
   };
 };
@@ -2086,7 +2105,10 @@ const isMissingOptionalOrderColumnError = (error: any): boolean => {
     ((msg.includes("origin") ||
       msg.includes("marketing_opt_in") ||
       msg.includes("customer_cpf") ||
-      msg.includes("pec_loyalty_requested")) &&
+      msg.includes("pec_loyalty_requested") ||
+      msg.includes("delivered_at") ||
+      msg.includes("delivery_status") ||
+      msg.includes("entrega_finalizada")) &&
       (msg.includes("column") || msg.includes("schema cache") || msg.includes("does not exist")))
   );
 };
@@ -2167,6 +2189,20 @@ export const saveOrdersByTenant = async (tenantId: string, orders: Order[]) => {
       (o?.pecLoyaltyRequested ?? o?.pec_loyalty_requested ?? o?.customer?.pecLoyaltyRequested ?? false) &&
         hasValidCpf
     );
+    const resolvedDeliveredAt =
+      o?.deliveredAt || o?.delivered_at || (o?.customer as any)?._deliveryHub?.deliveredAt || undefined;
+    const resolvedDeliveryStatus =
+      o?.deliveryStatus ||
+      o?.delivery_status ||
+      (o?.customer as any)?._deliveryHub?.deliveryStatus ||
+      (String(o?.status || "").toLowerCase() === "delivered" ? "delivered" : undefined);
+    const resolvedEntregaFinalizada = Boolean(
+      o?.entregaFinalizada ??
+        o?.entrega_finalizada ??
+        (String(o?.status || "").toLowerCase() === "delivered" ||
+          String(resolvedDeliveryStatus || "").toLowerCase() === "delivered" ||
+          Boolean(resolvedDeliveredAt))
+    );
     return {
       ...row,
       origin:
@@ -2180,6 +2216,9 @@ export const saveOrdersByTenant = async (tenantId: string, orders: Order[]) => {
       ),
       customer_cpf: resolvedPecRequested ? cleanCpf : null,
       pec_loyalty_requested: resolvedPecRequested,
+      ...(resolvedEntregaFinalizada ? { entrega_finalizada: true } : {}),
+      ...(resolvedDeliveryStatus ? { delivery_status: String(resolvedDeliveryStatus).toLowerCase() } : {}),
+      ...(resolvedDeliveredAt ? { delivered_at: resolvedDeliveredAt } : {}),
     };
   });
 

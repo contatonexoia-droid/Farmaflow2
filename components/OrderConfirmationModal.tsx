@@ -35,9 +35,10 @@ interface OrderConfirmationModalProps {
   onSubscribed?: () => void;
 }
 
-const normalizeStatusKey = (rawStatus?: string): 'pending' | 'confirmed' | 'dispatched' | 'cancelled' => {
+const normalizeStatusKey = (rawStatus?: string): 'pending' | 'confirmed' | 'dispatched' | 'delivered' | 'cancelled' => {
   const s = String(rawStatus || 'pending').toLowerCase().trim();
   if (s === 'cancelled' || s === 'cancelado') return 'cancelled';
+  if (s === 'delivered' || s === 'entregue') return 'delivered';
   if (s === 'dispatched' || s === 'concluido' || s === 'concluido_no_pdv') return 'dispatched';
   if (s === 'confirmed' || s === 'enviado_ao_pdv' || s === 'impresso_no_pdv' || s === 'pago') {
     return 'confirmed';
@@ -184,7 +185,7 @@ export const OrderConfirmationModal: React.FC<OrderConfirmationModalProps> = ({
       label: 'Pedido Recebido',
       desc: 'Seu pedido já foi registrado na farmácia.',
       icon: ShoppingBag,
-      done: statusKey === 'pending' || statusKey === 'confirmed' || statusKey === 'dispatched',
+      done: statusKey === 'pending' || statusKey === 'confirmed' || statusKey === 'dispatched' || statusKey === 'delivered',
       active: statusKey === 'pending',
     },
     {
@@ -192,18 +193,24 @@ export const OrderConfirmationModal: React.FC<OrderConfirmationModalProps> = ({
       label: 'Confirmado & Separando',
       desc: 'Nossa equipe está separando e conferindo seus itens.',
       icon: Package,
-      done: statusKey === 'confirmed' || statusKey === 'dispatched',
+      done: statusKey === 'confirmed' || statusKey === 'dispatched' || statusKey === 'delivered',
       active: statusKey === 'confirmed',
     },
     {
       id: 'dispatched',
-      label: isPickup ? 'Pronto para Retirada' : 'Saiu com o Motoboy',
-      desc: isPickup
-        ? 'Já pode retirar seu pedido no balcão da loja!'
-        : 'Seu pedido está a caminho do seu endereço!',
-      icon: isPickup ? Store : Truck,
-      done: statusKey === 'dispatched',
-      active: statusKey === 'dispatched',
+      label: statusKey === 'delivered'
+        ? 'Pedido Entregue!'
+        : isPickup
+          ? 'Pronto para Retirada'
+          : 'Saiu com o Motoboy',
+      desc: statusKey === 'delivered'
+        ? 'Entrega confirmada pelo nosso entregador. Obrigado pela preferência!'
+        : isPickup
+          ? 'Já pode retirar seu pedido no balcão da loja!'
+          : 'Seu pedido está a caminho do seu endereço!',
+      icon: statusKey === 'delivered' ? CheckCircle2 : isPickup ? Store : Truck,
+      done: statusKey === 'dispatched' || statusKey === 'delivered',
+      active: statusKey === 'dispatched' || statusKey === 'delivered',
     },
   ];
 

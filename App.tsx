@@ -2075,7 +2075,7 @@ const App: React.FC = () => {
           const full = await getOrdersByTenant(tenantId);
           if (!cancelled) applyFetchedOrders(tenantId, full);
         } else {
-          const recent = await getOrdersByTenant(tenantId, 15);
+          const recent = await getOrdersByTenant(tenantId, 30);
           if (!cancelled) {
             applyFetchedOrders(tenantId, recent, { mergeOnly: true });
           }
@@ -2118,6 +2118,33 @@ const App: React.FC = () => {
               return [newOrderApp, ...prev];
             }
             return prev;
+          });
+        },
+      )
+      .on(
+        "postgres_changes",
+        {
+          event: "UPDATE",
+          schema: "public",
+          table: "orders",
+          filter: `tenant_id=eq.${tenantId}`,
+        },
+        (payload) => {
+          const updatedOrderDb = payload.new;
+          if (!updatedOrderDb || !updatedOrderDb.id) return;
+          const updatedOrderApp = mapDbOrderToApp(updatedOrderDb);
+
+          setOrders((prev) => {
+            const idx = prev.findIndex((o) => o.id === updatedOrderApp.id);
+            if (idx === -1) {
+              return [updatedOrderApp, ...prev];
+            }
+            const next = [...prev];
+            next[idx] = {
+              ...prev[idx],
+              ...updatedOrderApp,
+            };
+            return next;
           });
         },
       )
@@ -4624,7 +4651,28 @@ const App: React.FC = () => {
     if (oldStatus === newStatus) return;
 
     try {
-      const updatedOrder = { ...order, status: newStatus };
+      const nowIso = new Date().toISOString();
+      const updatedOrder: Order =
+        newStatus === "delivered"
+          ? {
+              ...order,
+              status: "delivered",
+              entregaFinalizada: true,
+              entrega_finalizada: true,
+              deliveryStatus: "delivered",
+              delivery_status: "delivered",
+              deliveredAt: order.deliveredAt || order.delivered_at || nowIso,
+              delivered_at: order.deliveredAt || order.delivered_at || nowIso,
+              customer: {
+                ...(order.customer as any),
+                _deliveryHub: {
+                  ...((order.customer as any)?._deliveryHub || {}),
+                  deliveryStatus: "DELIVERED",
+                  deliveredAt: order.deliveredAt || order.delivered_at || nowIso,
+                },
+              } as any,
+            }
+          : { ...order, status: newStatus };
 
       if (newStatus === "cancelled" && oldStatus !== "cancelled") {
         const stockChanges: Product[] = [];
