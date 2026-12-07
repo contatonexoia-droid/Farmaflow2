@@ -164,16 +164,18 @@ export const findProductBySlugOrId = <T extends ProductSlugInput>(
 
   // 2. Correspondência pelo sufixo curto (internalCode, barcode ou prefixo/sufixo de ID)
   if (lowerToken && lowerToken !== lowerRaw) {
+    const lowerTokenNoZeros = /^\d+$/.test(lowerToken) ? lowerToken.replace(/^0+/, '') : '';
     const byCode = products.filter((p) => {
       const pId = String(p.id || '').toLowerCase();
       const pIdClean = pId.replace(/[^a-z0-9]/g, '');
       const pInternal = String(p.internalCode || p.internal_code || '').trim().toLowerCase();
+      const pInternalNoZeros = /^\d+$/.test(pInternal) ? pInternal.replace(/^0+/, '') : '';
       const pBarcode = String(p.barcode || '').trim().toLowerCase();
       return (
         pId === lowerToken ||
         (lowerToken.length >= 6 && pId.startsWith(lowerToken)) ||
         (lowerToken.length >= 6 && pIdClean.endsWith(lowerToken)) ||
-        (pInternal && pInternal === lowerToken) ||
+        (pInternal && (pInternal === lowerToken || (lowerTokenNoZeros && pInternalNoZeros === lowerTokenNoZeros))) ||
         (pBarcode && pBarcode === lowerToken)
       );
     });

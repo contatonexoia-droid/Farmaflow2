@@ -39,6 +39,7 @@ import { supabase } from "../services/supabase";
 import { deliveryHubFetch, forceDeliveryHubRelogin } from "../hooks/useCourierGps";
 import { DeliveryReconciliationTab } from "./DeliveryReconciliationTab";
 import { DeliveryPwaInstallControl } from "./DeliveryPwaInstall";
+import { toast } from "sonner";
 
 const DeliveryLiveMap = React.lazy(() =>
   import("./DeliveryLiveMap").then((m) => ({ default: m.DeliveryLiveMap }))
@@ -703,6 +704,41 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
     }
   };
 
+  const buildCourierNotificationFeedback = (
+    courierNameRaw: string,
+    courierNotification?: {
+      sent?: boolean;
+      reason?: "missing_phone" | "whatsapp_disconnected" | "send_failed" | "already_assigned";
+    }
+  ): { message: string; isWarning: boolean } => {
+    const cleanName = String(courierNameRaw || "Motoboy").trim() || "Motoboy";
+    if (courierNotification?.sent === true) {
+      return {
+        message: `Pedido direcionado para ${cleanName} e aviso enviado no WhatsApp.`,
+        isWarning: false,
+      };
+    }
+    if (courierNotification?.reason === "missing_phone") {
+      return {
+        message: `Pedido direcionado para ${cleanName} (cadastre o WhatsApp do motoboy para avisos automáticos).`,
+        isWarning: true,
+      };
+    }
+    if (
+      courierNotification?.reason === "whatsapp_disconnected" ||
+      courierNotification?.reason === "send_failed"
+    ) {
+      return {
+        message: `Pedido direcionado para ${cleanName} (não foi possível avisar no WhatsApp agora).`,
+        isWarning: true,
+      };
+    }
+    return {
+      message: `Pedido direcionado para ${cleanName}.`,
+      isWarning: false,
+    };
+  };
+
   const handleCreateRoute = async () => {
     if (draftStops.length === 0) return;
     if (!courierUserId) {
@@ -715,12 +751,13 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
       const selectedCourier = couriers.find(
         (c) => (c.supabaseUserId || c.id) === courierUserId || c.id === courierUserId
       );
+      const targetCourierName = selectedCourier?.name || "Motoboy";
       const res = await hubFetch("/api/v1/delivery-hub/routes", {
         method: "POST",
         body: JSON.stringify({
           originTenantId,
           courierUserId: selectedCourier?.supabaseUserId || courierUserId,
-          courierName: selectedCourier?.name || "Motoboy",
+          courierName: targetCourierName,
           notes: routeNotes,
           totalDistanceKm: optimizationMeta?.distanceKm ?? undefined,
           estimatedDurationMin: optimizationMeta?.durationMinutes ?? undefined,
@@ -743,11 +780,19 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
       }
       setAuthExpired(false);
 
+      const resolvedCourierName = data?.route?.courier_name || targetCourierName;
+      const feedback = buildCourierNotificationFeedback(resolvedCourierName, data?.courierNotification);
+      if (feedback.isWarning) {
+        toast.warning(feedback.message);
+      } else {
+        toast.success(feedback.message);
+      }
+
       setDraftStops([]);
       setRouteNotes("");
       setOptimizationMeta(null);
-      setSuccessMsg("Rota criada e atribuída ao motoboy com sucesso!");
-      setTimeout(() => setSuccessMsg(null), 4000);
+      setSuccessMsg(feedback.message);
+      setTimeout(() => setSuccessMsg(null), 5000);
       await loadAll();
     } catch (err: any) {
       setError(err?.message || "Erro ao criar rota.");
@@ -781,6 +826,10 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
     setReassignBusy(true);
     setError(null);
     try {
+      const selectedCourier = couriers.find(
+        (c) => (c.supabaseUserId || c.id) === reassignCourierId || c.id === reassignCourierId
+      );
+      const targetCourierName = selectedCourier?.name || "Motoboy";
       const res = await hubFetch(
         `/api/v1/delivery-hub/routes/${encodeURIComponent(reassignRoute.id)}/reassign`,
         {
@@ -797,10 +846,19 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
         throw new Error(data?.error || "Não foi possível reatribuir a rota.");
       }
       setAuthExpired(false);
+
+      const resolvedCourierName = data?.route?.courier_name || targetCourierName;
+      const feedback = buildCourierNotificationFeedback(resolvedCourierName, data?.courierNotification);
+      if (feedback.isWarning) {
+        toast.warning(feedback.message);
+      } else {
+        toast.success(feedback.message);
+      }
+
       setReassignRoute(null);
       setReassignCourierId("");
-      setSuccessMsg("Rota reatribuída para o novo motoboy com sucesso!");
-      setTimeout(() => setSuccessMsg(null), 4000);
+      setSuccessMsg(feedback.message);
+      setTimeout(() => setSuccessMsg(null), 5000);
       await loadAll();
     } catch (err: any) {
       setError(err?.message || "Erro ao reatribuir motoboy.");

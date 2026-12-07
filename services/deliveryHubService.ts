@@ -1308,7 +1308,331 @@ function isOrderMatchesCourier(route: any, ctx: AuthContext): boolean {
   return Boolean(route?.courier_user_id && candidateIds.has(String(route.courier_user_id)));
 }
 
+export type CourierWhatsappNotifyReason =
+  | "missing_phone"
+  | "whatsapp_disconnected"
+  | "send_failed"
+  | "already_assigned";
+
+export interface CourierWhatsappNotificationResult {
+  sent: boolean;
+  reason?: CourierWhatsappNotifyReason;
+  courierName?: string;
+  messageText?: string;
+  cleanCourierWa?: string;
+}
+
+export interface NotifyCourierAssignedParams {
+  storeId: string;
+  storeName?: string;
+  originStoreId?: string;
+  courierId: string;
+  orders: any[];
+  notes?: string | null;
+  googleMapsUrl?: string | null;
+  authorizedBranchIds?: string[];
+}
+
+let moduleSupabaseAdminRef: SupabaseClient | null = null;
+
+function formatCourierPaymentInfo(order: any): {
+  paymentMethod: string;
+  totalFormatted: string;
+  paymentSuffix: string;
+} {
+  const cust = order?.customer || {};
+  const paymentMethod = String(cust.paymentMethod || order?.payment_method || "Pix").trim() || "Pix";
+  const totalNum = Number(order?.total) || 0;
+  const totalFormatted = totalNum.toLocaleString("pt-BR", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+
+  const normMethod = paymentMethod
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "");
+
+  const isCardOnDelivery =
+    normMethod.includes("cart") ||
+    normMethod.includes("cred") ||
+    normMethod.includes("deb") ||
+    normMethod.includes("maquin");
+  const isCash = normMethod.includes("dinheiro") || normMethod.includes("especie");
+
+  let paymentSuffix = "";
+  if (isCardOnDelivery) {
+    paymentSuffix = " *(levar maquininha)*";
+  } else if (isCash && cust.changeFor) {
+    paymentSuffix = ` (Troco p/ ${String(cust.changeFor).trim()})`;
+  } else if (cust.changeFor) {
+    paymentSuffix = ` (Troco p/ ${String(cust.changeFor).trim()})`;
+  }
+
+  return { paymentMethod, totalFormatted, paymentSuffix };
+}
+
+function buildCourierAssignmentWhatsappMessage(params: {
+  storeName: string;
+  orders: any[];
+  notes?: string | null;
+  googleMapsUrl?: string | null;
+}): string {
+  const cleanStoreName = String(params.storeName || "Farmácia").trim() || "Farmácia";
+  const orderList = Array.isArray(params.orders) ? params.orders.filter(Boolean) : [];
+  const routeNotes = String(params.notes || "").trim();
+  const mapsUrl = String(params.googleMapsUrl || "").trim();
+
+  if (orderList.length === 1) {
+    const ord = orderList[0];
+    const cust = ord?.customer || {};
+    const orderCode = String(ord?.id || ord?.order_id || "").trim().replace(/^#/, "");
+    const customerName = String(cust.name || "Cliente").trim() || "Cliente";
+    const fullAddr = formatOrderAddress(ord) || String(cust.address || "Ver no painel").trim();
+    const { paymentMethod, totalFormatted, paymentSuffix } = formatCourierPaymentInfo(ord);
+    const needsPrescription =
+      Boolean(ord?.requiresPrescription) || isOrderControlledOrPrescription(ord);
+    const orderObs = String(ord?.observation || cust.observation || cust.notes || "").trim();
+    const combinedObs = [orderObs, routeNotes].filter(Boolean).join(" | ");
+
+    const lines: string[] = [
+      `🛵 *NOVA ENTREGA — ${cleanStoreName}*`,
+      ``,
+      `📦 *Pedido:* #${orderCode}${needsPrescription ? " ⚠️ *RECOLHER RECEITA*" : ""}`,
+      `👤 *Cliente:* ${customerName}`,
+      `📍 *Endereço:* ${fullAddr}`,
+      `💳 *Pagamento:* ${paymentMethod} — R$ ${totalFormatted}${paymentSuffix}`,
+    ];
+
+    if (combinedObs) {
+      lines.push(`📝 *Observação:* ${combinedObs}`);
+    }
+    if (mapsUrl) {
+      lines.push(`🗺️ *Mapa:* ${mapsUrl}`);
+    }
+    lines.push(``, `🏪 *Retirar pedido no balcão da ${cleanStoreName}.*`);
+    return lines.join("\n");
+  }
+
+  const lines: string[] = [
+    `🛵 *NOVA ROTA (${orderList.length} entregas) — ${cleanStoreName}*`,
+    ``,
+  ];
+
+  orderList.forEach((ord, idx) => {
+    const cust = ord?.customer || {};
+    const orderCode = String(ord?.id || ord?.order_id || "").trim().replace(/^#/, "");
+    const streetNum = [cust.address, cust.addressNumber]
+      .map((x) => String(x || "").trim())
+      .filter(Boolean)
+      .join(", ");
+    const neighborhood = String(cust.neighborhood || "").trim();
+    const compactLocation =
+      [neighborhood, streetNum].filter(Boolean).join(" · ") ||
+      formatOrderAddress(ord) ||
+      "Ver endereço no painel";
+    const { paymentMethod, totalFormatted, paymentSuffix } = formatCourierPaymentInfo(ord);
+    const needsPrescription =
+      Boolean(ord?.requiresPrescription) || isOrderControlledOrPrescription(ord);
+    const orderObs = String(ord?.observation || cust.observation || "").trim();
+
+    lines.push(
+      `${idx + 1}. *#${orderCode}* — ${compactLocation} — ${paymentMethod} (R$ ${totalFormatted})${paymentSuffix}${
+        needsPrescription ? " ⚠️ *RECOLHER RECEITA*" : ""
+      }${orderObs ? ` | Obs: ${orderObs}` : ""}`
+    );
+  });
+
+  if (routeNotes) {
+    lines.push(``, `📝 *Observação:* ${routeNotes}`);
+  }
+  if (mapsUrl) {
+    lines.push(``, `🗺️ *Abrir Rota no Maps:* ${mapsUrl}`);
+  }
+  lines.push(``, `🏪 *Retirar entregas no balcão da ${cleanStoreName}.*`);
+  return lines.join("\n");
+}
+
+export async function notifyCourierAssignedViaWhatsApp(
+  paramsOrClient: NotifyCourierAssignedParams | SupabaseClient,
+  maybeParams?: NotifyCourierAssignedParams
+): Promise<CourierWhatsappNotificationResult> {
+  const supabaseAdmin: SupabaseClient | null =
+    maybeParams && paramsOrClient && typeof (paramsOrClient as any).from === "function"
+      ? (paramsOrClient as SupabaseClient)
+      : moduleSupabaseAdminRef;
+  const params: NotifyCourierAssignedParams =
+    maybeParams || (paramsOrClient as NotifyCourierAssignedParams);
+
+  const storeId = String(params?.storeId || "").trim();
+  const originStoreId = String(params?.originStoreId || storeId).trim();
+  const courierId = String(params?.courierId || "").trim();
+  const orders = Array.isArray(params?.orders) ? params.orders.filter(Boolean) : [];
+  const orderIdLog = orders.map((o) => String(o?.id || o?.order_id || "")).filter(Boolean).join(",");
+
+  if (!supabaseAdmin || !storeId || !courierId || orders.length === 0) {
+    return { sent: false, reason: "send_failed" };
+  }
+
+  try {
+    // 1. Resolve multi-tenant scope and real storeName from tenants
+    let allowedBranchIds = Array.isArray(params.authorizedBranchIds)
+      ? params.authorizedBranchIds.map((id) => String(id).trim()).filter(Boolean)
+      : [];
+
+    let resolvedStoreName = String(params.storeName || "").trim();
+    if (!resolvedStoreName || allowedBranchIds.length === 0) {
+      const net = await resolveDeliveryNetworkTenants(supabaseAdmin, storeId);
+      if (!resolvedStoreName && net.currentTenant?.name) {
+        resolvedStoreName = String(net.currentTenant.name).trim();
+      }
+      if (allowedBranchIds.length === 0) {
+        allowedBranchIds =
+          net.branches.length > 0
+            ? net.branches.map((b: any) => String(b.id))
+            : [storeId];
+      }
+    }
+
+    if (!allowedBranchIds.includes(storeId)) {
+      return { sent: false, reason: "send_failed" };
+    }
+
+    if (!resolvedStoreName) {
+      const { data: tenantRow } = await supabaseAdmin
+        .from("tenants")
+        .select("id, name")
+        .eq("id", storeId)
+        .maybeSingle();
+      resolvedStoreName = String(tenantRow?.name || "Farmácia").trim() || "Farmácia";
+    }
+
+    // 2. Fetch courier registration (name & phone) restricted to the authorized store/network
+    const { data: courierRows } = await supabaseAdmin
+      .from("tenant_users")
+      .select("id, tenant_id, supabase_user_id, name, email, phone, role, is_active")
+      .in("tenant_id", allowedBranchIds)
+      .neq("is_active", false);
+
+    const courierTu =
+      (courierRows || []).find(
+        (u: any) =>
+          String(u.id) === courierId || String(u.supabase_user_id || "") === courierId
+      ) || null;
+
+    if (!courierTu) {
+      return { sent: false, reason: "missing_phone" };
+    }
+
+    const courierName = String(courierTu.name || courierTu.email || "Motoboy").trim();
+    let rawPhone = String(courierTu.phone || "").trim();
+
+    if (!rawPhone && courierTu.supabase_user_id) {
+      try {
+        const { data: authU } = await supabaseAdmin.auth.admin.getUserById(
+          String(courierTu.supabase_user_id)
+        );
+        rawPhone = String(authU?.user?.user_metadata?.phone || "").trim();
+      } catch (_) {}
+    }
+
+    const messageText = buildCourierAssignmentWhatsappMessage({
+      storeName: resolvedStoreName,
+      orders,
+      notes: params.notes,
+      googleMapsUrl: params.googleMapsUrl,
+    });
+
+    // 3. Normalize phone to Brazilian Evolution API standard (DDI 55 + DDD + number)
+    const cleanCourierWa = normalizeBrWaNumber(rawPhone);
+    if (!cleanCourierWa || cleanCourierWa.length < 12) {
+      return {
+        sent: false,
+        reason: "missing_phone",
+        courierName,
+        messageText,
+        cleanCourierWa: "",
+      };
+    }
+
+    // 4. Resolve connected Evolution API instance for the store (with fallback to originStoreId in same network)
+    let inst = await evolutionApiService.resolveConnectedInstanceForSending({ storeId });
+    if (
+      (!inst?.instance_name || isExclusiveInstanceName(inst.instance_name)) &&
+      originStoreId &&
+      originStoreId !== storeId &&
+      allowedBranchIds.includes(originStoreId)
+    ) {
+      inst = await evolutionApiService.resolveConnectedInstanceForSending({ storeId: originStoreId });
+    }
+
+    if (!inst?.instance_name || isExclusiveInstanceName(inst.instance_name)) {
+      return {
+        sent: false,
+        reason: "whatsapp_disconnected",
+        courierName,
+        messageText,
+        cleanCourierWa,
+      };
+    }
+
+    // 5. Send message directly via Evolution API with short timeout & register as bot-sent to avoid polluting ChatCentral
+    const sendPromise = evolutionApiService.sendTextMessage(
+      inst.instance_name,
+      cleanCourierWa,
+      messageText,
+      { linkPreview: false }
+    );
+    const timeoutPromise = new Promise<{ success: false; error: string }>((resolve) =>
+      setTimeout(() => resolve({ success: false, error: "Evolution API timeout (6s)" }), 6000)
+    );
+
+    const sendRes: any = await Promise.race([sendPromise, timeoutPromise]);
+    if (!sendRes?.success) {
+      console.warn("[COURIER_WHATSAPP_NOTIFY]", {
+        storeId,
+        courierId,
+        orderId: orderIdLog,
+        error: sendRes?.error || "Falha ao enviar mensagem via Evolution API",
+      });
+      return {
+        sent: false,
+        reason: "send_failed",
+        courierName,
+        messageText,
+        cleanCourierWa,
+      };
+    }
+
+    const sentId = sendRes?.data?.key?.id || sendRes?.data?.id;
+    if (sentId) {
+      const cleanMsgId = String(sentId).trim();
+      botSentMessageIds.add(cleanMsgId);
+      registerBotSentMessage(cleanMsgId, undefined, cleanCourierWa);
+    }
+
+    return {
+      sent: true,
+      courierName,
+      messageText,
+      cleanCourierWa,
+    };
+  } catch (err: any) {
+    console.warn("[COURIER_WHATSAPP_NOTIFY]", {
+      storeId,
+      courierId,
+      orderId: orderIdLog,
+      error: err?.message || String(err),
+    });
+    return {
+      sent: false,
+      reason: "send_failed",
+    };
+  }
+}
+
 export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseClient): void {
+  moduleSupabaseAdminRef = supabaseAdmin;
   // 0. Unidades autorizadas na rede de entregas (usado pelo modal de Colaboradores e Torre de Entregas)
   app.get("/api/v1/delivery-hub/network-tenants", async (req: Request, res: Response) => {
     try {
@@ -1941,6 +2265,7 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
       let courierPhone = String(req.body?.courierPhone || "").trim();
       let courierDefaultFee = Number(req.body?.defaultCourierFee) || 0;
       let courierTuId: string | null = null;
+      let courierSupabaseUserId: string | null = null;
 
       if (courierUserId) {
         const { data: courierTu } = await supabaseAdmin
@@ -1952,6 +2277,7 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
           .maybeSingle();
         if (courierTu) {
           courierTuId = String(courierTu.id);
+          courierSupabaseUserId = courierTu.supabase_user_id ? String(courierTu.supabase_user_id) : null;
           courierName = courierTu.name || courierName;
           courierPhone = courierTu.phone || courierPhone;
           if (!courierDefaultFee && courierTu.default_delivery_fee) {
@@ -1965,6 +2291,35 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
           }
         }
       }
+
+      // Anti-duplicação: verifica motoboy anterior dos pedidos antes de atualizar
+      const targetCourierIds = new Set<string>(
+        [courierUserId, courierTuId, courierSupabaseUserId].filter(Boolean).map(String)
+      );
+      const previousCourierByOrderKey = new Map<string, string>();
+      try {
+        const checkOrderIds = Array.from(
+          new Set(stopsInput.map((s: any) => String(s.orderId || "").trim()).filter(Boolean))
+        );
+        const checkTenantIds = Array.from(
+          new Set(stopsInput.map((s: any) => String(s.tenantId || originBranch.id).trim()).filter(Boolean))
+        );
+        if (checkOrderIds.length > 0 && checkTenantIds.length > 0) {
+          const { data: prevOrders } = await supabaseAdmin
+            .from("orders")
+            .select("id, tenant_id, assigned_courier_id, customer")
+            .in("tenant_id", checkTenantIds)
+            .in("id", checkOrderIds);
+          for (const po of prevOrders || []) {
+            const prevCid = String(
+              po.assigned_courier_id || po.customer?._deliveryHub?.assignedCourierId || ""
+            ).trim();
+            if (prevCid) {
+              previousCourierByOrderKey.set(`${po.tenant_id}::${po.id}`, prevCid);
+            }
+          }
+        }
+      } catch (_) {}
 
       const rawDuration = req.body?.estimatedDurationMin ?? req.body?.estimatedDurationMinutes;
       const routeInsertPayload = {
@@ -2046,49 +2401,82 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
       const enrichedList = await enrichRoutesWithStopsAndOrders(supabaseAdmin, [createdRoute], branchMap);
       const fullRoute = enrichedList[0];
 
-      // Monta resumo para WhatsApp do Motoboy
-      let waText = `*🏍️ NOVA ROTA DE ENTREGA - ${originBranch.name}*\n`;
-      if (courierName) waText += `👤 *Motoboy:* ${courierName}\n`;
-      if (fullRoute.total_distance_km) waText += `📍 *Distância est.:* ${fullRoute.total_distance_km} km (${fullRoute.estimated_duration_min || "—"} min)\n`;
-      waText += `\n*📦 PARADAS (${fullRoute.stops.length}):*\n`;
-      for (const st of fullRoute.stops) {
-        const ord = st.order;
-        const pay = ord?.customer?.paymentMethod || "Pix";
-        const troco = ord?.customer?.changeFor ? ` (Troco p/ ${ord.customer.changeFor})` : "";
-        const sngpc = st.requiresPrescription ? " ⚠️ *RECOLHER RECEITA*" : "";
-        waText += `\n*${st.stop_order}. ${st.is_priority ? "⚡ PRIORIDADE — " : ""}[${st.branchName}] Pedido #${st.order_id}*${sngpc}\n`;
-        waText += `Cliente: ${ord?.customer?.name || "—"} | ${ord?.customer?.phone || ""}\n`;
-        waText += `Endereço: ${ord ? formatOrderAddress(ord) : "Ver painel"}\n`;
-        waText += `Pagamento: ${pay} · R$ ${(Number(ord?.total) || 0).toFixed(2)}${troco}\n`;
-      }
-      if (fullRoute.google_maps_url) {
-        waText += `\n🗺️ *Abrir Rota Completa no Maps:*\n${fullRoute.google_maps_url}\n`;
-      }
-      waText += `\n📲 Acesse o Painel do Motoboy no sistema para dar saída e confirmar as entregas.`;
+      // Filtra apenas pedidos cujo motoboy foi efetivamente atribuído ou alterado (anti-duplicação)
+      const newlyAssignedStops = (fullRoute.stops || []).filter((st: any) => {
+        if (!courierUserId) return false;
+        const prevCid = previousCourierByOrderKey.get(`${st.tenant_id}::${st.order_id}`) || "";
+        return !prevCid || !targetCourierIds.has(prevCid);
+      });
 
-      let whatsappAutoSent = false;
+      let courierNotification: {
+        sent: boolean;
+        reason?: CourierWhatsappNotifyReason;
+      } = {
+        sent: false,
+        reason: courierUserId ? "already_assigned" : "missing_phone",
+      };
+
+      let waText = "";
       const cleanCourierWa = normalizeBrWaNumber(courierPhone);
-      if (req.body?.sendWhatsapp === true && cleanCourierWa.length >= 12) {
-        try {
-          const inst = await evolutionApiService.resolveConnectedInstanceForSending({ storeId: originBranch.id });
-          if (inst?.instance_name && !isExclusiveInstanceName(inst.instance_name)) {
-            const sendRes = await evolutionApiService.sendTextMessage(inst.instance_name, cleanCourierWa, waText, {
-              linkPreview: false,
-            });
-            if (sendRes?.success) {
-              whatsappAutoSent = true;
-              const sentId = sendRes?.data?.key?.id || sendRes?.data?.id;
-              if (sentId) {
-                botSentMessageIds.add(String(sentId).trim());
-                registerBotSentMessage(String(sentId).trim(), undefined, cleanCourierWa);
-              }
-            }
-          }
-        } catch (waErr) {
-          console.warn("[DeliveryHub Route WhatsApp Courier Warning]:", waErr);
+
+      if (courierUserId && newlyAssignedStops.length > 0) {
+        // Consolida em 1 única mensagem por loja (storeId) na mesma requisição
+        const ordersByStoreId = new Map<string, any[]>();
+        for (const st of newlyAssignedStops) {
+          const stStoreId = String(st.tenant_id || originBranch.id).trim();
+          const list = ordersByStoreId.get(stStoreId) || [];
+          const ordPayload = st.order
+            ? { ...st.order, requiresPrescription: Boolean(st.requiresPrescription) }
+            : { id: st.order_id, tenantId: stStoreId, requiresPrescription: Boolean(st.requiresPrescription) };
+          list.push(ordPayload);
+          ordersByStoreId.set(stStoreId, list);
         }
+
+        const authorizedBranchIds = Array.from(branchMap.keys());
+        let anySent = false;
+        let firstReason: CourierWhatsappNotifyReason | undefined = undefined;
+
+        for (const [stStoreId, storeOrders] of Array.from(ordersByStoreId.entries())) {
+          const storeBr = branchMap.get(stStoreId) || originBranch;
+          const notifyRes = await notifyCourierAssignedViaWhatsApp(supabaseAdmin, {
+            storeId: stStoreId,
+            storeName: String(storeBr?.name || originBranch.name || "Farmácia"),
+            originStoreId: String(originBranch.id),
+            courierId: courierUserId,
+            orders: storeOrders,
+            notes: req.body?.notes ? String(req.body.notes) : null,
+            googleMapsUrl: fullRoute.google_maps_url || null,
+            authorizedBranchIds,
+          });
+          if (!waText && notifyRes.messageText) {
+            waText = notifyRes.messageText;
+          }
+          if (notifyRes.sent) {
+            anySent = true;
+          } else if (!firstReason && notifyRes.reason) {
+            firstReason = notifyRes.reason;
+          }
+        }
+
+        courierNotification = anySent
+          ? { sent: true }
+          : { sent: false, reason: firstReason || "send_failed" };
       }
 
+      if (!waText) {
+        waText = buildCourierAssignmentWhatsappMessage({
+          storeName: String(originBranch.name || "Farmácia"),
+          orders: (fullRoute.stops || []).map((st: any) =>
+            st.order
+              ? { ...st.order, requiresPrescription: Boolean(st.requiresPrescription) }
+              : { id: st.order_id, tenantId: st.tenant_id }
+          ),
+          notes: req.body?.notes ? String(req.body.notes) : null,
+          googleMapsUrl: fullRoute.google_maps_url || null,
+        });
+      }
+
+      const whatsappAutoSent = courierNotification.sent;
       const whatsappFallbackUrl = cleanCourierWa
         ? `https://api.whatsapp.com/send?phone=${cleanCourierWa}&text=${encodeURIComponent(waText)}`
         : `https://api.whatsapp.com/send?text=${encodeURIComponent(waText)}`;
@@ -2099,6 +2487,7 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
         whatsappText: waText,
         whatsappAutoSent,
         whatsappFallbackUrl,
+        courierNotification,
       });
     } catch (err: any) {
       console.error("[DeliveryHub CreateRoute Error]:", err);
@@ -3712,6 +4101,17 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
       }
 
       const oldCourierId = existingRoute.courier_user_id ? String(existingRoute.courier_user_id) : null;
+      const newCourierCandidateIds = new Set<string>(
+        [
+          newCourierUserId,
+          canonicalCourierId,
+          String(newCourierTu.id),
+          String(newCourierTu.supabase_user_id || ""),
+        ]
+          .filter(Boolean)
+          .map(String)
+      );
+      const isSameCourierAsBefore = Boolean(oldCourierId && newCourierCandidateIds.has(oldCourierId));
 
       await supabaseAdmin
         .from("delivery_routes")
@@ -3780,10 +4180,70 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
         updatedRoute ? [updatedRoute] : [],
         branchMap
       );
+      const fullRoute = enriched[0] || updatedRoute;
+
+      let courierNotification: {
+        sent: boolean;
+        reason?: CourierWhatsappNotifyReason;
+      } = {
+        sent: false,
+        reason: "already_assigned",
+      };
+
+      if (!isSameCourierAsBefore && fullRoute) {
+        const activeStopsToNotify = (fullRoute.stops || []).filter(
+          (st: any) => st.status === "PENDING" || st.status === "PICKED_UP"
+        );
+        const originStoreId = String(existingRoute.origin_tenant_id || "").trim();
+        const originBranch = branchMap.get(originStoreId) || ctx.authorizedBranches[0];
+
+        if (activeStopsToNotify.length > 0) {
+          const ordersByStoreId = new Map<string, any[]>();
+          for (const st of activeStopsToNotify) {
+            const stStoreId = String(st.tenant_id || originStoreId).trim();
+            const list = ordersByStoreId.get(stStoreId) || [];
+            const ordPayload = st.order
+              ? { ...st.order, requiresPrescription: Boolean(st.requiresPrescription) }
+              : {
+                  id: st.order_id,
+                  tenantId: stStoreId,
+                  requiresPrescription: Boolean(st.requiresPrescription),
+                };
+            list.push(ordPayload);
+            ordersByStoreId.set(stStoreId, list);
+          }
+
+          let anySent = false;
+          let firstReason: CourierWhatsappNotifyReason | undefined = undefined;
+
+          for (const [stStoreId, storeOrders] of Array.from(ordersByStoreId.entries())) {
+            const storeBr = branchMap.get(stStoreId) || originBranch;
+            const notifyRes = await notifyCourierAssignedViaWhatsApp(supabaseAdmin, {
+              storeId: stStoreId,
+              storeName: String(storeBr?.name || originBranch?.name || "Farmácia"),
+              originStoreId,
+              courierId: canonicalCourierId,
+              orders: storeOrders,
+              googleMapsUrl: fullRoute.google_maps_url || null,
+              authorizedBranchIds: branchIds,
+            });
+            if (notifyRes.sent) {
+              anySent = true;
+            } else if (!firstReason && notifyRes.reason) {
+              firstReason = notifyRes.reason;
+            }
+          }
+
+          courierNotification = anySent
+            ? { sent: true }
+            : { sent: false, reason: firstReason || "send_failed" };
+        }
+      }
 
       return res.json({
         success: true,
-        route: enriched[0] || updatedRoute,
+        route: fullRoute,
+        courierNotification,
       });
     } catch (err: any) {
       console.error("[DeliveryHub ReassignRoute Error]:", err);

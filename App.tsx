@@ -689,6 +689,15 @@ const App: React.FC = () => {
   }, []);
 
   const [view, setView] = useState<ViewMode>(() => {
+    if (typeof window !== "undefined") {
+      const p = (window.location.pathname || "").toLowerCase();
+      const isPublicCatalogUrl =
+        (p.startsWith("/loja/") || p.startsWith("/produto/")) &&
+        !/\/(admin|painel|super-admin|dashboard|login|auth|cadastro|checkout|cart|carrinho|meus-pedidos|conta)(\/|$)/i.test(p);
+      if (isPublicCatalogUrl) {
+        return ViewMode.CATALOG;
+      }
+    }
     const savedView = localStorage.getItem("ff_view");
     // Nunca inicialize no carrinho se a página foi recarregada na raiz,
     // para evitar que o usuário fique preso no carrinho ao abrir o app
@@ -3062,17 +3071,31 @@ const App: React.FC = () => {
     const pathname = window.location.pathname || "/";
     const lowerPath = pathname.toLowerCase();
     const search = window.location.search || "";
-    const isPrivateOrCheckoutRoute =
-      view === ViewMode.LOGIN ||
-      view === ViewMode.ADMIN_PHARMACY ||
-      view === ViewMode.ADMIN_SUPER ||
-      view === ViewMode.CART ||
+    const isExplicitPrivatePath =
       lowerPath.startsWith("/admin") ||
       lowerPath.startsWith("/painel") ||
+      lowerPath.startsWith("/super-admin") ||
+      lowerPath.startsWith("/dashboard") ||
       lowerPath.startsWith("/login") ||
+      lowerPath.startsWith("/auth") ||
+      lowerPath.startsWith("/cadastro") ||
       lowerPath.startsWith("/checkout") ||
       lowerPath.startsWith("/cart") ||
-      lowerPath.startsWith("/carrinho");
+      lowerPath.startsWith("/carrinho") ||
+      lowerPath.startsWith("/meus-pedidos") ||
+      lowerPath.startsWith("/conta") ||
+      /\/(admin|painel|super-admin|dashboard|login|auth|cadastro|checkout|cart|carrinho|meus-pedidos|conta)(\/|$)/i.test(lowerPath);
+    const isPublicStoreOrProductPath =
+      !isExplicitPrivatePath &&
+      (lowerPath.startsWith("/loja/") || lowerPath.startsWith("/produto/"));
+    const isProductUrlPath = !isExplicitPrivatePath && /\/produto\/[^/?#]+/i.test(lowerPath);
+    const isPrivateOrCheckoutRoute =
+      isExplicitPrivatePath ||
+      view === ViewMode.CART ||
+      (!isPublicStoreOrProductPath &&
+        (view === ViewMode.LOGIN ||
+          view === ViewMode.ADMIN_PHARMACY ||
+          view === ViewMode.ADMIN_SUPER));
 
     if (isPrivateOrCheckoutRoute) {
       setMeta("name", "robots", "noindex, nofollow");
@@ -3104,12 +3127,17 @@ const App: React.FC = () => {
       const isRootAliasQuery =
         pathname === "/" &&
         Boolean(urlParams.get("store") || urlParams.get("loja") || urlParams.get("tenant") || urlParams.get("p"));
+      const isDedicatedProductRoute = Boolean(
+        (selectedProduct && selectedProduct.name) || isProductUrlPath
+      );
 
       const robotsContent = isStoreUnavailable
         ? "noindex, nofollow"
-        : hasSearchOrFilter || isRootAliasQuery
-          ? "noindex, follow"
-          : "index, follow";
+        : isDedicatedProductRoute
+          ? "index, follow"
+          : hasSearchOrFilter || isRootAliasQuery
+            ? "noindex, follow"
+            : "index, follow";
       setMeta("name", "robots", robotsContent);
 
       const storeLogoUrl =
@@ -3125,9 +3153,7 @@ const App: React.FC = () => {
             ? selectedProduct.promotionalPrice
             : selectedProduct.price;
         const priceLabel = effPrice > 0 ? `R$ ${effPrice.toFixed(2).replace(".", ",")}` : "";
-        const canonicalHref = hasSearchOrFilter
-          ? cleanStoreUrl
-          : getCanonicalProductUrl(currentTenant, selectedProduct, window.location.hostname);
+        const canonicalHref = getCanonicalProductUrl(currentTenant, selectedProduct, window.location.hostname);
         const pageTitle = `${selectedProduct.name} - Comprar na ${currentTenant.name}${cityLabel ? ` em ${cityLabel}` : ""} | FarmaFlow`;
         const desc = `Compre ${selectedProduct.name}${selectedProduct.presentation ? ` (${selectedProduct.presentation})` : ""} na ${currentTenant.name}${loc ? ` em ${loc}` : ""}${priceLabel ? ` por ${priceLabel}` : ""}. ${Number(selectedProduct.stock ?? 0) > 0 ? "Produto em estoque com entrega rápida" : "Consulte disponibilidade"} no FarmaFlow.`;
         const prodImg =
@@ -3149,7 +3175,7 @@ const App: React.FC = () => {
         setMeta("name", "twitter:title", pageTitle);
         setMeta("name", "twitter:description", desc);
         setMeta("name", "twitter:image", prodImg);
-      } else {
+      } else if (!isProductUrlPath) {
         const pageTitle = `${currentTenant.name}${loc ? ` (${loc})` : ""} - Farmácia Online & Delivery`;
         const desc =
           currentTenant.bannerSubtitle ||
@@ -3192,6 +3218,13 @@ const App: React.FC = () => {
           document.head.appendChild(appleIcon);
         }
       }
+    } else if (isPublicStoreOrProductPath) {
+      // Enquanto o tenant ainda está carregando em /loja/:slug ou /loja/:slug/produto/:productSlug, preserva title/canonical do SSR e mantém index, follow
+      setMeta(
+        "name",
+        "robots",
+        !isProductUrlPath && hasSearchOrFilterQueryParams(search) ? "noindex, follow" : "index, follow"
+      );
     } else {
       document.title = "FarmaFlow - Farmácia e Perfumaria Online";
       setCanonical(CANONICAL_PUBLIC_ORIGIN);
@@ -3287,30 +3320,32 @@ const App: React.FC = () => {
         }
 
         if (!targetTenant && extractedSubdomain) {
-          const tenants = await getTenants();
-          targetTenant =
-            tenants.find((t) => {
-              const cleanSlug = (t.slug || t.id || "")
-                .toLowerCase()
-                .normalize("NFD")
-                .replace(/[\u0300-\u036f]/g, "")
-                .replace(/[^a-z0-9\s-]/g, "")
-                .trim()
-                .replace(/\s+/g, "-");
-              const cleanSubdomain = extractedSubdomain
-                .toLowerCase()
-                .normalize("NFD")
-                .replace(/[\u0300-\u036f]/g, "")
-                .replace(/[^a-z0-9\s-]/g, "")
-                .trim()
-                .replace(/\s+/g, "-");
-              return (
-                t.id === extractedSubdomain ||
-                t.slug === extractedSubdomain ||
-                
-                cleanSlug === cleanSubdomain
-              );
-            }) || null;
+          targetTenant = await getTenantByHostname(extractedSubdomain);
+          if (!targetTenant) {
+            const tenants = await getTenants();
+            targetTenant =
+              tenants.find((t) => {
+                const cleanSlug = (t.slug || t.id || "")
+                  .toLowerCase()
+                  .normalize("NFD")
+                  .replace(/[\u0300-\u036f]/g, "")
+                  .replace(/[^a-z0-9\s-]/g, "")
+                  .trim()
+                  .replace(/\s+/g, "-");
+                const cleanSubdomain = extractedSubdomain
+                  .toLowerCase()
+                  .normalize("NFD")
+                  .replace(/[\u0300-\u036f]/g, "")
+                  .replace(/[^a-z0-9\s-]/g, "")
+                  .trim()
+                  .replace(/\s+/g, "-");
+                return (
+                  t.id === extractedSubdomain ||
+                  t.slug === extractedSubdomain ||
+                  cleanSlug === cleanSubdomain
+                );
+              }) || null;
+          }
         }
 
         // 3º: Como fallback, tenta obter pelo caminho /loja/:slug ou parâmetros de URL "?store", "?loja", "?p", "?tenant"
@@ -3321,39 +3356,42 @@ const App: React.FC = () => {
         const targetSearch = queryParam || lojaParam;
 
         if (!targetTenant && targetSearch) {
-          const tenants = await getTenants();
-          const cleanTarget = targetSearch
-            .toLowerCase()
-            .normalize("NFD")
-            .replace(/[\u0300-\u036f]/g, "")
-            .replace(/[^a-z0-9]/g, "");
+          targetTenant = await getTenantByHostname(targetSearch);
+          if (!targetTenant) {
+            const tenants = await getTenants();
+            const cleanTarget = targetSearch
+              .toLowerCase()
+              .normalize("NFD")
+              .replace(/[\u0300-\u036f]/g, "")
+              .replace(/[^a-z0-9]/g, "");
 
-          targetTenant =
-            tenants.find((t) => {
-              const cleanSlug = (t.slug || "")
-                .toLowerCase()
-                .normalize("NFD")
-                .replace(/[\u0300-\u036f]/g, "")
-                .replace(/[^a-z0-9]/g, "");
-              const cleanId = (t.id || "")
-                .toLowerCase()
-                .normalize("NFD")
-                .replace(/[\u0300-\u036f]/g, "")
-                .replace(/[^a-z0-9]/g, "");
-              const cleanName = (t.name || "")
-                .toLowerCase()
-                .normalize("NFD")
-                .replace(/[\u0300-\u036f]/g, "")
-                .replace(/[^a-z0-9]/g, "");
+            targetTenant =
+              tenants.find((t) => {
+                const cleanSlug = (t.slug || "")
+                  .toLowerCase()
+                  .normalize("NFD")
+                  .replace(/[\u0300-\u036f]/g, "")
+                  .replace(/[^a-z0-9]/g, "");
+                const cleanId = (t.id || "")
+                  .toLowerCase()
+                  .normalize("NFD")
+                  .replace(/[\u0300-\u036f]/g, "")
+                  .replace(/[^a-z0-9]/g, "");
+                const cleanName = (t.name || "")
+                  .toLowerCase()
+                  .normalize("NFD")
+                  .replace(/[\u0300-\u036f]/g, "")
+                  .replace(/[^a-z0-9]/g, "");
 
-              return (
-                t.id === targetSearch ||
-                t.slug === targetSearch ||
-                cleanSlug === cleanTarget ||
-                cleanId === cleanTarget ||
-                cleanName === cleanTarget
-              );
-            }) || null;
+                return (
+                  t.id === targetSearch ||
+                  t.slug === targetSearch ||
+                  cleanSlug === cleanTarget ||
+                  cleanId === cleanTarget ||
+                  cleanName === cleanTarget
+                );
+              }) || null;
+          }
         }
 
         if (targetTenant) {
@@ -3673,24 +3711,28 @@ const App: React.FC = () => {
           setIsLoading(false);
           return;
         } else if (tenantIdentifier && tenantIdentifier !== "") {
-          const tenants = await getTenants();
-          const tenant = tenants.find((t) => {
-            const cleanSlug = t.slug
-              ? t.slug
-                  .toLowerCase()
-                  .normalize("NFD")
-                  .replace(/[\u0300-\u036f]/g, "")
-                  .replace(/[^a-z0-9\s-]/g, "")
-                  .trim()
-                  .replace(/\s+/g, "-")
-              : "";
-            return (
-              t.id === tenantIdentifier ||
-              t.slug === tenantIdentifier ||
-              cleanSlug === tenantIdentifier ||
-              t.custom_domain === hostname
-            );
-          });
+          let tenant = await getTenantByHostname(tenantIdentifier);
+          if (!tenant) {
+            const tenants = await getTenants();
+            tenant =
+              tenants.find((t) => {
+                const cleanSlug = t.slug
+                  ? t.slug
+                      .toLowerCase()
+                      .normalize("NFD")
+                      .replace(/[\u0300-\u036f]/g, "")
+                      .replace(/[^a-z0-9\s-]/g, "")
+                      .trim()
+                      .replace(/\s+/g, "-")
+                  : "";
+                return (
+                  t.id === tenantIdentifier ||
+                  t.slug === tenantIdentifier ||
+                  cleanSlug === tenantIdentifier ||
+                  t.custom_domain === hostname
+                );
+              }) || null;
+          }
 
           if (tenant) {
             setCurrentTenant(tenant);
@@ -3742,6 +3784,8 @@ const App: React.FC = () => {
                   ? ViewMode.ADMIN_SUPER
                   : ViewMode.ADMIN_PHARMACY,
               );
+            } else if (hasLojaSubpath || path.startsWith("/produto/")) {
+              setView(ViewMode.CATALOG);
             } else {
               setView(ViewMode.LOGIN);
             }
@@ -3772,6 +3816,8 @@ const App: React.FC = () => {
               "",
             );
           }
+        } else if (hasLojaSubpath || path.startsWith("/produto/")) {
+          setView(ViewMode.CATALOG);
         } else {
           setView(ViewMode.LOGIN);
           window.history.replaceState({ view: ViewMode.LOGIN, adminTab }, "");
