@@ -23,7 +23,10 @@ import {
   X,
   Map as MapIcon,
   Repeat,
-  Radio,
+  ChevronDown,
+  ChevronRight,
+  Calendar,
+  Users,
 } from "lucide-react";
 import {
   AuthSession,
@@ -66,17 +69,124 @@ function formatBRL(value: number): string {
   });
 }
 
-function formatElapsedSla(createdAt: string, slaMinutes: number): {
+const SP_TIMEZONE = "America/Sao_Paulo";
+
+function getSpDateKey(value?: string | Date | number | null): string {
+  const d = value !== undefined && value !== null ? new Date(value) : new Date();
+  if (!Number.isFinite(d.getTime())) return "";
+  try {
+    return new Intl.DateTimeFormat("en-CA", {
+      timeZone: SP_TIMEZONE,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).format(d);
+  } catch {
+    return d.toISOString().split("T")[0];
+  }
+}
+
+function getSpOffsetDateKey(daysDelta: number): string {
+  const todaySp = getSpDateKey();
+  const base = new Date(`${todaySp}T12:00:00-03:00`);
+  if (!Number.isFinite(base.getTime())) return todaySp;
+  base.setDate(base.getDate() + daysDelta);
+  return getSpDateKey(base);
+}
+
+function formatSpTime(value?: string | Date | null): string {
+  if (!value) return "";
+  const d = new Date(value);
+  if (!Number.isFinite(d.getTime())) return "";
+  try {
+    return new Intl.DateTimeFormat("pt-BR", {
+      timeZone: SP_TIMEZONE,
+      hour: "2-digit",
+      minute: "2-digit",
+    }).format(d);
+  } catch {
+    return "";
+  }
+}
+
+function formatDurationCompact(minutes: number): string {
+  const safe = Math.max(0, Math.round(minutes));
+  if (safe < 60) return `${safe} min`;
+  const h = Math.floor(safe / 60);
+  const m = safe % 60;
+  return m > 0 ? `${h}h ${m}m` : `${h}h`;
+}
+
+function formatShortOrderCode(orderId?: string | null): string {
+  const clean = String(orderId || "").trim();
+  if (!clean) return "#---";
+  return `#${clean.slice(-6).toUpperCase()}`;
+}
+
+function formatFirstName(fullName?: string | null): string {
+  const parts = String(fullName || "").trim().split(/\s+/).filter(Boolean);
+  return parts[0] || "Motoboy";
+}
+
+function formatGpsFreshness(
+  isOnline: boolean,
+  hasCoords: boolean,
+  lastPingAt?: string | null,
+  lastPingSecondsAgo?: number | null,
+  nowMs: number = Date.now()
+): { label: string; isStale: boolean; hasGps: boolean } {
+  if (!isOnline) return { label: "Offline", isStale: true, hasGps: false };
+  let sec: number | null =
+    typeof lastPingSecondsAgo === "number" && Number.isFinite(lastPingSecondsAgo)
+      ? lastPingSecondsAgo
+      : null;
+  if (sec === null && lastPingAt) {
+    const ms = new Date(lastPingAt).getTime();
+    if (Number.isFinite(ms)) sec = Math.max(0, Math.round((nowMs - ms) / 1000));
+  }
+  if (!hasCoords || sec === null) {
+    return { label: "Online sem GPS", isStale: false, hasGps: false };
+  }
+  if (sec < 60) return { label: "GPS agora", isStale: false, hasGps: true };
+  const mins = Math.floor(sec / 60);
+  if (mins < 60) {
+    return { label: `GPS há ${mins} min`, isStale: mins >= 5, hasGps: true };
+  }
+  const hrs = Math.floor(mins / 60);
+  return { label: `GPS há ${hrs}h`, isStale: true, hasGps: true };
+}
+
+function buildDirectWhatsappUrl(phone?: string | null, message?: string): string | null {
+  const digits = String(phone || "").replace(/\D/g, "");
+  if (digits.length < 10) return null;
+  const full = digits.startsWith("55") ? digits : `55${digits}`;
+  return message
+    ? `https://wa.me/${full}?text=${encodeURIComponent(message)}`
+    : `https://wa.me/${full}`;
+}
+
+function formatElapsedSla(
+  createdAt: string,
+  slaMinutes: number,
+  nowMs: number = Date.now()
+): {
   elapsedText: string;
   remainingText: string;
   isLate: boolean;
   isWarning: boolean;
+  elapsedMinutes: number;
 } {
   const createdMs = new Date(createdAt).getTime();
   if (!Number.isFinite(createdMs)) {
-    return { elapsedText: "0m", remainingText: `${slaMinutes}m`, isLate: false, isWarning: false };
+    return {
+      elapsedText: "0m",
+      remainingText: `${slaMinutes}m`,
+      isLate: false,
+      isWarning: false,
+      elapsedMinutes: 0,
+    };
   }
-  const diffMin = Math.max(0, Math.floor((Date.now() - createdMs) / 60000));
+  const diffMin = Math.max(0, Math.floor((nowMs - createdMs) / 60000));
   const remMin = slaMinutes - diffMin;
   return {
     elapsedText: diffMin >= 60 ? `${Math.floor(diffMin / 60)}h ${diffMin % 60}m` : `${diffMin}m`,
@@ -86,7 +196,29 @@ function formatElapsedSla(createdAt: string, slaMinutes: number): {
         : `${remMin}m rest.`,
     isLate: remMin < 0,
     isWarning: remMin >= 0 && remMin <= 10,
+    elapsedMinutes: diffMin,
   };
+}
+
+function getDeliveredBadgeInfo(
+  createdAt?: string | null,
+  deliveredAt?: string | null
+): { label: string; timeLabel: string | null } {
+  const deliveredTime = formatSpTime(deliveredAt);
+  const startMs = createdAt ? new Date(createdAt).getTime() : NaN;
+  const endMs = deliveredAt ? new Date(deliveredAt).getTime() : NaN;
+  if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs >= startMs) {
+    const mins = Math.max(1, Math.round((endMs - startMs) / 60000));
+    const dur = mins >= 60 ? `${Math.floor(mins / 60)}h ${mins % 60}m` : `${mins}m`;
+    return {
+      label: `Entregue em ${dur}`,
+      timeLabel: deliveredTime || null,
+    };
+  }
+  if (deliveredTime) {
+    return { label: `Entregue às ${deliveredTime}`, timeLabel: deliveredTime };
+  }
+  return { label: "Entregue", timeLabel: null };
 }
 
 export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
@@ -137,6 +269,17 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
   } | null>(null);
   const [tickNow, setTickNow] = useState<number>(Date.now());
 
+  // Couriers modal state
+  const [couriersModalOpen, setCouriersModalOpen] = useState<boolean>(false);
+  const [showOfflineCouriers, setShowOfflineCouriers] = useState<boolean>(false);
+
+  // Recent Routes filters (default: Hoje em America/Sao_Paulo)
+  const [routePeriod, setRoutePeriod] = useState<"today" | "yesterday" | "7d" | "custom">("today");
+  const [routeCustomDate, setRouteCustomDate] = useState<string>(() => getSpDateKey());
+  const [routeStatusFilter, setRouteStatusFilter] = useState<"all" | "active" | "completed">("all");
+  const [routeCourierFilter, setRouteCourierFilter] = useState<string>("all");
+  const [routesLoading, setRoutesLoading] = useState<boolean>(false);
+
   useEffect(() => {
     setSubTab(initialSubTab);
   }, [initialSubTab]);
@@ -154,6 +297,11 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
     setLiveMapLastUpdatedAt(null);
     setNearestCouriers([]);
     setReassignRoute(null);
+    setCouriersModalOpen(false);
+    setRoutePeriod("today");
+    setRouteCustomDate(getSpDateKey());
+    setRouteStatusFilter("all");
+    setRouteCourierFilter("all");
     setHubDisabledNotice(null);
     setAuthExpired(false);
     setError(null);
@@ -161,9 +309,17 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
 
   const liveMapInFlightRef = useRef<boolean>(false);
   const branchesRef = useRef<DeliveryHubBranch[]>([]);
+  const routePeriodRef = useRef(routePeriod);
+  const routeCustomDateRef = useRef(routeCustomDate);
   useEffect(() => {
     branchesRef.current = branches;
   }, [branches]);
+  useEffect(() => {
+    routePeriodRef.current = routePeriod;
+  }, [routePeriod]);
+  useEffect(() => {
+    routeCustomDateRef.current = routeCustomDate;
+  }, [routeCustomDate]);
 
   useEffect(() => {
     const t = setInterval(() => setTickNow(Date.now()), 30000);
@@ -177,6 +333,48 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
         fallbackToken: session?.access_token,
       }),
     [tenant.id, session?.access_token]
+  );
+
+  const buildRoutesEndpoint = useCallback(
+    (period: "today" | "yesterday" | "7d" | "custom", customDate: string) => {
+      const todaySp = getSpDateKey();
+      if (period === "today") {
+        return `/api/v1/delivery-hub/routes?from=${encodeURIComponent(todaySp)}&to=${encodeURIComponent(todaySp)}&includeActive=true`;
+      }
+      if (period === "yesterday") {
+        const yest = getSpOffsetDateKey(-1);
+        return `/api/v1/delivery-hub/routes?from=${encodeURIComponent(yest)}&to=${encodeURIComponent(yest)}`;
+      }
+      if (period === "7d") {
+        const from7 = getSpOffsetDateKey(-6);
+        return `/api/v1/delivery-hub/routes?from=${encodeURIComponent(from7)}&to=${encodeURIComponent(todaySp)}&includeActive=true`;
+      }
+      const target = /^\d{4}-\d{2}-\d{2}$/.test(customDate) ? customDate : todaySp;
+      return `/api/v1/delivery-hub/routes?from=${encodeURIComponent(target)}&to=${encodeURIComponent(target)}`;
+    },
+    []
+  );
+
+  const loadRoutesOnly = useCallback(
+    async (period: "today" | "yesterday" | "7d" | "custom", customDate: string) => {
+      if (hubDisabledNotice) return;
+      setRoutesLoading(true);
+      try {
+        const res = await hubFetch(buildRoutesEndpoint(period, customDate), { cache: "no-store" });
+        const json = await res.json();
+        if (res.status === 401) {
+          setAuthExpired(true);
+          return;
+        }
+        if (res.ok && json?.success) {
+          setRoutes(json.routes || []);
+        }
+      } catch (_) {
+      } finally {
+        setRoutesLoading(false);
+      }
+    },
+    [hubFetch, hubDisabledNotice, buildRoutesEndpoint]
   );
 
   const loadAll = useCallback(async () => {
@@ -218,9 +416,12 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
 
       const [ordersRes, routesRes, liveMapRes] = await Promise.all([
         hubFetch(
-          `/api/v1/delivery-hub/orders?branchId=${encodeURIComponent(selectedBranchId)}&status=all`
+          `/api/v1/delivery-hub/orders?branchId=${encodeURIComponent(selectedBranchId)}&status=all`,
+          { cache: "no-store" }
         ),
-        hubFetch("/api/v1/delivery-hub/routes"),
+        hubFetch(buildRoutesEndpoint(routePeriodRef.current, routeCustomDateRef.current), {
+          cache: "no-store",
+        }),
         hubFetch(`/api/v1/delivery-hub/live-map?_t=${Date.now()}`, { cache: "no-store" }),
       ]);
 
@@ -248,7 +449,7 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
     } finally {
       setLoading(false);
     }
-  }, [hubFetch, selectedBranchId, originTenantId, courierUserId]);
+  }, [hubFetch, selectedBranchId, originTenantId, courierUserId, buildRoutesEndpoint]);
 
   const refreshLiveMapOnly = useCallback(async () => {
     if (hubDisabledNotice || liveMapInFlightRef.current) return;
@@ -512,22 +713,46 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
     return orders.filter((o) => o.branchId === selectedBranchId);
   }, [orders, selectedBranchId]);
 
+  const isOrderSlaBreached = useCallback(
+    (o: DeliveryHubOrder) => {
+      if (o.hubStage === "delivered" || o.hubStage === "failed" || o.deliveryStatus === "DELIVERED") {
+        return false;
+      }
+      return formatElapsedSla(o.date, o.branchSlaMinutes || slaMinutes, tickNow).isLate;
+    },
+    [slaMinutes, tickNow]
+  );
+
   const statusCounts = useMemo(() => {
-    const todayStr = new Date().toISOString().split("T")[0];
+    const todaySp = getSpDateKey(tickNow);
     let preparing = 0;
     let ready = 0;
     let inRoute = 0;
     let delivered = 0;
     let failed = 0;
+    let slaAlerts = 0;
+    let allCoherent = 0;
 
     for (const o of branchScopedOrders) {
+      const oAny = o as any;
+      const deliveredDateSp = getSpDateKey(oAny.deliveredAt || o.date);
+      const createdDateSp = getSpDateKey(o.date);
+      const isDelivered = o.hubStage === "delivered" || o.deliveryStatus === "DELIVERED";
+      const isSlaLate = isOrderSlaBreached(o);
+
       if (o.hubStage === "preparing") preparing += 1;
       else if (o.hubStage === "ready") ready += 1;
       else if (o.hubStage === "in_route") inRoute += 1;
       else if (o.hubStage === "failed") failed += 1;
-      else if (o.hubStage === "delivered") {
-        const oDate = String(o.date || "").split("T")[0];
-        if (oDate === todayStr) delivered += 1;
+      else if (isDelivered && deliveredDateSp === todaySp) delivered += 1;
+
+      if (o.hubStage === "failed" || isSlaLate) {
+        slaAlerts += 1;
+      }
+
+      // Coerência do filtro "Todos": pedidos de hoje (SP) + quaisquer pedidos ainda em aberto de dias anteriores
+      if (!isDelivered || deliveredDateSp === todaySp || createdDateSp === todaySp) {
+        allCoherent += 1;
       }
     }
 
@@ -537,33 +762,206 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
       in_route: inRoute,
       delivered,
       failed,
-      all: branchScopedOrders.length,
+      sla_alerts: slaAlerts,
+      all: allCoherent,
     } as Record<string, number>;
-  }, [branchScopedOrders, tickNow]);
+  }, [branchScopedOrders, tickNow, isOrderSlaBreached]);
 
   const filteredOrders = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
-    const todayStr = new Date().toISOString().split("T")[0];
+    const todaySp = getSpDateKey(tickNow);
     return branchScopedOrders.filter((o) => {
+      const oAny = o as any;
+      const isDelivered = o.hubStage === "delivered" || o.deliveryStatus === "DELIVERED";
+      const deliveredDateSp = getSpDateKey(oAny.deliveredAt || o.date);
+      const createdDateSp = getSpDateKey(o.date);
+
       if (statusFilter === "preparing" && o.hubStage !== "preparing") return false;
       if (statusFilter === "ready" && o.hubStage !== "ready") return false;
       if (statusFilter === "in_route" && o.hubStage !== "in_route") return false;
       if (statusFilter === "failed" && o.hubStage !== "failed") return false;
+      if (statusFilter === "sla_alerts") {
+        if (o.hubStage !== "failed" && !isOrderSlaBreached(o)) return false;
+      }
       if (statusFilter === "delivered") {
-        const oDate = String(o.date || "").split("T")[0];
-        if (o.hubStage !== "delivered" || oDate !== todayStr) return false;
+        if (!isDelivered || deliveredDateSp !== todaySp) return false;
+      }
+      if (statusFilter === "all") {
+        // Mostra todos os pedidos de hoje (SP) + quaisquer ainda em aberto de dias anteriores
+        if (isDelivered && deliveredDateSp !== todaySp && createdDateSp !== todaySp) {
+          return false;
+        }
       }
 
       if (!q) return true;
       return (
         String(o.id).toLowerCase().includes(q) ||
+        formatShortOrderCode(o.id).toLowerCase().includes(q) ||
         String(o.customer?.name || "").toLowerCase().includes(q) ||
         String(o.customer?.neighborhood || "").toLowerCase().includes(q) ||
         String(o.customer?.address || "").toLowerCase().includes(q) ||
-        String(o.branchName || "").toLowerCase().includes(q)
+        String(o.branchName || "").toLowerCase().includes(q) ||
+        String(o.assignedCourierName || "").toLowerCase().includes(q)
       );
     });
-  }, [branchScopedOrders, statusFilter, searchTerm, tickNow]);
+  }, [branchScopedOrders, statusFilter, searchTerm, tickNow, isOrderSlaBreached]);
+
+  // Agrupamento em tempo real dos motoboys para o KPI "Motoboys Online" e Modal/Drawer
+  const courierDirectory = useMemo(() => {
+    const liveList: any[] = Array.isArray(liveMap?.couriers) ? liveMap.couriers : [];
+    const phoneById = new Map<string, string>();
+    for (const c of couriers) {
+      if (c.phone) {
+        if (c.id) phoneById.set(String(c.id), c.phone);
+        if (c.supabaseUserId) phoneById.set(String(c.supabaseUserId), c.phone);
+      }
+    }
+
+    const baseList =
+      liveList.length > 0
+        ? liveList
+        : couriers
+            .filter((c) => c.isActive !== false)
+            .map((c) => ({
+              id: c.id,
+              supabaseUserId: c.supabaseUserId || null,
+              courierUserId: c.supabaseUserId || c.id,
+              name: c.name,
+              phone: c.phone || "",
+              vehicleInfo: c.vehicleInfo || "",
+              isOnline: false,
+              availabilityStatus: "OFFLINE",
+              isSignalStale: true,
+              activeStopsRemaining: 0,
+              activeStopsTotal: 0,
+              todayDeliveredCount: 0,
+              lat: null,
+              lng: null,
+              lastPingAt: null,
+              lastPingSecondsAgo: null,
+              activeOriginBranchName: null,
+              activeRouteStartedAt: null,
+              activeRouteStatus: null,
+            }));
+
+    const free: any[] = [];
+    const inRoute: any[] = [];
+    const offline: any[] = [];
+
+    for (const raw of baseList) {
+      const resolvedPhone =
+        raw.phone ||
+        phoneById.get(String(raw.courierUserId || "")) ||
+        phoneById.get(String(raw.supabaseUserId || "")) ||
+        phoneById.get(String(raw.id || "")) ||
+        "";
+      const hasCoords =
+        raw.lat !== null &&
+        raw.lat !== undefined &&
+        raw.lng !== null &&
+        raw.lng !== undefined &&
+        Number.isFinite(Number(raw.lat)) &&
+        Number.isFinite(Number(raw.lng));
+      const gpsInfo = formatGpsFreshness(
+        Boolean(raw.isOnline),
+        hasCoords,
+        raw.lastPingAt,
+        raw.lastPingSecondsAgo,
+        tickNow
+      );
+      const item = {
+        ...raw,
+        phone: resolvedPhone,
+        hasCoords,
+        gpsInfo,
+        todayDeliveredCount: Number(raw.todayDeliveredCount) || 0,
+      };
+
+      if (!raw.isOnline || raw.availabilityStatus === "OFFLINE") {
+        offline.push(item);
+      } else if (raw.availabilityStatus === "IN_ROUTE" || raw.availabilityStatus === "PLANNED_ROUTE") {
+        inRoute.push(item);
+      } else {
+        free.push(item);
+      }
+    }
+
+    free.sort((a, b) => Number(b.hasCoords) - Number(a.hasCoords) || a.name.localeCompare(b.name));
+    inRoute.sort((a, b) => a.name.localeCompare(b.name));
+    offline.sort((a, b) => b.todayDeliveredCount - a.todayDeliveredCount || a.name.localeCompare(b.name));
+
+    return { free, inRoute, offline };
+  }, [liveMap?.couriers, couriers, tickNow]);
+
+  // Sub-filtros e ordenação inteligente das Rotas Recentes
+  const routeCourierOptions = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const r of routes) {
+      if (r.courier_user_id) {
+        map.set(String(r.courier_user_id), r.courier_name || "Motoboy");
+      }
+    }
+    for (const c of couriers) {
+      if (c.isActive !== false) {
+        const cid = String(c.supabaseUserId || c.id);
+        if (!map.has(cid)) map.set(cid, c.name);
+      }
+    }
+    return Array.from(map.entries())
+      .map(([id, name]) => ({ id, name }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+  }, [routes, couriers]);
+
+  const routeStatusCounts = useMemo(() => {
+    const scopedByCourier =
+      routeCourierFilter === "all"
+        ? routes
+        : routes.filter((r) => String(r.courier_user_id || "") === routeCourierFilter);
+    let active = 0;
+    let completed = 0;
+    for (const r of scopedByCourier) {
+      if (r.status === "PLANNED" || r.status === "IN_PROGRESS") active += 1;
+      else if (r.status === "COMPLETED") completed += 1;
+    }
+    return {
+      all: scopedByCourier.length,
+      active,
+      completed,
+    };
+  }, [routes, routeCourierFilter]);
+
+  const filteredSortedRoutes = useMemo(() => {
+    const rank = (status?: string) => {
+      if (status === "IN_PROGRESS") return 0;
+      if (status === "PLANNED") return 1;
+      if (status === "COMPLETED") return 2;
+      return 3;
+    };
+
+    return routes
+      .filter((r) => {
+        if (routeCourierFilter !== "all" && String(r.courier_user_id || "") !== routeCourierFilter) {
+          return false;
+        }
+        if (routeStatusFilter === "active") {
+          return r.status === "PLANNED" || r.status === "IN_PROGRESS";
+        }
+        if (routeStatusFilter === "completed") {
+          return r.status === "COMPLETED";
+        }
+        return true;
+      })
+      .sort((a, b) => {
+        const ra = rank(a.status);
+        const rb = rank(b.status);
+        if (ra !== rb) return ra - rb;
+        const ta = new Date((a as any).completed_at || a.started_at || a.created_at || 0).getTime();
+        const tb = new Date((b as any).completed_at || b.started_at || b.created_at || 0).getTime();
+        // Em andamento / aguardando: mais antigas primeiro (maior urgência); concluídas: mais recentes primeiro
+        if (ra <= 1) return ta - tb;
+        return tb - ta;
+      });
+  }, [routes, routeStatusFilter, routeCourierFilter]);
 
   const activeCourierLoads = useMemo(() => {
     const map = new Map<string, number>();
@@ -982,7 +1380,7 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
   }
 
   return (
-    <div className="space-y-6 pb-10">
+    <div className="space-y-6 pb-10 max-w-full overflow-x-clip">
       {/* Header */}
       <div className="bg-white rounded-3xl border border-gray-100 p-5 sm:p-6 shadow-xs flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         <div className="flex items-center gap-3.5">
@@ -1097,19 +1495,54 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
             <button
               type="button"
-              onClick={() => setTowerMode("map")}
-              className="bg-white hover:border-emerald-300 border border-gray-100 rounded-2xl p-4 text-left shadow-2xs transition-all cursor-pointer"
+              onClick={() => setCouriersModalOpen(true)}
+              className="bg-white hover:border-emerald-300 hover:shadow-sm border border-gray-100 rounded-2xl p-4 text-left shadow-2xs transition-all cursor-pointer group"
             >
-              <div className="flex items-center justify-between text-xs font-bold text-gray-500">
-                <span>Motoboys Online</span>
-                <Radio size={15} className="text-emerald-600" />
+              <div className="flex items-center justify-between gap-1 text-xs font-bold text-gray-500">
+                <span className="truncate">Motoboys Online</span>
+                <span className="inline-flex items-center gap-1 text-[10px] font-black text-emerald-700 bg-emerald-50 group-hover:bg-emerald-100 px-1.5 py-0.5 rounded-md shrink-0 transition-colors">
+                  Ver lista ▾
+                </span>
               </div>
-              <p className="text-2xl font-black text-gray-900 mt-1 tabular-nums">
-                {liveMap?.kpis.couriersOnline ?? 0}
-              </p>
-              <p className="text-[11px] font-bold text-emerald-700 mt-0.5 tabular-nums">
-                {liveMap?.kpis.couriersAvailable ?? 0} livre(s) no GPS
-              </p>
+              <div className="flex items-baseline gap-2 mt-1">
+                <p className="text-2xl font-black text-gray-900 tabular-nums">
+                  {liveMap?.kpis.couriersOnline ?? courierDirectory.free.length + courierDirectory.inRoute.length}
+                </p>
+                <span className="text-[11px] font-bold text-gray-400 tabular-nums">
+                  {courierDirectory.free.length} livre{courierDirectory.free.length === 1 ? "" : "s"}
+                  {courierDirectory.inRoute.length > 0 ? ` · ${courierDirectory.inRoute.length} em rota` : ""}
+                </span>
+              </div>
+              <div className="mt-1.5 flex flex-wrap items-center gap-1 min-h-[18px]">
+                {courierDirectory.free.length > 0 ? (
+                  <>
+                    <span className="text-[10px] font-black text-emerald-700">
+                      {courierDirectory.free.length === 1 ? "Livre:" : "Livres:"}
+                    </span>
+                    {courierDirectory.free.slice(0, 2).map((c) => (
+                      <span
+                        key={c.id}
+                        className="text-[10px] font-black bg-emerald-50 text-emerald-800 border border-emerald-200 px-1.5 py-0.5 rounded-md truncate max-w-[92px]"
+                      >
+                        {formatFirstName(c.name)}
+                      </span>
+                    ))}
+                    {courierDirectory.free.length > 2 && (
+                      <span className="text-[10px] font-black text-emerald-700 bg-emerald-50 px-1.5 py-0.5 rounded-md">
+                        +{courierDirectory.free.length - 2}
+                      </span>
+                    )}
+                  </>
+                ) : courierDirectory.inRoute.length > 0 ? (
+                  <span className="text-[11px] font-bold text-blue-700">
+                    Todos online estão em rota
+                  </span>
+                ) : (
+                  <span className="text-[11px] font-bold text-gray-400">
+                    Nenhum motoboy online agora
+                  </span>
+                )}
+              </div>
             </button>
 
             <button
@@ -1118,14 +1551,18 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
                 setStatusFilter("ready");
                 setTowerMode("queue");
               }}
-              className="bg-white hover:border-emerald-300 border border-gray-100 rounded-2xl p-4 text-left shadow-2xs transition-all cursor-pointer"
+              className={`bg-white hover:border-emerald-300 border rounded-2xl p-4 text-left shadow-2xs transition-all cursor-pointer ${
+                towerMode === "queue" && statusFilter === "ready"
+                  ? "border-emerald-400 ring-2 ring-emerald-100"
+                  : "border-gray-100"
+              }`}
             >
               <div className="flex items-center justify-between text-xs font-bold text-gray-500">
                 <span>Prontos p/ Coleta</span>
                 <Package size={15} className="text-amber-600" />
               </div>
               <p className="text-2xl font-black text-gray-900 mt-1 tabular-nums">
-                {liveMap?.kpis.readyCount ?? 0}
+                {liveMap?.kpis.readyCount ?? statusCounts.ready ?? 0}
               </p>
               <p className="text-[11px] font-bold text-gray-500 mt-0.5">Aguardando despacho</p>
             </button>
@@ -1136,36 +1573,41 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
                 setStatusFilter("in_route");
                 setTowerMode("queue");
               }}
-              className="bg-white hover:border-blue-300 border border-gray-100 rounded-2xl p-4 text-left shadow-2xs transition-all cursor-pointer"
+              className={`bg-white hover:border-blue-300 border rounded-2xl p-4 text-left shadow-2xs transition-all cursor-pointer ${
+                towerMode === "queue" && statusFilter === "in_route"
+                  ? "border-blue-400 ring-2 ring-blue-100"
+                  : "border-gray-100"
+              }`}
             >
               <div className="flex items-center justify-between text-xs font-bold text-gray-500">
                 <span>Em Rota</span>
                 <Bike size={15} className="text-blue-600" />
               </div>
               <p className="text-2xl font-black text-gray-900 mt-1 tabular-nums">
-                {liveMap?.kpis.inRouteCount ?? 0}
+                {liveMap?.kpis.inRouteCount ?? statusCounts.in_route ?? 0}
               </p>
               <p className="text-[11px] font-bold text-gray-500 mt-0.5">Pedidos na rua</p>
             </button>
 
             {(() => {
-              const alertsCount =
+              const liveAlerts =
                 (liveMap?.kpis.slaBreachedCount ?? 0) + (liveMap?.kpis.failedCount ?? 0);
+              const alertsCount = Math.max(liveAlerts, statusCounts.sla_alerts ?? 0);
+              const isSelectedAlerts = towerMode === "queue" && statusFilter === "sla_alerts";
               return (
                 <button
                   type="button"
                   onClick={() => {
-                    setStatusFilter(
-                      (liveMap?.kpis.failedCount ?? 0) > 0 &&
-                        (liveMap?.kpis.slaBreachedCount ?? 0) === 0
-                        ? "failed"
-                        : "all"
-                    );
+                    setStatusFilter("sla_alerts");
                     setTowerMode("queue");
                   }}
                   className={`rounded-2xl p-4 text-left shadow-2xs transition-all cursor-pointer border-2 ${
                     alertsCount > 0
-                      ? "bg-red-50 border-red-300 animate-pulse"
+                      ? isSelectedAlerts
+                        ? "bg-red-50 border-red-500 ring-2 ring-red-200"
+                        : "bg-red-50 border-red-300 hover:border-red-400"
+                      : isSelectedAlerts
+                      ? "bg-white border-gray-400"
                       : "bg-white border-gray-100 hover:border-gray-200"
                   }`}
                 >
@@ -1184,7 +1626,7 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
                     {alertsCount}
                   </p>
                   <p className="text-[11px] font-bold text-gray-500 mt-0.5 tabular-nums">
-                    {liveMap?.kpis.slaBreachedCount ?? 0} SLA · {liveMap?.kpis.failedCount ?? 0} ocorr.
+                    {liveMap?.kpis.slaBreachedCount ?? 0} SLA · {liveMap?.kpis.failedCount ?? statusCounts.failed ?? 0} ocorr.
                   </p>
                 </button>
               );
@@ -1261,15 +1703,15 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
           ) : (
             <>
           {/* Filters */}
-          <div className="bg-white rounded-3xl border border-gray-100 p-4 shadow-xs space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              {/* Branch Chips */}
+          <div className="bg-white rounded-3xl border border-gray-100 p-4 shadow-xs space-y-3 overflow-hidden">
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 min-w-0">
+              {/* Branch Chips (Responsivo: sem corte lateral em tablet/mobile) */}
               {branches.length > 1 && (
-                <div className="flex flex-wrap items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
                   <button
                     type="button"
                     onClick={() => setSelectedBranchId("all")}
-                    className={`px-3.5 py-2 rounded-xl text-xs font-black transition-all ${
+                    className={`px-3 py-2 rounded-xl text-xs font-black transition-all shrink-0 cursor-pointer ${
                       selectedBranchId === "all"
                         ? "bg-gray-900 text-white"
                         : "bg-gray-100 text-gray-600 hover:bg-gray-200"
@@ -1282,7 +1724,8 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
                       key={b.id}
                       type="button"
                       onClick={() => setSelectedBranchId(b.id)}
-                      className={`px-3.5 py-2 rounded-xl text-xs font-black flex items-center gap-2 transition-all border ${
+                      title={b.name}
+                      className={`px-3 py-2 rounded-xl text-xs font-black flex items-center gap-2 transition-all border min-w-0 max-w-full cursor-pointer ${
                         selectedBranchId === b.id
                           ? "bg-gray-900 text-white border-gray-900"
                           : "bg-white text-gray-700 border-gray-200 hover:bg-gray-50"
@@ -1292,14 +1735,14 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
                         className="w-2.5 h-2.5 rounded-full shrink-0"
                         style={{ backgroundColor: b.primaryColor || "#059669" }}
                       />
-                      <span>{b.name}</span>
+                      <span className="truncate max-w-[200px] sm:max-w-[240px]">{b.name}</span>
                     </button>
                   ))}
                 </div>
               )}
 
               {/* Search */}
-              <div className="relative flex-1 min-w-[220px] max-w-sm">
+              <div className="relative w-full md:w-72 md:max-w-sm shrink-0">
                 <Search size={16} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-gray-400" />
                 <input
                   type="text"
@@ -1312,18 +1755,21 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
             </div>
 
             {/* Status tabs */}
-            <div className="flex flex-wrap gap-2 pt-1 border-t border-gray-100">
+            <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-gray-100">
               {[
                 { id: "preparing", label: "Em Separação" },
                 { id: "ready", label: "Prontos p/ Coleta" },
                 { id: "in_route", label: "Em Rota" },
                 { id: "delivered", label: "Entregues Hoje" },
                 { id: "failed", label: "Ocorrências" },
-                { id: "all", label: "Todos" },
+                ...((statusCounts.sla_alerts ?? 0) > 0 || statusFilter === "sla_alerts"
+                  ? [{ id: "sla_alerts", label: "Alertas SLA" }]
+                  : []),
+                { id: "all", label: "Todos (Hoje)" },
               ].map((st) => {
                 const count = statusCounts[st.id] ?? 0;
                 const isActive = statusFilter === st.id;
-                const isAlertFailed = st.id === "failed" && count > 0;
+                const isAlertFailed = (st.id === "failed" || st.id === "sla_alerts") && count > 0;
                 const isAlertReady = st.id === "ready" && count > 0;
 
                 return (
@@ -1331,7 +1777,7 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
                     key={st.id}
                     type="button"
                     onClick={() => setStatusFilter(st.id)}
-                    className={`px-3.5 py-2 rounded-xl text-xs font-black transition-all flex items-center gap-1.5 cursor-pointer ${
+                    className={`px-3 py-2 rounded-xl text-xs font-black transition-all flex items-center gap-1.5 cursor-pointer ${
                       isActive
                         ? isAlertFailed
                           ? "bg-red-600 text-white shadow-xs"
@@ -1363,6 +1809,31 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
                 );
               })}
             </div>
+
+            {statusFilter === "all" && (
+              <div className="text-[11px] font-bold text-gray-500 flex items-center gap-1.5 pt-0.5">
+                <Calendar size={12} className="text-emerald-600 shrink-0" />
+                <span>
+                  Exibindo pedidos de hoje ({getSpDateKey(tickNow).split("-").reverse().join("/")}) e entregas ainda em aberto.
+                </span>
+              </div>
+            )}
+
+            {statusFilter === "sla_alerts" && (
+              <div className="bg-red-50 border border-red-200 text-red-800 rounded-xl px-3 py-2 text-xs font-bold flex items-center justify-between gap-2">
+                <span className="flex items-center gap-1.5">
+                  <AlertTriangle size={14} className="text-red-600 shrink-0" />
+                  Filtrando pedidos com SLA estourado ou ocorrência registrada.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setStatusFilter("all")}
+                  className="text-[11px] font-black underline text-red-700 hover:text-red-900 cursor-pointer shrink-0"
+                >
+                  Limpar filtro
+                </button>
+              </div>
+            )}
           </div>
 
           {/* Main Grid: Order Queue + Route Builder */}
@@ -1377,17 +1848,37 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
                 <div className="bg-white rounded-3xl border border-gray-100 py-16 text-center text-gray-400 space-y-2">
                   <Package size={32} className="mx-auto opacity-40" />
                   <p className="text-sm font-bold text-gray-500">
-                    Nenhum pedido de entrega neste filtro.
+                    {statusFilter === "sla_alerts"
+                      ? "Nenhum pedido com SLA estourado ou ocorrência no momento."
+                      : "Nenhum pedido de entrega neste filtro."}
                   </p>
                 </div>
               ) : (
                 filteredOrders.map((order) => {
                   const selected = isOrderSelected(order.id);
-                  const sla = formatElapsedSla(order.date, order.branchSlaMinutes || slaMinutes);
+                  const orderAny = order as any;
+                  const isDelivered =
+                    order.hubStage === "delivered" || order.deliveryStatus === "DELIVERED";
+                  const isFailed = order.hubStage === "failed";
+                  const sla = formatElapsedSla(order.date, order.branchSlaMinutes || slaMinutes, tickNow);
+                  const deliveredBadge = isDelivered
+                    ? getDeliveredBadgeInfo(order.date, orderAny.deliveredAt)
+                    : null;
                   const canSelect =
                     !order.assignedRouteId &&
-                    order.deliveryStatus !== "DELIVERED" &&
+                    !isDelivered &&
                     order.status !== "cancelled";
+
+                  const stageBadge =
+                    isDelivered
+                      ? { label: "✓ ENTREGUE", cls: "bg-green-100 text-green-800 border border-green-200" }
+                      : isFailed
+                      ? { label: "OCORRÊNCIA", cls: "bg-red-100 text-red-800 border border-red-200" }
+                      : order.hubStage === "in_route"
+                      ? { label: "EM ROTA", cls: "bg-blue-100 text-blue-800 border border-blue-200" }
+                      : order.hubStage === "ready"
+                      ? { label: "PRONTO P/ COLETA", cls: "bg-emerald-100 text-emerald-800 border border-emerald-200" }
+                      : { label: "EM SEPARAÇÃO", cls: "bg-amber-100 text-amber-900 border border-amber-200" };
 
                   return (
                     <div
@@ -1395,8 +1886,12 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
                       className={`bg-white rounded-3xl border-2 p-4 sm:p-5 transition-all shadow-2xs ${
                         selected
                           ? "border-emerald-500 bg-emerald-50/20"
+                          : isFailed || (!isDelivered && sla.isLate && statusFilter === "sla_alerts")
+                          ? "border-red-300 bg-red-50/15"
                           : order.requiresPrescription
                           ? "border-red-200"
+                          : isDelivered
+                          ? "border-gray-100 bg-gray-50/40"
                           : "border-gray-100 hover:border-gray-200"
                       }`}
                     >
@@ -1411,20 +1906,25 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
                             />
                           )}
                           <div className="min-w-0 flex-1 space-y-1.5">
-                            <div className="flex flex-wrap items-center gap-2">
+                            <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
                               <span
-                                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-black text-white"
+                                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-black text-white max-w-full"
                                 style={{ backgroundColor: order.branchColor || "#059669" }}
                               >
-                                <Building2 size={11} />
-                                {order.branchName}
+                                <Building2 size={11} className="shrink-0" />
+                                <span className="truncate max-w-[160px]">{order.branchName}</span>
                               </span>
-                              <span className="font-mono text-xs font-black text-gray-500">
-                                #{String(order.id).slice(-6)}
+                              <span className="font-mono text-xs font-black text-gray-600">
+                                {formatShortOrderCode(order.id)}
                               </span>
-                              {order.readyForPickupAt && (
-                                <span className="bg-emerald-100 text-emerald-800 text-[10px] font-black px-2 py-0.5 rounded-md uppercase">
-                                  Pronto p/ Coleta
+                              <span
+                                className={`text-[10px] font-black px-2 py-0.5 rounded-md uppercase tracking-wide ${stageBadge.cls}`}
+                              >
+                                {stageBadge.label}
+                              </span>
+                              {!isDelivered && !isFailed && sla.isLate && (
+                                <span className="bg-red-600 text-white text-[10px] font-black px-2 py-0.5 rounded-md uppercase flex items-center gap-1">
+                                  <AlertTriangle size={10} /> SLA Estourado
                                 </span>
                               )}
                               {order.requiresPrescription && (
@@ -1463,7 +1963,7 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
                                 </span>
                               )}
                               {order.deliveryFailureReason && (
-                                <span className="bg-red-50 text-red-700 font-bold px-2.5 py-1 rounded-lg">
+                                <span className="bg-red-50 text-red-700 font-bold px-2.5 py-1 rounded-lg border border-red-200">
                                   Ocorrência: {order.deliveryFailureReason}
                                 </span>
                               )}
@@ -1471,38 +1971,64 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
                           </div>
                         </div>
 
-                        {/* Right column: SLA + action */}
+                        {/* Right column: SLA (congelado se entregue) + action */}
                         <div className="flex flex-col items-end gap-2 shrink-0">
-                          <div
-                            className={`px-3 py-1.5 rounded-xl text-xs font-black tabular-nums flex items-center gap-1.5 ${
-                              sla.isLate
-                                ? "bg-red-100 text-red-700"
-                                : sla.isWarning
-                                ? "bg-amber-100 text-amber-800"
-                                : "bg-gray-100 text-gray-700"
-                            }`}
-                          >
-                            <Clock size={13} />
-                            <span>
-                              {sla.elapsedText} · {sla.remainingText}
-                            </span>
-                          </div>
-
-                          {!order.readyForPickupAt && !order.assignedRouteId && (
-                            <button
-                              type="button"
-                              onClick={() => void handleMarkReady(order)}
-                              className="px-3 py-2 bg-amber-500 hover:bg-amber-600 text-white rounded-xl text-[11px] font-black uppercase tracking-wider flex items-center gap-1.5 transition-colors"
+                          {isDelivered && deliveredBadge ? (
+                            <div
+                              className="px-3 py-1.5 rounded-xl text-xs font-black tabular-nums flex items-center gap-1.5 bg-green-100 text-green-800 border border-green-200"
+                              title={
+                                deliveredBadge.timeLabel
+                                  ? `Entrega confirmada às ${deliveredBadge.timeLabel}`
+                                  : "Entrega confirmada"
+                              }
                             >
-                              <Package size={13} /> Pronto p/ Coleta
-                            </button>
+                              <CheckCircle2 size={13} className="text-green-700 shrink-0" />
+                              <span>
+                                {deliveredBadge.label}
+                                {deliveredBadge.timeLabel && !deliveredBadge.label.includes(deliveredBadge.timeLabel)
+                                  ? ` · ${deliveredBadge.timeLabel}`
+                                  : ""}
+                              </span>
+                            </div>
+                          ) : isFailed ? (
+                            <div className="px-3 py-1.5 rounded-xl text-xs font-black tabular-nums flex items-center gap-1.5 bg-red-100 text-red-700 border border-red-200">
+                              <AlertTriangle size={13} />
+                              <span>Ocorrência ({sla.elapsedText})</span>
+                            </div>
+                          ) : (
+                            <div
+                              className={`px-3 py-1.5 rounded-xl text-xs font-black tabular-nums flex items-center gap-1.5 ${
+                                sla.isLate
+                                  ? "bg-red-100 text-red-700"
+                                  : sla.isWarning
+                                  ? "bg-amber-100 text-amber-800"
+                                  : "bg-gray-100 text-gray-700"
+                              }`}
+                            >
+                              <Clock size={13} />
+                              <span>
+                                {sla.elapsedText} · {sla.remainingText}
+                              </span>
+                            </div>
                           )}
+
+                          {!order.readyForPickupAt &&
+                            !order.assignedRouteId &&
+                            order.hubStage === "preparing" && (
+                              <button
+                                type="button"
+                                onClick={() => void handleMarkReady(order)}
+                                className="px-3 py-2 bg-amber-500 hover:bg-amber-600 text-white rounded-xl text-[11px] font-black uppercase tracking-wider flex items-center gap-1.5 transition-colors cursor-pointer"
+                              >
+                                <Package size={13} /> Pronto p/ Coleta
+                              </button>
+                            )}
 
                           {canSelect && (
                             <button
                               type="button"
                               onClick={() => toggleSelectOrder(order)}
-                              className={`px-3 py-2 rounded-xl text-[11px] font-black uppercase tracking-wider transition-colors ${
+                              className={`px-3 py-2 rounded-xl text-[11px] font-black uppercase tracking-wider transition-colors cursor-pointer ${
                                 selected
                                   ? "bg-emerald-600 text-white"
                                   : "bg-gray-900 hover:bg-gray-800 text-white"
@@ -1783,60 +2309,223 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
                 )}
               </div>
 
-              {/* Active / Planned Routes List */}
-              <div className="bg-white rounded-3xl border border-gray-100 p-5 shadow-xs space-y-4">
-                <div className="flex items-center justify-between">
+              {/* Active / Planned / Recent Routes List */}
+              <div className="bg-white rounded-3xl border border-gray-100 p-5 shadow-xs space-y-3.5">
+                <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <ClipboardList size={18} className="text-gray-700" />
                     <h3 className="font-black text-gray-900 text-base">Rotas Recentes</h3>
                   </div>
-                  <span className="text-xs font-bold text-gray-400 tabular-nums">
-                    {routes.length} rota(s)
+                  <span className="text-xs font-bold text-gray-400 tabular-nums flex items-center gap-1.5">
+                    {routesLoading && <Loader2 size={12} className="animate-spin text-emerald-600" />}
+                    {filteredSortedRoutes.length} rota{filteredSortedRoutes.length === 1 ? "" : "s"}
                   </span>
                 </div>
 
-                {routes.length === 0 ? (
+                {/* Filtro rápido de período (padrão = Hoje em America/Sao_Paulo) */}
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {(
+                    [
+                      { id: "today", label: "Hoje" },
+                      { id: "yesterday", label: "Ontem" },
+                      { id: "7d", label: "7 dias" },
+                    ] as const
+                  ).map((p) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => {
+                        setRoutePeriod(p.id);
+                        void loadRoutesOnly(p.id, routeCustomDate);
+                      }}
+                      className={`px-2.5 py-1.5 rounded-xl text-[11px] font-black transition-all cursor-pointer ${
+                        routePeriod === p.id
+                          ? "bg-gray-900 text-white shadow-2xs"
+                          : "bg-gray-100 text-gray-600 hover:bg-gray-200"
+                      }`}
+                    >
+                      {p.label}
+                    </button>
+                  ))}
+                  <div className="relative flex items-center ml-auto">
+                    <input
+                      type="date"
+                      value={routeCustomDate}
+                      max={getSpDateKey(tickNow)}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        if (!val) return;
+                        setRouteCustomDate(val);
+                        setRoutePeriod("custom");
+                        void loadRoutesOnly("custom", val);
+                      }}
+                      aria-label="Filtrar rotas por data específica"
+                      className={`px-2.5 py-1 rounded-xl text-[11px] font-bold border outline-none cursor-pointer ${
+                        routePeriod === "custom"
+                          ? "bg-emerald-50 border-emerald-400 text-emerald-900"
+                          : "bg-gray-50 border-gray-200 text-gray-700 hover:bg-gray-100"
+                      }`}
+                    />
+                  </div>
+                </div>
+
+                {/* Sub-filtros de Status e Motoboy */}
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-gray-100">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {(
+                      [
+                        { id: "all", label: "Todas", count: routeStatusCounts.all },
+                        { id: "active", label: "Em andamento", count: routeStatusCounts.active },
+                        { id: "completed", label: "Concluídas", count: routeStatusCounts.completed },
+                      ] as const
+                    ).map((st) => (
+                      <button
+                        key={st.id}
+                        type="button"
+                        onClick={() => setRouteStatusFilter(st.id)}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-black transition-all cursor-pointer flex items-center gap-1 ${
+                          routeStatusFilter === st.id
+                            ? st.id === "active"
+                              ? "bg-blue-600 text-white"
+                              : "bg-emerald-600 text-white"
+                            : "bg-gray-50 text-gray-600 hover:bg-gray-100 border border-gray-200/80"
+                        }`}
+                      >
+                        <span>{st.label}</span>
+                        <span className="tabular-nums opacity-80">({st.count})</span>
+                      </button>
+                    ))}
+                  </div>
+
+                  <select
+                    value={routeCourierFilter}
+                    onChange={(e) => setRouteCourierFilter(e.target.value)}
+                    aria-label="Filtrar rotas por motoboy"
+                    className="px-2.5 py-1.5 bg-gray-50 border border-gray-200 rounded-xl text-[11px] font-bold text-gray-700 outline-none focus:border-emerald-500 max-w-[170px]"
+                  >
+                    <option value="all">Todos os motoboys</option>
+                    {routeCourierOptions.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {routesLoading && routes.length === 0 ? (
+                  <div className="py-8 flex items-center justify-center text-xs font-bold text-gray-400">
+                    <Loader2 size={16} className="animate-spin mr-2" /> Carregando rotas...
+                  </div>
+                ) : filteredSortedRoutes.length === 0 ? (
                   <p className="text-xs text-gray-400 font-medium text-center py-6">
-                    Nenhuma rota criada ainda hoje.
+                    Nenhuma rota encontrada neste período/filtro.
                   </p>
                 ) : (
-                  <div className="space-y-3 max-h-[520px] overflow-y-auto pr-1">
-                    {routes.slice(0, 20).map((route) => {
-                      const statusBadge =
-                        route.status === "IN_PROGRESS"
-                          ? "bg-blue-100 text-blue-800"
-                          : route.status === "COMPLETED"
-                          ? "bg-emerald-100 text-emerald-800"
-                          : route.status === "CANCELLED"
-                          ? "bg-gray-100 text-gray-500"
-                          : "bg-amber-100 text-amber-800";
-                      const statusLabel =
-                        route.status === "IN_PROGRESS"
-                          ? "Em Rota"
-                          : route.status === "COMPLETED"
-                          ? "Concluída"
-                          : route.status === "CANCELLED"
-                          ? "Cancelada"
-                          : "Aguardando Saída";
+                  <div className="space-y-2.5 max-h-[560px] overflow-y-auto pr-1">
+                    {filteredSortedRoutes.slice(0, 50).map((route) => {
+                      const routeAny = route as any;
+                      const isCompleted = route.status === "COMPLETED";
+                      const isInProgress = route.status === "IN_PROGRESS";
+                      const isPlanned = route.status === "PLANNED";
+                      const isActiveRoute = isInProgress || isPlanned;
+
+                      const statusBadge = isInProgress
+                        ? "bg-blue-600 text-white"
+                        : isCompleted
+                        ? "bg-emerald-100 text-emerald-800"
+                        : route.status === "CANCELLED"
+                        ? "bg-gray-100 text-gray-500"
+                        : "bg-amber-100 text-amber-900 border border-amber-200";
+                      const statusLabel = isInProgress
+                        ? "Em Rota"
+                        : isCompleted
+                        ? "Concluída"
+                        : route.status === "CANCELLED"
+                        ? "Cancelada"
+                        : "Aguardando Saída";
+
+                      const startRef = route.started_at || route.created_at;
+                      const startTimeLabel = formatSpTime(startRef);
+                      const lastDeliveredStopTime = (route.stops || [])
+                        .map((st: any) => st.delivered_at)
+                        .filter(Boolean)
+                        .sort()
+                        .pop();
+                      const endRef = routeAny.completed_at || lastDeliveredStopTime || null;
+                      const endTimeLabel = formatSpTime(endRef);
+
+                      let timingSummary = "";
+                      if (isCompleted) {
+                        const startMs = startRef ? new Date(startRef).getTime() : NaN;
+                        const endMs = endRef ? new Date(endRef).getTime() : NaN;
+                        const durMin =
+                          Number.isFinite(startMs) && Number.isFinite(endMs) && endMs >= startMs
+                            ? Math.max(1, Math.round((endMs - startMs) / 60000))
+                            : null;
+                        if (startTimeLabel && endTimeLabel) {
+                          timingSummary = `Saída ${startTimeLabel} • Concluída ${endTimeLabel}${
+                            durMin !== null ? ` (${formatDurationCompact(durMin)})` : ""
+                          }`;
+                        } else if (endTimeLabel) {
+                          timingSummary = `Concluída às ${endTimeLabel}`;
+                        } else if (startTimeLabel) {
+                          timingSummary = `Criada às ${startTimeLabel}`;
+                        }
+                      } else if (isInProgress) {
+                        const startMs = startRef ? new Date(startRef).getTime() : NaN;
+                        const runningMin = Number.isFinite(startMs)
+                          ? Math.max(0, Math.floor((tickNow - startMs) / 60000))
+                          : null;
+                        timingSummary = startTimeLabel
+                          ? `Saída ${startTimeLabel}${
+                              runningMin !== null ? ` • Há ${formatDurationCompact(runningMin)}` : ""
+                            }`
+                          : "";
+                      } else if (startTimeLabel) {
+                        timingSummary = `Criada às ${startTimeLabel}`;
+                      }
 
                       return (
                         <div
                           key={route.id}
-                          className="rounded-2xl border border-gray-100 p-3.5 space-y-2.5 bg-gray-50/50"
+                          className={`rounded-2xl border transition-all ${
+                            isInProgress
+                              ? "border-blue-200 bg-blue-50/25 p-3.5 space-y-2.5"
+                              : isPlanned
+                              ? "border-amber-200 bg-amber-50/25 p-3.5 space-y-2.5"
+                              : isCompleted
+                              ? "border-gray-100 bg-gray-50/50 p-3 space-y-2"
+                              : "border-gray-100 bg-gray-50/30 p-3 space-y-2 opacity-75"
+                          }`}
                         >
                           <div className="flex flex-wrap items-center justify-between gap-2">
-                            <div className="flex items-center gap-2">
-                              <Bike size={15} className="text-emerald-600" />
-                              <span className="font-black text-sm text-gray-900">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <Bike
+                                size={15}
+                                className={
+                                  isInProgress
+                                    ? "text-blue-600 shrink-0"
+                                    : isCompleted
+                                    ? "text-gray-400 shrink-0"
+                                    : "text-emerald-600 shrink-0"
+                                }
+                              />
+                              <span
+                                className={`font-black text-sm truncate ${
+                                  isCompleted ? "text-gray-700" : "text-gray-900"
+                                }`}
+                              >
                                 {route.courier_name || "Motoboy"}
                               </span>
                             </div>
-                            <span className={`text-[10px] font-black px-2.5 py-0.5 rounded-md uppercase ${statusBadge}`}>
+                            <span
+                              className={`text-[10px] font-black px-2.5 py-0.5 rounded-md uppercase shrink-0 ${statusBadge}`}
+                            >
                               {statusLabel}
                             </span>
                           </div>
 
-                          <div className="text-[11px] font-bold text-gray-500 flex flex-wrap items-center gap-2">
+                          <div className="text-[11px] font-bold text-gray-500 flex flex-wrap items-center gap-x-2 gap-y-0.5">
                             <span>Saída: {route.originBranchName || "Filial"}</span>
                             <span>·</span>
                             <span>{route.stops?.length || 0} parada(s)</span>
@@ -1850,57 +2539,92 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
                             )}
                           </div>
 
+                          {timingSummary && (
+                            <div className="text-[11px] font-bold text-gray-600 flex items-center gap-1.5 tabular-nums">
+                              <Clock
+                                size={11}
+                                className={isCompleted ? "text-emerald-600 shrink-0" : "text-blue-500 shrink-0"}
+                              />
+                              <span>{timingSummary}</span>
+                            </div>
+                          )}
+
                           <div className="space-y-1">
-                            {(route.stops || []).map((st) => (
-                              <div
-                                key={st.id}
-                                className="flex items-center justify-between text-[11px] bg-white px-2.5 py-1.5 rounded-xl border border-gray-100"
-                              >
-                                <div className="flex items-center gap-1.5 min-w-0">
-                                  <span className="font-black text-gray-700 tabular-nums">
-                                    #{st.stop_order}
-                                  </span>
-                                  <span
-                                    className="w-2 h-2 rounded-full shrink-0"
-                                    style={{ backgroundColor: st.branchColor || "#059669" }}
-                                  />
-                                  <span className="font-bold text-gray-800 truncate">
-                                    {st.order?.customer?.name || `#${String(st.order_id).slice(-5)}`}
-                                  </span>
-                                  {st.requiresPrescription && (
-                                    <span className="text-[9px] font-black bg-red-100 text-red-700 px-1.5 py-0.5 rounded">
-                                      SNGPC
-                                    </span>
-                                  )}
-                                </div>
-                                <span
-                                  className={`text-[10px] font-black ${
-                                    st.status === "DELIVERED"
-                                      ? "text-emerald-600"
-                                      : st.status === "FAILED"
-                                      ? "text-red-600"
-                                      : "text-gray-400"
+                            {(route.stops || []).map((st) => {
+                              const stAny = st as any;
+                              const shortCode = stAny.order_code || formatShortOrderCode(st.order_id);
+                              const customerName = st.order?.customer?.name || "Cliente";
+                              const neighborhood = String(
+                                stAny.neighborhood || st.order?.customer?.neighborhood || ""
+                              ).trim();
+                              const deliveredAtTime = formatSpTime(st.delivered_at);
+
+                              return (
+                                <div
+                                  key={st.id}
+                                  className={`flex items-center justify-between gap-2 text-[11px] px-2.5 py-1.5 rounded-xl border ${
+                                    isCompleted
+                                      ? "bg-white/80 border-gray-100"
+                                      : "bg-white border-gray-100"
                                   }`}
                                 >
-                                  {st.status === "DELIVERED"
-                                    ? "Entregue"
-                                    : st.status === "FAILED"
-                                    ? "Ocorrência"
-                                    : st.status === "PICKED_UP"
-                                    ? "Em rota"
-                                    : "Pendente"}
-                                </span>
-                              </div>
-                            ))}
+                                  <div className="flex items-center gap-1.5 min-w-0">
+                                    <span className="font-black text-gray-600 tabular-nums shrink-0">
+                                      #{st.stop_order}
+                                    </span>
+                                    <span
+                                      className="w-2 h-2 rounded-full shrink-0"
+                                      style={{ backgroundColor: st.branchColor || "#059669" }}
+                                    />
+                                    <span className="font-mono text-[10px] font-black text-gray-500 shrink-0">
+                                      {shortCode}
+                                    </span>
+                                    <span className="text-gray-300 shrink-0">·</span>
+                                    <span className="font-bold text-gray-800 truncate">
+                                      {customerName}
+                                      {neighborhood ? (
+                                        <span className="font-medium text-gray-500"> — {neighborhood}</span>
+                                      ) : null}
+                                    </span>
+                                    {st.requiresPrescription && (
+                                      <span className="text-[9px] font-black bg-red-100 text-red-700 px-1.5 py-0.5 rounded shrink-0">
+                                        SNGPC
+                                      </span>
+                                    )}
+                                  </div>
+                                  <span
+                                    className={`text-[10px] font-black shrink-0 tabular-nums ${
+                                      st.status === "DELIVERED"
+                                        ? "text-emerald-600"
+                                        : st.status === "FAILED"
+                                        ? "text-red-600"
+                                        : st.status === "PICKED_UP"
+                                        ? "text-blue-600"
+                                        : "text-gray-400"
+                                    }`}
+                                  >
+                                    {st.status === "DELIVERED"
+                                      ? deliveredAtTime
+                                        ? `✓ ${deliveredAtTime}`
+                                        : "✓ Entregue"
+                                      : st.status === "FAILED"
+                                      ? "Ocorrência"
+                                      : st.status === "PICKED_UP"
+                                      ? "Em rota"
+                                      : "Pendente"}
+                                  </span>
+                                </div>
+                              );
+                            })}
                           </div>
 
-                          <div className="flex flex-wrap items-center gap-2 pt-1">
+                          <div className="flex flex-wrap items-center gap-2 pt-0.5">
                             {route.google_maps_url && (
                               <a
                                 href={route.google_maps_url}
                                 target="_blank"
                                 rel="noreferrer"
-                                className="px-3 py-1.5 bg-white border border-gray-200 hover:bg-gray-50 text-gray-700 rounded-xl text-[11px] font-black flex items-center gap-1"
+                                className="px-2.5 py-1.5 bg-white border border-gray-200 hover:bg-gray-50 text-gray-700 rounded-xl text-[11px] font-black flex items-center gap-1"
                               >
                                 <ExternalLink size={12} /> Maps
                               </a>
@@ -1909,11 +2633,15 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
                               href={buildCourierWhatsappUrl(route)}
                               target="_blank"
                               rel="noreferrer"
-                              className="px-3 py-1.5 bg-green-600 hover:bg-green-700 text-white rounded-xl text-[11px] font-black flex items-center gap-1"
+                              className={`px-2.5 py-1.5 rounded-xl text-[11px] font-black flex items-center gap-1 transition-colors ${
+                                isActiveRoute
+                                  ? "bg-green-600 hover:bg-green-700 text-white shadow-2xs"
+                                  : "bg-white hover:bg-emerald-50 text-emerald-700 border border-emerald-200"
+                              }`}
                             >
                               <MessageCircle size={12} /> WhatsApp Motoboy
                             </a>
-                            {(route.status === "PLANNED" || route.status === "IN_PROGRESS") && (
+                            {isActiveRoute && (
                               <button
                                 type="button"
                                 onClick={() => {
@@ -1931,16 +2659,16 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
                                     void loadNearestCouriers(route.origin_tenant_id);
                                   }
                                 }}
-                                className="px-3 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded-xl text-[11px] font-black flex items-center gap-1 cursor-pointer"
+                                className="px-2.5 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded-xl text-[11px] font-black flex items-center gap-1 cursor-pointer"
                               >
-                                <Repeat size={12} /> Reatribuir Motoboy
+                                <Repeat size={12} /> Reatribuir
                               </button>
                             )}
-                            {route.status === "PLANNED" && (
+                            {isPlanned && (
                               <button
                                 type="button"
                                 onClick={() => void handleCancelRoute(route.id)}
-                                className="ml-auto px-2.5 py-1.5 bg-red-50 hover:bg-red-100 text-red-600 rounded-xl text-[11px] font-black flex items-center gap-1"
+                                className="ml-auto px-2.5 py-1.5 bg-red-50 hover:bg-red-100 text-red-600 rounded-xl text-[11px] font-black flex items-center gap-1 cursor-pointer"
                               >
                                 <Trash2 size={12} /> Cancelar
                               </button>
@@ -1956,6 +2684,300 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
           </div>
           </>
           )}
+        </div>
+      )}
+
+      {/* Modal / Drawer: Motoboys Online, Livres, Em Rota e Offline */}
+      {couriersModalOpen && (
+        <div
+          className="fixed inset-0 z-[220] bg-black/55 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
+          onClick={() => setCouriersModalOpen(false)}
+        >
+          <div
+            className="bg-white w-full sm:max-w-xl rounded-t-3xl sm:rounded-3xl shadow-2xl max-h-[88vh] flex flex-col overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Modal Header */}
+            <div className="px-5 py-4 border-b border-gray-100 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-10 h-10 rounded-2xl bg-emerald-50 text-emerald-700 flex items-center justify-center shrink-0">
+                  <Users size={20} />
+                </div>
+                <div>
+                  <h3 className="font-black text-base sm:text-lg text-gray-900 leading-tight">
+                    Equipe de Motoboys Agora
+                  </h3>
+                  <p className="text-xs font-bold text-gray-500 tabular-nums">
+                    {courierDirectory.free.length} livre{courierDirectory.free.length === 1 ? "" : "s"} ·{" "}
+                    {courierDirectory.inRoute.length} em rota ·{" "}
+                    {courierDirectory.offline.length} offline
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => void refreshLiveMapOnly()}
+                  className="p-2 bg-gray-100 hover:bg-gray-200 rounded-xl text-gray-600 cursor-pointer"
+                  title="Atualizar status agora"
+                >
+                  <RefreshCw size={15} className={liveMapLoading ? "animate-spin" : ""} />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCouriersModalOpen(false)}
+                  className="p-2 bg-gray-100 hover:bg-gray-200 rounded-xl text-gray-600 cursor-pointer"
+                >
+                  <X size={16} />
+                </button>
+              </div>
+            </div>
+
+            {/* Modal Body */}
+            <div className="p-5 overflow-y-auto space-y-5">
+              {/* Grupo 1: Livres agora */}
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-black uppercase tracking-wider text-emerald-700 flex items-center gap-1.5">
+                    <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+                    Livres agora ({courierDirectory.free.length})
+                  </span>
+                  <span className="text-[11px] font-bold text-gray-400">Disponíveis para despacho</span>
+                </div>
+
+                {courierDirectory.free.length === 0 ? (
+                  <div className="bg-gray-50 border border-gray-100 rounded-2xl p-4 text-center text-xs font-bold text-gray-400">
+                    Nenhum motoboy livre no momento.
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {courierDirectory.free.map((c) => {
+                      const waUrl = buildDirectWhatsappUrl(
+                        c.phone,
+                        `Olá ${formatFirstName(c.name)}! Temos entrega pronta para despacho.`
+                      );
+                      return (
+                        <div
+                          key={c.id}
+                          className="bg-emerald-50/40 border border-emerald-200/80 rounded-2xl p-3 flex flex-wrap items-center justify-between gap-2.5"
+                        >
+                          <div className="min-w-0 flex-1 space-y-0.5">
+                            <div className="flex items-center gap-2">
+                              <span className="font-black text-sm text-gray-900 truncate">
+                                {c.name}
+                              </span>
+                              <span
+                                className={`text-[10px] font-black px-2 py-0.5 rounded-md shrink-0 ${
+                                  c.gpsInfo.hasGps
+                                    ? c.gpsInfo.isStale
+                                      ? "bg-amber-100 text-amber-800"
+                                      : "bg-emerald-100 text-emerald-800"
+                                    : "bg-gray-100 text-gray-600"
+                                }`}
+                              >
+                                {c.gpsInfo.label}
+                              </span>
+                            </div>
+                            <div className="text-[11px] font-bold text-gray-500 flex flex-wrap items-center gap-2">
+                              <span className="tabular-nums">
+                                {c.todayDeliveredCount} entrega{c.todayDeliveredCount === 1 ? "" : "s"} hoje
+                              </span>
+                              {c.vehicleInfo && (
+                                <>
+                                  <span>·</span>
+                                  <span className="truncate">{c.vehicleInfo}</span>
+                                </>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {waUrl ? (
+                              <a
+                                href={waUrl}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="px-3 py-1.5 bg-green-600 hover:bg-green-700 text-white rounded-xl text-[11px] font-black flex items-center gap-1 transition-colors"
+                              >
+                                <MessageCircle size={12} /> WhatsApp
+                              </a>
+                            ) : (
+                              <span className="px-2.5 py-1.5 bg-gray-100 text-gray-400 rounded-xl text-[10px] font-bold">
+                                Sem telefone
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Grupo 2: Em rota agora */}
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-black uppercase tracking-wider text-blue-700 flex items-center gap-1.5">
+                    <Bike size={13} className="text-blue-600" />
+                    Em rota agora ({courierDirectory.inRoute.length})
+                  </span>
+                </div>
+
+                {courierDirectory.inRoute.length === 0 ? (
+                  <div className="bg-gray-50 border border-gray-100 rounded-2xl p-4 text-center text-xs font-bold text-gray-400">
+                    Nenhum motoboy em rota no momento.
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {courierDirectory.inRoute.map((c) => {
+                      const waUrl = buildDirectWhatsappUrl(
+                        c.phone,
+                        `Olá ${formatFirstName(c.name)}, tudo certo com a rota em andamento?`
+                      );
+                      const startedMs = c.activeRouteStartedAt
+                        ? new Date(c.activeRouteStartedAt).getTime()
+                        : NaN;
+                      const minsInRoute = Number.isFinite(startedMs)
+                        ? Math.max(0, Math.floor((tickNow - startedMs) / 60000))
+                        : null;
+                      const isPlannedOnly = c.availabilityStatus === "PLANNED_ROUTE";
+
+                      return (
+                        <div
+                          key={c.id}
+                          className="bg-blue-50/40 border border-blue-200/80 rounded-2xl p-3 flex flex-wrap items-center justify-between gap-2.5"
+                        >
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-black text-sm text-gray-900 truncate">
+                                {c.name}
+                              </span>
+                              <span
+                                className={`text-[10px] font-black px-2 py-0.5 rounded-md uppercase shrink-0 ${
+                                  isPlannedOnly
+                                    ? "bg-amber-100 text-amber-800"
+                                    : "bg-blue-100 text-blue-800"
+                                }`}
+                              >
+                                {isPlannedOnly ? "Aguardando saída" : "Em rota"}
+                              </span>
+                            </div>
+                            <div className="text-[11px] font-bold text-gray-600 flex flex-wrap items-center gap-x-2 gap-y-0.5 tabular-nums">
+                              <span>
+                                {c.activeStopsRemaining}/{c.activeStopsTotal || c.activeStopsRemaining} entrega
+                                {(c.activeStopsTotal || c.activeStopsRemaining) === 1 ? "" : "s"} restante
+                                {c.activeStopsRemaining === 1 ? "" : "s"}
+                              </span>
+                              {c.activeOriginBranchName && (
+                                <>
+                                  <span>·</span>
+                                  <span>Saída: {c.activeOriginBranchName}</span>
+                                </>
+                              )}
+                              {minsInRoute !== null && (
+                                <>
+                                  <span>·</span>
+                                  <span>Há {formatDurationCompact(minsInRoute)}</span>
+                                </>
+                              )}
+                            </div>
+                            <div className="text-[10px] font-bold text-gray-400 tabular-nums">
+                              {c.gpsInfo.label} · {c.todayDeliveredCount} concluída
+                              {c.todayDeliveredCount === 1 ? "" : "s"} hoje
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {waUrl && (
+                              <a
+                                href={waUrl}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="px-3 py-1.5 bg-white hover:bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-xl text-[11px] font-black flex items-center gap-1 transition-colors"
+                              >
+                                <MessageCircle size={12} /> WhatsApp
+                              </a>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Grupo 3: Offline (Recolhível) */}
+              {courierDirectory.offline.length > 0 && (
+                <div className="border-t border-gray-100 pt-3">
+                  <button
+                    type="button"
+                    onClick={() => setShowOfflineCouriers((prev) => !prev)}
+                    className="w-full flex items-center justify-between text-xs font-black uppercase tracking-wider text-gray-500 hover:text-gray-800 py-1 cursor-pointer"
+                  >
+                    <span className="flex items-center gap-1.5">
+                      {showOfflineCouriers ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                      Offline ({courierDirectory.offline.length})
+                    </span>
+                    <span className="text-[10px] font-bold normal-case text-gray-400">
+                      {showOfflineCouriers ? "Ocultar" : "Mostrar cadastrados"}
+                    </span>
+                  </button>
+
+                  {showOfflineCouriers && (
+                    <div className="space-y-1.5 mt-2">
+                      {courierDirectory.offline.map((c) => {
+                        const waUrl = buildDirectWhatsappUrl(c.phone);
+                        return (
+                          <div
+                            key={c.id}
+                            className="bg-gray-50 border border-gray-100 rounded-xl px-3 py-2 flex items-center justify-between gap-2"
+                          >
+                            <div className="min-w-0">
+                              <p className="text-xs font-black text-gray-700 truncate">{c.name}</p>
+                              <p className="text-[10px] font-bold text-gray-400 tabular-nums">
+                                Offline · {c.todayDeliveredCount} entrega{c.todayDeliveredCount === 1 ? "" : "s"} hoje
+                              </p>
+                            </div>
+                            {waUrl && (
+                              <a
+                                href={waUrl}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="px-2.5 py-1 bg-white hover:bg-gray-100 text-gray-600 border border-gray-200 rounded-lg text-[10px] font-black flex items-center gap-1 shrink-0"
+                              >
+                                <MessageCircle size={11} /> WhatsApp
+                              </a>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Modal Footer */}
+            <div className="px-5 py-3 border-t border-gray-100 bg-gray-50/70 flex items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setCouriersModalOpen(false);
+                  setTowerMode("map");
+                }}
+                className="px-3.5 py-2 bg-white hover:bg-gray-100 text-gray-700 border border-gray-200 rounded-xl text-xs font-black flex items-center gap-1.5 cursor-pointer"
+              >
+                <MapIcon size={14} className="text-emerald-600" /> Abrir Mapa ao Vivo
+              </button>
+              <button
+                type="button"
+                onClick={() => setCouriersModalOpen(false)}
+                className="px-4 py-2 bg-gray-900 hover:bg-gray-800 text-white rounded-xl text-xs font-black cursor-pointer"
+              >
+                Fechar
+              </button>
+            </div>
+          </div>
         </div>
       )}
 

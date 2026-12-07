@@ -1332,6 +1332,40 @@ async function fetchCouriersForNetwork(
   return couriers;
 }
 
+const SP_TIMEZONE = "America/Sao_Paulo";
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+function getSaoPauloDateKey(value?: string | Date | null): string {
+  const d = value ? new Date(value) : new Date();
+  if (!Number.isFinite(d.getTime())) return "";
+  try {
+    return new Intl.DateTimeFormat("en-CA", {
+      timeZone: SP_TIMEZONE,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).format(d);
+  } catch {
+    return d.toISOString().split("T")[0];
+  }
+}
+
+function getSaoPauloDayBoundsIso(
+  fromDateStr: string,
+  toDateStr?: string
+): { startIso: string; endIso: string } | null {
+  const start = ISO_DATE_RE.test(fromDateStr) ? fromDateStr : "";
+  const end = toDateStr && ISO_DATE_RE.test(toDateStr) ? toDateStr : start;
+  if (!start || !end) return null;
+  const startMs = new Date(`${start}T00:00:00.000-03:00`).getTime();
+  const endMs = new Date(`${end}T23:59:59.999-03:00`).getTime();
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || startMs > endMs) return null;
+  return {
+    startIso: new Date(startMs).toISOString(),
+    endIso: new Date(endMs).toISOString(),
+  };
+}
+
 async function enrichRoutesWithStopsAndOrders(
   supabaseAdmin: SupabaseClient,
   routes: any[],
@@ -1367,8 +1401,12 @@ async function enrichRoutesWithStopsAndOrders(
   for (const s of stops || []) {
     const ord = orderMap.get(`${s.tenant_id}::${s.order_id}`) || orderMap.get(String(s.order_id)) || null;
     const br = branchMap.get(String(s.tenant_id));
+    const orderCode = `#${String(s.order_id || "").slice(-6).toUpperCase()}`;
+    const neighborhood = String(ord?.customer?.neighborhood || ord?.customer?.bairro || "").trim();
     const enrichedStop = {
       ...s,
+      order_code: orderCode,
+      neighborhood,
       branchName: br?.name || "Filial",
       branchColor: br?.primary_color || "#059669",
       requiresPrescription: isOrderControlledOrPrescription(ord),
@@ -1387,6 +1425,7 @@ async function enrichRoutesWithStopsAndOrders(
             appliedCoupon: ord.applied_coupon || undefined,
             couponDiscount: Number(ord.coupon_discount) || 0,
             readyForPickupAt: ord.ready_for_pickup_at || ord.customer?._deliveryHub?.readyForPickupAt || undefined,
+            deliveredAt: s.delivered_at || ord.delivered_at || ord.customer?._deliveryHub?.deliveredAt || undefined,
             deliveryFailureReason: ord.delivery_failure_reason || ord.customer?._deliveryHub?.deliveryFailureReason || undefined,
           }
         : null,
@@ -1811,6 +1850,7 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
 
   // 2. Fila de Pedidos Multi-Filial (Exclusivo Gestor / Gerente / Matriz / SuperAdmin — bloqueado para Motoboy)
   app.get("/api/v1/delivery-hub/orders", async (req: Request, res: Response) => {
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
     try {
       const auth = await authenticateDeliveryHubRequest(supabaseAdmin, req);
       if ("error" in auth) {
@@ -1824,7 +1864,8 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
       const filterBranchId = String(req.query.branchId || "all").trim();
       const filterStatus = String(req.query.status || "all").trim();
       const search = String(req.query.search || "").toLowerCase().trim();
-      const dateStr = String(req.query.date || "").trim();
+      const rawDateStr = String(req.query.date || "").trim();
+      const dateStr = ISO_DATE_RE.test(rawDateStr) ? rawDateStr : "";
 
       const branchMap = new Map<string, any>();
       ctx.authorizedBranches.forEach((b) => branchMap.set(String(b.id), b));
@@ -1852,7 +1893,7 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
         if (!o || o.status === "cancelled") return false;
         if (String(o.delivery_mode || o.deliveryMode || "delivery").toLowerCase() === "pickup") return false;
         if (dateStr) {
-          const oDate = String(o.date || o.created_at || "").split("T")[0];
+          const oDate = getSaoPauloDateKey(o.date || o.created_at);
           if (oDate !== dateStr) return false;
         }
         return true;
@@ -1891,7 +1932,7 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
         }
       } catch (_) {}
 
-      const todayStr = new Date().toISOString().split("T")[0];
+      const todayStr = getSaoPauloDateKey();
 
       const enriched = deliveryOrders
         .map((o: any) => {
@@ -1901,6 +1942,11 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
           const activeRoute = stopEntry?.route || null;
 
           const readyAt = o.ready_for_pickup_at || o.customer?._deliveryHub?.readyForPickupAt || undefined;
+          const deliveredAt =
+            activeStop?.delivered_at ||
+            o.delivered_at ||
+            o.customer?._deliveryHub?.deliveredAt ||
+            undefined;
           const failureReason =
             activeStop?.failure_reason ||
             o.delivery_failure_reason ||
@@ -1931,6 +1977,7 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
 
           return {
             id: o.id,
+            orderCode: `#${String(o.id || "").slice(-6).toUpperCase()}`,
             tenantId: o.tenant_id,
             items: Array.isArray(o.items) ? o.items : [],
             customer: o.customer || {},
@@ -1943,6 +1990,7 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
             couponDiscount: Number(o.coupon_discount) || 0,
             deliveryMode: o.delivery_mode || "delivery",
             readyForPickupAt: readyAt,
+            deliveredAt: deliveredAt || null,
             assignedRouteId: activeRoute?.id || o.assigned_route_id || o.customer?._deliveryHub?.assignedRouteId || undefined,
             assignedCourierId:
               activeRoute?.courier_user_id ||
@@ -1975,7 +2023,7 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
           if (filterStatus === "preparing") return o.hubStage === "preparing";
           if (filterStatus === "in_route") return o.hubStage === "in_route";
           if (filterStatus === "delivered") {
-            const oDate = String(o.date || "").split("T")[0];
+            const oDate = getSaoPauloDateKey(o.deliveredAt || o.date);
             return o.hubStage === "delivered" && (!dateStr ? oDate === todayStr : true);
           }
           if (filterStatus === "failed") return o.hubStage === "failed";
@@ -2282,34 +2330,68 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
 
   // 5. Listar Rotas (Manager vê todas da rede autorizada; Courier vê EXCLUSIVAMENTE as suas)
   app.get("/api/v1/delivery-hub/routes", async (req: Request, res: Response) => {
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
     try {
       const auth = await authenticateDeliveryHubRequest(supabaseAdmin, req);
       if ("error" in auth) {
         return res.status(auth.status).json({ success: false, error: auth.error });
       }
       const { ctx } = auth;
-      const statusFilter = String(req.query.status || "").trim();
-      const dateStr = String(req.query.date || "").trim();
+      const rawStatus = String(req.query.status || "").trim().toUpperCase();
+      const allowedStatuses = new Set(["ALL", "ACTIVE", "PLANNED", "IN_PROGRESS", "COMPLETED", "CANCELLED"]);
+      const statusFilter = allowedStatuses.has(rawStatus) ? rawStatus : "";
+
+      const rawDate = String(req.query.date || "").trim();
+      const rawFrom = String(req.query.from || "").trim();
+      const rawTo = String(req.query.to || "").trim();
+      const courierFilter = String(req.query.courierId || "").trim();
+      const includeActive = String(req.query.includeActive || "").trim() === "true";
+
+      const dateBounds = rawDate
+        ? getSaoPauloDayBoundsIso(rawDate, rawDate)
+        : rawFrom
+        ? getSaoPauloDayBoundsIso(rawFrom, rawTo || rawFrom)
+        : null;
 
       const branchMap = new Map<string, any>();
       ctx.authorizedBranches.forEach((b) => branchMap.set(String(b.id), b));
+      const branchIds = Array.from(branchMap.keys());
 
-      let query = supabaseAdmin
-        .from("delivery_routes")
-        .select("*")
-        .order("created_at", { ascending: false })
-        .limit(80);
-
-      if (ctx.isCourier) {
-        const courierIds = Array.from(
-          new Set([ctx.user.id, ...ctx.tenantUserRows.map((tu: any) => String(tu.id)).filter(Boolean)])
-        );
-        query = query.in("courier_user_id", courierIds);
-      } else {
-        query = query.in("origin_tenant_id", Array.from(branchMap.keys()));
+      if (!ctx.isCourier && branchIds.length === 0) {
+        return res.json({ success: true, routes: [] });
       }
 
-      if (statusFilter && statusFilter !== "ALL") {
+      const courierIds = ctx.isCourier
+        ? Array.from(
+            new Set([ctx.user.id, ...ctx.tenantUserRows.map((tu: any) => String(tu.id)).filter(Boolean)])
+          )
+        : [];
+
+      const applyScope = (q: any) => {
+        let scoped = ctx.isCourier
+          ? q.in("courier_user_id", courierIds)
+          : q.in("origin_tenant_id", branchIds);
+        if (!ctx.isCourier && courierFilter && courierFilter !== "all") {
+          scoped = scoped.eq("courier_user_id", courierFilter);
+        }
+        return scoped;
+      };
+
+      let query = applyScope(
+        supabaseAdmin
+          .from("delivery_routes")
+          .select("*")
+          .order("created_at", { ascending: false })
+          .limit(dateBounds ? 150 : 80)
+      );
+
+      if (dateBounds) {
+        query = query.gte("created_at", dateBounds.startIso).lte("created_at", dateBounds.endIso);
+      }
+
+      if (statusFilter === "ACTIVE") {
+        query = query.in("status", ["PLANNED", "IN_PROGRESS"]);
+      } else if (statusFilter && statusFilter !== "ALL") {
         query = query.eq("status", statusFilter);
       }
 
@@ -2321,14 +2403,33 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
         throw rErr;
       }
 
-      let filteredRoutes = rawRoutes || [];
-      if (dateStr) {
-        filteredRoutes = filteredRoutes.filter(
-          (r: any) => String(r.created_at || "").split("T")[0] === dateStr
+      let mergedRoutes: any[] = rawRoutes || [];
+
+      // Quando filtrando por data com includeActive=true, garante que rotas em andamento da virada do dia continuem visíveis
+      if (
+        includeActive &&
+        dateBounds &&
+        statusFilter !== "COMPLETED" &&
+        statusFilter !== "CANCELLED"
+      ) {
+        const { data: activeExtra } = await applyScope(
+          supabaseAdmin
+            .from("delivery_routes")
+            .select("*")
+            .in("status", ["PLANNED", "IN_PROGRESS"])
+            .order("created_at", { ascending: false })
+            .limit(30)
         );
+        if (Array.isArray(activeExtra) && activeExtra.length > 0) {
+          const byId = new Map<string, any>();
+          for (const r of [...activeExtra, ...mergedRoutes]) {
+            if (!byId.has(r.id)) byId.set(r.id, r);
+          }
+          mergedRoutes = Array.from(byId.values());
+        }
       }
 
-      const enriched = await enrichRoutesWithStopsAndOrders(supabaseAdmin, filteredRoutes, branchMap);
+      const enriched = await enrichRoutesWithStopsAndOrders(supabaseAdmin, mergedRoutes, branchMap);
       return res.json({ success: true, routes: enriched });
     } catch (err: any) {
       console.error("[DeliveryHub ListRoutes Error]:", err);
@@ -3743,8 +3844,8 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
         }
 
         if (hubStage === "failed") {
-          const todayStr = new Date().toISOString().split("T")[0];
-          const oDate = String(o.date || o.created_at || "").split("T")[0];
+          const todayStr = getSaoPauloDateKey();
+          const oDate = getSaoPauloDateKey(o.date || o.created_at);
           if (oDate === todayStr) failedCount += 1;
         }
 
@@ -3850,6 +3951,40 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
         })
       );
 
+      // Contagem leve de entregas concluídas HOJE (America/Sao_Paulo) por motoboy
+      const todayDeliveredCountByCourier = new Map<string, number>();
+      try {
+        const todaySp = getSaoPauloDateKey();
+        const todayBounds = getSaoPauloDayBoundsIso(todaySp, todaySp);
+        if (todayBounds && branchIds.length > 0) {
+          const { data: todayRoutes } = await supabaseAdmin
+            .from("delivery_routes")
+            .select("id, courier_user_id")
+            .in("origin_tenant_id", branchIds)
+            .gte("created_at", todayBounds.startIso)
+            .lte("created_at", todayBounds.endIso)
+            .limit(200);
+          const todayRouteIds = (todayRoutes || []).map((r: any) => r.id).filter(Boolean);
+          if (todayRouteIds.length > 0) {
+            const routeCourierMap = new Map<string, string>();
+            for (const r of todayRoutes || []) {
+              if (r.id && r.courier_user_id) routeCourierMap.set(String(r.id), String(r.courier_user_id));
+            }
+            const { data: deliveredStops } = await supabaseAdmin
+              .from("delivery_route_stops")
+              .select("route_id, status")
+              .in("route_id", todayRouteIds)
+              .eq("status", "DELIVERED");
+            for (const st of deliveredStops || []) {
+              const cid = routeCourierMap.get(String(st.route_id));
+              if (cid) {
+                todayDeliveredCountByCourier.set(cid, (todayDeliveredCountByCourier.get(cid) || 0) + 1);
+              }
+            }
+          }
+        }
+      } catch (_) {}
+
       // Monta lista combinada de motoboys da rede + localização GPS + paradas pendentes
       let couriersOnline = 0;
       let couriersAvailable = 0;
@@ -3869,6 +4004,12 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
         const pendingStops = routeStops.filter(
           (st: any) => st.status === "PENDING" || st.status === "PICKED_UP"
         );
+
+        let todayDeliveredCount = 0;
+        for (const key of candidateSet) {
+          todayDeliveredCount += todayDeliveredCountByCourier.get(key) || 0;
+        }
+        const activeOriginBranch = primaryRoute ? branchMap.get(String(primaryRoute.origin_tenant_id)) : null;
 
         const isOnline = Boolean(loc?.is_online);
         const lastPingMs = loc?.last_ping_at ? new Date(loc.last_ping_at).getTime() : 0;
@@ -3932,6 +4073,10 @@ export function registerDeliveryHubRoutes(app: Express, supabaseAdmin: SupabaseC
           availabilityStatus,
           isSignalStale,
           activeRouteId: primaryRoute?.id || loc?.active_route_id || null,
+          activeRouteStatus: primaryRoute?.status || null,
+          activeRouteStartedAt: primaryRoute?.started_at || primaryRoute?.created_at || null,
+          activeOriginBranchName: activeOriginBranch?.name || null,
+          todayDeliveredCount,
           activeStopsRemaining: pendingStops.length,
           activeStopsTotal: routeStops.length,
           lat: loc?.lat !== undefined && loc?.lat !== null ? Number(loc.lat) : null,
