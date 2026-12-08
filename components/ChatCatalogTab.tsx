@@ -20,6 +20,7 @@ import {
 
 export interface ChatCatalogProduct {
   id: string;
+  tenant_id?: string;
   name: string;
   price: number;
   effective_price: number;
@@ -108,6 +109,10 @@ export const ChatCatalogTab: React.FC<ChatCatalogTabProps> = ({
   const inFlightRecsRef = useRef<Set<string>>(new Set());
   const getAuthHeadersRef = useRef(getAuthHeaders);
   getAuthHeadersRef.current = getAuthHeaders;
+  const productsRef = useRef<ChatCatalogProduct[]>(products);
+  productsRef.current = products;
+  const outOfStockProductsRef = useRef<ChatCatalogProduct[]>(outOfStockProducts);
+  outOfStockProductsRef.current = outOfStockProducts;
 
   // Limpa cache de recomendações ao trocar de loja
   useEffect(() => {
@@ -125,8 +130,8 @@ export const ChatCatalogTab: React.FC<ChatCatalogTabProps> = ({
   }, [searchTerm]);
 
   const fetchRecommendationsForProduct = useCallback(
-    async (productId: string, forceRefresh = false) => {
-      if (!tenantId || tenantId === 'tenant-id' || !productId) return;
+    async (productId: string, forceRefresh = false, productTenantId?: string) => {
+      if (!productId) return;
 
       if (!forceRefresh && recsCacheRef.current.has(productId)) {
         const cached = recsCacheRef.current.get(productId)!;
@@ -163,9 +168,41 @@ export const ChatCatalogTab: React.FC<ChatCatalogTabProps> = ({
 
       try {
         const headers = await getAuthHeadersRef.current();
+        const matchedProd =
+          productsRef.current.find((p) => p.id === productId) ||
+          outOfStockProductsRef.current.find((p) => p.id === productId);
+        const propTenant =
+          tenantId && tenantId !== 'tenant-id' && tenantId !== 'default' ? tenantId.trim() : '';
+        const prodTenant = String(productTenantId || matchedProd?.tenant_id || '').trim();
+        const headerTenantRaw = String(headers?.['x-tenant-id'] || headers?.['X-Tenant-Id'] || '').trim();
+        const headerTenant =
+          headerTenantRaw && headerTenantRaw !== 'tenant-id' && headerTenantRaw !== 'default'
+            ? headerTenantRaw
+            : '';
+        const effectiveTenantId = propTenant || prodTenant || headerTenant;
+
+        if (!effectiveTenantId) {
+          setRecsMap((prev) => ({
+            ...prev,
+            [productId]: {
+              loading: false,
+              error: 'Identificador da loja indisponível.',
+              equivalents: [],
+              suggestions: [],
+              loaded: false,
+            },
+          }));
+          return;
+        }
+
+        const requestHeaders: Record<string, string> = {
+          ...headers,
+          'x-tenant-id': effectiveTenantId,
+        };
+
         const res = await fetch(
-          `/api/v1/tenants/${encodeURIComponent(tenantId)}/products/${encodeURIComponent(productId)}/chat-recommendations`,
-          { headers }
+          `/api/v1/tenants/${encodeURIComponent(effectiveTenantId)}/products/${encodeURIComponent(productId)}/chat-recommendations`,
+          { headers: requestHeaders }
         );
         const json = await res.json().catch(() => null);
         if (!res.ok || !json?.success) {
@@ -235,11 +272,11 @@ export const ChatCatalogTab: React.FC<ChatCatalogTabProps> = ({
   );
 
   const toggleProductRecommendations = useCallback(
-    (productId: string) => {
+    (productId: string, productTenantId?: string) => {
       setExpandedMap((prev) => {
         const nextOpen = !prev[productId];
         if (nextOpen) {
-          void fetchRecommendationsForProduct(productId);
+          void fetchRecommendationsForProduct(productId, false, productTenantId);
         }
         return { ...prev, [productId]: nextOpen };
       });
@@ -298,29 +335,29 @@ export const ChatCatalogTab: React.FC<ChatCatalogTabProps> = ({
         // Abertura automática:
         // 1) Primeiro produto sem estoque (fallback ou resultado zerado) já abre equivalentes em estoque
         // 2) Se a busca textual (>= 3 chars) retornar apenas 1 produto exato em estoque, abre automaticamente
-        const autoExpandIds: string[] = [];
+        const autoExpandItems: ChatCatalogProduct[] = [];
         const firstOosInMain = nextItems.find((item) => Number(item.stock) <= 0);
         const firstOosFallback = nextOosItems[0];
 
         if (firstOosInMain) {
-          autoExpandIds.push(firstOosInMain.id);
+          autoExpandItems.push(firstOosInMain);
         } else if (firstOosFallback) {
-          autoExpandIds.push(firstOosFallback.id);
+          autoExpandItems.push(firstOosFallback);
         }
 
         if (
           debouncedQuery.length >= 3 &&
           nextItems.length === 1 &&
-          !autoExpandIds.includes(nextItems[0].id)
+          !autoExpandItems.some((it) => it.id === nextItems[0].id)
         ) {
-          autoExpandIds.push(nextItems[0].id);
+          autoExpandItems.push(nextItems[0]);
         }
 
-        if (autoExpandIds.length > 0) {
+        if (autoExpandItems.length > 0) {
           const nextExpanded: Record<string, boolean> = {};
-          for (const id of autoExpandIds) {
-            nextExpanded[id] = true;
-            void fetchRecommendationsForProduct(id);
+          for (const item of autoExpandItems) {
+            nextExpanded[item.id] = true;
+            void fetchRecommendationsForProduct(item.id, false, item.tenant_id);
           }
           setExpandedMap(nextExpanded);
         } else {
@@ -691,7 +728,7 @@ export const ChatCatalogTab: React.FC<ChatCatalogTabProps> = ({
         {/* Trigger compacto de Equivalentes & Sugestões */}
         <button
           type="button"
-          onClick={() => toggleProductRecommendations(prod.id)}
+          onClick={() => toggleProductRecommendations(prod.id, prod.tenant_id)}
           className={`w-full px-2 py-1.5 rounded-lg text-[10.5px] font-bold border transition-colors flex items-center justify-between gap-1.5 cursor-pointer ${
             isExpanded
               ? 'bg-emerald-50/80 text-emerald-800 border-emerald-200'
@@ -743,7 +780,7 @@ export const ChatCatalogTab: React.FC<ChatCatalogTabProps> = ({
                 </span>
                 <button
                   type="button"
-                  onClick={() => void fetchRecommendationsForProduct(prod.id, true)}
+                  onClick={() => void fetchRecommendationsForProduct(prod.id, true, prod.tenant_id)}
                   className="text-[10px] font-bold text-red-700 underline shrink-0 cursor-pointer"
                 >
                   Tentar novamente
