@@ -27717,6 +27717,8 @@ app.get("/api/v1/chat/catalog/search", requireChatEnabled, async (req, res) => {
     }
 
     const { tenantRow } = auth;
+    res.setHeader("Cache-Control", "no-store");
+
     const rawQuery = String(req.query.q || "").trim();
     const onlyInStock = String(req.query.onlyInStock ?? "true").toLowerCase() !== "false";
     const onlyPromotions = String(req.query.onlyPromotions ?? "false").toLowerCase() === "true";
@@ -27753,16 +27755,23 @@ app.get("/api/v1/chat/catalog/search", requireChatEnabled, async (req, res) => {
       .split(/\s+/)
       .filter((t) => t.length >= 1);
 
-    if (sanitizedSearch.length > 0) {
-      const primaryToken =
-        normalizedTokens.length > 1
+    const primaryToken =
+      sanitizedSearch.length > 0
+        ? normalizedTokens.length > 1
           ? [...normalizedTokens].sort((a, b) => b.length - a.length)[0]
-          : sanitizedSearch;
-      const safePattern = `%${primaryToken}%`;
-      query = query.or(
-        `name.ilike.${safePattern},active_principle.ilike.${safePattern},barcode.ilike.${safePattern},internal_code.ilike.${safePattern},manufacturer.ilike.${safePattern}`
-      );
-      query = query.order("stock", { ascending: false }).order("name", { ascending: true }).limit(Math.min(200, limitNum * 6));
+          : sanitizedSearch
+        : "";
+    const safePattern = primaryToken ? `%${primaryToken}%` : "";
+    const searchOrClause = safePattern
+      ? `name.ilike.${safePattern},active_principle.ilike.${safePattern},barcode.ilike.${safePattern},internal_code.ilike.${safePattern},manufacturer.ilike.${safePattern}`
+      : "";
+
+    if (sanitizedSearch.length > 0) {
+      query = query
+        .or(searchOrClause)
+        .order("stock", { ascending: false })
+        .order("name", { ascending: true })
+        .limit(Math.min(200, limitNum * 6));
     } else if (onlyPromotions) {
       query = query
         .or("promotional_price.gt.0,promotion_type.neq.NONE")
@@ -27777,7 +27786,22 @@ app.get("/api/v1/chat/catalog/search", requireChatEnabled, async (req, res) => {
         .limit(limitNum);
     }
 
-    const { data: rows, error: prodErr } = await query;
+    const shouldFetchOutOfStockFallback =
+      onlyInStock && !onlyPromotions && sanitizedSearch.length >= 3 && Boolean(searchOrClause);
+
+    const outOfStockPromise = shouldFetchOutOfStockFallback
+      ? supabaseAdmin
+          .from("products")
+          .select(selectCols)
+          .eq("tenant_id", tenantRow.id)
+          .lte("stock", 0)
+          .or(searchOrClause)
+          .order("name", { ascending: true })
+          .limit(40)
+      : Promise.resolve({ data: [] as any[], error: null });
+
+    const [mainRes, outOfStockRes] = await Promise.all([query, outOfStockPromise]);
+    const { data: rows, error: prodErr } = mainRes;
     if (prodErr) {
       console.error("[Chat Catalog Search] Erro Supabase:", prodErr);
       return res.status(500).json({ success: false, error: "Erro ao consultar produtos da loja." });
@@ -27812,28 +27836,20 @@ app.get("/api/v1/chat/catalog/search", requireChatEnabled, async (req, res) => {
       }
     }
 
-    // Filtro multi-palavra tolerante a acentos
-    if (normalizedTokens.length > 0) {
-      candidates = candidates.filter((prod) => {
+    const filterByTokens = (list: any[]) => {
+      if (normalizedTokens.length === 0) return list;
+      return list.filter((prod) => {
         const haystack = normalizeChatSearchText(
           `${prod.name || ""} ${prod.active_principle || ""} ${prod.manufacturer || ""} ${prod.presentation || ""} ${prod.barcode || ""} ${prod.internal_code || ""}`
         );
         return normalizedTokens.every((tk) => haystack.includes(tk));
       });
-    }
+    };
 
-    let evaluated = candidates.map((prod) =>
-      evaluateChatProductForCatalog(prod, activePromos, now, tenantRow, req)
-    );
-
-    if (onlyPromotions) {
-      evaluated = evaluated.filter((item) => item.has_active_promo);
-    }
-
-    // Ordenação: correspondência exata código/EAN/início do nome primeiro
-    if (normalizedTokens.length > 0) {
+    const sortEvaluatedByRelevance = (list: any[]) => {
+      if (normalizedTokens.length === 0) return;
       const fullNorm = normalizeChatSearchText(sanitizedSearch);
-      evaluated.sort((a, b) => {
+      list.sort((a, b) => {
         const aExact =
           String(a.barcode || "").toLowerCase() === fullNorm ||
           String(a.internal_code || "").toLowerCase() === fullNorm
@@ -27850,11 +27866,39 @@ app.get("/api/v1/chat/catalog/search", requireChatEnabled, async (req, res) => {
         if (aStarts !== bStarts) return bStarts - aStarts;
         return (b.stock > 0 ? 1 : 0) - (a.stock > 0 ? 1 : 0);
       });
+    };
+
+    // Filtro multi-palavra tolerante a acentos
+    candidates = filterByTokens(candidates);
+
+    let evaluated = candidates.map((prod) =>
+      evaluateChatProductForCatalog(prod, activePromos, now, tenantRow, req)
+    );
+
+    if (onlyPromotions) {
+      evaluated = evaluated.filter((item) => item.has_active_promo);
+    }
+
+    sortEvaluatedByRelevance(evaluated);
+
+    // Fallback de itens zerados quando "Em estoque" está ativo em busca textual (>= 3 chars)
+    let outOfStockEvaluated: any[] = [];
+    if (shouldFetchOutOfStockFallback && Array.isArray(outOfStockRes?.data) && outOfStockRes.data.length > 0) {
+      const inStockIds = new Set(evaluated.map((item) => item.id));
+      const filteredOos = filterByTokens(outOfStockRes.data).filter(
+        (prod) => !inStockIds.has(prod.id)
+      );
+      outOfStockEvaluated = filteredOos.map((prod) =>
+        evaluateChatProductForCatalog(prod, activePromos, now, tenantRow, req)
+      );
+      sortEvaluatedByRelevance(outOfStockEvaluated);
+      outOfStockEvaluated = outOfStockEvaluated.slice(0, 6);
     }
 
     return res.json({
       success: true,
       items: evaluated.slice(0, limitNum),
+      out_of_stock_items: outOfStockEvaluated,
       total: Math.min(evaluated.length, limitNum),
     });
   } catch (err: any) {
@@ -27862,6 +27906,741 @@ app.get("/api/v1/chat/catalog/search", requireChatEnabled, async (req, res) => {
     return res.status(500).json({ success: false, error: err?.message || "Erro interno na busca do catálogo." });
   }
 });
+
+// --- Recomendações do Catálogo da Central de Chat (Equivalentes em estoque + Sugestões p/ Ticket Médio) ---
+// Replicado fielmente de Storefront.tsx (SEARCH_CROSS_SELL_MAP, mandatoryCheckoutCats e searchFallback)
+const CHAT_CROSS_SELL_MAP: Record<string, string[]> = {
+  dor: ["Analgésico", "Anti-inflamatório", "Doces", "Conveniência", "Higiene"],
+  febre: ["Analgésico", "Antigripal", "Termômetro", "Doces"],
+  gripe: ["Vitamina C", "Descongestionante Nasal", "Antigripal", "Lenço", "Conveniência"],
+  infantil: ["Higiene Bebê", "Fraldas", "Vitamina", "Doces", "Acessórios"],
+  rosto: ["Dermocosmético", "Hidratante", "Perfumaria"],
+  pele: ["Dermocosmético", "Hidratante", "Protetor Solar", "Higiene"],
+  infec: ["Antibiótico", "Probiótico", "Vitamina", "Higiene"],
+  gastro: ["Probiótico", "Antiácido", "Conveniência"],
+  vitamin: ["Suplemento", "Minerais", "Higiene"],
+  ibuprofeno: ["Analgésico", "Doces", "Absorvente", "Fralda", "Conveniência"],
+  dipirona: ["Analgésico", "Doces", "Higiene", "Conveniência"],
+  colica: ["Antiespasmódico", "Analgésico", "Bolsa Térmica", "Absorvente", "Chocolate", "Chá"],
+  menstrual: ["Antiespasmódico", "Analgésico", "Bolsa Térmica", "Absorvente", "Chocolate", "Chá"],
+  estomago: ["Antiácido", "Digestivo", "Chá"],
+  enjoo: ["Antiemético", "Digestivo", "Chá"],
+  tosse: ["Xarope", "Pastilha", "Mel", "Vitamina C"],
+  alergia: ["Antialérgico", "Colírio", "Lenço"],
+  olho: ["Colírio", "Soro Fisiológico", "Higiene"],
+  nariz: ["Descongestionante Nasal", "Soro Fisiológico", "Lenço"],
+  ferida: ["Curativo", "Antisséptico", "Pomada", "Algodão"],
+  machucado: ["Curativo", "Antisséptico", "Pomada", "Algodão"],
+  queimadura: ["Pomada", "Hidratante", "Curativo"],
+  musculo: ["Relaxante Muscular", "Pomada", "Bolsa Térmica", "Analgésico"],
+  articulacao: ["Anti-inflamatório", "Pomada", "Suplemento"],
+  sono: ["Calmante", "Chá", "Higiene"],
+  ansiedade: ["Calmante", "Chá", "Higiene"],
+  cabelo: ["Shampoo", "Condicionador", "Vitamina", "Dermocosmético"],
+  unha: ["Esmalte", "Removedor", "Vitamina", "Higiene"],
+  boca: ["Antisséptico Bucal", "Fio Dental", "Escova", "Creme Dental"],
+  dente: ["Antisséptico Bucal", "Fio Dental", "Escova", "Creme Dental", "Analgésico"],
+  sexo: ["Preservativo", "Lubrificante", "Higiene Íntima"],
+  intimo: ["Higiene Íntima", "Absorvente", "Sabonete Íntimo"],
+  diarreia: ["Probiótico", "Soro", "Antidiarreico", "Higiene"],
+  "prisao de ventre": ["Laxante", "Fibras", "Probiótico"],
+  constipacao: ["Laxante", "Fibras", "Probiótico"],
+  azia: ["Antiácido", "Digestivo"],
+  ressaca: ["Analgésico", "Antiácido", "Engov", "Epocler", "Hidratação", "Doces"],
+};
+
+const CHAT_MANDATORY_CHECKOUT_CATS = [
+  "Perfumaria",
+  "Higiene",
+  "Infantil",
+  "Doces",
+  "Balas",
+  "Absorvente",
+  "Fralda",
+  "Conveniência",
+];
+
+const CHAT_ACTIVE_PRINCIPLE_SALT_WORDS = new Set([
+  "de",
+  "do",
+  "da",
+  "dos",
+  "das",
+  "e",
+  "em",
+  "com",
+  "cloridrato",
+  "maleato",
+  "besilato",
+  "sodico",
+  "sodica",
+  "potassico",
+  "potassica",
+  "monoidratado",
+  "monoidratada",
+  "diidratado",
+  "diidratada",
+  "triidratado",
+  "triidratada",
+  "hemiidratado",
+  "hemiidratada",
+  "bromidrato",
+  "tartarato",
+  "fumarato",
+  "fosfato",
+  "sulfato",
+  "mesilato",
+  "succinato",
+  "citrato",
+  "acetato",
+  "nitrato",
+  "benzoato",
+  "dipropionato",
+  "valerato",
+  "furoato",
+  "dicloridrato",
+  "dissodico",
+  "calcico",
+  "magnesico",
+]);
+
+const CHAT_FORM_PATTERNS: Array<{ key: string; regex: RegExp }> = [
+  { key: "gotas", regex: /\b(gotas?|gts\.?)\b/i },
+  { key: "comprimido", regex: /\b(comprimidos?|comp\.?|cpr\.?|cp\.?|sublingual)\b/i },
+  { key: "xarope", regex: /\b(xaropes?|xpe\.?)\b/i },
+  { key: "supositorio", regex: /\b(supositorios?|sup\.?)\b/i },
+  { key: "spray", regex: /\b(spray|aerossol)\b/i },
+  { key: "capsula", regex: /\b(capsulas?|caps?\.?)\b/i },
+  { key: "pomada", regex: /\b(pomadas?|pom\.?)\b/i },
+  { key: "creme", regex: /\b(cremes?|crm\.?)\b/i },
+  { key: "solucao", regex: /\b(solucao|solucoes|sol\.?)\b/i },
+  { key: "injetavel", regex: /\b(injetavel|injetaveis|inj\.?|ampolas?|amp\.?)\b/i },
+  { key: "suspensao", regex: /\b(suspensao|susp\.?)\b/i },
+  { key: "gel", regex: /\b(gel)\b/i },
+  { key: "dragea", regex: /\b(drageas?|drg\.?)\b/i },
+  { key: "pastilha", regex: /\b(pastilhas?|past\.?)\b/i },
+  { key: "sache", regex: /\b(saches?|envelopes?|env\.?)\b/i },
+  { key: "colirio", regex: /\b(colirios?|oftalmico)\b/i },
+];
+
+function extractNormalizedSubstanceComponents(rawPrinciple: unknown): string[] {
+  const norm = normalizeChatSearchText(rawPrinciple);
+  if (!norm) return [];
+  const parts = norm
+    .split(/[+,;/]+/)
+    .map((segment) => {
+      const words = segment
+        .replace(/[^a-z0-9\s]/g, " ")
+        .split(/\s+/)
+        .filter((w) => w.length >= 2 && !CHAT_ACTIVE_PRINCIPLE_SALT_WORDS.has(w));
+      return words.join(" ").trim();
+    })
+    .filter(Boolean);
+  return Array.from(new Set(parts)).sort();
+}
+
+function extractDosageSignature(text: unknown): Set<string> {
+  const norm = normalizeChatSearchText(text).replace(/,/g, ".");
+  const out = new Set<string>();
+  const regex = /(\d+(?:\.\d+)?)\s*(mg\/ml|mcg\/ml|ui\/ml|mg|mcg|g|ml|ui|%)\b/gi;
+  let m: RegExpExecArray | null;
+  while ((m = regex.exec(norm)) !== null) {
+    const num = parseFloat(m[1]);
+    if (!Number.isFinite(num) || num <= 0) continue;
+    out.add(`${num}${m[2].toLowerCase()}`);
+  }
+  return out;
+}
+
+function extractPackCountSignature(text: unknown): Set<string> {
+  const norm = normalizeChatSearchText(text);
+  const out = new Set<string>();
+  const regex = /(?:c\/|com\s+)?(\d{1,4})\s*(cpr|comp|comprimidos?|cp|caps?|capsulas?|drg|drageas?|un|unid|unidades?|env|envelopes?|saches?|amp|ampolas?|flaconetes?)\b/gi;
+  let m: RegExpExecArray | null;
+  while ((m = regex.exec(norm)) !== null) {
+    const qty = parseInt(m[1], 10);
+    if (qty > 0) out.add(String(qty));
+  }
+  return out;
+}
+
+function extractFormKeywords(text: unknown): Set<string> {
+  const norm = normalizeChatSearchText(text);
+  const out = new Set<string>();
+  for (const item of CHAT_FORM_PATTERNS) {
+    if (item.regex.test(norm)) {
+      out.add(item.key);
+    }
+  }
+  return out;
+}
+
+function sanitizeChatRecommendationProduct(evaluated: any, extra?: { suggestion_reason?: string }) {
+  const rawImage = String(evaluated?.image || "").trim();
+  // Anti-TOAST: nunca trafega Base64 em recomendações da lateral do chat
+  const safeImage = /^data:/i.test(rawImage) ? "" : rawImage;
+  return {
+    ...evaluated,
+    image: safeImage,
+    ...(extra?.suggestion_reason ? { suggestion_reason: extra.suggestion_reason } : {}),
+  };
+}
+
+// 1b. Endpoint leve de recomendações da Central de Chat (Equivalentes em estoque + Sugestões p/ Ticket Médio)
+app.get(
+  "/api/v1/tenants/:id/products/:productId/chat-recommendations",
+  async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    try {
+      const rawTenantId = String(req.params.id || "").trim();
+      const rawProductId = String(req.params.productId || "").trim();
+
+      if (!rawTenantId || rawTenantId === "default") {
+        return res.status(400).json({ success: false, error: "Identificador da loja é obrigatório." });
+      }
+      if (!rawProductId || rawProductId.length > 120) {
+        return res.status(400).json({ success: false, error: "Identificador do produto é inválido." });
+      }
+
+      const rawHeaderRole = String(req.headers["x-user-role"] || "").trim().toLowerCase();
+      if (
+        rawHeaderRole.includes("courier") ||
+        rawHeaderRole.includes("entregador") ||
+        rawHeaderRole.includes("motoboy")
+      ) {
+        return res.status(403).json({
+          success: false,
+          error: "Perfil de entregador não possui acesso ao catálogo da Central de Chat.",
+        });
+      }
+
+      const authHeader = String(req.headers["authorization"] || "").trim();
+      const bearerToken = authHeader.toLowerCase().startsWith("bearer ")
+        ? authHeader.slice(7).trim()
+        : "";
+
+      if (!bearerToken || bearerToken === "undefined" || bearerToken === "null") {
+        return res.status(401).json({
+          success: false,
+          error: "Sessão expirada ou não autenticada. Faça login novamente.",
+        });
+      }
+
+      const [userRes, candidateIds] = await Promise.all([
+        supabaseAdmin.auth.getUser(bearerToken),
+        resolveStoreCandidateIdsCached(rawTenantId),
+      ]);
+
+      const authUser = userRes?.data?.user || null;
+      if (userRes?.error || !authUser) {
+        return res.status(401).json({
+          success: false,
+          error: "Token de sessão inválido ou expirado.",
+        });
+      }
+
+      const opCtx = await resolveOperatorAccessContext(
+        rawTenantId,
+        authUser.id,
+        rawHeaderRole || undefined,
+        authHeader,
+        authUser.id,
+        rawHeaderRole || undefined
+      );
+
+      const cleanTenantLookup = rawTenantId.replace(/^store_/, "");
+      const candidateSet = new Set<string>(
+        [rawTenantId, cleanTenantLookup, ...candidateIds]
+          .map((s) => String(s || "").trim())
+          .filter(Boolean)
+      );
+
+      // Resolve loja via candidateIds (UUID + slug)
+      let tenantRow: any = null;
+      const lookupIds = Array.from(candidateSet);
+      const uuidLookups = lookupIds.filter((v) =>
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v)
+      );
+      if (uuidLookups.length > 0) {
+        const { data: byId } = await supabaseAdmin
+          .from("tenants")
+          .select("id, slug, name, custom_domain, network_id, is_network_master, admin_email")
+          .in("id", uuidLookups)
+          .limit(1)
+          .maybeSingle();
+        tenantRow = byId || null;
+      }
+      if (!tenantRow && lookupIds.length > 0) {
+        const { data: bySlug } = await supabaseAdmin
+          .from("tenants")
+          .select("id, slug, name, custom_domain, network_id, is_network_master, admin_email")
+          .in("slug", lookupIds)
+          .limit(1)
+          .maybeSingle();
+        tenantRow = bySlug || null;
+      }
+
+      if (!tenantRow) {
+        return res.status(404).json({ success: false, error: "Loja não encontrada." });
+      }
+
+      // Bloqueia COURIER em metadados ou vínculo tenant_users e valida acesso multi-tenant
+      const userEmail = String(authUser.email || "").toLowerCase().trim();
+      const safeUserEmailForFilter = userEmail.replace(/[,()\\]/g, "");
+      const metaRole = String(
+        authUser.user_metadata?.role || authUser.app_metadata?.role || ""
+      )
+        .toLowerCase()
+        .trim();
+
+      if (
+        metaRole.includes("courier") ||
+        metaRole.includes("entregador") ||
+        metaRole.includes("motoboy")
+      ) {
+        return res.status(403).json({
+          success: false,
+          error: "Perfil de entregador não possui acesso ao catálogo da Central de Chat.",
+        });
+      }
+
+      const isSuperAdmin =
+        (userEmail && CHAT_SUPER_ADMIN_EMAILS.has(userEmail)) ||
+        metaRole === "super_admin" ||
+        metaRole === "superadmin";
+
+      let isTenantAuthorized = isSuperAdmin;
+
+      const tenantMatchSet = new Set<string>(
+        [
+          tenantRow.id,
+          tenantRow.slug,
+          tenantRow.network_id,
+          ...Array.from(candidateSet),
+        ]
+          .filter(Boolean)
+          .map((s) => normalizeOperatorStoreKey(String(s)))
+      );
+
+      if (!isTenantAuthorized) {
+        const opTenantNorms = (opCtx.operatorTenantIds || [])
+          .map((t) => normalizeOperatorStoreKey(t))
+          .filter(Boolean);
+        if (opTenantNorms.some((t) => tenantMatchSet.has(t))) {
+          isTenantAuthorized = true;
+        }
+      }
+
+      if (!isTenantAuthorized) {
+        const metaTenant = normalizeOperatorStoreKey(
+          String(authUser.user_metadata?.tenant_id || authUser.user_metadata?.store_id || "").replace(/^store_/, "")
+        );
+        if (
+          authUser.id === tenantRow.id ||
+          (metaTenant && tenantMatchSet.has(metaTenant)) ||
+          (tenantRow.admin_email &&
+            String(tenantRow.admin_email).toLowerCase().trim() === userEmail)
+        ) {
+          isTenantAuthorized = true;
+        }
+      }
+
+      // Checa tenant_users para bloquear COURIER no banco e validar vínculo de loja/rede
+      if (!isSuperAdmin) {
+        try {
+          const orFilters: string[] = [`id.eq.${authUser.id}`, `supabase_user_id.eq.${authUser.id}`];
+          if (safeUserEmailForFilter) orFilters.push(`email.ilike.${safeUserEmailForFilter}`);
+          const { data: tuRows } = await supabaseAdmin
+            .from("tenant_users")
+            .select("id, tenant_id, role, is_active")
+            .or(orFilters.join(","));
+
+          const activeRows = (tuRows || []).filter((r: any) => r.is_active !== false);
+          const matchedRow = activeRows.find((r: any) =>
+            tenantMatchSet.has(normalizeOperatorStoreKey(String(r.tenant_id || "")))
+          );
+
+          if (matchedRow) {
+            const dbRole = String(matchedRow.role || "").toLowerCase().trim();
+            if (
+              dbRole.includes("courier") ||
+              dbRole.includes("entregador") ||
+              dbRole.includes("motoboy")
+            ) {
+              return res.status(403).json({
+                success: false,
+                error: "Perfil de entregador não possui acesso ao catálogo da Central de Chat.",
+              });
+            }
+            isTenantAuthorized = true;
+          } else if (!isTenantAuthorized && activeRows.length > 0) {
+            // Verifica se é administrador de Matriz da mesma rede
+            const userTenantIds = activeRows
+              .map((r: any) => String(r.tenant_id || "").trim())
+              .filter(Boolean);
+            const hasNonCourierRole = activeRows.some((r: any) => {
+              const role = String(r.role || "").toLowerCase().trim();
+              return !role.includes("courier") && !role.includes("entregador") && !role.includes("motoboy");
+            });
+            if (!hasNonCourierRole) {
+              return res.status(403).json({
+                success: false,
+                error: "Perfil de entregador não possui acesso ao catálogo da Central de Chat.",
+              });
+            }
+            if (userTenantIds.length > 0) {
+              const { data: memberTenants } = await supabaseAdmin
+                .from("tenants")
+                .select("id, is_network_master, network_id")
+                .in("id", userTenantIds);
+              const isNetworkAllowed = (memberTenants || []).some(
+                (mt: any) =>
+                  mt.id === tenantRow.id ||
+                  (mt.is_network_master && tenantRow.network_id === mt.id) ||
+                  (mt.network_id && tenantRow.network_id && mt.network_id === tenantRow.network_id)
+              );
+              if (isNetworkAllowed) {
+                isTenantAuthorized = true;
+              }
+            }
+          }
+        } catch (_) {}
+      }
+
+      if (!isTenantAuthorized) {
+        return res.status(403).json({
+          success: false,
+          error: "Acesso negado: usuário sem permissão para consultar produtos desta loja.",
+        });
+      }
+
+      // Projeção enxuta Anti-TOAST (sem description/usage/side_effects/contraindications)
+      const lightCols =
+        "id, tenant_id, internal_code, barcode, name, active_principle, drug_type, manufacturer, presentation, indications, price, original_price, promotional_price, stock, category, image, is_featured, requires_prescription, promotion_type, buy_x, pay_y, discount_qty_threshold, discount_qty_percentage";
+
+      const now = new Date();
+
+      const [baseProductRes, promosRes] = await Promise.all([
+        supabaseAdmin
+          .from("products")
+          .select(lightCols)
+          .eq("tenant_id", tenantRow.id)
+          .eq("id", rawProductId)
+          .maybeSingle(),
+        (async () => {
+          try {
+            let pq = supabaseAdmin.from("promotions").select("*").eq("is_active", true);
+            if (tenantRow.network_id) {
+              pq = pq.or(`tenant_id.eq.${tenantRow.id},tenant_id.eq.${tenantRow.network_id}`);
+            } else {
+              pq = pq.eq("tenant_id", tenantRow.id);
+            }
+            const { data } = await pq;
+            return (data || []).filter((p: any) => isChatServerPromotionActive(p, now));
+          } catch (_) {
+            return [] as any[];
+          }
+        })(),
+      ]);
+
+      if (baseProductRes.error) {
+        console.error("[Chat Recommendations] Erro ao buscar produto base:", baseProductRes.error);
+        return res.status(500).json({ success: false, error: "Erro ao consultar produto base." });
+      }
+
+      const baseProduct = baseProductRes.data;
+      if (!baseProduct) {
+        return res.status(404).json({ success: false, error: "Produto não encontrado nesta loja." });
+      }
+
+      const activePromos = promosRes;
+      const basePrincipleNorm = normalizeChatSearchText(baseProduct.active_principle);
+      const baseSubstanceComponents = extractNormalizedSubstanceComponents(baseProduct.active_principle);
+      const basePresentationNorm = normalizeChatSearchText(baseProduct.presentation);
+      const baseNameAndPres = `${baseProduct.name || ""} ${baseProduct.presentation || ""}`;
+      const baseDosages = extractDosageSignature(baseNameAndPres);
+      const basePackCounts = extractPackCountSignature(baseNameAndPres);
+      const baseForms = extractFormKeywords(baseNameAndPres);
+
+      // 1. Query de Equivalentes (mesmo princípio ativo normalizado, stock > 0, mantendo requires_prescription)
+      const equivalentsPromise = (async () => {
+        if (!basePrincipleNorm || baseSubstanceComponents.length === 0) {
+          return [] as any[];
+        }
+        // Usa o maior componente ativo para busca indexada/enxuta no banco e valida correspondência exata em memória
+        const longestComponent = [...baseSubstanceComponents]
+          .sort((a, b) => b.length - a.length)[0]
+          .split(/\s+/)
+          .sort((a, b) => b.length - a.length)[0];
+        const safeAnchor = longestComponent.replace(/[%_,()*\\'"`]/g, "").trim();
+        if (safeAnchor.length < 3) return [] as any[];
+
+        const { data: eqRows, error: eqErr } = await supabaseAdmin
+          .from("products")
+          .select(lightCols)
+          .eq("tenant_id", tenantRow.id)
+          .neq("id", baseProduct.id)
+          .gt("stock", 0)
+          .gt("price", 0)
+          .ilike("active_principle", `%${safeAnchor}%`)
+          .limit(120);
+
+        if (eqErr || !Array.isArray(eqRows)) return [] as any[];
+
+        const scored: Array<{ item: any; compatScore: number; promoBoost: number }> = [];
+
+        for (const cand of eqRows) {
+          if (!cand || cand.id === baseProduct.id || Number(cand.stock) <= 0 || Number(cand.price) <= 0) {
+            continue;
+          }
+          const candPrincipleNorm = normalizeChatSearchText(cand.active_principle);
+          if (!candPrincipleNorm) continue;
+
+          const exactPrincipleMatch = candPrincipleNorm === basePrincipleNorm;
+          let sameSubstanceSet = exactPrincipleMatch;
+          if (!sameSubstanceSet) {
+            const candComponents = extractNormalizedSubstanceComponents(cand.active_principle);
+            sameSubstanceSet =
+              candComponents.length === baseSubstanceComponents.length &&
+              candComponents.every((c, idx) => c === baseSubstanceComponents[idx]);
+          }
+          if (!sameSubstanceSet) continue;
+
+          let compatScore = exactPrincipleMatch ? 1000 : 750;
+
+          const candPresNorm = normalizeChatSearchText(cand.presentation);
+          const candNameAndPres = `${cand.name || ""} ${cand.presentation || ""}`;
+
+          // Critério 1 do Storefront.tsx: apresentação exata (+800)
+          if (basePresentationNorm && candPresNorm && basePresentationNorm === candPresNorm) {
+            compatScore += 800;
+          }
+
+          // Critério 2: compatibilidade de dosagem/concentração (ex.: 2mg vs 2mg)
+          const candDosages = extractDosageSignature(candNameAndPres);
+          if (baseDosages.size > 0 && candDosages.size > 0) {
+            let matchedDosages = 0;
+            for (const d of baseDosages) {
+              if (candDosages.has(d)) matchedDosages++;
+            }
+            if (matchedDosages === baseDosages.size && candDosages.size === baseDosages.size) {
+              compatScore += 700;
+            } else if (matchedDosages > 0) {
+              compatScore += 350;
+            } else {
+              compatScore -= 300;
+            }
+          }
+
+          // Critério 3 do Storefront.tsx: forma farmacêutica (comprimido/cpr, gotas, xarope, etc.)
+          const candForms = extractFormKeywords(candNameAndPres);
+          if (baseForms.size > 0 && candForms.size > 0) {
+            let formMatch = false;
+            for (const f of baseForms) {
+              if (candForms.has(f)) {
+                formMatch = true;
+                break;
+              }
+            }
+            compatScore += formMatch ? 400 : -250;
+          }
+
+          // Critério 4: quantidade por embalagem (ex.: 30cpr vs 30cpr)
+          const candPackCounts = extractPackCountSignature(candNameAndPres);
+          if (basePackCounts.size > 0 && candPackCounts.size > 0) {
+            for (const q of basePackCounts) {
+              if (candPackCounts.has(q)) {
+                compatScore += 250;
+                break;
+              }
+            }
+          }
+
+          const evaluated = sanitizeChatRecommendationProduct(
+            evaluateChatProductForCatalog(cand, activePromos, now, tenantRow, req)
+          );
+          const promoBoost = (evaluated.has_active_promo ? 2 : 0) + (cand.is_featured ? 1 : 0);
+
+          scored.push({ item: evaluated, compatScore, promoBoost });
+        }
+
+        scored.sort((a, b) => {
+          if (b.compatScore !== a.compatScore) return b.compatScore - a.compatScore;
+          if (b.promoBoost !== a.promoBoost) return b.promoBoost - a.promoBoost;
+          if (a.item.effective_price !== b.item.effective_price) {
+            return a.item.effective_price - b.item.effective_price;
+          }
+          return (b.item.stock || 0) - (a.item.stock || 0);
+        });
+
+        return scored.slice(0, 6).map((s) => s.item);
+      })();
+
+      // 2. Query de Sugestões p/ Aumentar Ticket Médio (Cross-sell do Storefront.tsx + Ofertas, SEM controlados)
+      const baseContextNorm = normalizeChatSearchText(
+        `${baseProduct.name || ""} ${baseProduct.category || ""} ${baseProduct.active_principle || ""} ${baseProduct.indications || ""}`
+      );
+      const targetCrossSellTerms: string[] = [];
+      for (const [key, cats] of Object.entries(CHAT_CROSS_SELL_MAP)) {
+        if (baseContextNorm.includes(normalizeChatSearchText(key))) {
+          targetCrossSellTerms.push(...cats);
+        }
+      }
+      const uniqueTargetTerms = Array.from(new Set(targetCrossSellTerms));
+      const targetTermsNorm = uniqueTargetTerms.map((t) => normalizeChatSearchText(t)).filter(Boolean);
+      const mandatoryCatsNorm = CHAT_MANDATORY_CHECKOUT_CATS.map((c) => normalizeChatSearchText(c));
+
+      const crossSellQueryPromise = (async () => {
+        if (targetTermsNorm.length === 0) return [] as any[];
+        const safeTerms = uniqueTargetTerms
+          .slice(0, 5)
+          .map((t) => t.replace(/[%_,()*\\'"`]/g, "").trim())
+          .filter((t) => t.length >= 3);
+        if (safeTerms.length === 0) return [] as any[];
+
+        const orFilters = safeTerms
+          .flatMap((t) => [`category.ilike.%${t}%`, `name.ilike.%${t}%`])
+          .join(",");
+
+        const { data } = await supabaseAdmin
+          .from("products")
+          .select(lightCols)
+          .eq("tenant_id", tenantRow.id)
+          .neq("id", baseProduct.id)
+          .gt("stock", 0)
+          .gt("price", 0)
+          .not("requires_prescription", "is", true)
+          .or(orFilters)
+          .order("is_featured", { ascending: false })
+          .order("stock", { ascending: false })
+          .limit(60);
+
+        return Array.isArray(data) ? data : [];
+      })();
+
+      const promoAndCheckoutQueryPromise = (async () => {
+        const [promoRes, featuredRes] = await Promise.all([
+          supabaseAdmin
+            .from("products")
+            .select(lightCols)
+            .eq("tenant_id", tenantRow.id)
+            .neq("id", baseProduct.id)
+            .gt("stock", 0)
+            .gt("price", 0)
+            .not("requires_prescription", "is", true)
+            .or("promotional_price.gt.0,promotion_type.neq.NONE")
+            .order("is_featured", { ascending: false })
+            .order("stock", { ascending: false })
+            .limit(45),
+          supabaseAdmin
+            .from("products")
+            .select(lightCols)
+            .eq("tenant_id", tenantRow.id)
+            .neq("id", baseProduct.id)
+            .gt("stock", 0)
+            .gt("price", 0)
+            .not("requires_prescription", "is", true)
+            .order("is_featured", { ascending: false })
+            .order("stock", { ascending: false })
+            .limit(55),
+        ]);
+
+        return [
+          ...(Array.isArray(promoRes.data) ? promoRes.data : []),
+          ...(Array.isArray(featuredRes.data) ? featuredRes.data : []),
+        ];
+      })();
+
+      const [equivalents, crossSellRows, promoAndCheckoutRows] = await Promise.all([
+        equivalentsPromise,
+        crossSellQueryPromise,
+        promoAndCheckoutQueryPromise,
+      ]);
+
+      const excludedIds = new Set<string>([
+        String(baseProduct.id),
+        ...equivalents.map((eq) => String(eq.id)),
+      ]);
+
+      const suggestionPoolMap = new Map<string, any>();
+      for (const row of [...crossSellRows, ...promoAndCheckoutRows]) {
+        if (!row || !row.id) continue;
+        const rowId = String(row.id);
+        if (excludedIds.has(rowId) || suggestionPoolMap.has(rowId)) continue;
+        // Trava sanitária obrigatória: nunca sugerir medicamento com receita retida/controlado
+        if (row.requires_prescription === true) continue;
+        if (Number(row.stock) <= 0 || Number(row.price) <= 0) continue;
+        // Evita sugerir outro produto com o mesmo princípio ativo como cross-sell
+        const rowPrincipleNorm = normalizeChatSearchText(row.active_principle);
+        if (basePrincipleNorm && rowPrincipleNorm && rowPrincipleNorm === basePrincipleNorm) {
+          continue;
+        }
+        suggestionPoolMap.set(rowId, row);
+      }
+
+      const scoredSuggestions: Array<{ item: any; score: number }> = [];
+      for (const cand of suggestionPoolMap.values()) {
+        const prodCatNorm = normalizeChatSearchText(cand.category);
+        const prodNameNorm = normalizeChatSearchText(cand.name);
+
+        const isTargetCrossSell = targetTermsNorm.some(
+          (tc) => prodCatNorm.includes(tc) || prodNameNorm.includes(tc)
+        );
+        const isMandatoryCheckout = mandatoryCatsNorm.some(
+          (mc) => prodCatNorm.includes(mc) || prodNameNorm.includes(mc)
+        );
+
+        const evaluatedBase = evaluateChatProductForCatalog(cand, activePromos, now, tenantRow, req);
+        if (evaluatedBase.requires_prescription) continue;
+
+        let score = 0;
+        let reason = "Sugestão";
+        if (isTargetCrossSell) {
+          score += 500;
+          reason = "Complementar";
+        }
+        if (evaluatedBase.has_active_promo) {
+          score += 320;
+          if (!isTargetCrossSell) reason = "Oferta";
+        }
+        if (isMandatoryCheckout) {
+          score += 180;
+          if (!isTargetCrossSell && !evaluatedBase.has_active_promo) reason = "Complementar";
+        }
+        if (cand.is_featured) score += 140;
+        if (evaluatedBase.image && !/^data:/i.test(evaluatedBase.image)) score += 100;
+
+        // Só entra se for complementar, oferta, destaque ou categoria de conveniência/checkout
+        if (score <= 0) continue;
+
+        scoredSuggestions.push({
+          item: sanitizeChatRecommendationProduct(evaluatedBase, { suggestion_reason: reason }),
+          score,
+        });
+      }
+
+      scoredSuggestions.sort((a, b) => {
+        if (b.score !== a.score) return b.score - a.score;
+        return (b.item.stock || 0) - (a.item.stock || 0);
+      });
+
+      const suggestions = scoredSuggestions.slice(0, 5).map((s) => s.item);
+
+      return res.json({
+        success: true,
+        product_id: baseProduct.id,
+        equivalents,
+        suggestions,
+      });
+    } catch (err: any) {
+      console.error("[Chat Recommendations] Error:", err);
+      return res.status(500).json({
+        success: false,
+        error: err?.message || "Erro interno ao buscar equivalentes e sugestões.",
+      });
+    }
+  }
+);
 
 interface ErpSellerOption {
   id: string;

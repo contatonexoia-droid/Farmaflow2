@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Search,
   Pill,
@@ -12,6 +12,10 @@ import {
   X,
   Tag,
   Package,
+  ArrowLeftRight,
+  ChevronDown,
+  ChevronUp,
+  Sparkles,
 } from 'lucide-react';
 
 export interface ChatCatalogProduct {
@@ -40,6 +44,7 @@ export interface ChatCatalogProduct {
   category?: string;
   requires_prescription?: boolean;
   product_url?: string;
+  suggestion_reason?: string;
 }
 
 export interface ChatCartItem {
@@ -58,6 +63,14 @@ interface ChatCatalogTabProps {
   onUpdateCartQty: (productId: string, delta: number) => void;
   onImagePreview: (imageUrl: string) => void;
   onGoToOrderTab: () => void;
+}
+
+interface ProductRecommendationsState {
+  loading: boolean;
+  error?: string | null;
+  equivalents: ChatCatalogProduct[];
+  suggestions: ChatCatalogProduct[];
+  loaded: boolean;
 }
 
 const formatBRL = (val: number): string =>
@@ -80,12 +93,29 @@ export const ChatCatalogTab: React.FC<ChatCatalogTabProps> = ({
   const [onlyInStock, setOnlyInStock] = useState(true);
   const [onlyPromotions, setOnlyPromotions] = useState(false);
   const [products, setProducts] = useState<ChatCatalogProduct[]>([]);
+  const [outOfStockProducts, setOutOfStockProducts] = useState<ChatCatalogProduct[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [sendingKey, setSendingKey] = useState<string | null>(null);
+  const [retryTick, setRetryTick] = useState(0);
+
+  const [expandedMap, setExpandedMap] = useState<Record<string, boolean>>({});
+  const [recsMap, setRecsMap] = useState<Record<string, ProductRecommendationsState>>({});
 
   const reqCounterRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
+  const recsCacheRef = useRef<Map<string, { equivalents: ChatCatalogProduct[]; suggestions: ChatCatalogProduct[] }>>(new Map());
+  const inFlightRecsRef = useRef<Set<string>>(new Set());
+  const getAuthHeadersRef = useRef(getAuthHeaders);
+  getAuthHeadersRef.current = getAuthHeaders;
+
+  // Limpa cache de recomendações ao trocar de loja
+  useEffect(() => {
+    recsCacheRef.current.clear();
+    inFlightRecsRef.current.clear();
+    setRecsMap({});
+    setExpandedMap({});
+  }, [tenantId]);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -93,6 +123,129 @@ export const ChatCatalogTab: React.FC<ChatCatalogTabProps> = ({
     }, 300);
     return () => clearTimeout(timer);
   }, [searchTerm]);
+
+  const fetchRecommendationsForProduct = useCallback(
+    async (productId: string, forceRefresh = false) => {
+      if (!tenantId || tenantId === 'tenant-id' || !productId) return;
+
+      if (!forceRefresh && recsCacheRef.current.has(productId)) {
+        const cached = recsCacheRef.current.get(productId)!;
+        setRecsMap((prev) => {
+          const curr = prev[productId];
+          if (curr?.loaded && !curr.loading && !curr.error) return prev;
+          return {
+            ...prev,
+            [productId]: {
+              loading: false,
+              error: null,
+              equivalents: cached.equivalents,
+              suggestions: cached.suggestions,
+              loaded: true,
+            },
+          };
+        });
+        return;
+      }
+
+      if (inFlightRecsRef.current.has(productId)) return;
+      inFlightRecsRef.current.add(productId);
+
+      setRecsMap((prev) => ({
+        ...prev,
+        [productId]: {
+          loading: true,
+          error: null,
+          equivalents: prev[productId]?.equivalents || [],
+          suggestions: prev[productId]?.suggestions || [],
+          loaded: prev[productId]?.loaded || false,
+        },
+      }));
+
+      try {
+        const headers = await getAuthHeadersRef.current();
+        const res = await fetch(
+          `/api/v1/tenants/${encodeURIComponent(tenantId)}/products/${encodeURIComponent(productId)}/chat-recommendations`,
+          { headers }
+        );
+        const json = await res.json().catch(() => null);
+        if (!res.ok || !json?.success) {
+          setRecsMap((prev) => ({
+            ...prev,
+            [productId]: {
+              loading: false,
+              error: json?.error || 'Não foi possível carregar equivalentes.',
+              equivalents: [],
+              suggestions: [],
+              loaded: false,
+            },
+          }));
+          return;
+        }
+
+        const safeEquivalents: ChatCatalogProduct[] = (
+          Array.isArray(json.equivalents) ? json.equivalents : []
+        ).filter(
+          (item: ChatCatalogProduct) =>
+            item && item.id && item.id !== productId && Number(item.stock) > 0
+        );
+
+        // Dupla proteção sanitária no cliente: nunca exibir controlados nas sugestões de ticket médio
+        const safeSuggestions: ChatCatalogProduct[] = (
+          Array.isArray(json.suggestions) ? json.suggestions : []
+        ).filter(
+          (item: ChatCatalogProduct) =>
+            item &&
+            item.id &&
+            item.id !== productId &&
+            Number(item.stock) > 0 &&
+            !item.requires_prescription
+        );
+
+        recsCacheRef.current.set(productId, {
+          equivalents: safeEquivalents,
+          suggestions: safeSuggestions,
+        });
+
+        setRecsMap((prev) => ({
+          ...prev,
+          [productId]: {
+            loading: false,
+            error: null,
+            equivalents: safeEquivalents,
+            suggestions: safeSuggestions,
+            loaded: true,
+          },
+        }));
+      } catch (_) {
+        setRecsMap((prev) => ({
+          ...prev,
+          [productId]: {
+            loading: false,
+            error: 'Erro de conexão ao buscar recomendações.',
+            equivalents: [],
+            suggestions: [],
+            loaded: false,
+          },
+        }));
+      } finally {
+        inFlightRecsRef.current.delete(productId);
+      }
+    },
+    [tenantId]
+  );
+
+  const toggleProductRecommendations = useCallback(
+    (productId: string) => {
+      setExpandedMap((prev) => {
+        const nextOpen = !prev[productId];
+        if (nextOpen) {
+          void fetchRecommendationsForProduct(productId);
+        }
+        return { ...prev, [productId]: nextOpen };
+      });
+    },
+    [fetchRecommendationsForProduct]
+  );
 
   useEffect(() => {
     if (!tenantId || tenantId === 'tenant-id') return;
@@ -110,7 +263,7 @@ export const ChatCatalogTab: React.FC<ChatCatalogTabProps> = ({
       setIsLoading(true);
       setErrorMsg(null);
       try {
-        const headers = await getAuthHeaders();
+        const headers = await getAuthHeadersRef.current();
         const params = new URLSearchParams({
           tenantId,
           q: debouncedQuery,
@@ -130,10 +283,49 @@ export const ChatCatalogTab: React.FC<ChatCatalogTabProps> = ({
         if (!res.ok || !json?.success) {
           setErrorMsg(json?.error || 'Não foi possível buscar produtos da loja.');
           setProducts([]);
+          setOutOfStockProducts([]);
           return;
         }
 
-        setProducts(Array.isArray(json.items) ? json.items : []);
+        const nextItems: ChatCatalogProduct[] = Array.isArray(json.items) ? json.items : [];
+        const nextOosItems: ChatCatalogProduct[] = Array.isArray(json.out_of_stock_items)
+          ? json.out_of_stock_items
+          : [];
+
+        setProducts(nextItems);
+        setOutOfStockProducts(nextOosItems);
+
+        // Abertura automática:
+        // 1) Primeiro produto sem estoque (fallback ou resultado zerado) já abre equivalentes em estoque
+        // 2) Se a busca textual (>= 3 chars) retornar apenas 1 produto exato em estoque, abre automaticamente
+        const autoExpandIds: string[] = [];
+        const firstOosInMain = nextItems.find((item) => Number(item.stock) <= 0);
+        const firstOosFallback = nextOosItems[0];
+
+        if (firstOosInMain) {
+          autoExpandIds.push(firstOosInMain.id);
+        } else if (firstOosFallback) {
+          autoExpandIds.push(firstOosFallback.id);
+        }
+
+        if (
+          debouncedQuery.length >= 3 &&
+          nextItems.length === 1 &&
+          !autoExpandIds.includes(nextItems[0].id)
+        ) {
+          autoExpandIds.push(nextItems[0].id);
+        }
+
+        if (autoExpandIds.length > 0) {
+          const nextExpanded: Record<string, boolean> = {};
+          for (const id of autoExpandIds) {
+            nextExpanded[id] = true;
+            void fetchRecommendationsForProduct(id);
+          }
+          setExpandedMap(nextExpanded);
+        } else {
+          setExpandedMap({});
+        }
       } catch (err: any) {
         if (err?.name === 'AbortError') return;
         if (reqCounterRef.current !== reqId) return;
@@ -154,7 +346,7 @@ export const ChatCatalogTab: React.FC<ChatCatalogTabProps> = ({
         } catch (_) {}
       }
     };
-  }, [tenantId, debouncedQuery, onlyInStock, onlyPromotions]);
+  }, [tenantId, debouncedQuery, onlyInStock, onlyPromotions, retryTick, fetchRecommendationsForProduct]);
 
   const totalCartUnits = cartItems.reduce((sum, item) => sum + item.quantity, 0);
 
@@ -176,8 +368,445 @@ export const ChatCatalogTab: React.FC<ChatCatalogTabProps> = ({
     }
   };
 
+  const renderQuickActionButtons = (
+    prod: ChatCatalogProduct,
+    compact = false
+  ) => {
+    const cartEntry = cartItems.find((ci) => ci.product.id === prod.id);
+    const qtyInCart = cartEntry?.quantity || 0;
+    const hasImage = Boolean(prod.image && prod.image.trim().length > 0);
+    const isSendingPhoto = sendingKey === `${prod.id}:photo`;
+    const isSendingText = sendingKey === `${prod.id}:text`;
+    const isBusy = Boolean(sendingKey);
+    const isOutOfStock = Number(prod.stock) <= 0;
+
+    const btnPad = compact ? 'px-1 py-1 text-[9.5px]' : 'px-1.5 py-1.5 text-[10px]';
+
+    return (
+      <div className="grid grid-cols-3 gap-1 pt-1 border-t border-gray-100">
+        <button
+          type="button"
+          disabled={!conversationId || isBusy}
+          onClick={() => handleSendAction(prod, 'photo')}
+          title={
+            hasImage
+              ? 'Enviar foto do produto com preço e detalhes no WhatsApp'
+              : 'Enviar ficha com preço no WhatsApp (sem foto cadastrada)'
+          }
+          className={`${btnPad} min-w-0 rounded-lg font-bold bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 disabled:opacity-50 flex items-center justify-center gap-1 transition-colors cursor-pointer`}
+        >
+          {isSendingPhoto ? (
+            <>
+              <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+              <span className="truncate">Enviando</span>
+            </>
+          ) : (
+            <>
+              <Camera className="w-3 h-3 shrink-0" />
+              <span className="truncate">Foto+Preço</span>
+            </>
+          )}
+        </button>
+
+        <button
+          type="button"
+          disabled={!conversationId || isBusy}
+          onClick={() => handleSendAction(prod, 'text')}
+          title="Enviar apenas texto com preço no WhatsApp"
+          className={`${btnPad} min-w-0 rounded-lg font-bold bg-gray-50 hover:bg-gray-100 text-gray-700 border border-gray-200 disabled:opacity-50 flex items-center justify-center gap-1 transition-colors cursor-pointer`}
+        >
+          {isSendingText ? (
+            <>
+              <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+              <span className="truncate">Enviando</span>
+            </>
+          ) : (
+            <>
+              <MessageSquare className="w-3 h-3 shrink-0" />
+              <span className="truncate">Só Preço</span>
+            </>
+          )}
+        </button>
+
+        {qtyInCart > 0 && !isOutOfStock ? (
+          <div className="flex items-center justify-between bg-emerald-50 border border-emerald-300 rounded-lg px-1 py-0.5 min-w-0">
+            <button
+              type="button"
+              onClick={() => onUpdateCartQty(prod.id, -1)}
+              className="p-0.5 text-emerald-700 hover:bg-emerald-100 rounded cursor-pointer"
+              title="Remover 1"
+            >
+              <Minus className="w-3 h-3" />
+            </button>
+            <span className="text-[11px] font-black text-emerald-800">{qtyInCart}</span>
+            <button
+              type="button"
+              disabled={qtyInCart >= prod.stock}
+              onClick={() => onUpdateCartQty(prod.id, 1)}
+              className="p-0.5 text-emerald-700 hover:bg-emerald-100 rounded disabled:opacity-40 cursor-pointer"
+              title="Adicionar 1"
+            >
+              <Plus className="w-3 h-3" />
+            </button>
+          </div>
+        ) : (
+          <button
+            type="button"
+            disabled={isOutOfStock}
+            onClick={() => onAddToCart(prod)}
+            title={
+              isOutOfStock
+                ? 'Produto sem estoque — escolha um equivalente disponível abaixo'
+                : 'Adicionar item ao pedido'
+            }
+            className={`${btnPad} min-w-0 rounded-lg font-black bg-emerald-600 hover:bg-emerald-700 text-white disabled:opacity-45 disabled:bg-gray-300 disabled:text-gray-600 disabled:cursor-not-allowed flex items-center justify-center gap-1 transition-colors cursor-pointer`}
+          >
+            <Plus className="w-3 h-3 shrink-0" />
+            <span className="truncate">Pedido</span>
+          </button>
+        )}
+      </div>
+    );
+  };
+
+  const renderRecommendationSubCard = (
+    item: ChatCatalogProduct,
+    kind: 'equivalent' | 'suggestion'
+  ) => {
+    const hasImage = Boolean(item.image && item.image.trim().length > 0);
+    const metaLine = [item.presentation, item.manufacturer].filter(Boolean).join(' • ');
+    const stockBadgeClass =
+      item.stock <= 5
+        ? 'bg-amber-50 text-amber-800 border-amber-200'
+        : 'bg-emerald-50 text-emerald-700 border-emerald-200';
+
+    return (
+      <div
+        key={`${kind}-${item.id}`}
+        className="p-2 rounded-lg border border-gray-200/90 bg-white space-y-1.5 min-w-0 overflow-hidden"
+      >
+        <div className="flex gap-2 items-start min-w-0">
+          {hasImage ? (
+            <button
+              type="button"
+              onClick={() => onImagePreview(item.image!)}
+              title="Ampliar foto"
+              className="w-9 h-9 rounded-md border border-gray-100 bg-gray-50 shrink-0 overflow-hidden flex items-center justify-center hover:ring-1 hover:ring-emerald-400 cursor-zoom-in"
+            >
+              <img
+                src={item.image}
+                alt={item.name}
+                loading="lazy"
+                className="w-full h-full object-contain"
+              />
+            </button>
+          ) : (
+            <div className="w-9 h-9 rounded-md border border-gray-100 bg-gray-50 shrink-0 flex items-center justify-center text-gray-300">
+              <Pill className="w-4 h-4" />
+            </div>
+          )}
+
+          <div className="flex-1 min-w-0">
+            <div className="flex items-start justify-between gap-1 min-w-0">
+              <p className="text-[11px] font-bold text-gray-900 leading-tight line-clamp-2 break-words">
+                {item.name}
+              </p>
+              {kind === 'suggestion' && (item.suggestion_reason || item.promo_badge) && (
+                <span className="shrink-0 text-[8.5px] font-extrabold uppercase px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200">
+                  {item.suggestion_reason === 'Oferta' || item.has_active_promo
+                    ? 'Oferta'
+                    : item.suggestion_reason || 'Complementar'}
+                </span>
+              )}
+            </div>
+
+            {metaLine && (
+              <p className="text-[9.5px] text-gray-500 mt-0.5 truncate">{metaLine}</p>
+            )}
+
+            <div className="flex flex-wrap items-center gap-1 mt-1">
+              {item.compare_at_price && item.compare_at_price > item.effective_price ? (
+                <div className="flex items-baseline gap-1">
+                  <span className="text-[9.5px] text-gray-400 line-through">
+                    De R$ {formatBRL(item.compare_at_price)}
+                  </span>
+                  <span className="text-xs font-black text-emerald-700">
+                    Por R$ {formatBRL(item.effective_price)}
+                  </span>
+                </div>
+              ) : (
+                <span className="text-xs font-black text-emerald-700">
+                  R$ {formatBRL(item.effective_price)}
+                </span>
+              )}
+
+              {item.promo_badge && (
+                <span className="text-[8.5px] font-black uppercase px-1 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-200">
+                  {item.promo_badge}
+                </span>
+              )}
+
+              <span className={`text-[9.5px] font-bold px-1 py-0.5 rounded border ${stockBadgeClass}`}>
+                Est: {item.stock}
+              </span>
+
+              {kind === 'equivalent' && item.requires_prescription && (
+                <span className="text-[9px] font-black px-1 py-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200 flex items-center gap-0.5">
+                  <AlertTriangle className="w-2.5 h-2.5 shrink-0" />
+                  Exige Receita
+                </span>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {renderQuickActionButtons(item, true)}
+      </div>
+    );
+  };
+
+  const renderProductCard = (prod: ChatCatalogProduct) => {
+    const hasImage = Boolean(prod.image && prod.image.trim().length > 0);
+    const isOutOfStock = Number(prod.stock) <= 0;
+    const isExpanded = Boolean(expandedMap[prod.id]);
+    const recState = recsMap[prod.id];
+    const cachedRecs = recsCacheRef.current.get(prod.id);
+    const eqCount = recState?.loaded
+      ? recState.equivalents.length
+      : cachedRecs?.equivalents.length;
+    const sugCount = recState?.loaded
+      ? recState.suggestions.length
+      : cachedRecs?.suggestions.length;
+
+    const stockClass = isOutOfStock
+      ? 'bg-red-50 text-red-700 border-red-200'
+      : prod.stock <= 5
+        ? 'bg-amber-50 text-amber-800 border-amber-200'
+        : 'bg-emerald-50 text-emerald-700 border-emerald-200';
+
+    return (
+      <div
+        key={prod.id}
+        className={`p-2.5 rounded-xl border transition-all shadow-2xs space-y-2 min-w-0 overflow-hidden ${
+          isOutOfStock
+            ? 'border-red-200/80 bg-gray-50/75'
+            : 'border-gray-200 bg-white hover:border-emerald-300'
+        }`}
+      >
+        <div className="flex gap-2.5 items-start min-w-0">
+          {/* Thumbnail clicável para Zoom */}
+          {hasImage ? (
+            <button
+              type="button"
+              onClick={() => onImagePreview(prod.image!)}
+              title="Ampliar foto do produto"
+              className={`w-14 h-14 rounded-lg border border-gray-100 bg-gray-50 shrink-0 overflow-hidden flex items-center justify-center hover:ring-2 hover:ring-emerald-400 transition-all cursor-zoom-in ${
+                isOutOfStock ? 'opacity-70 grayscale-[25%]' : ''
+              }`}
+            >
+              <img
+                src={prod.image}
+                alt={prod.name}
+                loading="lazy"
+                className="w-full h-full object-contain"
+              />
+            </button>
+          ) : (
+            <div className="w-14 h-14 rounded-lg border border-gray-100 bg-gray-50 shrink-0 flex items-center justify-center text-gray-300">
+              <Pill className="w-6 h-6" />
+            </div>
+          )}
+
+          {/* Dados principais */}
+          <div className="flex-1 min-w-0">
+            <h4 className="text-xs font-extrabold text-gray-900 leading-snug line-clamp-2 break-words">
+              {prod.name}
+            </h4>
+
+            {(prod.active_principle || prod.manufacturer || prod.presentation) && (
+              <p className="text-[10px] text-gray-500 mt-0.5 truncate">
+                {[prod.active_principle, prod.presentation, prod.manufacturer]
+                  .filter(Boolean)
+                  .join(' • ')}
+              </p>
+            )}
+
+            {(prod.internal_code || prod.barcode) && (
+              <p className="text-[10px] text-gray-400 font-mono mt-0.5 truncate">
+                {prod.internal_code ? `Cód: ${prod.internal_code}` : ''}
+                {prod.internal_code && prod.barcode ? ' | ' : ''}
+                {prod.barcode ? `EAN: ${prod.barcode}` : ''}
+              </p>
+            )}
+
+            {/* Preço + Badges */}
+            <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
+              {prod.effective_price > 0 ? (
+                prod.compare_at_price && prod.compare_at_price > prod.effective_price ? (
+                  <div className="flex items-baseline gap-1.5">
+                    <span className="text-[10px] text-gray-400 line-through">
+                      R$ {formatBRL(prod.compare_at_price)}
+                    </span>
+                    <span
+                      className={`text-sm font-black ${
+                        isOutOfStock ? 'text-gray-500' : 'text-emerald-700'
+                      }`}
+                    >
+                      R$ {formatBRL(prod.effective_price)}
+                    </span>
+                  </div>
+                ) : (
+                  <span
+                    className={`text-sm font-black ${
+                      isOutOfStock ? 'text-gray-500' : 'text-emerald-700'
+                    }`}
+                  >
+                    R$ {formatBRL(prod.effective_price)}
+                  </span>
+                )
+              ) : null}
+
+              {prod.promo_badge && !isOutOfStock && (
+                <span className="text-[9px] font-black uppercase px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-200">
+                  {prod.promo_badge}
+                </span>
+              )}
+
+              <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded border ${stockClass}`}>
+                {isOutOfStock ? 'Sem estoque' : `Est: ${prod.stock}`}
+              </span>
+
+              {prod.requires_prescription && (
+                <span className="text-[10px] font-black px-1.5 py-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200 flex items-center gap-0.5">
+                  <AlertTriangle className="w-2.5 h-2.5 shrink-0" /> Exige Receita
+                </span>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* Ações rápidas */}
+        {renderQuickActionButtons(prod, false)}
+
+        {/* Trigger compacto de Equivalentes & Sugestões */}
+        <button
+          type="button"
+          onClick={() => toggleProductRecommendations(prod.id)}
+          className={`w-full px-2 py-1.5 rounded-lg text-[10.5px] font-bold border transition-colors flex items-center justify-between gap-1.5 cursor-pointer ${
+            isExpanded
+              ? 'bg-emerald-50/80 text-emerald-800 border-emerald-200'
+              : isOutOfStock
+                ? 'bg-red-50/70 text-red-700 border-red-200 hover:bg-red-50'
+                : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+          }`}
+        >
+          <span className="flex items-center gap-1.5 min-w-0 truncate">
+            <ArrowLeftRight className="w-3 h-3 shrink-0" />
+            <span className="truncate">
+              {eqCount !== undefined && sugCount !== undefined
+                ? `Equivalentes (${eqCount}) & Sugestões (${sugCount})`
+                : isOutOfStock
+                  ? 'Equivalentes em estoque & Sugestões'
+                  : 'Equivalentes & Sugestões'}
+            </span>
+          </span>
+          {isExpanded ? (
+            <ChevronUp className="w-3.5 h-3.5 shrink-0" />
+          ) : (
+            <ChevronDown className="w-3.5 h-3.5 shrink-0" />
+          )}
+        </button>
+
+        {/* Painel Expansível: Bloco 1 (Equivalentes em estoque) + Bloco 2 (Sugestões p/ aumentar ticket) */}
+        {isExpanded && (
+          <div className="pt-1.5 border-t border-dashed border-gray-200 space-y-2.5 min-w-0">
+            {recState?.loading ? (
+              <div className="space-y-1.5 animate-pulse">
+                <div className="h-3 w-36 bg-gray-200 rounded" />
+                {[0, 1].map((idx) => (
+                  <div
+                    key={idx}
+                    className="p-2 rounded-lg border border-gray-100 bg-gray-50 flex gap-2"
+                  >
+                    <div className="w-9 h-9 rounded bg-gray-200 shrink-0" />
+                    <div className="flex-1 space-y-1.5">
+                      <div className="h-3 w-3/4 bg-gray-200 rounded" />
+                      <div className="h-2.5 w-1/2 bg-gray-200 rounded" />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : recState?.error ? (
+              <div className="p-2 rounded-lg bg-red-50 border border-red-100 flex items-center justify-between gap-2">
+                <span className="text-[10px] font-semibold text-red-700 truncate">
+                  {recState.error}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void fetchRecommendationsForProduct(prod.id, true)}
+                  className="text-[10px] font-bold text-red-700 underline shrink-0 cursor-pointer"
+                >
+                  Tentar novamente
+                </button>
+              </div>
+            ) : (
+              <>
+                {/* Bloco 1: Equivalentes em estoque */}
+                <div className="space-y-1.5 min-w-0">
+                  <div className="flex items-center justify-between gap-1.5">
+                    <span className="text-[10px] font-extrabold uppercase tracking-wide text-emerald-800 flex items-center gap-1 truncate">
+                      <ArrowLeftRight className="w-3 h-3 shrink-0 text-emerald-600" />
+                      Equivalentes em estoque
+                    </span>
+                    <span className="text-[9.5px] font-bold text-gray-400 shrink-0">
+                      {(recState?.equivalents || []).length}
+                    </span>
+                  </div>
+
+                  {(recState?.equivalents || []).length === 0 ? (
+                    <p className="text-[10.5px] text-gray-500 bg-gray-50 border border-gray-100 rounded-lg px-2.5 py-1.5">
+                      Nenhum equivalente em estoque
+                    </p>
+                  ) : (
+                    <div className="space-y-1.5">
+                      {(recState?.equivalents || []).map((eq) =>
+                        renderRecommendationSubCard(eq, 'equivalent')
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {/* Bloco 2: Sugestões p/ aumentar ticket */}
+                {(recState?.suggestions || []).length > 0 && (
+                  <div className="space-y-1.5 pt-1 border-t border-gray-100 min-w-0">
+                    <div className="flex items-center justify-between gap-1.5">
+                      <span className="text-[10px] font-extrabold uppercase tracking-wide text-amber-800 flex items-center gap-1 truncate">
+                        <Sparkles className="w-3 h-3 shrink-0 text-amber-600" />
+                        Sugestões p/ aumentar ticket
+                      </span>
+                      <span className="text-[9.5px] font-bold text-gray-400 shrink-0">
+                        {(recState?.suggestions || []).length}
+                      </span>
+                    </div>
+                    <div className="space-y-1.5">
+                      {(recState?.suggestions || []).map((sug) =>
+                        renderRecommendationSubCard(sug, 'suggestion')
+                      )}
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const hasAnyResults = products.length > 0 || outOfStockProducts.length > 0;
+
   return (
-    <div className="flex flex-col gap-3">
+    <div className="flex flex-col gap-3 min-w-0">
       {/* Barra de Busca e Filtros */}
       <div className="space-y-2 sticky top-0 bg-white pt-0.5 pb-2 border-b border-gray-100 z-10">
         <div className="relative">
@@ -266,13 +895,13 @@ export const ChatCatalogTab: React.FC<ChatCatalogTabProps> = ({
           <p className="text-xs font-bold text-red-700">{errorMsg}</p>
           <button
             type="button"
-            onClick={() => setDebouncedQuery((q) => q)}
+            onClick={() => setRetryTick((t) => t + 1)}
             className="text-[11px] font-bold text-red-600 underline cursor-pointer"
           >
             Tentar novamente
           </button>
         </div>
-      ) : products.length === 0 ? (
+      ) : !hasAnyResults ? (
         <div className="text-center py-8 px-4 bg-gray-50 rounded-xl border border-gray-100 space-y-1.5">
           <Pill className="w-8 h-8 text-gray-300 mx-auto" />
           <p className="text-xs font-bold text-gray-600">
@@ -287,192 +916,20 @@ export const ChatCatalogTab: React.FC<ChatCatalogTabProps> = ({
           </p>
         </div>
       ) : (
-        <div className="space-y-2.5 pb-2">
-          {products.map((prod) => {
-            const cartEntry = cartItems.find((ci) => ci.product.id === prod.id);
-            const qtyInCart = cartEntry?.quantity || 0;
-            const hasImage = Boolean(prod.image && prod.image.trim().length > 0);
-            const isSendingPhoto = sendingKey === `${prod.id}:photo`;
-            const isSendingText = sendingKey === `${prod.id}:text`;
-            const isBusy = Boolean(sendingKey);
-            const stockClass =
-              prod.stock <= 0
-                ? 'bg-red-50 text-red-700 border-red-200'
-                : prod.stock <= 5
-                  ? 'bg-amber-50 text-amber-800 border-amber-200'
-                  : 'bg-emerald-50 text-emerald-700 border-emerald-200';
+        <div className="space-y-2.5 pb-2 min-w-0">
+          {products.map((prod) => renderProductCard(prod))}
 
-            return (
-              <div
-                key={prod.id}
-                className="p-2.5 rounded-xl border border-gray-200 bg-white hover:border-emerald-300 transition-all shadow-2xs space-y-2"
-              >
-                <div className="flex gap-2.5 items-start">
-                  {/* Thumbnail clicável para Zoom */}
-                  {hasImage ? (
-                    <button
-                      type="button"
-                      onClick={() => onImagePreview(prod.image!)}
-                      title="Ampliar foto do produto"
-                      className="w-14 h-14 rounded-lg border border-gray-100 bg-gray-50 shrink-0 overflow-hidden flex items-center justify-center hover:ring-2 hover:ring-emerald-400 transition-all cursor-zoom-in"
-                    >
-                      <img
-                        src={prod.image}
-                        alt={prod.name}
-                        loading="lazy"
-                        className="w-full h-full object-contain"
-                      />
-                    </button>
-                  ) : (
-                    <div className="w-14 h-14 rounded-lg border border-gray-100 bg-gray-50 shrink-0 flex items-center justify-center text-gray-300">
-                      <Pill className="w-6 h-6" />
-                    </div>
-                  )}
-
-                  {/* Dados principais */}
-                  <div className="flex-1 min-w-0">
-                    <h4 className="text-xs font-extrabold text-gray-900 leading-snug line-clamp-2">
-                      {prod.name}
-                    </h4>
-
-                    {(prod.active_principle || prod.manufacturer || prod.presentation) && (
-                      <p className="text-[10px] text-gray-500 mt-0.5 truncate">
-                        {[prod.active_principle, prod.presentation, prod.manufacturer]
-                          .filter(Boolean)
-                          .join(' • ')}
-                      </p>
-                    )}
-
-                    {(prod.internal_code || prod.barcode) && (
-                      <p className="text-[10px] text-gray-400 font-mono mt-0.5 truncate">
-                        {prod.internal_code ? `Cód: ${prod.internal_code}` : ''}
-                        {prod.internal_code && prod.barcode ? ' | ' : ''}
-                        {prod.barcode ? `EAN: ${prod.barcode}` : ''}
-                      </p>
-                    )}
-
-                    {/* Preço + Badges */}
-                    <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
-                      {prod.compare_at_price && prod.compare_at_price > prod.effective_price ? (
-                        <div className="flex items-baseline gap-1.5">
-                          <span className="text-[10px] text-gray-400 line-through">
-                            R$ {formatBRL(prod.compare_at_price)}
-                          </span>
-                          <span className="text-sm font-black text-emerald-700">
-                            R$ {formatBRL(prod.effective_price)}
-                          </span>
-                        </div>
-                      ) : (
-                        <span className="text-sm font-black text-emerald-700">
-                          R$ {formatBRL(prod.effective_price)}
-                        </span>
-                      )}
-
-                      {prod.promo_badge && (
-                        <span className="text-[9px] font-black uppercase px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-200">
-                          {prod.promo_badge}
-                        </span>
-                      )}
-
-                      <span
-                        className={`text-[10px] font-bold px-1.5 py-0.5 rounded border ${stockClass}`}
-                      >
-                        {prod.stock <= 0 ? 'Sem estoque' : `Est: ${prod.stock}`}
-                      </span>
-
-                      {prod.requires_prescription && (
-                        <span className="text-[10px] font-black px-1.5 py-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200 flex items-center gap-0.5">
-                          <AlertTriangle className="w-2.5 h-2.5" /> Exige Receita
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                </div>
-
-                {/* Ações rápidas */}
-                <div className="grid grid-cols-3 gap-1.5 pt-1 border-t border-gray-100">
-                  <button
-                    type="button"
-                    disabled={!conversationId || isBusy}
-                    onClick={() => handleSendAction(prod, 'photo')}
-                    title={
-                      hasImage
-                        ? 'Enviar foto do produto com preço e detalhes no WhatsApp'
-                        : 'Enviar ficha com preço no WhatsApp (sem foto cadastrada)'
-                    }
-                    className="px-1.5 py-1.5 rounded-lg text-[10px] font-bold bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 disabled:opacity-50 flex items-center justify-center gap-1 transition-colors cursor-pointer"
-                  >
-                    {isSendingPhoto ? (
-                      <>
-                        <Loader2 className="w-3 h-3 animate-spin" />
-                        <span>Enviando</span>
-                      </>
-                    ) : (
-                      <>
-                        <Camera className="w-3 h-3 shrink-0" />
-                        <span className="truncate">Foto+Preço</span>
-                      </>
-                    )}
-                  </button>
-
-                  <button
-                    type="button"
-                    disabled={!conversationId || isBusy}
-                    onClick={() => handleSendAction(prod, 'text')}
-                    title="Enviar apenas texto com preço no WhatsApp"
-                    className="px-1.5 py-1.5 rounded-lg text-[10px] font-bold bg-gray-50 hover:bg-gray-100 text-gray-700 border border-gray-200 disabled:opacity-50 flex items-center justify-center gap-1 transition-colors cursor-pointer"
-                  >
-                    {isSendingText ? (
-                      <>
-                        <Loader2 className="w-3 h-3 animate-spin" />
-                        <span>Enviando</span>
-                      </>
-                    ) : (
-                      <>
-                        <MessageSquare className="w-3 h-3 shrink-0" />
-                        <span className="truncate">Só Preço</span>
-                      </>
-                    )}
-                  </button>
-
-                  {qtyInCart > 0 ? (
-                    <div className="flex items-center justify-between bg-emerald-50 border border-emerald-300 rounded-lg px-1 py-0.5">
-                      <button
-                        type="button"
-                        onClick={() => onUpdateCartQty(prod.id, -1)}
-                        className="p-1 text-emerald-700 hover:bg-emerald-100 rounded cursor-pointer"
-                        title="Remover 1"
-                      >
-                        <Minus className="w-3 h-3" />
-                      </button>
-                      <span className="text-[11px] font-black text-emerald-800">
-                        {qtyInCart}
-                      </span>
-                      <button
-                        type="button"
-                        disabled={qtyInCart >= prod.stock}
-                        onClick={() => onUpdateCartQty(prod.id, 1)}
-                        className="p-1 text-emerald-700 hover:bg-emerald-100 rounded disabled:opacity-40 cursor-pointer"
-                        title="Adicionar 1"
-                      >
-                        <Plus className="w-3 h-3" />
-                      </button>
-                    </div>
-                  ) : (
-                    <button
-                      type="button"
-                      disabled={prod.stock <= 0}
-                      onClick={() => onAddToCart(prod)}
-                      className="px-1.5 py-1.5 rounded-lg text-[10px] font-black bg-emerald-600 hover:bg-emerald-700 text-white disabled:opacity-40 disabled:bg-gray-300 flex items-center justify-center gap-1 transition-colors cursor-pointer"
-                    >
-                      <Plus className="w-3 h-3 shrink-0" />
-                      <span className="truncate">Pedido</span>
-                    </button>
-                  )}
-                </div>
+          {outOfStockProducts.length > 0 && (
+            <div className="space-y-2 pt-1 min-w-0">
+              <div className="px-2.5 py-1.5 rounded-lg bg-red-50/80 border border-red-200/80 flex items-center gap-1.5">
+                <AlertTriangle className="w-3.5 h-3.5 text-red-600 shrink-0" />
+                <span className="text-[10.5px] font-extrabold text-red-800 leading-tight">
+                  Sem estoque na loja — veja equivalentes disponíveis
+                </span>
               </div>
-            );
-          })}
+              {outOfStockProducts.map((prod) => renderProductCard(prod))}
+            </div>
+          )}
         </div>
       )}
     </div>
