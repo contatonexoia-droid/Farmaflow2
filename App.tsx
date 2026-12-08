@@ -6271,6 +6271,7 @@ const App: React.FC = () => {
                     tenantName={currentTenant.name}
                     session={session}
                     deliveryHubEnabled={Boolean(currentTenant?.deliveryHubEnabled)}
+                    erpPresaleEnabled={Boolean(currentTenant?.erpPresaleEnabled ?? currentTenant?.erp_presale_enabled)}
                     networkTenants={networkTenants}
                   />
                 )}

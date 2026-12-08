@@ -248,6 +248,242 @@ export const AdminOrderManager: React.FC<AdminOrderManagerProps> = ({
     }
   };
 
+  const isErpPresaleEnabled = Boolean(
+    tenant?.erpPresaleEnabled ?? tenant?.erp_presale_enabled ?? false
+  );
+  const [erpOperatorSellerCode, setErpOperatorSellerCode] = useState<string>("");
+  const [erpStoreSellers, setErpStoreSellers] = useState<
+    Array<{ id: string; name: string; role: string; erp_seller_code: string | null }>
+  >([]);
+  const [presaleSellerCodeByOrder, setPresaleSellerCodeByOrder] = useState<Record<string, string>>(
+    {}
+  );
+  const [sendingPresaleOrderId, setSendingPresaleOrderId] = useState<string | null>(null);
+  const [presaleFeedbackByOrder, setPresaleFeedbackByOrder] = useState<
+    Record<
+      string,
+      {
+        status: "PENDING" | "PROCESSING" | "SYNCED" | "ERROR";
+        sellerCode?: string;
+        presaleNumber?: string | null;
+        error?: string | null;
+        sentAt?: string;
+      }
+    >
+  >({});
+
+  useEffect(() => {
+    if (!isErpPresaleEnabled || !tenant?.id || isDelivererMode) {
+      setErpOperatorSellerCode("");
+      setErpStoreSellers([]);
+      return;
+    }
+
+    let cancelled = false;
+    const loadErpContext = async () => {
+      try {
+        let token = "";
+        try {
+          const raw = localStorage.getItem("ff_session");
+          if (raw) token = JSON.parse(raw)?.access_token || "";
+        } catch (_) {}
+        if (!token) {
+          try {
+            const { supabase } = await import("../services/supabase");
+            const { data } = await supabase.auth.getSession();
+            token = data?.session?.access_token || "";
+          } catch (_) {}
+        }
+
+        const res = await fetch(
+          `/api/v1/tenants/${encodeURIComponent(tenant.id)}/erp-presale-context`,
+          {
+            headers: {
+              "Content-Type": "application/json",
+              "x-tenant-id": tenant.id,
+              ...(token ? { Authorization: `Bearer ${token}` } : {}),
+            },
+          }
+        );
+        if (cancelled || !res.ok) return;
+        const data = await res.json().catch(() => null);
+        if (!cancelled && data?.success) {
+          setErpOperatorSellerCode(String(data.operatorSellerCode || "").trim());
+          setErpStoreSellers(Array.isArray(data.sellers) ? data.sellers : []);
+        }
+      } catch (_) {}
+    };
+
+    void loadErpContext();
+    return () => {
+      cancelled = true;
+    };
+  }, [isErpPresaleEnabled, tenant?.id, isDelivererMode]);
+
+  const getOrderErpPresaleInfo = (order: Order) => {
+    const localOverride = presaleFeedbackByOrder[order.id];
+    const erpMeta =
+      order.customer && typeof order.customer === "object"
+        ? (order.customer as any)._erpPresale
+        : undefined;
+    const rawStatus = String(
+      localOverride?.status ??
+        order.erpPresaleStatus ??
+        order.erp_presale_status ??
+        erpMeta?.status ??
+        ""
+    )
+      .trim()
+      .toUpperCase();
+    const status: "PENDING" | "PROCESSING" | "SYNCED" | "ERROR" | null =
+      rawStatus === "PENDING" ||
+      rawStatus === "PROCESSING" ||
+      rawStatus === "SYNCED" ||
+      rawStatus === "ERROR"
+        ? (rawStatus as any)
+        : null;
+    const sellerCode = String(
+      localOverride?.sellerCode ??
+        order.erpSellerCode ??
+        order.erp_seller_code ??
+        erpMeta?.sellerCode ??
+        ""
+    ).trim();
+    const presaleNumber = String(
+      localOverride?.presaleNumber ??
+        order.erpPresaleNumber ??
+        order.erp_presale_number ??
+        erpMeta?.number ??
+        ""
+    ).trim();
+    const errorMsg = String(
+      localOverride?.error ??
+        order.erpPresaleError ??
+        order.erp_presale_error ??
+        erpMeta?.error ??
+        ""
+    ).trim();
+
+    return {
+      status,
+      sellerCode,
+      presaleNumber,
+      errorMsg,
+    };
+  };
+
+  const handleSendOrderToErpPresale = async (order: Order) => {
+    if (!isErpPresaleEnabled || !tenant?.id) return;
+    if (sendingPresaleOrderId === order.id) return;
+
+    const currentInfo = getOrderErpPresaleInfo(order);
+    if (currentInfo.status === "SYNCED") return;
+
+    const inputSellerCode = String(
+      presaleSellerCodeByOrder[order.id] ??
+        currentInfo.sellerCode ??
+        erpOperatorSellerCode ??
+        ""
+    ).trim();
+
+    if (!inputSellerCode) {
+      showLockToast("Informe o Código do Vendedor ERP antes de enviar para a Pré-Venda.");
+      return;
+    }
+
+    setSendingPresaleOrderId(order.id);
+    try {
+      let token = "";
+      try {
+        const raw = localStorage.getItem("ff_session");
+        if (raw) token = JSON.parse(raw)?.access_token || "";
+      } catch (_) {}
+      if (!token) {
+        try {
+          const { supabase } = await import("../services/supabase");
+          const { data } = await supabase.auth.getSession();
+          token = data?.session?.access_token || "";
+        } catch (_) {}
+      }
+
+      const res = await fetch(
+        `/api/v1/tenants/${encodeURIComponent(tenant.id)}/orders/${encodeURIComponent(order.id)}/presale`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-tenant-id": tenant.id,
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+          body: JSON.stringify({ erp_seller_code: inputSellerCode }),
+        }
+      );
+
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 409 || data?.code === "PRESALE_ALREADY_SYNCED") {
+        setPresaleFeedbackByOrder((prev) => ({
+          ...prev,
+          [order.id]: {
+            status: "SYNCED",
+            sellerCode: inputSellerCode,
+            presaleNumber: data?.erpPresaleNumber || currentInfo.presaleNumber || "OK",
+            error: null,
+          },
+        }));
+        return;
+      }
+
+      if (!res.ok || data?.success === false) {
+        throw new Error(data?.error || "Não foi possível enviar o pedido para a fila do ERP.");
+      }
+
+      const sentAt = data.erpPresaleSentAt || new Date().toISOString();
+      setPresaleFeedbackByOrder((prev) => ({
+        ...prev,
+        [order.id]: {
+          status: "PENDING",
+          sellerCode: inputSellerCode,
+          error: null,
+          sentAt,
+        },
+      }));
+
+      onUpdateOrderCustomer(order.id, {
+        erpSellerCode: inputSellerCode,
+        erp_seller_code: inputSellerCode,
+        erpPresaleStatus: "PENDING",
+        erp_presale_status: "PENDING",
+        erpPresaleError: null,
+        erp_presale_error: null,
+        erpPresaleSentAt: sentAt,
+        erp_presale_sent_at: sentAt,
+        customer: {
+          ...(order.customer as any),
+          _erpPresale: {
+            ...((order.customer as any)?._erpPresale || {}),
+            sellerCode: inputSellerCode,
+            status: "PENDING",
+            error: null,
+            sentAt,
+          },
+        } as any,
+      });
+    } catch (err: any) {
+      const errMsg = String(err?.message || "Erro ao enviar para a Pré-Venda do ERP.");
+      setPresaleFeedbackByOrder((prev) => ({
+        ...prev,
+        [order.id]: {
+          status: "ERROR",
+          sellerCode: inputSellerCode,
+          error: errMsg,
+        },
+      }));
+      showLockToast(errMsg);
+    } finally {
+      setSendingPresaleOrderId(null);
+    }
+  };
+
   const getOrderPecInfo = (order: Order | null | undefined) => {
     if (!order) return { requested: false, cleanCpf: "", formattedCpf: "" };
     const cleanCpf = sanitizeCpf(
@@ -1542,6 +1778,45 @@ export const AdminOrderManager: React.FC<AdminOrderManagerProps> = ({
                           <Tag size={12} /> PEC / FIDELIDADE
                         </span>
                       )}
+                      {isErpPresaleEnabled && !isDelivererMode && (() => {
+                        const erpInfo = getOrderErpPresaleInfo(order);
+                        if (erpInfo.status === "PENDING" || erpInfo.status === "PROCESSING") {
+                          return (
+                            <span className="text-[10px] font-black text-amber-800 bg-amber-100 px-2.5 py-1 rounded-md flex items-center gap-1.5 border border-amber-300 whitespace-nowrap">
+                              <Clock size={11} className="shrink-0" />
+                              <span>Na fila do ERP...</span>
+                              {erpInfo.sellerCode && (
+                                <span className="opacity-80">• Vend. {erpInfo.sellerCode}</span>
+                              )}
+                            </span>
+                          );
+                        }
+                        if (erpInfo.status === "SYNCED") {
+                          return (
+                            <span className="text-[10px] font-black text-emerald-800 bg-emerald-100 px-2.5 py-1 rounded-md flex items-center gap-1.5 border border-emerald-300 whitespace-nowrap">
+                              <CheckCircle size={11} className="shrink-0" />
+                              <span>
+                                Pré-Venda ERP #{erpInfo.presaleNumber || "OK"}
+                              </span>
+                              {erpInfo.sellerCode && (
+                                <span className="opacity-80">• Vend. {erpInfo.sellerCode}</span>
+                              )}
+                            </span>
+                          );
+                        }
+                        if (erpInfo.status === "ERROR") {
+                          return (
+                            <span
+                              title={erpInfo.errorMsg || "Falha ao sincronizar com o ERP"}
+                              className="text-[10px] font-black text-red-700 bg-red-100 px-2.5 py-1 rounded-md flex items-center gap-1 border border-red-300 whitespace-nowrap"
+                            >
+                              <AlertTriangle size={11} className="shrink-0" />
+                              <span>Erro ERP</span>
+                            </span>
+                          );
+                        }
+                        return null;
+                      })()}
                     </div>
 
                     <div className="min-w-0">
@@ -1776,6 +2051,125 @@ export const AdminOrderManager: React.FC<AdminOrderManagerProps> = ({
                           </div>
                         )}
                     </div>
+
+                    {isErpPresaleEnabled && !isDelivererMode && order.status !== "cancelled" && (() => {
+                      const erpInfo = getOrderErpPresaleInfo(order);
+                      const isSendingThis = sendingPresaleOrderId === order.id;
+                      const currentInputCode =
+                        presaleSellerCodeByOrder[order.id] !== undefined
+                          ? presaleSellerCodeByOrder[order.id]
+                          : erpInfo.sellerCode || erpOperatorSellerCode || "";
+                      const datalistId = `order-erp-sellers-${order.id}`;
+
+                      if (erpInfo.status === "SYNCED") {
+                        return (
+                          <div className="w-full max-w-md bg-emerald-50 border border-emerald-200 px-3.5 py-2.5 rounded-2xl flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <CheckCircle size={15} className="text-emerald-600 shrink-0" />
+                              <div className="min-w-0">
+                                <p className="text-[11px] font-black uppercase text-emerald-900 truncate">
+                                  Pré-Venda ERP #{erpInfo.presaleNumber || "OK"}
+                                </p>
+                                {erpInfo.sellerCode && (
+                                  <p className="text-[10px] font-bold text-emerald-700">
+                                    Vendedor ERP: {erpInfo.sellerCode}
+                                  </p>
+                                )}
+                              </div>
+                            </div>
+                            <span className="px-2.5 py-1 rounded-lg bg-emerald-100 text-emerald-800 text-[10px] font-black uppercase shrink-0">
+                              Sincronizado
+                            </span>
+                          </div>
+                        );
+                      }
+
+                      if (erpInfo.status === "PENDING" || erpInfo.status === "PROCESSING") {
+                        return (
+                          <div className="w-full max-w-md bg-amber-50 border border-amber-200 px-3.5 py-2.5 rounded-2xl flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <Clock size={15} className="text-amber-700 shrink-0 animate-pulse" />
+                              <div className="min-w-0">
+                                <p className="text-[11px] font-black uppercase text-amber-900 truncate">
+                                  Na fila do ERP...
+                                </p>
+                                {erpInfo.sellerCode && (
+                                  <p className="text-[10px] font-bold text-amber-800">
+                                    Vendedor ERP: {erpInfo.sellerCode}
+                                  </p>
+                                )}
+                              </div>
+                            </div>
+                            <span className="px-2.5 py-1 rounded-lg bg-amber-100 text-amber-800 text-[10px] font-black uppercase shrink-0">
+                              Aguardando Agente
+                            </span>
+                          </div>
+                        );
+                      }
+
+                      return (
+                        <div className="w-full max-w-md bg-indigo-50/70 border border-indigo-200 p-3 rounded-2xl space-y-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[10px] font-black uppercase tracking-wider text-indigo-900">
+                              Pré-Venda ERP
+                            </span>
+                            {erpInfo.status === "ERROR" && (
+                              <span className="text-[10px] font-black text-red-700 bg-red-100 px-2 py-0.5 rounded-md border border-red-200">
+                                Erro ERP
+                              </span>
+                            )}
+                          </div>
+
+                          {erpInfo.status === "ERROR" && erpInfo.errorMsg && (
+                            <div className="text-[11px] font-bold text-red-700 bg-red-50 border border-red-200 rounded-xl px-2.5 py-1.5 leading-snug">
+                              {erpInfo.errorMsg}
+                            </div>
+                          )}
+
+                          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                            <div className="flex-1 min-w-0">
+                              <input
+                                type="text"
+                                list={datalistId}
+                                value={currentInputCode}
+                                onChange={(e) =>
+                                  setPresaleSellerCodeByOrder((prev) => ({
+                                    ...prev,
+                                    [order.id]: e.target.value,
+                                  }))
+                                }
+                                placeholder="Cód. Vendedor (ex: 12)"
+                                maxLength={40}
+                                className="w-full px-3 py-2 bg-white border border-indigo-200 rounded-xl text-xs font-bold text-gray-900 outline-none focus:border-indigo-500"
+                              />
+                              {erpStoreSellers.some((s) => s.erp_seller_code) && (
+                                <datalist id={datalistId}>
+                                  {erpStoreSellers
+                                    .filter((s) => Boolean(s.erp_seller_code))
+                                    .map((s) => (
+                                      <option key={s.id} value={String(s.erp_seller_code)}>
+                                        {s.name} (Cód. {s.erp_seller_code})
+                                      </option>
+                                    ))}
+                                </datalist>
+                              )}
+                            </div>
+                            <button
+                              type="button"
+                              disabled={isSendingThis}
+                              onClick={() => void handleSendOrderToErpPresale(order)}
+                              className="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-[11px] font-black uppercase tracking-wider transition-all active:scale-95 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+                            >
+                              {isSendingThis
+                                ? "Enviando..."
+                                : erpInfo.status === "ERROR"
+                                  ? "Reenviar"
+                                  : "Enviar p/ Pré-Venda"}
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })()}
 
                     {isPdvPreSaleEnabled && getEffectiveOrderStatus(order) === "erro_integracao_pdv" && getOrderErpError(order) && (
                       <div className="w-full max-w-md bg-orange-50 border border-orange-200 text-orange-800 px-4 py-2.5 rounded-2xl text-xs font-bold flex items-start gap-2">

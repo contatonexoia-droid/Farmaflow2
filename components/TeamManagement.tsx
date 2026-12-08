@@ -10,6 +10,7 @@ interface TeamManagementProps {
   tenantName?: string;
   session?: any;
   deliveryHubEnabled?: boolean;
+  erpPresaleEnabled?: boolean;
   networkTenants?: PharmacyConfig[];
 }
 
@@ -97,6 +98,7 @@ export const TeamManagement: React.FC<TeamManagementProps> = ({
   tenantName,
   session,
   deliveryHubEnabled = false,
+  erpPresaleEnabled = false,
 }) => {
   const [activeTab, setActiveTab] = useState<'users' | 'teams'>('users');
   const [team, setTeam] = useState<any[]>([]);
@@ -119,6 +121,7 @@ export const TeamManagement: React.FC<TeamManagementProps> = ({
     vehicle_info: '',
     default_delivery_fee: '',
     allowed_branch_ids: [] as string[],
+    erp_seller_code: '',
   });
   const [formLoading, setFormLoading] = useState(false);
   const [error, setError] = useState('');
@@ -242,6 +245,7 @@ export const TeamManagement: React.FC<TeamManagementProps> = ({
       vehicle_info: '',
       default_delivery_fee: '',
       allowed_branch_ids: [],
+      erp_seller_code: '',
     });
     setError('');
     setIsModalOpen(true);
@@ -265,6 +269,10 @@ export const TeamManagement: React.FC<TeamManagementProps> = ({
       allowed_branch_ids: Array.isArray(userProfile.allowed_branch_ids)
         ? userProfile.allowed_branch_ids
         : [],
+      erp_seller_code:
+        userProfile.erp_seller_code !== undefined && userProfile.erp_seller_code !== null
+          ? String(userProfile.erp_seller_code)
+          : '',
     });
     setError('');
     setIsModalOpen(true);
@@ -306,16 +314,27 @@ export const TeamManagement: React.FC<TeamManagementProps> = ({
             }
           : {};
 
+      const erpSellerExtraPayload = erpPresaleEnabled
+        ? {
+            erp_seller_code:
+              formData.role !== 'courier' && formData.role !== 'delivery_manager'
+                ? formData.erp_seller_code.trim() || null
+                : null,
+          }
+        : {};
+
       const payload = formData.id
         ? {
             full_name: formData.full_name.trim(),
             role: formData.role,
             is_active: formData.is_active,
             ...deliveryExtraPayload,
+            ...erpSellerExtraPayload,
           }
         : {
             ...formData,
             ...deliveryExtraPayload,
+            ...erpSellerExtraPayload,
           };
 
       const res = await fetch(url, {
@@ -466,7 +485,14 @@ export const TeamManagement: React.FC<TeamManagementProps> = ({
                   return (
                     <tr key={t.id} className={`border-b border-gray-50 transition-colors ${!t.is_active ? 'opacity-50 grayscale' : 'hover:bg-gray-50/50'}`}>
                       <td className="py-4 px-6">
-                        <div className="font-bold text-gray-900">{t.full_name}</div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-bold text-gray-900">{t.full_name}</span>
+                          {erpPresaleEnabled && t.erp_seller_code && (
+                            <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-indigo-50 text-indigo-700 border border-indigo-200 text-[10px] font-black uppercase tracking-wide">
+                              Cód. ERP: {t.erp_seller_code}
+                            </span>
+                          )}
+                        </div>
                         <div className="text-xs text-gray-500 font-mono mt-1">{t.email || `${t.id.substring(0, 8)}...`}</div>
                       </td>
                       <td className="py-4 px-6">
@@ -569,6 +595,25 @@ export const TeamManagement: React.FC<TeamManagementProps> = ({
                     ))}
                   </div>
                </div>
+
+               {erpPresaleEnabled && formData.role !== 'courier' && formData.role !== 'delivery_manager' && (
+                 <div className="p-4 bg-indigo-50/60 border border-indigo-200 rounded-2xl space-y-1.5">
+                   <label className="text-[11px] font-black text-indigo-800 uppercase tracking-widest block">
+                     Código de Vendedor ERP (Opcional)
+                   </label>
+                   <input
+                     type="text"
+                     value={formData.erp_seller_code}
+                     onChange={e => setFormData({ ...formData, erp_seller_code: e.target.value })}
+                     placeholder="Ex: 12 ou 045 (código/número do vendedor no ERP)"
+                     maxLength={40}
+                     className="w-full bg-white border border-indigo-200 rounded-xl py-2.5 px-3.5 text-sm font-bold text-gray-800 outline-none focus:border-indigo-500"
+                   />
+                   <p className="text-[11px] text-indigo-700/80 font-medium">
+                     Usado internamente para vincular pré-vendas do Chat e da Webloja a este vendedor no ERP. Nunca é exibido ao cliente.
+                   </p>
+                 </div>
+               )}
 
                {deliveryHubEnabled && formData.role === 'courier' && (
                  <div className="p-4 bg-amber-50/60 border border-amber-200 rounded-2xl space-y-3">

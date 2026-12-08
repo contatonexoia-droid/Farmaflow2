@@ -194,7 +194,19 @@ export interface Order {
   delivery_failure_reason?: string;
   pixPaymentMode?: PixPaymentMode;
   pix_payment_mode?: PixPaymentMode;
+  erpSellerCode?: string;
+  erp_seller_code?: string;
+  erpPresaleStatus?: ErpPresaleStatus | null;
+  erp_presale_status?: ErpPresaleStatus | null;
+  erpPresaleNumber?: string | null;
+  erp_presale_number?: string | null;
+  erpPresaleError?: string | null;
+  erp_presale_error?: string | null;
+  erpPresaleSentAt?: string | null;
+  erp_presale_sent_at?: string | null;
 }
+
+export type ErpPresaleStatus = "PENDING" | "PROCESSING" | "SYNCED" | "ERROR";
 
 export const isOrderDelivered = (order?: Partial<Order> | Record<string, any> | null): boolean => {
   if (!order) return false;
@@ -467,6 +479,8 @@ export interface PharmacyConfig {
   delivery_sla_minutes?: number;
   deliveryNetworkId?: string;
   delivery_network_id?: string;
+  erpPresaleEnabled?: boolean;
+  erp_presale_enabled?: boolean;
   latitude?: number;
   longitude?: number;
   updatedAt?: string;

@@ -59,6 +59,8 @@ export interface ChatOrderDraft {
   cpf: string;
   observation: string;
   sendWhatsappSummary: boolean;
+  erpSellerCode?: string;
+  sendToErpPresale?: boolean;
 }
 
 export const createEmptyChatOrderDraft = (
@@ -89,6 +91,8 @@ export const createEmptyChatOrderDraft = (
   cpf: '',
   observation: '',
   sendWhatsappSummary: true,
+  erpSellerCode: '',
+  sendToErpPresale: true,
 });
 
 interface ChatCheckoutStoreConfig {
@@ -100,6 +104,15 @@ interface ChatCheckoutStoreConfig {
   pecLoyaltyNotice?: string;
   pixKey?: string;
   pixKeyType?: string;
+  erpPresaleEnabled?: boolean;
+  operatorErpSellerCode?: string;
+  isManager?: boolean;
+  sellers?: Array<{
+    id: string;
+    name: string;
+    role: string;
+    erp_seller_code: string | null;
+  }>;
 }
 
 interface ChatOrderTabProps {
@@ -293,6 +306,31 @@ export const ChatOrderTab: React.FC<ChatOrderTabProps> = ({
     tenant?.pecLoyaltyNotice ||
     tenant?.pec_loyalty_notice ||
     '';
+
+  const effectiveErpPresaleEnabled = Boolean(
+    storeConfig?.erpPresaleEnabled ??
+      tenant?.erpPresaleEnabled ??
+      tenant?.erp_presale_enabled ??
+      false
+  );
+
+  const erpSellersDatalistId = useMemo(
+    () => `chat-erp-sellers-${conversationId || 'default'}`,
+    [conversationId]
+  );
+
+  // Auto-preenche o código do vendedor ERP do operador logado quando disponível
+  useEffect(() => {
+    if (!effectiveErpPresaleEnabled) return;
+    const opCode = String(storeConfig?.operatorErpSellerCode || '').trim();
+    if (opCode && !String(latestDraftRef.current.erpSellerCode || '').trim()) {
+      onUpdateDraft((prev) => ({
+        ...prev,
+        erpSellerCode: prev.erpSellerCode?.trim() ? prev.erpSellerCode : opCode,
+        sendToErpPresale: prev.sendToErpPresale ?? true,
+      }));
+    }
+  }, [effectiveErpPresaleEnabled, storeConfig?.operatorErpSellerCode]);
 
   const discountAmount = useMemo(() => {
     if (draft.discountMode === 'coupon' && draft.appliedCoupon) {
@@ -765,6 +803,18 @@ export const ChatOrderTab: React.FC<ChatOrderTabProps> = ({
       }
     }
 
+    const shouldSendErpPresale = Boolean(
+      effectiveErpPresaleEnabled && draft.sendToErpPresale !== false
+    );
+    const resolvedErpSellerCode = effectiveErpPresaleEnabled
+      ? String(draft.erpSellerCode || storeConfig?.operatorErpSellerCode || '').trim()
+      : '';
+
+    if (shouldSendErpPresale && !resolvedErpSellerCode) {
+      toast.error('Informe o Código de Vendedor (ERP) para enviar à Pré-Venda do ERP.');
+      return;
+    }
+
     setIsSubmitting(true);
     try {
       const headers = await getAuthHeaders();
@@ -816,6 +866,12 @@ export const ChatOrderTab: React.FC<ChatOrderTabProps> = ({
               : undefined,
           observation: draft.observation.trim() || undefined,
           sendWhatsappSummary: draft.sendWhatsappSummary,
+          ...(effectiveErpPresaleEnabled
+            ? {
+                erpSellerCode: resolvedErpSellerCode || undefined,
+                sendToErpPresale: shouldSendErpPresale,
+              }
+            : {}),
         }),
       });
 
@@ -1453,6 +1509,60 @@ export const ChatOrderTab: React.FC<ChatOrderTabProps> = ({
               />
             </div>
           )}
+        </div>
+      )}
+
+      {/* 6.5. Pré-Venda ERP (estritamente quando erp_presale_enabled === true na loja; 100% invisível ao cliente) */}
+      {effectiveErpPresaleEnabled && (
+        <div className="p-2.5 rounded-xl border border-indigo-200 bg-indigo-50/70 space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[10px] font-black uppercase tracking-wider text-indigo-900">
+              Pré-Venda ERP (Interno)
+            </span>
+            <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-700 border border-indigo-200">
+              Invisível p/ cliente
+            </span>
+          </div>
+
+          <div className="space-y-1">
+            <label className="block text-[10px] font-bold text-indigo-900 uppercase">
+              Cód. Vendedor (ERP) {draft.sendToErpPresale !== false ? '*' : ''}
+            </label>
+            <input
+              type="text"
+              list={erpSellersDatalistId}
+              value={draft.erpSellerCode ?? ''}
+              onChange={(e) =>
+                onUpdateDraft((p) => ({ ...p, erpSellerCode: e.target.value }))
+              }
+              placeholder="Ex: 12"
+              maxLength={40}
+              className="w-full px-2.5 py-1.5 text-xs bg-white border border-indigo-300 rounded-lg font-bold text-gray-900 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+            />
+            {Array.isArray(storeConfig?.sellers) && storeConfig!.sellers.some((s) => s.erp_seller_code) && (
+              <datalist id={erpSellersDatalistId}>
+                {storeConfig!.sellers
+                  .filter((s) => Boolean(s.erp_seller_code))
+                  .map((s) => (
+                    <option key={s.id} value={String(s.erp_seller_code)}>
+                      {s.name} (Cód. {s.erp_seller_code})
+                    </option>
+                  ))}
+              </datalist>
+            )}
+          </div>
+
+          <label className="flex items-center gap-2 text-[11px] font-bold text-indigo-950 cursor-pointer pt-0.5">
+            <input
+              type="checkbox"
+              checked={draft.sendToErpPresale !== false}
+              onChange={(e) =>
+                onUpdateDraft((p) => ({ ...p, sendToErpPresale: e.target.checked }))
+              }
+              className="rounded text-indigo-600 focus:ring-indigo-500"
+            />
+            <span>Enviar para Pré-Venda do ERP ao finalizar</span>
+          </label>
         </div>
       )}
 

@@ -272,6 +272,7 @@ const [editData, setEditData] = useState<Partial<PharmacyConfig>>({
     deliveryHubEnabled: false,
     deliverySlaMinutes: 45,
     deliveryNetworkId: '',
+    erpPresaleEnabled: false,
     latitude: undefined,
     longitude: undefined,
   });
@@ -760,6 +761,7 @@ const [editData, setEditData] = useState<Partial<PharmacyConfig>>({
         deliveryHubEnabled: Boolean(tenant.deliveryHubEnabled ?? tenant.delivery_hub_enabled ?? false),
         deliverySlaMinutes: Number(tenant.deliverySlaMinutes ?? tenant.delivery_sla_minutes ?? 45) || 45,
         deliveryNetworkId: String(tenant.deliveryNetworkId ?? tenant.delivery_network_id ?? ''),
+        erpPresaleEnabled: Boolean(tenant.erpPresaleEnabled ?? tenant.erp_presale_enabled ?? false),
         latitude: tenant.latitude,
         longitude: tenant.longitude,
     });
@@ -970,6 +972,8 @@ const [editData, setEditData] = useState<Partial<PharmacyConfig>>({
           delivery_sla_minutes: Number(editData.deliverySlaMinutes) > 0 ? Math.round(Number(editData.deliverySlaMinutes)) : 45,
           deliveryNetworkId: String(editData.deliveryNetworkId ?? '').trim(),
           delivery_network_id: String(editData.deliveryNetworkId ?? '').trim(),
+          erpPresaleEnabled: Boolean(editData.erpPresaleEnabled),
+          erp_presale_enabled: Boolean(editData.erpPresaleEnabled),
           ...(editData.latitude !== undefined && editData.latitude !== null && String(editData.latitude).trim() !== '' ? { latitude: Number(editData.latitude) } : {}),
           ...(editData.longitude !== undefined && editData.longitude !== null && String(editData.longitude).trim() !== '' ? { longitude: Number(editData.longitude) } : {}),
         };
@@ -1458,7 +1462,7 @@ const [editData, setEditData] = useState<Partial<PharmacyConfig>>({
 
         <button 
             onClick={() => {
-              setEditData({ name: '', whatsapp: '', primaryColor: '#059669', secondaryColor: '#047857', accentColor: '#10b981', id: '', logo: '', admin_email: '', admin_password: '', isBlocked: false, licenseExpiration: '', type: 'PHARMACY', store_type: 'drogaria', storeType: 'drogaria', erpUrl: '', erpType: '', cnpj: '', fullAddress: '', corporateEmail: '', isNetworkMaster: false, networkId: '', pecLoyaltyEnabled: false, pecLoyaltyName: DEFAULT_PEC_LOYALTY_NAME, pecLoyaltyNotice: DEFAULT_PEC_LOYALTY_NOTICE, deliveryHubEnabled: false, deliverySlaMinutes: 45, deliveryNetworkId: '', latitude: undefined, longitude: undefined });
+              setEditData({ name: '', whatsapp: '', primaryColor: '#059669', secondaryColor: '#047857', accentColor: '#10b981', id: '', logo: '', admin_email: '', admin_password: '', isBlocked: false, licenseExpiration: '', type: 'PHARMACY', store_type: 'drogaria', storeType: 'drogaria', erpUrl: '', erpType: '', cnpj: '', fullAddress: '', corporateEmail: '', isNetworkMaster: false, networkId: '', pecLoyaltyEnabled: false, pecLoyaltyName: DEFAULT_PEC_LOYALTY_NAME, pecLoyaltyNotice: DEFAULT_PEC_LOYALTY_NOTICE, deliveryHubEnabled: false, deliverySlaMinutes: 45, deliveryNetworkId: '', erpPresaleEnabled: false, latitude: undefined, longitude: undefined });
               setIsNewTenant(true);
               setIsEditing(true);
               setAttemptedSave(false);
@@ -2223,6 +2227,35 @@ const [editData, setEditData] = useState<Partial<PharmacyConfig>>({
                             </div>
                           </div>
                         )}
+                    </div>
+
+                    {/* Integração Pré-Venda ERP (Inovafarma via agent-sync) - Exclusivo Super Admin */}
+                    <div className="bg-gradient-to-r from-indigo-50 via-white to-sky-50 p-5 rounded-2xl border-2 border-indigo-200 space-y-3 shadow-sm">
+                        <label className="flex items-center gap-4 cursor-pointer group">
+                            <div className="relative">
+                                <input
+                                  type="checkbox"
+                                  className="sr-only"
+                                  checked={editData.erpPresaleEnabled || false}
+                                  onChange={e => setEditData({
+                                    ...editData,
+                                    erpPresaleEnabled: e.target.checked,
+                                  })}
+                                />
+                                <div className={`block w-14 h-8 rounded-full transition-colors ${editData.erpPresaleEnabled ? 'bg-indigo-600' : 'bg-gray-300'}`}></div>
+                                <div className={`absolute left-1 top-1 bg-white w-6 h-6 rounded-full transition-transform ${editData.erpPresaleEnabled ? 'transform translate-x-6' : ''}`}></div>
+                            </div>
+                            <div className="flex-1">
+                                <div className="flex flex-wrap items-center gap-2">
+                                    <span className="p-1 rounded-lg bg-indigo-100 text-indigo-700"><Database size={16} /></span>
+                                    <p className="font-bold text-gray-900 text-sm group-hover:text-indigo-800 transition-colors">Integração Pré-Venda ERP (agent-sync)</p>
+                                    <span className="text-[9px] font-black bg-indigo-600 text-white px-2 py-0.5 rounded-full uppercase tracking-wider">Exclusivo Super Admin</span>
+                                </div>
+                                <p className="text-xs text-gray-600 mt-1">
+                                    Habilita o Código de Vendedor ERP para os colaboradores desta loja, o envio automático de pedidos do Chat para a fila de Pré-Venda do ERP e o botão de envio rápido na aba Pedidos.
+                                </p>
+                            </div>
+                        </label>
                     </div>
                 </div>
 

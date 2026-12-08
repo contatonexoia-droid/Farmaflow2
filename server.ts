@@ -887,6 +887,14 @@ app.put("/api/v1/tenants/:id/orders", async (req, res) => {
         ...("pixPaymentMode" in incomingCust
           ? { pixPaymentMode: incomingCust.pixPaymentMode }
           : {}),
+        ...(existingCust._erpPresale || incomingCust._erpPresale
+          ? {
+              _erpPresale: {
+                ...(existingCust._erpPresale || {}),
+                ...(incomingCust._erpPresale || {}),
+              },
+            }
+          : {}),
         _deliveryHub: {
           ...existingHub,
           ...incomingHub,
@@ -928,23 +936,45 @@ app.put("/api/v1/tenants/:id/orders", async (req, res) => {
       return preserved;
     };
 
-    const normalizeOrderPixPersistence = (row: any): any => {
+    const normalizeOrderPixPersistence = (row: any, existing?: any): any => {
       if (!row || typeof row !== "object") return row;
+      const existingCust =
+        existing?.customer && typeof existing.customer === "object" ? existing.customer : {};
       const cust = row.customer && typeof row.customer === "object" ? { ...row.customer } : {};
+      if (existingCust._erpPresale || cust._erpPresale) {
+        cust._erpPresale = {
+          ...(existingCust._erpPresale || {}),
+          ...(cust._erpPresale || {}),
+        };
+      }
       const pm = cust.paymentMethod ?? row.payment_method;
+      const erpCols: Record<string, any> = {};
+      for (const col of [
+        "erp_seller_code",
+        "erp_presale_status",
+        "erp_presale_number",
+        "erp_presale_error",
+        "erp_presale_sent_at",
+      ]) {
+        if (row[col] !== undefined) {
+          erpCols[col] = row[col];
+        } else if (existing && existing[col] !== undefined) {
+          erpCols[col] = existing[col];
+        }
+      }
       if (isPixPaymentMethod(pm)) {
         const mode =
           normalizePixPaymentMode(row.pix_payment_mode ?? row.pixPaymentMode ?? cust.pixPaymentMode) ??
           "pix_paid";
         cust.pixPaymentMode = mode;
-        const copy = { ...row, customer: cust, pix_payment_mode: mode };
+        const copy = { ...row, ...erpCols, customer: cust, pix_payment_mode: mode };
         delete (copy as any).pixPaymentMode;
         return copy;
       }
       if ("pixPaymentMode" in cust) {
         delete cust.pixPaymentMode;
       }
-      const copy = { ...row, customer: cust, pix_payment_mode: null };
+      const copy = { ...row, ...erpCols, customer: cust, pix_payment_mode: null };
       delete (copy as any).pixPaymentMode;
       return copy;
     };
@@ -961,11 +991,11 @@ app.put("/api/v1/tenants/:id/orders", async (req, res) => {
           continue;
         }
         allowedOrders.push(
-          normalizeOrderPixPersistence(preserveDeliveredOrderImmutableFields(existing, incoming)),
+          normalizeOrderPixPersistence(preserveDeliveredOrderImmutableFields(existing, incoming), existing),
         );
         continue;
       }
-      allowedOrders.push(normalizeOrderPixPersistence(incoming));
+      allowedOrders.push(normalizeOrderPixPersistence(incoming, existing));
     }
 
     if (lockedDeliveredAttemptIds.length > 0 && allowedOrders.length === 0) {
@@ -988,6 +1018,7 @@ app.put("/api/v1/tenants/:id/orders", async (req, res) => {
       removePecCols: boolean,
       removeDeliveryCols: boolean,
       removePixModeCol: boolean,
+      removeErpPresaleCols: boolean,
       removeDeliveredStatus: boolean
     ) => {
       if (!row || typeof row !== "object") return row;
@@ -1005,6 +1036,13 @@ app.put("/api/v1/tenants/:id/orders", async (req, res) => {
       }
       if (removePixModeCol) {
         delete copy.pix_payment_mode;
+      }
+      if (removeErpPresaleCols) {
+        delete copy.erp_seller_code;
+        delete copy.erp_presale_status;
+        delete copy.erp_presale_number;
+        delete copy.erp_presale_error;
+        delete copy.erp_presale_sent_at;
       }
       if (removeDeliveredStatus && String(copy.status || "").toLowerCase() === "delivered") {
         copy.status = "dispatched";
@@ -1029,7 +1067,12 @@ app.put("/api/v1/tenants/:id/orders", async (req, res) => {
           msg.includes("delivered_at") ||
           msg.includes("delivery_status") ||
           msg.includes("entrega_finalizada") ||
-          msg.includes("pix_payment_mode")) &&
+          msg.includes("pix_payment_mode") ||
+          msg.includes("erp_seller_code") ||
+          msg.includes("erp_presale_status") ||
+          msg.includes("erp_presale_number") ||
+          msg.includes("erp_presale_error") ||
+          msg.includes("erp_presale_sent_at")) &&
           (msg.includes("column") || msg.includes("schema cache") || msg.includes("does not exist")));
       const isStatusCheckErr =
         code === "23514" || msg.includes("check constraint");
@@ -1050,6 +1093,14 @@ app.put("/api/v1/tenants/:id/orders", async (req, res) => {
           code === "PGRST204";
         const removePixModeCol =
           msg.includes("pix_payment_mode") || code === "42703" || code === "PGRST204";
+        const removeErpPresaleCols =
+          msg.includes("erp_seller_code") ||
+          msg.includes("erp_presale_status") ||
+          msg.includes("erp_presale_number") ||
+          msg.includes("erp_presale_error") ||
+          msg.includes("erp_presale_sent_at") ||
+          code === "42703" ||
+          code === "PGRST204";
         const sanitizedPayload = Array.isArray(guardedDbOrders)
           ? guardedDbOrders.map((r: any) =>
               stripMissingOrderCols(
@@ -1059,6 +1110,7 @@ app.put("/api/v1/tenants/:id/orders", async (req, res) => {
                 removePecCols,
                 removeDeliveryCols,
                 removePixModeCol,
+                removeErpPresaleCols,
                 isStatusCheckErr
               )
             )
@@ -1069,6 +1121,7 @@ app.put("/api/v1/tenants/:id/orders", async (req, res) => {
               removePecCols,
               removeDeliveryCols,
               removePixModeCol,
+              removeErpPresaleCols,
               isStatusCheckErr
             );
         const { error: retryError } = await supabaseAdmin
@@ -4319,10 +4372,11 @@ app.get("/api/v1/team/users", checkTenantAccess, async (req, res) => {
     const rawUsers = users || [];
     const needsAuthFallback = rawUsers.some(
       (u: any) =>
-        ["delivery_manager", "courier"].includes(String(u.role || "").toLowerCase()) &&
-        u.phone === undefined &&
-        u.vehicle_info === undefined &&
-        u.allowed_branch_ids === undefined
+        u.erp_seller_code === undefined ||
+        (["delivery_manager", "courier"].includes(String(u.role || "").toLowerCase()) &&
+          u.phone === undefined &&
+          u.vehicle_info === undefined &&
+          u.allowed_branch_ids === undefined)
     );
 
     const authMetaByUserId = new Map<string, any>();
@@ -4354,6 +4408,12 @@ app.get("/api/v1/team/users", checkTenantAccess, async (req, res) => {
           : Array.isArray(rawAllowed)
             ? rawAllowed
             : null;
+      const resolvedErpSellerCode =
+        u.erp_seller_code !== undefined && u.erp_seller_code !== null
+          ? String(u.erp_seller_code).trim() || null
+          : meta.erp_seller_code !== undefined && meta.erp_seller_code !== null
+            ? String(meta.erp_seller_code).trim() || null
+            : null;
       return {
         id: u.id,
         supabase_user_id: u.supabase_user_id,
@@ -4367,6 +4427,7 @@ app.get("/api/v1/team/users", checkTenantAccess, async (req, res) => {
         vehicle_info: u.vehicle_info ?? meta.vehicle_info ?? null,
         default_delivery_fee: u.default_delivery_fee ?? meta.default_delivery_fee ?? null,
         allowed_branch_ids: safeAllowed && safeAllowed.length > 0 ? safeAllowed : null,
+        erp_seller_code: resolvedErpSellerCode,
       };
     });
 
@@ -4491,6 +4552,7 @@ app.post("/api/v1/team/users", checkTenantAccess, async (req, res) => {
       vehicle_info,
       default_delivery_fee,
       allowed_branch_ids,
+      erp_seller_code,
     } = req.body;
     
     if (!email || !password || !full_name || !role) {
@@ -4521,6 +4583,10 @@ app.post("/api/v1/team/users", checkTenantAccess, async (req, res) => {
       default_delivery_fee !== undefined && default_delivery_fee !== null && default_delivery_fee !== ""
         ? Number(default_delivery_fee)
         : null;
+    const cleanErpSellerCode =
+      erp_seller_code !== undefined && erp_seller_code !== null
+        ? String(erp_seller_code).trim().slice(0, 40) || null
+        : null;
     let cleanAllowedBranches: string[] | null = null;
     if (isDeliveryRoleRequested && cleanRole === "delivery_manager" && Array.isArray(allowed_branch_ids)) {
       const { branches } = await resolveDeliveryNetworkTenants(supabaseAdmin, String(cleanStoreId || ""));
@@ -4548,6 +4614,7 @@ app.post("/api/v1/team/users", checkTenantAccess, async (req, res) => {
         ...(cleanVehicleInfo ? { vehicle_info: cleanVehicleInfo } : {}),
         ...(cleanDefaultFee !== null && Number.isFinite(cleanDefaultFee) ? { default_delivery_fee: cleanDefaultFee } : {}),
         ...(cleanAllowedBranches ? { allowed_branch_ids: cleanAllowedBranches } : {}),
+        ...(cleanErpSellerCode ? { erp_seller_code: cleanErpSellerCode } : {}),
       }
     });
 
@@ -4603,6 +4670,7 @@ app.post("/api/v1/team/users", checkTenantAccess, async (req, res) => {
       ...(cleanVehicleInfo !== null ? { vehicle_info: cleanVehicleInfo } : {}),
       ...(cleanDefaultFee !== null && Number.isFinite(cleanDefaultFee) ? { default_delivery_fee: cleanDefaultFee } : {}),
       ...(cleanAllowedBranches !== null ? { allowed_branch_ids: cleanAllowedBranches } : {}),
+      ...(cleanErpSellerCode !== null ? { erp_seller_code: cleanErpSellerCode } : {}),
     };
 
     let { error: userError } = await supabaseAdmin
@@ -4646,6 +4714,7 @@ app.patch("/api/v1/team/users/:id", checkTenantAccess, async (req, res) => {
       vehicle_info,
       default_delivery_fee,
       allowed_branch_ids,
+      erp_seller_code,
     } = req.body;
 
     const { data: existingMember } = await supabaseAdmin
@@ -4687,6 +4756,10 @@ app.patch("/api/v1/team/users/:id", checkTenantAccess, async (req, res) => {
         default_delivery_fee !== null && default_delivery_fee !== "" && Number.isFinite(Number(default_delivery_fee))
           ? Number(default_delivery_fee)
           : null;
+    }
+    if (erp_seller_code !== undefined) {
+      optionalFields.erp_seller_code =
+        erp_seller_code !== null ? String(erp_seller_code).trim().slice(0, 40) || null : null;
     }
     if (allowed_branch_ids !== undefined) {
       if (Array.isArray(allowed_branch_ids)) {
@@ -8774,6 +8847,35 @@ app.post("/api/v1/tenants/admin", async (req, res) => {
     enrichedPayload.whatsapp_auto_send_order = requestedWhatsappAutoSendOrder;
     enrichedPayload.order_notification_whatsapp = requestedOrderNotificationWhatsapp;
 
+    const existingErpPresaleEnabled = Boolean(
+      existingTenantRow?.erp_presale_enabled ??
+        existingTenantRow?.smart_banners?._erpPresale?.enabled ??
+        false
+    );
+    const requestedErpPresaleEnabledRaw =
+      enrichedPayload.erp_presale_enabled !== undefined
+        ? enrichedPayload.erp_presale_enabled
+        : enrichedPayload.erpPresaleEnabled !== undefined
+          ? enrichedPayload.erpPresaleEnabled
+          : enrichedPayload.smart_banners?._erpPresale?.enabled;
+    const requestedErpPresaleEnabled =
+      requestedErpPresaleEnabledRaw !== undefined
+        ? Boolean(requestedErpPresaleEnabledRaw)
+        : existingErpPresaleEnabled;
+
+    if (!isCallerSuperAdmin && requestedErpPresaleEnabled && !existingErpPresaleEnabled) {
+      return res.status(403).json({
+        error: "Apenas o Super Admin pode ativar a integração de Pré-Venda ERP.",
+      });
+    }
+
+    const finalErpPresaleEnabled = isCallerSuperAdmin
+      ? requestedErpPresaleEnabled
+      : existingErpPresaleEnabled;
+
+    delete enrichedPayload.erpPresaleEnabled;
+    enrichedPayload.erp_presale_enabled = finalErpPresaleEnabled;
+
     enrichedPayload.smart_banners = {
       ...(existingTenantRow?.smart_banners && typeof existingTenantRow.smart_banners === "object"
         ? existingTenantRow.smart_banners
@@ -8798,6 +8900,9 @@ app.post("/api/v1/tenants/admin", async (req, res) => {
         enabled: finalPecEnabled,
         name: finalPecName,
         notice: finalPecNotice,
+      },
+      _erpPresale: {
+        enabled: finalErpPresaleEnabled,
       },
       _erpCredentials: {
         ...existingCredsFromTenant,
@@ -8830,6 +8935,7 @@ app.post("/api/v1/tenants/admin", async (req, res) => {
       delete copy.pec_loyalty_enabled;
       delete copy.pec_loyalty_name;
       delete copy.pec_loyalty_notice;
+      delete copy.erp_presale_enabled;
       delete copy.whatsapp_auto_send_order;
       delete copy.order_notification_whatsapp;
       delete copy.opening_time_weekdays;
@@ -10305,7 +10411,7 @@ const authenticateIntegration = async (
   // Busca o tenant pela integration_token usando supabaseAdmin (ignora bloqueios de RLS)
   const { data: tenant, error } = await supabaseAdmin
     .from("tenants")
-    .select("id, name, integration_token, ignore_erp_prices, erp_url, erp_type")
+    .select("*")
     .eq("integration_token", rawKey)
     .maybeSingle();
 
@@ -10313,7 +10419,7 @@ const authenticateIntegration = async (
     // Fallback: permite usar o próprio ID do tenant caso configurado como chave em testes
     const { data: tenantById, error: errById } = await supabaseAdmin
       .from("tenants")
-      .select("id, name, integration_token, ignore_erp_prices, erp_url, erp_type")
+      .select("*")
       .eq("id", rawKey)
       .maybeSingle();
 
@@ -10331,6 +10437,333 @@ const authenticateIntegration = async (
   (req as any).tenant = tenant;
   next();
 };
+
+function isTenantErpPresaleEnabled(tenantRow: any): boolean {
+  if (!tenantRow || typeof tenantRow !== "object") return false;
+  return Boolean(
+    tenantRow.erp_presale_enabled ??
+      tenantRow.erpPresaleEnabled ??
+      tenantRow.smart_banners?._erpPresale?.enabled ??
+      false
+  );
+}
+
+async function mirrorErpPresaleStateToOrder(
+  orderId: string,
+  tenantId: string,
+  patch: {
+    erpSellerCode?: string | null;
+    status: "PENDING" | "PROCESSING" | "SYNCED" | "ERROR";
+    presaleNumber?: string | null;
+    errorMessage?: string | null;
+    sentAt?: string | null;
+    origin?: "CHAT" | "STOREFRONT";
+  }
+): Promise<void> {
+  try {
+    const { data: existingOrder } = await supabaseAdmin
+      .from("orders")
+      .select("id, tenant_id, customer")
+      .eq("tenant_id", tenantId)
+      .eq("id", orderId)
+      .maybeSingle();
+
+    const existingCust =
+      existingOrder?.customer && typeof existingOrder.customer === "object"
+        ? { ...existingOrder.customer }
+        : {};
+    const prevErp =
+      existingCust._erpPresale && typeof existingCust._erpPresale === "object"
+        ? { ...existingCust._erpPresale }
+        : {};
+
+    const nextErp: Record<string, any> = {
+      ...prevErp,
+      status: patch.status,
+      updatedAt: new Date().toISOString(),
+    };
+    if (patch.erpSellerCode !== undefined) nextErp.sellerCode = patch.erpSellerCode;
+    if (patch.presaleNumber !== undefined) nextErp.number = patch.presaleNumber;
+    if (patch.errorMessage !== undefined) nextErp.error = patch.errorMessage;
+    if (patch.sentAt !== undefined) nextErp.sentAt = patch.sentAt;
+    if (patch.origin !== undefined) nextErp.origin = patch.origin;
+
+    const nextCust = {
+      ...existingCust,
+      _erpPresale: nextErp,
+    };
+
+    const fullOrderPatch: Record<string, any> = {
+      customer: nextCust,
+      erp_presale_status: patch.status,
+    };
+    if (patch.erpSellerCode !== undefined) fullOrderPatch.erp_seller_code = patch.erpSellerCode;
+    if (patch.presaleNumber !== undefined) fullOrderPatch.erp_presale_number = patch.presaleNumber;
+    if (patch.errorMessage !== undefined) fullOrderPatch.erp_presale_error = patch.errorMessage;
+    if (patch.sentAt !== undefined) fullOrderPatch.erp_presale_sent_at = patch.sentAt;
+
+    const { error: updErr } = await supabaseAdmin
+      .from("orders")
+      .update(fullOrderPatch)
+      .eq("tenant_id", tenantId)
+      .eq("id", orderId);
+
+    if (
+      updErr &&
+      (updErr.code === "42703" ||
+        updErr.code === "PGRST204" ||
+        /does not exist|Could not find|schema cache/i.test(String(updErr.message || "")))
+    ) {
+      await supabaseAdmin
+        .from("orders")
+        .update({ customer: nextCust })
+        .eq("tenant_id", tenantId)
+        .eq("id", orderId);
+    }
+  } catch (err: any) {
+    console.warn("[ERP Presale Mirror Order] Aviso:", err?.message || err);
+  }
+}
+
+// ============================================================================
+// AGENT-SYNC: FILA DE PRÉ-VENDA ERP (POLLING + ACK ISOLADO POR TENANT)
+// ============================================================================
+app.get(
+  [
+    "/api/v1/agent/presale-queue",
+    "/api/agent/presale-queue",
+    "/api/v1/integration/presale-queue",
+    "/api/integration/presale-queue",
+  ],
+  authenticateIntegration,
+  async (req, res) => {
+    try {
+      const tenantId = String((req as any).tenantId || "").trim();
+      const tenantRow = (req as any).tenant || {};
+      if (!tenantId) {
+        return res.status(401).json({ success: false, error: "Tenant não identificado para esta chave." });
+      }
+
+      if (!isTenantErpPresaleEnabled(tenantRow)) {
+        return res.status(200).json({
+          success: true,
+          enabled: false,
+          items: [],
+        });
+      }
+
+      const staleLockCutoffMs = Date.now() - 3 * 60 * 1000;
+      const { data: candidates, error: queueErr } = await supabaseAdmin
+        .from("erp_presale_queue")
+        .select("*")
+        .eq("tenant_id", tenantId)
+        .in("status", ["PENDING", "PROCESSING"])
+        .order("created_at", { ascending: true })
+        .limit(40);
+
+      if (queueErr) {
+        if (
+          queueErr.code === "42P01" ||
+          queueErr.code === "PGRST205" ||
+          /does not exist|relation .* does not exist|schema cache/i.test(String(queueErr.message || ""))
+        ) {
+          return res.status(200).json({ success: true, enabled: true, items: [] });
+        }
+        return res.status(500).json({ success: false, error: queueErr.message || "Erro ao consultar fila de pré-venda." });
+      }
+
+      const eligible = (candidates || [])
+        .filter((row: any) => {
+          const st = String(row.status || "").toUpperCase();
+          if (st === "PENDING") return true;
+          if (st === "PROCESSING") {
+            if (!row.locked_at) return true;
+            const lockedTs = new Date(row.locked_at).getTime();
+            return Number.isNaN(lockedTs) || lockedTs < staleLockCutoffMs;
+          }
+          return false;
+        })
+        .slice(0, 10);
+
+      const nowIso = new Date().toISOString();
+      const claimedItems: any[] = [];
+
+      for (const row of eligible) {
+        const nextAttempts = (Number(row.attempts) || 0) + 1;
+        const { data: updatedRow, error: claimErr } = await supabaseAdmin
+          .from("erp_presale_queue")
+          .update({
+            status: "PROCESSING",
+            locked_at: nowIso,
+            attempts: nextAttempts,
+            updated_at: nowIso,
+          })
+          .eq("id", row.id)
+          .eq("tenant_id", tenantId)
+          .select("*")
+          .maybeSingle();
+
+        if (!claimErr && updatedRow) {
+          claimedItems.push(updatedRow);
+          await mirrorErpPresaleStateToOrder(String(updatedRow.order_id), tenantId, {
+            erpSellerCode: updatedRow.erp_seller_code,
+            status: "PROCESSING",
+          });
+        }
+      }
+
+      return res.status(200).json({
+        success: true,
+        enabled: true,
+        items: claimedItems,
+      });
+    } catch (err: any) {
+      console.error("[Agent Presale Queue GET] Error:", err);
+      return res.status(500).json({
+        success: false,
+        error: err?.message || "Erro interno ao buscar fila de pré-venda do ERP.",
+      });
+    }
+  }
+);
+
+app.post(
+  [
+    "/api/v1/agent/presale-queue/:queueId/ack",
+    "/api/agent/presale-queue/:queueId/ack",
+    "/api/v1/integration/presale-queue/:queueId/ack",
+    "/api/integration/presale-queue/:queueId/ack",
+  ],
+  authenticateIntegration,
+  async (req, res) => {
+    try {
+      const tenantId = String((req as any).tenantId || "").trim();
+      const queueId = String(req.params.queueId || "").trim();
+      if (!tenantId || !queueId) {
+        return res.status(400).json({ success: false, error: "Parâmetros inválidos." });
+      }
+
+      let { data: queueRow, error: findErr } = await supabaseAdmin
+        .from("erp_presale_queue")
+        .select("*")
+        .eq("tenant_id", tenantId)
+        .eq("id", queueId)
+        .maybeSingle();
+
+      if ((!queueRow || findErr) && queueId) {
+        const byOrder = await supabaseAdmin
+          .from("erp_presale_queue")
+          .select("*")
+          .eq("tenant_id", tenantId)
+          .eq("order_id", queueId)
+          .maybeSingle();
+        if (byOrder.data) {
+          queueRow = byOrder.data;
+          findErr = null;
+        }
+      }
+
+      if (findErr || !queueRow) {
+        return res.status(404).json({
+          success: false,
+          error: "Registro de pré-venda não encontrado para esta farmácia.",
+        });
+      }
+
+      const body = req.body || {};
+      const isOk = Boolean(body.ok ?? body.success);
+      const nowIso = new Date().toISOString();
+
+      if (isOk) {
+        const cleanPresaleNumber =
+          String(
+            body.erp_presale_number ??
+              body.erpPresaleNumber ??
+              body.presale_number ??
+              body.numero_prevenda ??
+              ""
+          )
+            .trim()
+            .slice(0, 60) || "OK";
+
+        const { error: updErr } = await supabaseAdmin
+          .from("erp_presale_queue")
+          .update({
+            status: "SYNCED",
+            erp_presale_number: cleanPresaleNumber,
+            error_message: null,
+            synced_at: nowIso,
+            updated_at: nowIso,
+          })
+          .eq("id", queueRow.id)
+          .eq("tenant_id", tenantId);
+
+        if (updErr) {
+          return res.status(500).json({ success: false, error: updErr.message });
+        }
+
+        await mirrorErpPresaleStateToOrder(String(queueRow.order_id), tenantId, {
+          erpSellerCode: queueRow.erp_seller_code,
+          status: "SYNCED",
+          presaleNumber: cleanPresaleNumber,
+          errorMessage: null,
+        });
+
+        return res.status(200).json({
+          success: true,
+          queueId: queueRow.id,
+          orderId: queueRow.order_id,
+          status: "SYNCED",
+          erp_presale_number: cleanPresaleNumber,
+        });
+      } else {
+        const cleanError =
+          String(
+            body.error_message ??
+              body.errorMessage ??
+              body.error ??
+              "Falha ao gravar pré-venda no banco local do ERP."
+          )
+            .trim()
+            .slice(0, 500) || "Erro desconhecido no agente ERP.";
+
+        const { error: updErr } = await supabaseAdmin
+          .from("erp_presale_queue")
+          .update({
+            status: "ERROR",
+            error_message: cleanError,
+            updated_at: nowIso,
+          })
+          .eq("id", queueRow.id)
+          .eq("tenant_id", tenantId);
+
+        if (updErr) {
+          return res.status(500).json({ success: false, error: updErr.message });
+        }
+
+        await mirrorErpPresaleStateToOrder(String(queueRow.order_id), tenantId, {
+          erpSellerCode: queueRow.erp_seller_code,
+          status: "ERROR",
+          errorMessage: cleanError,
+        });
+
+        return res.status(200).json({
+          success: true,
+          queueId: queueRow.id,
+          orderId: queueRow.order_id,
+          status: "ERROR",
+          error_message: cleanError,
+        });
+      }
+    } catch (err: any) {
+      console.error("[Agent Presale Queue ACK] Error:", err);
+      return res.status(500).json({
+        success: false,
+        error: err?.message || "Erro interno ao confirmar status da pré-venda.",
+      });
+    }
+  }
+);
 
 /**
  * @swagger
@@ -13691,7 +14124,12 @@ const isMissingOptionalOrderColumnErrorServer = (error: any): boolean => {
       msg.includes("marketing_opt_in") ||
       msg.includes("customer_cpf") ||
       msg.includes("pec_loyalty_requested") ||
-      msg.includes("pix_payment_mode")) &&
+      msg.includes("pix_payment_mode") ||
+      msg.includes("erp_seller_code") ||
+      msg.includes("erp_presale_status") ||
+      msg.includes("erp_presale_number") ||
+      msg.includes("erp_presale_error") ||
+      msg.includes("erp_presale_sent_at")) &&
       (msg.includes("column") || msg.includes("schema cache") || msg.includes("does not exist")))
   );
 };
@@ -27226,7 +27664,489 @@ app.get("/api/v1/chat/catalog/search", requireChatEnabled, async (req, res) => {
   }
 });
 
-// 2. Contexto de checkout para atendentes no Chat (último endereço real + config PEC/Entrega/Pix)
+interface ErpSellerOption {
+  id: string;
+  name: string;
+  email?: string;
+  role: string;
+  erp_seller_code: string | null;
+}
+
+async function resolveOperatorErpPresaleContext(params: {
+  tenantRow: any;
+  user: any;
+  role: string;
+}): Promise<{
+  erpPresaleEnabled: boolean;
+  operatorSellerCode: string;
+  isManager: boolean;
+  sellers: ErpSellerOption[];
+}> {
+  const { tenantRow, user, role } = params;
+  const erpPresaleEnabled = isTenantErpPresaleEnabled(tenantRow);
+  const normRole = String(role || "").toLowerCase().trim();
+  const isManager = [
+    "super_admin",
+    "owner",
+    "admin",
+    "pharmacy_admin",
+    "gerente",
+    "matriz",
+    "admin_matriz",
+    "network_admin",
+  ].includes(normRole);
+
+  if (!erpPresaleEnabled || !tenantRow?.id) {
+    return {
+      erpPresaleEnabled: false,
+      operatorSellerCode: "",
+      isManager,
+      sellers: [],
+    };
+  }
+
+  let rawUsers: any[] = [];
+  try {
+    const { data } = await supabaseAdmin
+      .from("tenant_users")
+      .select("*")
+      .eq("tenant_id", tenantRow.id)
+      .order("name", { ascending: true });
+    if (Array.isArray(data)) {
+      rawUsers = data.filter((u: any) => u.is_active !== false);
+    }
+  } catch (_) {}
+
+  const needsAuthMetaFallback = rawUsers.some((u: any) => u.erp_seller_code === undefined);
+  const authMetaMap = new Map<string, any>();
+  if (needsAuthMetaFallback) {
+    try {
+      const { data: authList } = await supabaseAdmin.auth.admin.listUsers({ perPage: 1000 });
+      for (const au of authList?.users || []) {
+        authMetaMap.set(au.id, au.user_metadata || {});
+      }
+    } catch (_) {}
+  }
+
+  const userEmail = String(user?.email || "").toLowerCase().trim();
+  const userId = String(user?.id || "").trim();
+  let operatorSellerCode = String(user?.user_metadata?.erp_seller_code || "").trim();
+
+  const sellers: ErpSellerOption[] = [];
+  for (const u of rawUsers) {
+    const uRole = String(u.role || "").toLowerCase().trim();
+    if (["courier", "delivery_manager"].includes(uRole)) continue;
+    const meta = authMetaMap.get(u.supabase_user_id) || {};
+    const resolvedCode =
+      u.erp_seller_code !== undefined && u.erp_seller_code !== null
+        ? String(u.erp_seller_code).trim() || null
+        : meta.erp_seller_code !== undefined && meta.erp_seller_code !== null
+          ? String(meta.erp_seller_code).trim() || null
+          : null;
+
+    if (
+      resolvedCode &&
+      (String(u.id) === userId ||
+        String(u.supabase_user_id) === userId ||
+        (userEmail && String(u.email || "").toLowerCase().trim() === userEmail))
+    ) {
+      operatorSellerCode = resolvedCode;
+    }
+
+    sellers.push({
+      id: String(u.id),
+      name: String(u.name || u.email || "Colaborador").trim(),
+      email: u.email ? String(u.email).trim() : undefined,
+      role: uRole || "operador",
+      erp_seller_code: resolvedCode,
+    });
+  }
+
+  return {
+    erpPresaleEnabled,
+    operatorSellerCode,
+    isManager,
+    sellers,
+  };
+}
+
+async function enqueueOrderInErpPresaleQueue(params: {
+  tenantRow: any;
+  orderRow: any;
+  erpSellerCode: string;
+  origin: "CHAT" | "STOREFRONT";
+}): Promise<{
+  queued: boolean;
+  queueId?: string;
+  status: "PENDING" | "ERROR";
+  sentAt: string;
+  errorMessage?: string;
+}> {
+  const { tenantRow, orderRow, origin } = params;
+  const tenantId = String(tenantRow.id).trim();
+  const orderId = String(orderRow.id).trim();
+  const cleanSellerCode = String(params.erpSellerCode || "").trim().slice(0, 40);
+  const nowIso = new Date().toISOString();
+
+  const cust =
+    orderRow.customer && typeof orderRow.customer === "object" ? orderRow.customer : {};
+  const rawItems: any[] = Array.isArray(orderRow.items) ? orderRow.items : [];
+
+  const missingCodeProductIds = rawItems
+    .filter((it: any) => !it?.internalCode && !it?.internal_code && !it?.barcode && (it?.id || it?.productId))
+    .map((it: any) => String(it.id || it.productId));
+
+  const dbProdById = new Map<string, any>();
+  if (missingCodeProductIds.length > 0) {
+    try {
+      const { data: prodRows } = await supabaseAdmin
+        .from("products")
+        .select("id, internal_code, barcode, erp_product_id, price, promotional_price")
+        .eq("tenant_id", tenantId)
+        .in("id", Array.from(new Set(missingCodeProductIds)));
+      for (const p of prodRows || []) {
+        dbProdById.set(String(p.id), p);
+      }
+    } catch (_) {}
+  }
+
+  let calculatedItemsSubtotal = 0;
+  const normalizedItems = rawItems.map((it: any) => {
+    const pid = String(it?.id || it?.productId || "").trim();
+    const dbProd = pid ? dbProdById.get(pid) : null;
+    const qty = Math.max(1, Number(it?.quantity) || 1);
+    const unitPrice = Number(it?.price ?? dbProd?.price ?? 0) || 0;
+    const promoPriceRaw = it?.promotional_price ?? it?.promotionalPrice ?? dbProd?.promotional_price;
+    const promoPrice =
+      promoPriceRaw !== null && promoPriceRaw !== undefined && Number(promoPriceRaw) > 0
+        ? Number(promoPriceRaw)
+        : null;
+    const effectiveUnit = promoPrice && promoPrice < unitPrice ? promoPrice : unitPrice;
+    const itemDiscount = Math.max(0, Number(it?.promotionDiscount ?? it?.discount ?? 0) || 0);
+    const lineTotal = Math.max(
+      0,
+      Number((effectiveUnit * qty - itemDiscount).toFixed(2))
+    );
+    calculatedItemsSubtotal += lineTotal;
+
+    return {
+      productId: pid,
+      internalCode: String(
+        it?.internalCode ||
+          it?.internal_code ||
+          it?.erpProductId ||
+          dbProd?.internal_code ||
+          dbProd?.erp_product_id ||
+          ""
+      ).trim(),
+      barcode: String(it?.barcode || dbProd?.barcode || "").trim(),
+      name: String(it?.name || "Produto").trim(),
+      quantity: qty,
+      unitPrice,
+      promotionalPrice: promoPrice,
+      discount: itemDiscount,
+      lineTotal,
+    };
+  });
+
+  const pixState = getOrderPixPaymentState({
+    customer: cust,
+    pixPaymentMode: orderRow.pix_payment_mode ?? orderRow.pixPaymentMode ?? cust.pixPaymentMode,
+  });
+
+  const paymentMethodRaw = String(cust.paymentMethod || orderRow.payment_method || "Pix").trim();
+  const deliveryFeeVal = Number(cust.deliveryFee ?? orderRow.delivery_fee ?? 0) || 0;
+  const couponDiscountVal = Number(cust.couponDiscount ?? orderRow.coupon_discount ?? 0) || 0;
+  const totalVal = Number(orderRow.total ?? 0) || 0;
+  const customerCpfVal = String(
+    orderRow.customer_cpf || orderRow.customerCpf || cust.cpf || ""
+  ).replace(/\D/g, "");
+
+  const snapshotPayload = {
+    orderId,
+    tenantId,
+    origin,
+    erpSellerCode: cleanSellerCode,
+    createdAt: orderRow.date || orderRow.created_at || nowIso,
+    enqueuedAt: nowIso,
+    customer: {
+      name: String(cust.name || "").trim(),
+      phone: String(cust.phone || "").trim(),
+      cpf: customerCpfVal || null,
+      pecLoyaltyRequested: Boolean(
+        orderRow.pec_loyalty_requested ?? orderRow.pecLoyaltyRequested ?? cust.pecLoyaltyRequested
+      ),
+      deliveryMode:
+        (orderRow.delivery_mode || orderRow.deliveryMode) === "pickup" ? "pickup" : "delivery",
+      address: String(cust.address || "").trim(),
+      addressNumber: String(cust.addressNumber || "").trim(),
+      complement: String(cust.complement || "").trim(),
+      neighborhood: String(cust.neighborhood || "").trim(),
+      city: String(cust.city || "").trim(),
+      cep: String(cust.cep || "").trim(),
+    },
+    items: normalizedItems,
+    financial: {
+      itemsSubtotal: Number(calculatedItemsSubtotal.toFixed(2)),
+      discount: Number(couponDiscountVal.toFixed(2)),
+      couponCode: orderRow.applied_coupon || orderRow.appliedCoupon || null,
+      deliveryFee: Number(deliveryFeeVal.toFixed(2)),
+      total: Number(totalVal.toFixed(2)),
+      paymentMethod: paymentMethodRaw,
+      pixPaymentMode: pixState.isPix ? pixState.mode : null,
+      isPixPaid: pixState.isPix && pixState.isPaid,
+      isPixOnDelivery: pixState.isPix && pixState.isOnDelivery,
+      changeFor: cust.changeFor ? String(cust.changeFor).trim() : null,
+    },
+    observation: String(orderRow.observation || "").trim() || null,
+  };
+
+  let queueId: string | undefined = undefined;
+  let queueInsertErr: any = null;
+
+  try {
+    const { data: upsertedRow, error: qErr } = await supabaseAdmin
+      .from("erp_presale_queue")
+      .upsert(
+        {
+          tenant_id: tenantId,
+          order_id: orderId,
+          origin,
+          erp_seller_code: cleanSellerCode,
+          payload: snapshotPayload,
+          status: "PENDING",
+          error_message: null,
+          locked_at: null,
+          updated_at: nowIso,
+        },
+        { onConflict: "tenant_id,order_id" }
+      )
+      .select("id")
+      .maybeSingle();
+
+    if (qErr) {
+      queueInsertErr = qErr;
+    } else if (upsertedRow?.id) {
+      queueId = String(upsertedRow.id);
+    }
+  } catch (err: any) {
+    queueInsertErr = err;
+  }
+
+  if (
+    queueInsertErr &&
+    !(
+      queueInsertErr.code === "42P01" ||
+      queueInsertErr.code === "PGRST205" ||
+      /does not exist|relation .* does not exist|schema cache/i.test(
+        String(queueInsertErr.message || "")
+      )
+    )
+  ) {
+    const errMsg = String(queueInsertErr.message || "Falha ao gravar na fila de pré-venda.");
+    await mirrorErpPresaleStateToOrder(orderId, tenantId, {
+      erpSellerCode: cleanSellerCode,
+      status: "ERROR",
+      errorMessage: errMsg,
+      sentAt: nowIso,
+      origin,
+    });
+    return {
+      queued: false,
+      status: "ERROR",
+      sentAt: nowIso,
+      errorMessage: errMsg,
+    };
+  }
+
+  await mirrorErpPresaleStateToOrder(orderId, tenantId, {
+    erpSellerCode: cleanSellerCode,
+    status: "PENDING",
+    errorMessage: null,
+    sentAt: nowIso,
+    origin,
+  });
+
+  return {
+    queued: true,
+    queueId,
+    status: "PENDING",
+    sentAt: nowIso,
+  };
+}
+
+// Contexto do operador logado e vendedores da loja para Pré-Venda ERP (Aba Pedidos & Chat)
+app.get("/api/v1/tenants/:id/erp-presale-context", async (req, res) => {
+  try {
+    const rawTenantId = String(req.params.id || "").trim();
+    const auth = await authenticateChatStoreMember(req, rawTenantId);
+    if ("error" in auth) {
+      return res.status(auth.status).json({ success: false, error: auth.error });
+    }
+    const { tenantRow, user, role } = auth;
+    if (String(role || "").toLowerCase().trim() === "courier") {
+      return res.status(403).json({
+        success: false,
+        error: "Acesso negado: perfil de entregador não possui acesso à Pré-Venda ERP.",
+      });
+    }
+
+    const ctx = await resolveOperatorErpPresaleContext({ tenantRow, user, role });
+    return res.status(200).json({
+      success: true,
+      ...ctx,
+    });
+  } catch (err: any) {
+    console.error("[ERP Presale Context GET] Error:", err);
+    return res.status(500).json({
+      success: false,
+      error: err?.message || "Erro ao carregar contexto de Pré-Venda ERP.",
+    });
+  }
+});
+
+// Envio manual de pedido da Webloja (ou reenvio em caso de erro) para a fila de Pré-Venda do ERP
+app.post("/api/v1/tenants/:id/orders/:orderId/presale", async (req, res) => {
+  try {
+    const rawTenantId = String(req.params.id || "").trim();
+    const orderId = String(req.params.orderId || "").trim();
+    if (!rawTenantId || !orderId) {
+      return res.status(400).json({ success: false, error: "Identificador da loja e do pedido são obrigatórios." });
+    }
+
+    const auth = await authenticateChatStoreMember(req, rawTenantId);
+    if ("error" in auth) {
+      return res.status(auth.status).json({ success: false, error: auth.error });
+    }
+
+    const { tenantRow, user, role } = auth;
+    if (String(role || "").toLowerCase().trim() === "courier") {
+      return res.status(403).json({
+        success: false,
+        error: "Acesso negado: entregadores não podem enviar pedidos para a Pré-Venda do ERP.",
+      });
+    }
+
+    if (!isTenantErpPresaleEnabled(tenantRow)) {
+      return res.status(403).json({
+        success: false,
+        error: "A integração de Pré-Venda ERP não está habilitada para esta loja.",
+      });
+    }
+
+    const body = req.body || {};
+    let erpSellerCode = String(
+      body.erp_seller_code ?? body.erpSellerCode ?? ""
+    )
+      .trim()
+      .slice(0, 40);
+
+    if (!erpSellerCode) {
+      const opCtx = await resolveOperatorErpPresaleContext({ tenantRow, user, role });
+      erpSellerCode = opCtx.operatorSellerCode;
+    }
+
+    if (!erpSellerCode) {
+      return res.status(400).json({
+        success: false,
+        error: "Informe o Código de Vendedor ERP antes de enviar para a Pré-Venda.",
+      });
+    }
+
+    const { data: orderRow, error: ordErr } = await supabaseAdmin
+      .from("orders")
+      .select("*")
+      .eq("tenant_id", tenantRow.id)
+      .eq("id", orderId)
+      .maybeSingle();
+
+    if (ordErr || !orderRow) {
+      return res.status(404).json({
+        success: false,
+        error: "Pedido não encontrado nesta loja.",
+      });
+    }
+
+    const currentOrderErpStatus = String(
+      orderRow.erp_presale_status ?? orderRow.customer?._erpPresale?.status ?? ""
+    )
+      .trim()
+      .toUpperCase();
+
+    if (currentOrderErpStatus === "SYNCED") {
+      return res.status(409).json({
+        success: false,
+        code: "PRESALE_ALREADY_SYNCED",
+        error: "Este pedido já foi sincronizado com a Pré-Venda do ERP.",
+        erpPresaleNumber:
+          orderRow.erp_presale_number ?? orderRow.customer?._erpPresale?.number ?? null,
+      });
+    }
+
+    // Verifica na fila caso o status já esteja SYNCED
+    try {
+      const { data: existingQueue } = await supabaseAdmin
+        .from("erp_presale_queue")
+        .select("id, status, erp_presale_number")
+        .eq("tenant_id", tenantRow.id)
+        .eq("order_id", orderId)
+        .maybeSingle();
+
+      if (existingQueue && String(existingQueue.status || "").toUpperCase() === "SYNCED") {
+        await mirrorErpPresaleStateToOrder(orderId, tenantRow.id, {
+          erpSellerCode,
+          status: "SYNCED",
+          presaleNumber: existingQueue.erp_presale_number || "OK",
+          errorMessage: null,
+        });
+        return res.status(409).json({
+          success: false,
+          code: "PRESALE_ALREADY_SYNCED",
+          error: "Este pedido já foi sincronizado com a Pré-Venda do ERP.",
+          erpPresaleNumber: existingQueue.erp_presale_number || null,
+        });
+      }
+    } catch (_) {}
+
+    const rawOrigin = String(
+      orderRow.origin || orderRow.customer?.orderOrigin || "storefront"
+    )
+      .trim()
+      .toLowerCase();
+    const queueOrigin: "CHAT" | "STOREFRONT" = rawOrigin === "chat" ? "CHAT" : "STOREFRONT";
+
+    const enqueueRes = await enqueueOrderInErpPresaleQueue({
+      tenantRow,
+      orderRow,
+      erpSellerCode,
+      origin: queueOrigin,
+    });
+
+    if (!enqueueRes.queued) {
+      return res.status(500).json({
+        success: false,
+        error: enqueueRes.errorMessage || "Não foi possível enfileirar o pedido para a Pré-Venda do ERP.",
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      orderId,
+      queueId: enqueueRes.queueId,
+      erpSellerCode,
+      erpPresaleStatus: enqueueRes.status,
+      erpPresaleSentAt: enqueueRes.sentAt,
+    });
+  } catch (err: any) {
+    console.error("[Order ERP Presale POST] Error:", err);
+    return res.status(500).json({
+      success: false,
+      error: err?.message || "Erro interno ao enviar pedido para a Pré-Venda do ERP.",
+    });
+  }
+});
+
+// 2. Contexto de checkout para atendentes no Chat (último endereço real + config PEC/Entrega/Pix/ERP)
 app.get("/api/v1/chat/customer-checkout-context", requireChatEnabled, async (req, res) => {
   try {
     const rawTenantId = String(
@@ -27237,7 +28157,7 @@ app.get("/api/v1/chat/customer-checkout-context", requireChatEnabled, async (req
       return res.status(auth.status).json({ success: false, error: auth.error });
     }
 
-    const { tenantRow } = auth;
+    const { tenantRow, user, role } = auth;
     const rawPhone = String(req.query.phone || "").replace(/\D/g, "");
 
     let lastAddress: any = null;
@@ -27326,6 +28246,8 @@ app.get("/api/v1/chat/customer-checkout-context", requireChatEnabled, async (req
         ? `${canonicalOrigin}/loja/${encodeURIComponent(tenantSlug)}`
         : canonicalOrigin;
 
+    const erpPresaleCtx = await resolveOperatorErpPresaleContext({ tenantRow, user, role });
+
     return res.json({
       success: true,
       found: Boolean(lastAddress),
@@ -27340,6 +28262,10 @@ app.get("/api/v1/chat/customer-checkout-context", requireChatEnabled, async (req
         pixKey,
         pixKeyType,
         storeUrl,
+        erpPresaleEnabled: erpPresaleCtx.erpPresaleEnabled,
+        operatorErpSellerCode: erpPresaleCtx.operatorSellerCode,
+        isManager: erpPresaleCtx.isManager,
+        sellers: erpPresaleCtx.sellers,
       },
     });
   } catch (err: any) {
@@ -27583,6 +28509,30 @@ app.post("/api/v1/chat/orders", requireChatEnabled, async (req, res) => {
     }
     const resolvedPecRequested = Boolean(requestedPec && hasValidCpf);
 
+    // Pré-Venda ERP (estritamente habilitada pelo Super Admin na loja)
+    const storeErpPresaleEnabled = isTenantErpPresaleEnabled(tenantRow);
+    const shouldEnqueueErpPresale = Boolean(
+      storeErpPresaleEnabled && body.sendToErpPresale !== false
+    );
+    let resolvedErpSellerCode = "";
+    if (storeErpPresaleEnabled) {
+      resolvedErpSellerCode = String(
+        body.erpSellerCode ?? body.erp_seller_code ?? ""
+      )
+        .trim()
+        .slice(0, 40);
+      if (!resolvedErpSellerCode) {
+        const opErpCtx = await resolveOperatorErpPresaleContext({ tenantRow, user, role });
+        resolvedErpSellerCode = opErpCtx.operatorSellerCode;
+      }
+      if (shouldEnqueueErpPresale && !resolvedErpSellerCode) {
+        return res.status(400).json({
+          success: false,
+          error: "Informe o Código de Vendedor ERP para enviar o pedido à Pré-Venda do ERP.",
+        });
+      }
+    }
+
     let locationUrl = "";
     if (deliveryMode === "delivery" && address && city) {
       const mapQuery = [address, addressNumber, neighborhood, city]
@@ -27630,6 +28580,20 @@ app.post("/api/v1/chat/orders", requireChatEnabled, async (req, res) => {
       ...(resolvedPecRequested
         ? { cpf: cleanCpf, pecLoyaltyRequested: true }
         : { pecLoyaltyRequested: false }),
+      ...(storeErpPresaleEnabled && resolvedErpSellerCode
+        ? {
+            _erpPresale: {
+              sellerCode: resolvedErpSellerCode,
+              ...(shouldEnqueueErpPresale
+                ? {
+                    status: "PENDING",
+                    sentAt: orderDate,
+                    origin: "CHAT",
+                  }
+                : {}),
+            },
+          }
+        : {}),
     };
 
     const basePayload: Record<string, any> = {
@@ -27651,18 +28615,37 @@ app.post("/api/v1/chat/orders", requireChatEnabled, async (req, res) => {
       customer_cpf: resolvedPecRequested ? cleanCpf : null,
       pec_loyalty_requested: resolvedPecRequested,
       pix_payment_mode: resolvedChatPixMode ?? null,
+      ...(storeErpPresaleEnabled && resolvedErpSellerCode
+        ? {
+            erp_seller_code: resolvedErpSellerCode,
+            ...(shouldEnqueueErpPresale
+              ? {
+                  erp_presale_status: "PENDING",
+                  erp_presale_sent_at: orderDate,
+                }
+              : {}),
+          }
+        : {}),
     };
 
     const insertCandidate: Record<string, any> = { ...extendedPayload };
     let insertError: any = null;
-    for (let attempt = 0; attempt < 6; attempt++) {
+    for (let attempt = 0; attempt < 8; attempt++) {
       const { error } = await supabaseAdmin.from("orders").insert(insertCandidate);
       insertError = error;
       if (!error) break;
       if (!isMissingOptionalOrderColumnErrorServer(error)) break;
       const errText = `${error.message || ""} ${error.details || ""} ${error.hint || ""}`.toLowerCase();
       let removedAny = false;
-      for (const optCol of ["pix_payment_mode", "customer_cpf", "pec_loyalty_requested", "origin"]) {
+      for (const optCol of [
+        "erp_presale_sent_at",
+        "erp_presale_status",
+        "erp_seller_code",
+        "pix_payment_mode",
+        "customer_cpf",
+        "pec_loyalty_requested",
+        "origin",
+      ]) {
         if (optCol in insertCandidate && errText.includes(optCol)) {
           delete insertCandidate[optCol];
           removedAny = true;
@@ -27678,6 +28661,30 @@ app.post("/api/v1/chat/orders", requireChatEnabled, async (req, res) => {
     if (insertError) {
       console.error("[Chat Orders] Erro ao inserir pedido:", insertError);
       return res.status(500).json({ success: false, error: insertError.message || "Erro ao registrar pedido." });
+    }
+
+    let erpPresaleStatus: "PENDING" | "ERROR" | undefined = undefined;
+    let erpPresaleError: string | undefined = undefined;
+
+    if (shouldEnqueueErpPresale && resolvedErpSellerCode) {
+      try {
+        const eqRes = await enqueueOrderInErpPresaleQueue({
+          tenantRow,
+          orderRow: {
+            ...extendedPayload,
+            items: orderItems,
+            customer: customerPayload,
+          },
+          erpSellerCode: resolvedErpSellerCode,
+          origin: "CHAT",
+        });
+        erpPresaleStatus = eqRes.status;
+        if (!eqRes.queued && eqRes.errorMessage) {
+          erpPresaleError = eqRes.errorMessage;
+        }
+      } catch (eqErr: any) {
+        console.warn("[Chat Orders] Aviso ao enfileirar pré-venda ERP:", eqErr?.message || eqErr);
+      }
     }
 
     // Baixa de estoque
@@ -27724,6 +28731,7 @@ app.post("/api/v1/chat/orders", requireChatEnabled, async (req, res) => {
     }
 
     // Disparo do resumo do pedido na própria conversa do WhatsApp (usando a instância conectada da caixa de entrada)
+    // PRIVACIDADE ESTRITA: resolvedErpSellerCode NUNCA é incluído em msgText
     let whatsappSummarySent = false;
     let whatsappError: string | undefined = undefined;
     const shouldSendSummary = body.sendWhatsappSummary !== false && Boolean(conversationId);
@@ -27875,6 +28883,26 @@ app.post("/api/v1/chat/orders", requireChatEnabled, async (req, res) => {
         origin: "chat",
         pecLoyaltyRequested: resolvedPecRequested,
         customerCpf: resolvedPecRequested ? cleanCpf : undefined,
+        ...(storeErpPresaleEnabled && resolvedErpSellerCode
+          ? {
+              erpSellerCode: resolvedErpSellerCode,
+              erp_seller_code: resolvedErpSellerCode,
+              ...(erpPresaleStatus
+                ? {
+                    erpPresaleStatus,
+                    erp_presale_status: erpPresaleStatus,
+                    erpPresaleSentAt: orderDate,
+                    erp_presale_sent_at: orderDate,
+                  }
+                : {}),
+              ...(erpPresaleError
+                ? {
+                    erpPresaleError,
+                    erp_presale_error: erpPresaleError,
+                  }
+                : {}),
+            }
+          : {}),
       },
       whatsappSummarySent,
       whatsappError,

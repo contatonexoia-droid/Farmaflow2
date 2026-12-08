@@ -577,6 +577,12 @@ export const mapDbTenantToApp = (t: any): PharmacyConfig => {
         smartBannersObj?._deliveryHub?.networkId ??
         "",
     ).trim(),
+    erpPresaleEnabled: Boolean(
+      t.erp_presale_enabled ?? t.erpPresaleEnabled ?? smartBannersObj?._erpPresale?.enabled ?? false,
+    ),
+    erp_presale_enabled: Boolean(
+      t.erp_presale_enabled ?? t.erpPresaleEnabled ?? smartBannersObj?._erpPresale?.enabled ?? false,
+    ),
     latitude:
       t.latitude !== undefined && t.latitude !== null && t.latitude !== ""
         ? Number(t.latitude)
@@ -1025,6 +1031,14 @@ export const saveTenant = async (
             },
           }
         : {}),
+      ...(tenant.erpPresaleEnabled !== undefined ||
+      tenant.erp_presale_enabled !== undefined
+        ? {
+            _erpPresale: {
+              enabled: Boolean(tenant.erpPresaleEnabled ?? tenant.erp_presale_enabled ?? false),
+            },
+          }
+        : {}),
       _regulatoryData: regData,
       _erpCredentials: {
         ...(payload.smart_banners?._erpCredentials || {}),
@@ -1062,6 +1076,11 @@ export const saveTenant = async (
     if (tenant.city !== undefined) payload.city = tenant.city || "";
     if (tenant.state !== undefined) payload.state = tenant.state || "";
     if (tenant.cep !== undefined) payload.cep = tenant.cep || "";
+    if (tenant.erpPresaleEnabled !== undefined || tenant.erp_presale_enabled !== undefined) {
+      payload.erp_presale_enabled = Boolean(
+        tenant.erpPresaleEnabled ?? tenant.erp_presale_enabled ?? false,
+      );
+    }
 
     let authToken = "";
     try {
@@ -1125,10 +1144,12 @@ export const saveTenant = async (
         delete safePayload.pec_loyalty_notice;
         delete safePayload.delivery_hub_enabled;
         delete safePayload.delivery_sla_minutes;
+        delete safePayload.erp_presale_enabled;
         if (safePayload.smart_banners && typeof safePayload.smart_banners === "object") {
           const sbCopy = { ...safePayload.smart_banners };
           delete sbCopy._pecLoyalty;
           delete sbCopy._deliveryHub;
+          delete sbCopy._erpPresale;
           safePayload.smart_banners = sbCopy;
         }
       }
@@ -1424,6 +1445,45 @@ export const mapDbOrderToApp = (o: any): Order => {
           String(o.delivery_status || o.deliveryStatus || cust?._deliveryHub?.deliveryStatus || "").toLowerCase() === "delivered" ||
           Boolean(o.delivered_at || o.deliveredAt || cust?._deliveryHub?.deliveredAt)),
     ),
+    ...(() => {
+      const presaleMeta = cust?._erpPresale || {};
+      const sellerCode = String(
+        o.erp_seller_code ?? o.erpSellerCode ?? presaleMeta.sellerCode ?? "",
+      ).trim();
+      const rawStatus = String(
+        o.erp_presale_status ?? o.erpPresaleStatus ?? presaleMeta.status ?? "",
+      )
+        .trim()
+        .toUpperCase();
+      const validStatus =
+        rawStatus === "PENDING" ||
+        rawStatus === "PROCESSING" ||
+        rawStatus === "SYNCED" ||
+        rawStatus === "ERROR"
+          ? (rawStatus as any)
+          : undefined;
+      const presaleNumber = String(
+        o.erp_presale_number ?? o.erpPresaleNumber ?? presaleMeta.number ?? "",
+      ).trim();
+      const presaleError = String(
+        o.erp_presale_error ?? o.erpPresaleError ?? presaleMeta.error ?? "",
+      ).trim();
+      const presaleSentAt = String(
+        o.erp_presale_sent_at ?? o.erpPresaleSentAt ?? presaleMeta.sentAt ?? "",
+      ).trim();
+      return {
+        erpSellerCode: sellerCode || undefined,
+        erp_seller_code: sellerCode || undefined,
+        erpPresaleStatus: validStatus,
+        erp_presale_status: validStatus,
+        erpPresaleNumber: presaleNumber || undefined,
+        erp_presale_number: presaleNumber || undefined,
+        erpPresaleError: presaleError || undefined,
+        erp_presale_error: presaleError || undefined,
+        erpPresaleSentAt: presaleSentAt || undefined,
+        erp_presale_sent_at: presaleSentAt || undefined,
+      };
+    })(),
   };
 };
 
@@ -2119,7 +2179,12 @@ const isMissingOptionalOrderColumnError = (error: any): boolean => {
       msg.includes("delivered_at") ||
       msg.includes("delivery_status") ||
       msg.includes("entrega_finalizada") ||
-      msg.includes("pix_payment_mode")) &&
+      msg.includes("pix_payment_mode") ||
+      msg.includes("erp_seller_code") ||
+      msg.includes("erp_presale_status") ||
+      msg.includes("erp_presale_number") ||
+      msg.includes("erp_presale_error") ||
+      msg.includes("erp_presale_sent_at")) &&
       (msg.includes("column") || msg.includes("schema cache") || msg.includes("does not exist")))
   );
 };
