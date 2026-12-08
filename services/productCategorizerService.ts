@@ -1,4 +1,3 @@
-import { Type } from "@google/genai";
 import { DepartmentConfig } from "../types.js";
 import {
   OFFICIAL_DEPARTMENTS,
@@ -13,8 +12,7 @@ import {
   createProductAiError,
   formatAnvisaSubstanceToDcb,
   getSupabaseAdmin,
-  isMatchedProductNameValid,
-  lookupEanReferenceBatch,
+  isValidCommercialEan,
   mapAnvisaTipoProdutoToDrugType,
   normalizeCompareText,
   normalizeEanDigits,
@@ -23,10 +21,16 @@ import {
 } from "./productAiService.js";
 import {
   AiEnginePreference,
-  generateStructuredJsonWithCascade,
+  cleanAiJsonResponse,
+  createAiCascadeError,
+  extractAiErrorDetails,
 } from "./aiProviderService.js";
 
-const MAX_CATEGORIZE_BATCH_SIZE = 30;
+const MAX_CATEGORIZE_BATCH_SIZE = 60;
+const MAX_PASS0_BATCH_SIZE = 500;
+const DEFAULT_OPENAI_CATEGORIZER_MODEL = "gpt-4.1-nano";
+const FALLBACK_OPENAI_CATEGORIZER_MODEL = "gpt-4o-mini";
+const OPENAI_CATEGORIZER_TIMEOUT_MS = 45000;
 
 export interface ProductCategorizeInput {
   id: string;
@@ -60,9 +64,22 @@ export interface CategorizeItemOutcome {
   confidence: AiConfidenceLevel;
   reason: string;
   anvisaMatched: boolean;
+  resolvedWithoutAi: boolean;
   updatedFields: string[];
   patch: Record<string, any>;
   error?: string;
+}
+
+export interface CategorizePerfMetrics {
+  dbReadMs: number;
+  pass0Ms: number;
+  openaiMs: number;
+  dbWriteMs: number;
+  totalMs: number;
+  batchSize: number;
+  uniquePrompts: number;
+  resolvedZeroTokens: number;
+  model?: string;
 }
 
 interface EffectiveDeptTree {
@@ -1241,70 +1258,801 @@ function normalizeCategorizeRefKey(rawRef: unknown): string {
   return raw;
 }
 
-export async function categorizeProductsBatchWithAi(
-  products: ProductCategorizeInput[],
-  options: CategorizeBatchOptions
+// ============================================================================
+// PASSADA 0 + RUNTIME OPENAI EXCLUSIVO + ESCRITA EM LOTE
+// ============================================================================
+
+interface GlobalEanConsensusEntry {
+  category: string;
+  hits: number;
+  enrichedHits: number;
+}
+
+interface Pass0EanLookupResult {
+  cleanEan: string;
+  anvisa: AnvisaMatchInfo;
+  globalPeer: GlobalEanConsensusEntry | null;
+}
+
+interface PreparedCategorizeContext {
+  prod: ProductCategorizeInput;
+  cleanEan: string;
+  oldCategory: string;
+  oldDepartment: string;
+  anvisa: AnvisaMatchInfo;
+  globalPeer: GlobalEanConsensusEntry | null;
+  mustBeMedication: boolean;
+  forbiddenInMedication: boolean;
+  hasPharmaHint: boolean;
+  cmedMapping: CmedTreeMappingResult | null;
+  atcHint: { suggestedSubcategory: string; atcCode: string } | null;
+}
+
+interface PendingOutcomeDecision {
+  ctx: PreparedCategorizeContext;
+  chosenDepartment: string;
+  chosenCategory: string;
+  confidence: AiConfidenceLevel;
+  reason: string;
+  resolvedWithoutAi: boolean;
+}
+
+interface OpenAiCategorizerRuntime {
+  apiKey: string;
+  model: string;
+  reasoningEffort: "minimal" | "low" | null;
+  supportsTemperature: boolean;
+  usesMaxCompletionTokens: boolean;
+}
+
+const tenantOpenAiCache = new Map<
+  string,
+  { fetchedAt: number; apiKey: string; configuredModel: string }
+>();
+const tenantTreeCache = new Map<
+  string,
+  { fetchedAt: number; configs: DepartmentConfig[] }
+>();
+const unavailableOpenAiModels = new Set<string>();
+
+function isValidOpenAiModelName(rawModel?: string | null): string {
+  const clean = String(rawModel || "").trim();
+  if (!clean) return "";
+  const lower = clean.toLowerCase();
+  if (lower === "auto" || lower.includes("gemini") || lower.includes("claude")) return "";
+  if (/^(?:gpt-|o[134](?:-|$)|chatgpt-)/i.test(clean)) return clean;
+  return "";
+}
+
+function buildOpenAiModelSpecs(apiKey: string, rawModel: string): OpenAiCategorizerRuntime {
+  let model = isValidOpenAiModelName(rawModel) || DEFAULT_OPENAI_CATEGORIZER_MODEL;
+  if (unavailableOpenAiModels.has(model.toLowerCase())) {
+    model = FALLBACK_OPENAI_CATEGORIZER_MODEL;
+  }
+  const isGpt5 = /^gpt-5/i.test(model);
+  const isReasoningO = /^o[134](?:-|$)/i.test(model);
+  return {
+    apiKey,
+    model,
+    reasoningEffort: isGpt5 ? "minimal" : isReasoningO ? "low" : null,
+    supportsTemperature: !(isGpt5 || isReasoningO),
+    usesMaxCompletionTokens: isGpt5 || isReasoningO,
+  };
+}
+
+async function resolveOpenAiCategorizerRuntime(
+  tenantId: string
+): Promise<OpenAiCategorizerRuntime> {
+  const envKey = (process.env.OPENAI_API_KEY || "").trim();
+  const envModel =
+    isValidOpenAiModelName(process.env.OPENAI_CATEGORIZER_MODEL) ||
+    isValidOpenAiModelName(process.env.OPENAI_MODEL);
+
+  let tenantApiKey = "";
+  let tenantModel = "";
+
+  if (tenantId) {
+    const cached = tenantOpenAiCache.get(tenantId);
+    if (cached && Date.now() - cached.fetchedAt < 60000) {
+      tenantApiKey = cached.apiKey;
+      tenantModel = cached.configuredModel;
+    } else {
+      const supabaseAdmin = getSupabaseAdmin();
+      if (supabaseAdmin) {
+        try {
+          const { data: tRow } = await supabaseAdmin
+            .from("tenants")
+            .select("*")
+            .eq("id", tenantId)
+            .maybeSingle();
+
+          if (tRow) {
+            const parseObj = (val: any) => {
+              if (!val) return {};
+              if (typeof val === "object") return val;
+              try {
+                return JSON.parse(String(val));
+              } catch (_) {
+                return {};
+              }
+            };
+            const aiCfg = parseObj(
+              tRow.ai_agent_config || tRow.ai_agent_settings || tRow.ai_config
+            );
+            const settings = parseObj(tRow.settings);
+
+            tenantApiKey = String(
+              settings?.openai_api_key ||
+                tRow.openai_api_key ||
+                aiCfg?.openai_api_key ||
+                (typeof aiCfg?.apiKey === "string" && aiCfg.apiKey.startsWith("sk-")
+                  ? aiCfg.apiKey
+                  : "") ||
+                (aiCfg?.provider === "openai"
+                  ? aiCfg.apiKey || aiCfg.api_key || ""
+                  : "") ||
+                ""
+            ).trim();
+
+            tenantModel =
+              isValidOpenAiModelName(aiCfg?.categorizer_model) ||
+              isValidOpenAiModelName(settings?.openai_categorizer_model) ||
+              (aiCfg?.provider === "openai" ? isValidOpenAiModelName(aiCfg?.model) : "");
+          }
+          tenantOpenAiCache.set(tenantId, {
+            fetchedAt: Date.now(),
+            apiKey: tenantApiKey,
+            configuredModel: tenantModel,
+          });
+        } catch (_) {}
+      }
+    }
+  }
+
+  const finalKey = tenantApiKey || envKey;
+  const finalModel = envModel || tenantModel || DEFAULT_OPENAI_CATEGORIZER_MODEL;
+  return buildOpenAiModelSpecs(finalKey, finalModel);
+}
+
+export async function getOpenAiCategorizerHealth(
+  tenantId?: string,
+  runLiveProbe = false
 ): Promise<{
-  outcomes: CategorizeItemOutcome[];
-  resolvedWithoutAi: number;
-  providerUsed: string;
-  providerModel?: string;
-  recommendedDelayMs: number;
-  aiFallbackNotice?: string;
-  providerDiagnostics?: string[];
+  ok: boolean;
+  configured: boolean;
+  provider: "openai";
+  model: string;
+  reasoningEffort: "minimal" | "low" | null;
+  status: string;
+  latencyMs: number;
+  detail: string;
 }> {
-  if (!Array.isArray(products) || products.length === 0) {
+  const runtime = await resolveOpenAiCategorizerRuntime(String(tenantId || "").trim());
+  if (!runtime.apiKey) {
     return {
-      outcomes: [],
-      resolvedWithoutAi: 0,
-      providerUsed: "none",
-      providerModel: undefined,
-      recommendedDelayMs: 0,
+      ok: false,
+      configured: false,
+      provider: "openai",
+      model: runtime.model,
+      reasoningEffort: runtime.reasoningEffort,
+      status: "Não Configurada",
+      latencyMs: 0,
+      detail: "Variável OPENAI_API_KEY ausente no servidor e na loja.",
     };
   }
-  if (products.length > MAX_CATEGORIZE_BATCH_SIZE) {
-    throw createProductAiError(
-      `Envie no máximo ${MAX_CATEGORIZE_BATCH_SIZE} produtos por mini-lote de categorização.`,
-      400
+
+  if (!runLiveProbe) {
+    return {
+      ok: true,
+      configured: true,
+      provider: "openai",
+      model: runtime.model,
+      reasoningEffort: runtime.reasoningEffort,
+      status: "Configurada",
+      latencyMs: 0,
+      detail: `Pronta na API OpenAI (${runtime.model}${
+        runtime.reasoningEffort ? ` • reasoning:${runtime.reasoningEffort}` : ""
+      }).`,
+    };
+  }
+
+  const startedAt = Date.now();
+  const tryProbe = async (targetRuntime: OpenAiCategorizerRuntime) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 12000);
+    try {
+      const bodyPayload: Record<string, any> = {
+        model: targetRuntime.model,
+        messages: [{ role: "user", content: "OK" }],
+      };
+      if (targetRuntime.usesMaxCompletionTokens) {
+        bodyPayload.max_completion_tokens = 12;
+        if (targetRuntime.reasoningEffort) {
+          bodyPayload.reasoning_effort = targetRuntime.reasoningEffort;
+        }
+      } else {
+        bodyPayload.max_tokens = 8;
+        bodyPayload.temperature = 0;
+      }
+
+      const resp = await fetch("https://api.openai.com/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${targetRuntime.apiKey}`,
+          "Content-Type": "application/json",
+        },
+        signal: controller.signal,
+        body: JSON.stringify(bodyPayload),
+      });
+      const rawText = await resp.text();
+      let payload: any = null;
+      try {
+        payload = rawText ? JSON.parse(rawText) : null;
+      } catch (_) {}
+
+      if (!resp.ok) {
+        const err = new Error(
+          payload?.error?.message || rawText || `HTTP ${resp.status} da OpenAI`
+        ) as any;
+        err.status = resp.status;
+        err.statusCode = resp.status;
+        err.error = payload?.error;
+        err.headers = resp.headers;
+        throw err;
+      }
+      return targetRuntime;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  try {
+    let usedRuntime = runtime;
+    try {
+      usedRuntime = await tryProbe(runtime);
+    } catch (probeErr: any) {
+      const details = extractAiErrorDetails(probeErr);
+      if (
+        details.kind === "model_unavailable" &&
+        runtime.model !== FALLBACK_OPENAI_CATEGORIZER_MODEL
+      ) {
+        unavailableOpenAiModels.add(runtime.model.toLowerCase());
+        const fallbackRuntime = buildOpenAiModelSpecs(
+          runtime.apiKey,
+          FALLBACK_OPENAI_CATEGORIZER_MODEL
+        );
+        usedRuntime = await tryProbe(fallbackRuntime);
+      } else {
+        throw probeErr;
+      }
+    }
+
+    const latencyMs = Date.now() - startedAt;
+    return {
+      ok: true,
+      configured: true,
+      provider: "openai",
+      model: usedRuntime.model,
+      reasoningEffort: usedRuntime.reasoningEffort,
+      status: "OK",
+      latencyMs,
+      detail: `OpenAI operacional (${usedRuntime.model}) em ${latencyMs}ms.`,
+    };
+  } catch (err: any) {
+    const details = extractAiErrorDetails(err);
+    const status =
+      details.kind === "rpm_limit"
+        ? "429 RPM"
+        : details.kind === "quota_exhausted"
+        ? "Cota/Saldo Esgotado"
+        : details.kind === "auth_error"
+        ? "Chave Inválida"
+        : "Indisponível";
+
+    return {
+      ok: false,
+      configured: true,
+      provider: "openai",
+      model: runtime.model,
+      reasoningEffort: runtime.reasoningEffort,
+      status,
+      latencyMs: Date.now() - startedAt,
+      detail: details.sanitizedDetail || details.message,
+    };
+  }
+}
+
+async function resolveEffectiveDepartmentsFast(
+  tenantId: string,
+  clientDepartments?: DepartmentConfig[],
+  batchProducts?: ProductCategorizeInput[]
+): Promise<{ tree: EffectiveDeptTree[]; configs: DepartmentConfig[] }> {
+  let rawConfigs: DepartmentConfig[] = [];
+
+  const cachedTenant = tenantId ? tenantTreeCache.get(tenantId) : undefined;
+  if (cachedTenant && Date.now() - cachedTenant.fetchedAt < 120000) {
+    rawConfigs = cachedTenant.configs;
+  } else {
+    const supabaseAdmin = getSupabaseAdmin();
+    if (supabaseAdmin && tenantId) {
+      try {
+        const { data: tenantRow } = await supabaseAdmin
+          .from("tenants")
+          .select("departments")
+          .eq("id", tenantId)
+          .maybeSingle();
+
+        if (Array.isArray(tenantRow?.departments) && tenantRow.departments.length > 0) {
+          rawConfigs = tenantRow.departments;
+          tenantTreeCache.set(tenantId, { fetchedAt: Date.now(), configs: rawConfigs });
+        }
+      } catch (_) {}
+    }
+  }
+
+  if (rawConfigs.length === 0 && Array.isArray(clientDepartments) && clientDepartments.length > 0) {
+    rawConfigs = clientDepartments;
+  }
+
+  return resolveEffectiveDepartmentsFromSources(rawConfigs, clientDepartments, batchProducts);
+}
+
+function resolveEffectiveDepartmentsFromSources(
+  rawConfigs: DepartmentConfig[],
+  clientDepartments?: DepartmentConfig[],
+  batchProducts?: ProductCategorizeInput[]
+): { tree: EffectiveDeptTree[]; configs: DepartmentConfig[] } {
+  const treeMap = new Map<
+    string,
+    {
+      id: string;
+      name: string;
+      iconName: string;
+      priority: number;
+      categories: string[];
+      catNormSet: Set<string>;
+    }
+  >();
+
+  const ensureDeptEntry = (
+    name: string,
+    id?: string,
+    iconName?: string,
+    priority?: number
+  ) => {
+    const cleanName = sanitizeTextHint(name, 80);
+    const norm = normalizeTaxonomyText(cleanName);
+    if (!norm) return null;
+    let entry = treeMap.get(norm);
+    if (!entry) {
+      entry = {
+        id: id || `dept_${treeMap.size}`,
+        name: cleanName,
+        iconName: iconName || "Package",
+        priority: typeof priority === "number" ? priority : treeMap.size,
+        categories: [],
+        catNormSet: new Set<string>(),
+      };
+      treeMap.set(norm, entry);
+    }
+    return entry;
+  };
+
+  const addCatToEntry = (entry: NonNullable<ReturnType<typeof ensureDeptEntry>>, cat: string) => {
+    const cleanCat = sanitizeTextHint(cat, 80);
+    const catNorm = normalizeTaxonomyText(cleanCat);
+    if (!cleanCat || !catNorm || entry.catNormSet.has(catNorm)) return;
+    entry.catNormSet.add(catNorm);
+    entry.categories.push(cleanCat);
+  };
+
+  const combinedSourceConfigs = [
+    ...(Array.isArray(rawConfigs) ? rawConfigs : []),
+    ...(Array.isArray(clientDepartments) ? clientDepartments : []),
+  ];
+
+  for (let i = 0; i < combinedSourceConfigs.length; i++) {
+    const d = combinedSourceConfigs[i];
+    const entry = ensureDeptEntry(
+      d?.name,
+      String(d?.id || `dept_${i}`),
+      String(d?.iconName || "Package"),
+      typeof d?.priority === "number" ? d.priority : i
     );
+    if (!entry) continue;
+    if (Array.isArray(d?.categories)) {
+      for (const c of d.categories) {
+        addCatToEntry(entry, c);
+      }
+    }
   }
 
-  const tenantId = sanitizeTextHint(options?.tenantId, 120);
-  if (!tenantId) {
-    throw createProductAiError("O 'tenantId' da loja é obrigatório para organizar categorias.", 400);
+  OFFICIAL_DEPARTMENTS.forEach((officialDeptName, idx) => {
+    const entry = ensureDeptEntry(officialDeptName, `official_${idx}`, "Package", idx);
+    if (!entry) return;
+    const officialCats = OFFICIAL_TAXONOMY[officialDeptName] || [];
+    for (const c of officialCats) {
+      addCatToEntry(entry, c);
+    }
+  });
+
+  if (Array.isArray(batchProducts)) {
+    for (const p of batchProducts) {
+      const cat = sanitizeTextHint(p?.category, 80);
+      if (!cat || isGenericOrFallbackCategory(cat)) continue;
+      const catNorm = normalizeTaxonomyText(cat);
+      let alreadyInTree = false;
+      for (const entry of treeMap.values()) {
+        if (entry.catNormSet.has(catNorm)) {
+          alreadyInTree = true;
+          break;
+        }
+      }
+      if (!alreadyInTree) {
+        const inferredDept =
+          sanitizeTextHint(p?.department, 80) || getDepartmentForCategory(cat, rawConfigs);
+        const entry = ensureDeptEntry(inferredDept || "Medicamentos");
+        if (entry) {
+          addCatToEntry(entry, cat);
+        }
+      }
+    }
   }
 
-  const shouldPersist = options?.persist !== false;
-  const { tree: effectiveTree, configs: effectiveConfigs } = await resolveEffectiveDepartments(
-    tenantId,
-    options.departments,
-    products
+  const tree: EffectiveDeptTree[] = [];
+  const cleanConfigs: DepartmentConfig[] = [];
+
+  for (const entry of treeMap.values()) {
+    if (entry.categories.length === 0) continue;
+    tree.push({ name: entry.name, categories: entry.categories });
+    cleanConfigs.push({
+      id: entry.id,
+      name: entry.name,
+      iconName: entry.iconName,
+      priority: entry.priority,
+      categories: entry.categories,
+    });
+  }
+
+  if (tree.length === 0) {
+    const defaultTree = buildDefaultDepartmentTree();
+    const defaultConfigs: DepartmentConfig[] = defaultTree.map((d, idx) => ({
+      id: `default_${idx}`,
+      name: d.name,
+      iconName: "Package",
+      priority: idx,
+      categories: d.categories,
+    }));
+    return { tree: defaultTree, configs: defaultConfigs };
+  }
+
+  return { tree, configs: cleanConfigs };
+}
+
+/**
+ * Consulta em lote (blocos de até 150 EANs com `IN`) na base oficial CMED (`anvisa_medicamentos`)
+ * e no Cache Global de categorias já auditadas em outras lojas da base (`products`).
+ */
+async function lookupCmedAndGlobalEanBatch(
+  barcodes: string[],
+  tenantId: string
+): Promise<Map<string, Pass0EanLookupResult>> {
+  const resultMap = new Map<string, Pass0EanLookupResult>();
+  const cleanEans = Array.from(
+    new Set(barcodes.map((b) => normalizeEanDigits(b)).filter(Boolean))
+  );
+  if (cleanEans.length === 0) return resultMap;
+
+  for (const ean of cleanEans) {
+    resultMap.set(ean, {
+      cleanEan: ean,
+      anvisa: { found: false },
+      globalPeer: null,
+    });
+  }
+
+  const supabaseAdmin = getSupabaseAdmin();
+  if (!supabaseAdmin) return resultMap;
+
+  const EAN_QUERY_CHUNK = 120;
+  const eanChunks: string[][] = [];
+  for (let i = 0; i < cleanEans.length; i += EAN_QUERY_CHUNK) {
+    eanChunks.push(cleanEans.slice(i, i + EAN_QUERY_CHUNK));
+  }
+
+  const commercialEans = cleanEans.filter((e) => Boolean(isValidCommercialEan(e)));
+  const commercialChunks: string[][] = [];
+  for (let i = 0; i < commercialEans.length; i += EAN_QUERY_CHUNK) {
+    commercialChunks.push(commercialEans.slice(i, i + EAN_QUERY_CHUNK));
+  }
+
+  const cmedPromise = Promise.all(
+    eanChunks.map(async (chunk) => {
+      try {
+        const inList = chunk.join(",");
+        let matchedRows: any[] = [];
+        const { data: rows, error } = await supabaseAdmin
+          .from("anvisa_medicamentos")
+          .select("*")
+          .or(`ean.in.(${inList}),ean2.in.(${inList}),ean3.in.(${inList})`)
+          .limit(Math.max(500, chunk.length * 2));
+
+        if (!error && Array.isArray(rows)) {
+          matchedRows = rows;
+        } else {
+          const { data: altRows } = await supabaseAdmin
+            .from("anvisa_medicamentos")
+            .select("*")
+            .in("ean", chunk)
+            .limit(Math.max(500, chunk.length * 2));
+          if (Array.isArray(altRows)) matchedRows = altRows;
+        }
+
+        for (const row of matchedRows) {
+          const candidateEans = [
+            row.ean,
+            row.ean2,
+            row.ean3,
+            row.ean_1,
+            row.ean_2,
+            row.ean_3,
+            row.barcode,
+          ]
+            .map((v) => normalizeEanDigits(v))
+            .filter(Boolean);
+
+          for (const ean of candidateEans) {
+            const entry = resultMap.get(ean);
+            if (entry && !entry.anvisa.found) {
+              entry.anvisa = {
+                found: true,
+                activePrinciple: sanitizeTextHint(
+                  row.principio_ativo || row.substancia || row.active_principle || "",
+                  200
+                ),
+                presentation: sanitizeTextHint(row.apresentacao || row.presentation || "", 200),
+                therapeuticClass: sanitizeTextHint(
+                  row.classe_terapeutica || row.therapeutic_class || "",
+                  160
+                ),
+                manufacturer: sanitizeTextHint(
+                  row.laboratorio || row.detentor_registro || row.manufacturer || "",
+                  140
+                ),
+                drugType: sanitizeTextHint(row.tipo_produto || row.drug_type || "", 80),
+                tarja: sanitizeTextHint(row.tarja || "", 80),
+                registroAnvisa: sanitizeTextHint(
+                  row.registro_anvisa || row.registro || "",
+                  60
+                ),
+                productName: sanitizeTextHint(
+                  row.nome_comercial || row.produto || row.name || "",
+                  200
+                ),
+              };
+            }
+          }
+        }
+      } catch (_) {}
+    })
   );
 
-  const allowedDeptNames = effectiveTree.map((d) => d.name);
+  // Cache Global por EAN em outras lojas da base (somente categorias específicas válidas)
+  const peerScoresByEan = new Map<
+    string,
+    Map<string, { rawCategory: string; score: number; hits: number; enrichedHits: number }>
+  >();
 
-  // Camada 1: Lookup prévio na base oficial ANVISA / CMED (ean, ean2, ean3)
-  const barcodes = products.map((p) => p.barcode || "").filter(Boolean);
-  const eanLookupMap = await lookupEanReferenceBatch(barcodes, tenantId);
+  const peerPromise = Promise.all(
+    commercialChunks.map(async (chunk) => {
+      try {
+        const { data: peerRows, error } = await supabaseAdmin
+          .from("products")
+          .select("barcode, category, is_ai_enriched")
+          .neq("tenant_id", tenantId)
+          .in("barcode", chunk)
+          .limit(1500);
 
-  interface PreparedCategorizeContext {
-    prod: ProductCategorizeInput;
-    cleanEan: string;
-    oldCategory: string;
-    oldDepartment: string;
-    anvisa: AnvisaMatchInfo;
-    mustBeMedication: boolean;
-    forbiddenInMedication: boolean;
-    cmedMapping: CmedTreeMappingResult | null;
-    atcHint: { suggestedSubcategory: string; atcCode: string } | null;
+        if (error || !Array.isArray(peerRows)) return;
+
+        for (const row of peerRows) {
+          const ean = isValidCommercialEan(row.barcode);
+          if (!ean) continue;
+          const rawCat = sanitizeTextHint(row.category, 100);
+          if (!rawCat || isGenericOrAmbiguousCategoryName(rawCat)) continue;
+
+          const catNorm = normalizeTaxonomyText(rawCat);
+          if (!catNorm) continue;
+
+          let catMap = peerScoresByEan.get(ean);
+          if (!catMap) {
+            catMap = new Map();
+            peerScoresByEan.set(ean, catMap);
+          }
+
+          const weight = row.is_ai_enriched ? 3 : 1;
+          const existing = catMap.get(catNorm);
+          if (existing) {
+            existing.score += weight;
+            existing.hits += 1;
+            if (row.is_ai_enriched) existing.enrichedHits += 1;
+          } else {
+            catMap.set(catNorm, {
+              rawCategory: rawCat,
+              score: weight,
+              hits: 1,
+              enrichedHits: row.is_ai_enriched ? 1 : 0,
+            });
+          }
+        }
+      } catch (_) {}
+    })
+  );
+
+  await Promise.all([cmedPromise, peerPromise]);
+
+  for (const [ean, catMap] of peerScoresByEan.entries()) {
+    const entry = resultMap.get(ean);
+    if (!entry) continue;
+    let best: { rawCategory: string; score: number; hits: number; enrichedHits: number } | null =
+      null;
+    for (const cand of catMap.values()) {
+      if (!best || cand.score > best.score) {
+        best = cand;
+      }
+    }
+    if (best) {
+      entry.globalPeer = {
+        category: best.rawCategory,
+        hits: best.hits,
+        enrichedHits: best.enrichedHits,
+      };
+    }
   }
 
-  const medDeptObj = effectiveTree.find((d) => isMedicationDepartmentName(d.name));
+  return resultMap;
+}
 
-  const contexts: PreparedCategorizeContext[] = products.map((prod) => {
+const PHARMA_ABBREV_BLOCK_REGEX =
+  /\b(?:\d+(?:[.,]\d+)?\s*(?:MG|MCG|UI|CPR|COMP|COMPRIMIDOS?|CAPS|CAPSULAS?|AMP|AMPOLAS?|XPE|XAROPE|GTS|GOTAS|INJ|COLIRIO)|CLORIDRATO|BROMIDRATO|MALEATO|BESILATO|SUCCINATO|TARTARATO|DIPROPIONATO|FOSFATO|SULFATO|EMS|MEDLEY|EUROFARMA|ACHE|CIMED|NEO QUIMICA|GERMED|LEGRAND|SANDOZ|PRATI|GEOLAB|TEUTO)\b/;
+
+interface HighPrecisionRule {
+  pattern: RegExp;
+  preferredDepartments: string[];
+  preferredCategories: string[];
+  label: string;
+}
+
+// Regras determinísticas de altíssima precisão para não-medicamentos abreviados em ERPs de farmácia
+// (executadas SOMENTE quando EAN não é CMED e active_principle é vazio).
+const HIGH_PRECISION_NON_MED_RULES: HighPrecisionRule[] = [
+  {
+    pattern:
+      /\b(?:ESC(?:OVA)?\.?\s*DENT(?:AL|E)?|CR(?:EME)?\.?\s*DENT(?:AL)?|GEL\s+DENTAL|FIO\s+DENTAL|FITA\s+DENTAL|ENXAGUANTE\s+BUCAL|ANTISSEPTICO\s+BUCAL|COLGATE|ORAL\s*B|SENSODYNE|LISTERINE|CLOSE\s*UP|SORRISO|PARODONTAX|CURAPROX|PERIOGARD|CEPACAINE)\b/,
+    preferredDepartments: ["Higiene e Cuidados Pessoais"],
+    preferredCategories: ["Higiene Bucal", "Cuidados Bucais"],
+    label: "Higiene Bucal",
+  },
+  {
+    pattern:
+      /\b(?:FRALDA|FRALDAS|FR\.?\s*(?:GERIAT|ADULT|INF|BABY|PAMPERS|HUGGIES|BABYSEC|POMPOM|MAMYPOKO)|ROUPA\s+INTIMA|ABS(?:ORVENTE)?\.?\s*GERIAT|PLENITUD|TENA|BIGFRAL|BIOFRAL|COTIDIAN|CONFORT\s+MASTER)\b/,
+    preferredDepartments: ["Saúde, Ortopedia e Primeiros Socorros", "Mamãe e Bebê"],
+    preferredCategories: ["Cuidados Adulto / Geriátrico", "Fraldas Infantis", "Fraldas"],
+    label: "Fraldas",
+  },
+  {
+    pattern:
+      /\b(?:ATAD\.?\s*CREPOM|ATADURA|CURATIVO|BAND[\s-]?AID|ESPARADRAPO|MICROPORE|FITA\s+MICROPOROSA|GAZE|COMPRESSA\s+DE\s+GAZE|MERTHIOLATE|POVIDINE|ALCOOL\s*70|ALCOOL\s+EM\s+GEL|SORO\s+FISIOLOGICO)\b/,
+    preferredDepartments: ["Saúde, Ortopedia e Primeiros Socorros"],
+    preferredCategories: ["Primeiros Socorros", "Curativos"],
+    label: "Primeiros Socorros / Curativos",
+  },
+  {
+    pattern:
+      /\b(?:PICOLE|SORVETE|SUFLAIR|KIT\s*KAT|CHOC(?:OLATE)?\.?\s+|CHOCOLATE|SNICKERS|TWIX|BOMBOM|BIS\s+(?:LACTA|OREO|BRANCO|BLACK)|BALA\s+|BALAS\s+|HALLS|MENTOS|TRIDENT|CHICLETE|DROPS|FINI|FREEGELLS|TIC\s*TAC|PIRULITO|BARRA\s+DE\s+CEREAL|PACOCA|SALGADINHO|DORITOS|RUFFLES|PRINGLES|CHEETOS|REFRIGERANTE|COCA[\s-]?COLA|GUARANA|AGUA\s+MINERAL|ENERGETICO|RED\s+BULL|MONSTER)\b/,
+    preferredDepartments: ["Conveniência"],
+    preferredCategories: ["Snacks", "Chocolates e Doces", "Alimentos e Bebidas"],
+    label: "Conveniência / Doces",
+  },
+  {
+    pattern:
+      /\b(?:SHAMP(?:OO)?\.?|CONDICIONADOR|TONICO\s+CAP(?:ILAR)?|CREME\s+(?:DE|P\/|PARA)\s+PENTEAR|CR\.?\s*PENTEAR|MASCARA\s+CAP(?:ILAR)?|AMPOLA\s+CAP(?:ILAR)?|REPARADOR\s+DE\s+PONTAS|LEAVE[\s-]?IN|TINTURA\s+CAPILAR|BIOCOLOR|KOLESTON|COR\s*&\s*TON|IMEDIA|ELSEVE|PANTENE|TRESEMME|SEDA|SALON\s+LINE|SKALA|NOVEX|BIO\s+EXTRATUS|CLEAR\s+ANTICASPA|HEAD\s+SHOULDERS)\b/,
+    preferredDepartments: ["Dermocosméticos e Beleza", "Higiene e Cuidados Pessoais"],
+    preferredCategories: ["Cabelos"],
+    label: "Cabelos",
+  },
+];
+
+function classifyHighPrecisionNonMedication(
+  prod: ProductCategorizeInput,
+  tree: EffectiveDeptTree[],
+  configs: DepartmentConfig[]
+): { department: string; category: string; reason: string } | null {
+  const nameCleanUpper = String(prod.name || "")
+    .toUpperCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  const wordText = normalizeForCategoryClassifier(prod.name || "").wordText;
+  const brandWordText = normalizeForCategoryClassifier(prod.manufacturer || "").wordText;
+
+  if (!nameCleanUpper || nameCleanUpper.length < 3) return null;
+  if (
+    PHARMA_ABBREV_BLOCK_REGEX.test(nameCleanUpper) ||
+    PHARMA_ABBREV_BLOCK_REGEX.test(brandWordText)
+  ) {
+    return null;
+  }
+
+  for (const rule of HIGH_PRECISION_NON_MED_RULES) {
+    if (!rule.pattern.test(nameCleanUpper) && !rule.pattern.test(wordText)) continue;
+
+    // Caso específico de Fraldas: nunca chutar se não estiver claro Adulto vs Infantil
+    if (rule.label === "Fraldas") {
+      const isAdult = /\b(?:GERIAT|ADULTO|PLENITUD|TENA|BIGFRAL|BIOFRAL|COTIDIAN|CONFORT MASTER|ROUPA INTIMA|INCONTINENCIA|ABS\.?\s*GERIAT)\b/.test(
+        `${nameCleanUpper} ${wordText}`
+      );
+      const isInfant = /\b(?:PAMPERS|HUGGIES|BABYSEC|MAMYPOKO|TURMA DA MONICA|POMPOM|PERSONAL BABY|CREMER|BABY|INFANTIL|RN|BEBE|XXG|XG)\b/.test(
+        `${nameCleanUpper} ${wordText}`
+      );
+      if (!isAdult && !isInfant) {
+        continue;
+      }
+      const targetCats = isAdult
+        ? ["Cuidados Adulto / Geriátrico", "Fraldas Adulto", "Fraldas"]
+        : ["Fraldas Infantis", "Fraldas"];
+      for (const deptName of rule.preferredDepartments) {
+        const deptObj = tree.find(
+          (d) => normalizeTaxonomyText(d.name) === normalizeTaxonomyText(deptName)
+        );
+        if (!deptObj) continue;
+        for (const candCat of targetCats) {
+          const matchedCat = findUnambiguousSubcategoryInDepartment(deptObj, candCat, configs, false);
+          if (matchedCat && !isGenericOrAmbiguousCategoryName(matchedCat)) {
+            return {
+              department: deptObj.name,
+              category: matchedCat,
+              reason: `Regra determinística alta precisão (0 tokens): ${matchedCat}`,
+            };
+          }
+        }
+      }
+      continue;
+    }
+
+    for (const deptName of rule.preferredDepartments) {
+      const deptObj = tree.find(
+        (d) => normalizeTaxonomyText(d.name) === normalizeTaxonomyText(deptName)
+      );
+      if (!deptObj) continue;
+      for (const candCat of rule.preferredCategories) {
+        const matchedCat = findUnambiguousSubcategoryInDepartment(deptObj, candCat, configs, false);
+        if (matchedCat && !isGenericOrAmbiguousCategoryName(matchedCat)) {
+          return {
+            department: deptObj.name,
+            category: matchedCat,
+            reason: `Regra determinística alta precisão (0 tokens): ${rule.label}`,
+          };
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+function buildPreparedContexts(
+  products: ProductCategorizeInput[],
+  eanLookupMap: Map<string, Pass0EanLookupResult>,
+  effectiveTree: EffectiveDeptTree[],
+  effectiveConfigs: DepartmentConfig[]
+): PreparedCategorizeContext[] {
+  return products.map((prod) => {
     const cleanEan = normalizeEanDigits(prod.barcode);
     const eanInfo = cleanEan ? eanLookupMap.get(cleanEan) : undefined;
     const anvisa: AnvisaMatchInfo = eanInfo?.anvisa?.found ? eanInfo.anvisa : { found: false };
+    const globalPeer = eanInfo?.globalPeer || null;
 
     const oldCategory = sanitizeTextHint(prod.category, 100) || "Sem Categoria";
     const oldDepartment =
@@ -1316,6 +2064,10 @@ export async function categorizeProductsBatchWithAi(
     const isMedDrugType = MEDICATION_DRUG_TYPES_NORM.has(drugTypeNorm);
     const isCosmeticDrugType = NON_MED_DRUG_TYPES_NORM.has(drugTypeNorm);
     const hasActivePrinciple = Boolean(sanitizeTextHint(prod.activePrinciple, 160));
+    const hasPharmaHint =
+      hasActivePrinciple ||
+      isMedDrugType ||
+      PHARMA_ABBREV_BLOCK_REGEX.test(nameNorm.rawUpper);
 
     const cmedMapping = anvisa.found
       ? resolveCmedCategoryFromTree({
@@ -1360,34 +2112,38 @@ export async function categorizeProductsBatchWithAi(
       oldCategory,
       oldDepartment,
       anvisa,
+      globalPeer,
       mustBeMedication,
       forbiddenInMedication,
+      hasPharmaHint,
       cmedMapping,
       atcHint,
     };
   });
+}
 
-  // Camada 0 (0 Tokens): Resolução determinística prévia via ANVISA CMED + Regras Farmacêuticas FarmaFlow
-  const rawEnginePref = String(options.aiEnginePreference || "auto").toLowerCase().trim();
-  const enginePref: AiEnginePreference =
-    rawEnginePref === "openai"
-      ? "openai"
-      : rawEnginePref === "deterministic"
-      ? "deterministic"
-      : "auto";
-
-  const preResolvedById = new Map<
-    string,
-    {
-      chosenDepartment: string;
-      chosenCategory: string;
-      confidence: AiConfidenceLevel;
-      reason: string;
-    }
-  >();
+function resolvePass0ForContexts(params: {
+  contexts: PreparedCategorizeContext[];
+  effectiveTree: EffectiveDeptTree[];
+  effectiveConfigs: DepartmentConfig[];
+  deterministicMode: boolean;
+}): Map<string, PendingOutcomeDecision> {
+  const { contexts, effectiveTree, effectiveConfigs, deterministicMode } = params;
+  const medDeptObj = effectiveTree.find((d) => isMedicationDepartmentName(d.name));
+  const preResolvedById = new Map<string, PendingOutcomeDecision>();
 
   for (const ctx of contexts) {
-    const { prod, anvisa, oldCategory, oldDepartment, mustBeMedication, cmedMapping } = ctx;
+    const {
+      prod,
+      anvisa,
+      globalPeer,
+      oldCategory,
+      oldDepartment,
+      mustBeMedication,
+      forbiddenInMedication,
+      hasPharmaHint,
+      cmedMapping,
+    } = ctx;
 
     // 0A. ANVISA CMED por EAN + Classe Terapêutica (EphMRA/ATC) mapeada para subcategoria ESPECÍFICA da árvore
     if (anvisa.found && cmedMapping && cmedMapping.isSpecificMatch) {
@@ -1402,16 +2158,104 @@ export async function categorizeProductsBatchWithAi(
         })
       ) {
         preResolvedById.set(prod.id, {
+          ctx,
           chosenDepartment: cmedMapping.department,
           chosenCategory: cmedMapping.category,
           confidence: "high",
           reason: `CMED oficial (${cmedMapping.atcCode || anvisa.therapeuticClass || "EAN validado"} • 0 tokens)`,
+          resolvedWithoutAi: true,
         });
         continue;
       }
     }
 
-    // 0B. Regra determinística de alta precisão (Perfumaria/Higiene/Bebê/Solar/Suplementos/Primeiros Socorros ou Medicamentos específicos)
+    // 0B. Cache Global por EAN em lote (reaproveita categoria já auditada/validada em outras lojas respeitando anti-mistura)
+    if (globalPeer?.category && !isGenericOrAmbiguousCategoryName(globalPeer.category)) {
+      let matchedDept: EffectiveDeptTree | undefined;
+      let matchedCat = "";
+
+      for (const dept of effectiveTree) {
+        const found = findMatchingCategoryInList([globalPeer.category], dept.categories);
+        if (found && !isGenericOrAmbiguousCategoryName(found)) {
+          const resolvedCat = findUnambiguousSubcategoryInDepartment(
+            dept,
+            found,
+            effectiveConfigs,
+            mustBeMedication || isMedicationDepartmentName(dept.name)
+          );
+          if (resolvedCat && !isGenericOrAmbiguousCategoryName(resolvedCat)) {
+            matchedDept = dept;
+            matchedCat = resolvedCat;
+            break;
+          }
+        }
+      }
+
+      if (matchedDept && matchedCat) {
+        const peerInMedDept = isMedicationDepartmentName(matchedDept.name);
+        const peerInPerfumery = isPerfumeryOrHygieneDepartmentName(matchedDept.name);
+        const peerAllowedForMed =
+          !mustBeMedication ||
+          peerInMedDept ||
+          ((cmedMapping?.isVitaminOrSupplement || cmedMapping?.isDermocosmetic) &&
+            !peerInPerfumery);
+        const peerAllowedForNonMed =
+          mustBeMedication || (!peerInMedDept && !forbiddenInMedication) || !peerInMedDept;
+
+        if (
+          peerAllowedForMed &&
+          peerAllowedForNonMed &&
+          !(forbiddenInMedication && peerInMedDept) &&
+          !shouldBlockGenericDowngrade({
+            oldCategory,
+            oldDepartment,
+            newCategory: matchedCat,
+            mustBeMedication,
+            isVitaminOrSupplement: cmedMapping?.isVitaminOrSupplement,
+            isDermocosmetic: cmedMapping?.isDermocosmetic,
+          })
+        ) {
+          preResolvedById.set(prod.id, {
+            ctx,
+            chosenDepartment: matchedDept.name,
+            chosenCategory: matchedCat,
+            confidence: "high",
+            reason: `Cache Global por EAN (${matchedCat} • 0 tokens)`,
+            resolvedWithoutAi: true,
+          });
+          continue;
+        }
+      }
+    }
+
+    // 0C. Regras determinísticas de alta precisão para NÃO-MEDICAMENTOS
+    // (somente quando EAN não for medicamento na CMED e active_principle estiver vazio)
+    const emptyActivePrinciple = !sanitizeTextHint(prod.activePrinciple, 160);
+    if (!anvisa.found && emptyActivePrinciple && !mustBeMedication && !hasPharmaHint) {
+      const highPrec = classifyHighPrecisionNonMedication(prod, effectiveTree, effectiveConfigs);
+      if (
+        highPrec &&
+        !shouldBlockGenericDowngrade({
+          oldCategory,
+          oldDepartment,
+          newCategory: highPrec.category,
+          mustBeMedication: false,
+          isVitaminOrSupplement: isWellnessOrVitaminDepartmentName(highPrec.department),
+        })
+      ) {
+        preResolvedById.set(prod.id, {
+          ctx,
+          chosenDepartment: highPrec.department,
+          chosenCategory: highPrec.category,
+          confidence: "high",
+          reason: highPrec.reason,
+          resolvedWithoutAi: true,
+        });
+        continue;
+      }
+    }
+
+    // 0D. Regra determinística FarmaFlow (não-medicamentos inequívocos + medicamentos específicos)
     const det = classifyProductCategory(
       prod.name || "",
       prod.manufacturer || "",
@@ -1422,7 +2266,7 @@ export async function categorizeProductsBatchWithAi(
     );
 
     const detIsMed = isMedicationDepartmentName(det.department);
-    if (!mustBeMedication && !detIsMed) {
+    if (!mustBeMedication && !detIsMed && !hasPharmaHint) {
       const targetDept = effectiveTree.find(
         (d) => normalizeTaxonomyText(d.name) === normalizeTaxonomyText(det.department)
       );
@@ -1445,10 +2289,12 @@ export async function categorizeProductsBatchWithAi(
           })
         ) {
           preResolvedById.set(prod.id, {
+            ctx,
             chosenDepartment: targetDept.name,
             chosenCategory: safeCat,
             confidence: "high",
             reason: `Regra determinística FarmaFlow (0 tokens): ${safeCat}`,
+            resolvedWithoutAi: true,
           });
           continue;
         }
@@ -1476,18 +2322,20 @@ export async function categorizeProductsBatchWithAi(
         })
       ) {
         preResolvedById.set(prod.id, {
+          ctx,
           chosenDepartment: medDeptObj.name,
           chosenCategory: safeMedCat,
           confidence: "high",
           reason: `Regra medicamentosa determinística (0 tokens): ${safeMedCat}`,
+          resolvedWithoutAi: true,
         });
         continue;
       }
     }
 
-    // 0C. Se a classe CMED caiu em um código não mapeado especificamente e o produto JÁ possui
-    // uma subcategoria específica legítima, no modo 0-Tokens preserva imediatamente como "unchanged"
+    // 0E. Proteção anti-rebaixamento no modo somente-grátis para CMED já em subcategoria específica
     if (
+      deterministicMode &&
       anvisa.found &&
       !isGenericOrFallbackCategory(oldCategory) &&
       shouldBlockGenericDowngrade({
@@ -1497,136 +2345,712 @@ export async function categorizeProductsBatchWithAi(
         mustBeMedication,
         isVitaminOrSupplement: cmedMapping?.isVitaminOrSupplement,
         isDermocosmetic: cmedMapping?.isDermocosmetic,
-      }) &&
-      enginePref === "deterministic"
+      })
     ) {
       preResolvedById.set(prod.id, {
+        ctx,
         chosenDepartment: oldDepartment,
         chosenCategory: oldCategory,
         confidence: "high",
         reason: `Proteção anti-rebaixamento: subcategoria específica "${oldCategory}" preservada`,
+        resolvedWithoutAi: true,
       });
       continue;
     }
   }
 
+  return preResolvedById;
+}
+
+function buildPendingOutcome(decision: PendingOutcomeDecision): {
+  outcome: CategorizeItemOutcome;
+  dbPatch: Record<string, any> | null;
+} {
+  const { ctx, chosenDepartment, chosenCategory, confidence, reason, resolvedWithoutAi } = decision;
+  const { prod, oldCategory, oldDepartment, anvisa, mustBeMedication, cmedMapping } = ctx;
+
+  const blockDowngrade = shouldBlockGenericDowngrade({
+    oldCategory,
+    oldDepartment,
+    newCategory: chosenCategory,
+    mustBeMedication,
+    isVitaminOrSupplement: cmedMapping?.isVitaminOrSupplement,
+    isDermocosmetic: cmedMapping?.isDermocosmetic,
+  });
+
+  const safeChosenCategory = blockDowngrade ? oldCategory : chosenCategory;
+  const safeChosenDepartment = blockDowngrade ? oldDepartment : chosenDepartment;
+  const safeReason = blockDowngrade
+    ? `Proteção anti-rebaixamento: subcategoria específica "${oldCategory}" preservada`
+    : reason;
+
+  const dbPatch: Record<string, any> = {};
+  const clientPatch: Record<string, any> = {};
+  const updatedFields: string[] = [];
+
+  if (!blockDowngrade && String(prod.category || "").trim() !== safeChosenCategory) {
+    dbPatch.category = safeChosenCategory;
+    clientPatch.category = safeChosenCategory;
+    updatedFields.push("category");
+  }
+
+  if (anvisa.found) {
+    const mappedDrugType = mapAnvisaTipoProdutoToDrugType(anvisa.drugType);
+    const currentDrugNorm = normalizeTaxonomyText(prod.drugType || "");
+    if (
+      mappedDrugType &&
+      (!currentDrugNorm ||
+        currentDrugNorm === "livre" ||
+        currentDrugNorm === "outros" ||
+        NON_MED_DRUG_TYPES_NORM.has(currentDrugNorm)) &&
+      prod.drugType !== mappedDrugType
+    ) {
+      dbPatch.drug_type = mappedDrugType;
+      clientPatch.drugType = mappedDrugType;
+      updatedFields.push("drugType");
+    }
+
+    const dcb = formatAnvisaSubstanceToDcb(anvisa.activePrinciple);
+    if (dcb && !sanitizeTextHint(prod.activePrinciple, 120)) {
+      dbPatch.active_principle = dcb;
+      clientPatch.activePrinciple = dcb;
+      updatedFields.push("activePrinciple");
+    }
+  }
+
+  stripPrescriptionAndControlledFields(dbPatch);
+  stripPrescriptionAndControlledFields(clientPatch);
+
+  if (updatedFields.length === 0) {
+    return {
+      outcome: {
+        id: prod.id,
+        name: prod.name,
+        barcode: prod.barcode,
+        status: "unchanged",
+        oldDepartment,
+        oldCategory,
+        newDepartment: safeChosenDepartment,
+        newCategory: safeChosenCategory,
+        confidence,
+        reason: safeReason,
+        anvisaMatched: anvisa.found,
+        resolvedWithoutAi,
+        updatedFields: [],
+        patch: {},
+      },
+      dbPatch: null,
+    };
+  }
+
+  const categoryActuallyChanged = updatedFields.includes("category");
+  return {
+    outcome: {
+      id: prod.id,
+      name: prod.name,
+      barcode: prod.barcode,
+      status: categoryActuallyChanged ? "updated" : "unchanged",
+      oldDepartment,
+      oldCategory,
+      newDepartment: safeChosenDepartment,
+      newCategory: safeChosenCategory,
+      confidence,
+      reason: safeReason,
+      anvisaMatched: anvisa.found,
+      resolvedWithoutAi,
+      updatedFields,
+      patch: clientPatch,
+    },
+    dbPatch,
+  };
+}
+
+/**
+ * Escrita em lote no Supabase: agrupa atualizações idênticas via `IN (...)`
+ * (ex.: dezenas/centenas de itens indo para a mesma categoria viram 1 único UPDATE).
+ */
+async function persistCategorizeOutcomesBatch(params: {
+  prepared: Array<{ outcome: CategorizeItemOutcome; dbPatch: Record<string, any> | null }>;
+  shouldPersist: boolean;
+  tenantId: string;
+}): Promise<CategorizeItemOutcome[]> {
+  const { prepared, shouldPersist, tenantId } = params;
+  const supabaseAdmin = getSupabaseAdmin();
+
+  if (!shouldPersist || !supabaseAdmin || !tenantId) {
+    return prepared.map((p) => p.outcome);
+  }
+
+  const groupedByPatch = new Map<
+    string,
+    { dbPatch: Record<string, any>; items: CategorizeItemOutcome[] }
+  >();
+
+  for (const entry of prepared) {
+    if (!entry.dbPatch || Object.keys(entry.dbPatch).length === 0 || !entry.outcome.id) {
+      continue;
+    }
+    const sortedKeys = Object.keys(entry.dbPatch).sort();
+    const patchSig = JSON.stringify(sortedKeys.map((k) => [k, entry.dbPatch![k]]));
+    let grp = groupedByPatch.get(patchSig);
+    if (!grp) {
+      grp = { dbPatch: entry.dbPatch, items: [] };
+      groupedByPatch.set(patchSig, grp);
+    }
+    grp.items.push(entry.outcome);
+  }
+
+  const updateTasks: Array<() => Promise<void>> = [];
+  const ID_CHUNK_SIZE = 200;
+
+  for (const grp of groupedByPatch.values()) {
+    for (let i = 0; i < grp.items.length; i += ID_CHUNK_SIZE) {
+      const slice = grp.items.slice(i, i + ID_CHUNK_SIZE);
+      const ids = slice.map((o) => o.id);
+      updateTasks.push(async () => {
+        const { error } = await supabaseAdmin
+          .from("products")
+          .update(grp.dbPatch)
+          .eq("tenant_id", tenantId)
+          .in("id", ids);
+
+        if (error) {
+          for (const out of slice) {
+            out.status = "error";
+            out.newDepartment = out.oldDepartment;
+            out.newCategory = out.oldCategory;
+            out.updatedFields = [];
+            out.patch = {};
+            out.error = error.message || "Falha ao salvar categoria em lote no Supabase.";
+          }
+        }
+      });
+    }
+  }
+
+  const WRITE_CONCURRENCY = 8;
+  for (let i = 0; i < updateTasks.length; i += WRITE_CONCURRENCY) {
+    await Promise.all(updateTasks.slice(i, i + WRITE_CONCURRENCY).map((fn) => fn()));
+  }
+
+  return prepared.map((p) => p.outcome);
+}
+
+/**
+ * Passada 0 em Massa (até 500 itens, 0 Tokens):
+ * Executa CMED em lote + Cache Global por EAN em lote + Regras determinísticas de alta precisão,
+ * persiste os resolvidos em lote e devolve os `pendingIds` restantes para a OpenAI.
+ */
+export async function categorizePass0Batch(
+  products: ProductCategorizeInput[],
+  options: CategorizeBatchOptions & { onlyDeterministic?: boolean }
+): Promise<{
+  outcomes: CategorizeItemOutcome[];
+  pendingIds: string[];
+  resolvedWithoutAi: number;
+  metrics: CategorizePerfMetrics;
+}> {
+  const totalStart = Date.now();
+  if (!Array.isArray(products) || products.length === 0) {
+    return {
+      outcomes: [],
+      pendingIds: [],
+      resolvedWithoutAi: 0,
+      metrics: {
+        dbReadMs: 0,
+        pass0Ms: 0,
+        openaiMs: 0,
+        dbWriteMs: 0,
+        totalMs: 0,
+        batchSize: 0,
+        uniquePrompts: 0,
+        resolvedZeroTokens: 0,
+      },
+    };
+  }
+
+  if (products.length > MAX_PASS0_BATCH_SIZE) {
+    throw createProductAiError(
+      `Envie no máximo ${MAX_PASS0_BATCH_SIZE} produtos por bloco na Passada 0.`,
+      400
+    );
+  }
+
+  const tenantId = sanitizeTextHint(options?.tenantId, 120);
+  if (!tenantId) {
+    throw createProductAiError("O 'tenantId' da loja é obrigatório.", 400);
+  }
+
+  const shouldPersist = options?.persist !== false;
+  const onlyDeterministic = Boolean(options?.onlyDeterministic);
+
+  const dbReadStart = Date.now();
+  const [{ tree: effectiveTree, configs: effectiveConfigs }, eanLookupMap] = await Promise.all([
+    resolveEffectiveDepartmentsFast(tenantId, options.departments, products),
+    lookupCmedAndGlobalEanBatch(
+      products.map((p) => p.barcode || "").filter(Boolean),
+      tenantId
+    ),
+  ]);
+  const dbReadMs = Date.now() - dbReadStart;
+
+  const pass0Start = Date.now();
+  const contexts = buildPreparedContexts(products, eanLookupMap, effectiveTree, effectiveConfigs);
+  const preResolvedById = resolvePass0ForContexts({
+    contexts,
+    effectiveTree,
+    effectiveConfigs,
+    deterministicMode: onlyDeterministic,
+  });
+  const pass0Ms = Date.now() - pass0Start;
+
+  const preparedWrites: Array<{
+    outcome: CategorizeItemOutcome;
+    dbPatch: Record<string, any> | null;
+  }> = [];
+  const pendingIds: string[] = [];
+
+  for (const ctx of contexts) {
+    const decision = preResolvedById.get(ctx.prod.id);
+    if (decision) {
+      preparedWrites.push(buildPendingOutcome(decision));
+    } else if (onlyDeterministic) {
+      preparedWrites.push({
+        outcome: {
+          id: ctx.prod.id,
+          name: ctx.prod.name,
+          barcode: ctx.prod.barcode,
+          status: "skipped_low_confidence",
+          oldDepartment: ctx.oldDepartment,
+          oldCategory: ctx.oldCategory,
+          newDepartment: ctx.oldDepartment,
+          newCategory: ctx.oldCategory,
+          confidence: "low",
+          reason:
+            "Modo 0 Tokens: sem correspondência inequívoca na CMED/Cache EAN/Regras; mantido para revisão manual ou OpenAI.",
+          anvisaMatched: ctx.anvisa.found,
+          resolvedWithoutAi: false,
+          updatedFields: [],
+          patch: {},
+        },
+        dbPatch: null,
+      });
+    } else {
+      pendingIds.push(ctx.prod.id);
+    }
+  }
+
+  const dbWriteStart = Date.now();
+  const outcomes = await persistCategorizeOutcomesBatch({
+    prepared: preparedWrites,
+    shouldPersist,
+    tenantId,
+  });
+  const dbWriteMs = Date.now() - dbWriteStart;
+  const resolvedZeroTokens = outcomes.filter((o) => o.resolvedWithoutAi).length;
+  const totalMs = Date.now() - totalStart;
+
+  console.info(
+    `[CAT_ORG_PERF] stage=pass0 tenant=${tenantId} batchSize=${products.length} resolvedZeroTokens=${resolvedZeroTokens} pendingForOpenAi=${pendingIds.length} dbReadMs=${dbReadMs} pass0Ms=${pass0Ms} openaiMs=0 dbWriteMs=${dbWriteMs} totalMs=${totalMs}`
+  );
+
+  return {
+    outcomes,
+    pendingIds,
+    resolvedWithoutAi: resolvedZeroTokens,
+    metrics: {
+      dbReadMs,
+      pass0Ms,
+      openaiMs: 0,
+      dbWriteMs,
+      totalMs,
+      batchSize: products.length,
+      uniquePrompts: 0,
+      resolvedZeroTokens,
+    },
+  };
+}
+
+interface IndexedTreeCategory {
+  index: number;
+  department: string;
+  category: string;
+}
+
+function buildIndexedStoreCategoryList(effectiveTree: EffectiveDeptTree[]): IndexedTreeCategory[] {
+  const list: IndexedTreeCategory[] = [];
+  const sortedDepts = [...effectiveTree].sort((a, b) => a.name.localeCompare(b.name, "pt-BR"));
+  for (const dept of sortedDepts) {
+    const sortedCats = [...dept.categories].sort((a, b) => a.localeCompare(b, "pt-BR"));
+    for (const cat of sortedCats) {
+      list.push({
+        index: list.length,
+        department: dept.name,
+        category: cat,
+      });
+    }
+  }
+  return list;
+}
+
+function normalizeIntraBatchDedupKey(ctx: PreparedCategorizeContext): string {
+  const nameKey = normalizeCompareText(ctx.prod.name);
+  const lockFlag = ctx.mustBeMedication ? "M" : ctx.forbiddenInMedication ? "N" : "S";
+  const cmedKey = ctx.anvisa.found
+    ? normalizeCompareText(ctx.anvisa.therapeuticClass || ctx.atcHint?.suggestedSubcategory || "")
+    : "";
+  return `${nameKey || ctx.prod.id}::${lockFlag}::${cmedKey}`;
+}
+
+async function invokeOpenAiCategorizerPrompt(params: {
+  runtime: OpenAiCategorizerRuntime;
+  systemPrompt: string;
+  userPrompt: string;
+  uniqueItemCount: number;
+}): Promise<{
+  items: Array<{ i: number; c: number; conf: number }>;
+  modelUsed: string;
+}> {
+  const { runtime, systemPrompt, userPrompt, uniqueItemCount } = params;
+
+  const callModel = async (targetRuntime: OpenAiCategorizerRuntime) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), OPENAI_CATEGORIZER_TIMEOUT_MS);
+
+    try {
+      const scaledTokens = Math.min(4096, Math.max(700, uniqueItemCount * 42));
+      const bodyPayload: Record<string, any> = {
+        model: targetRuntime.model,
+        messages: [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: userPrompt },
+        ],
+        response_format: { type: "json_object" },
+      };
+
+      if (targetRuntime.usesMaxCompletionTokens) {
+        bodyPayload.max_completion_tokens = scaledTokens;
+        if (targetRuntime.reasoningEffort) {
+          bodyPayload.reasoning_effort = targetRuntime.reasoningEffort;
+        }
+      } else {
+        bodyPayload.max_tokens = scaledTokens;
+        bodyPayload.temperature = 0;
+      }
+
+      const resp = await fetch("https://api.openai.com/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${targetRuntime.apiKey}`,
+          "Content-Type": "application/json",
+        },
+        signal: controller.signal,
+        body: JSON.stringify(bodyPayload),
+      });
+
+      const rawText = await resp.text();
+      let payload: any = null;
+      try {
+        payload = rawText ? JSON.parse(rawText) : null;
+      } catch (_) {}
+
+      if (!resp.ok) {
+        const err = new Error(
+          payload?.error?.message || rawText || `HTTP ${resp.status} da OpenAI`
+        ) as any;
+        err.status = resp.status;
+        err.statusCode = resp.status;
+        err.error = payload?.error;
+        err.headers = resp.headers;
+        throw err;
+      }
+
+      const content = String(payload?.choices?.[0]?.message?.content || "").trim();
+      if (!content) {
+        const emptyErr = new Error(`OpenAI (${targetRuntime.model}) retornou resposta vazia.`) as any;
+        emptyErr.statusCode = 422;
+        throw emptyErr;
+      }
+
+      const cleaned = cleanAiJsonResponse(content);
+      let parsed: any = null;
+      try {
+        parsed = JSON.parse(cleaned);
+      } catch (_) {
+        const parseErr = new Error(
+          `OpenAI (${targetRuntime.model}) retornou JSON inválido no lote.`
+        ) as any;
+        parseErr.statusCode = 422;
+        throw parseErr;
+      }
+
+      const rawList = Array.isArray(parsed)
+        ? parsed
+        : Array.isArray(parsed?.items)
+        ? parsed.items
+        : Array.isArray(parsed?.results)
+        ? parsed.results
+        : null;
+
+      if (!Array.isArray(rawList) || rawList.length === 0) {
+        const structErr = new Error(
+          `OpenAI (${targetRuntime.model}) não retornou array 'items' válido.`
+        ) as any;
+        structErr.statusCode = 422;
+        throw structErr;
+      }
+
+      const items = rawList
+        .map((entry: any) => ({
+          i: Number(entry?.i ?? entry?.index),
+          c: Number(entry?.c ?? entry?.cat ?? entry?.categoryIndex),
+          conf: Number(entry?.conf ?? entry?.confidence ?? 0.9),
+        }))
+        .filter((entry) => Number.isInteger(entry.i) && entry.i >= 0 && Number.isInteger(entry.c));
+
+      if (items.length === 0) {
+        const emptyParsedErr = new Error(
+          `OpenAI (${targetRuntime.model}) não retornou índices válidos.`
+        ) as any;
+        emptyParsedErr.statusCode = 422;
+        throw emptyParsedErr;
+      }
+
+      return { items, modelUsed: targetRuntime.model };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  try {
+    return await callModel(runtime);
+  } catch (err: any) {
+    const details = extractAiErrorDetails(err);
+    if (
+      details.kind === "model_unavailable" &&
+      runtime.model !== FALLBACK_OPENAI_CATEGORIZER_MODEL
+    ) {
+      unavailableOpenAiModels.add(runtime.model.toLowerCase());
+      const fallbackRuntime = buildOpenAiModelSpecs(
+        runtime.apiKey,
+        FALLBACK_OPENAI_CATEGORIZER_MODEL
+      );
+      return await callModel(fallbackRuntime);
+    }
+    if (details.kind === "rpm_limit" || details.kind === "quota_exhausted") {
+      throw createAiCascadeError(details.message, 429, {
+        providerDiagnostics: [`OpenAI (${runtime.model}): ${details.sanitizedDetail}`],
+        isQuotaExhausted: details.kind === "quota_exhausted",
+        isRpmLimit: details.kind === "rpm_limit",
+        recommendedDelayMs: details.retryAfterMs || 4000,
+      });
+    }
+    if (details.kind === "auth_error") {
+      throw createAiCascadeError(
+        "Chave da OpenAI inválida ou sem permissão.",
+        details.statusCode,
+        { providerDiagnostics: [`OpenAI (${runtime.model}): ${details.sanitizedDetail}`] }
+      );
+    }
+    const statusOut = Number(err?.statusCode) || details.statusCode || 502;
+    throw createAiCascadeError(details.message || "Falha na OpenAI ao categorizar lote.", statusOut, {
+      providerDiagnostics: [`OpenAI (${runtime.model}): ${details.sanitizedDetail}`],
+      recommendedDelayMs: details.retryAfterMs || 3000,
+    });
+  }
+}
+
+export async function categorizeProductsBatchWithAi(
+  products: ProductCategorizeInput[],
+  options: CategorizeBatchOptions
+): Promise<{
+  outcomes: CategorizeItemOutcome[];
+  resolvedWithoutAi: number;
+  providerUsed: string;
+  providerModel?: string;
+  recommendedDelayMs: number;
+  aiFallbackNotice?: string;
+  providerDiagnostics?: string[];
+  metrics?: CategorizePerfMetrics;
+}> {
+  const totalStart = Date.now();
+  if (!Array.isArray(products) || products.length === 0) {
+    return {
+      outcomes: [],
+      resolvedWithoutAi: 0,
+      providerUsed: "none",
+      providerModel: undefined,
+      recommendedDelayMs: 0,
+    };
+  }
+  if (products.length > MAX_CATEGORIZE_BATCH_SIZE) {
+    throw createProductAiError(
+      `Envie no máximo ${MAX_CATEGORIZE_BATCH_SIZE} produtos por lote de categorização.`,
+      400
+    );
+  }
+
+  const tenantId = sanitizeTextHint(options?.tenantId, 120);
+  if (!tenantId) {
+    throw createProductAiError("O 'tenantId' da loja é obrigatório para organizar categorias.", 400);
+  }
+
+  const shouldPersist = options?.persist !== false;
+  const rawEnginePref = String(options.aiEnginePreference || "openai").toLowerCase().trim();
+  const isDeterministicOnly = rawEnginePref === "deterministic";
+
+  const dbReadStart = Date.now();
+  const [{ tree: effectiveTree, configs: effectiveConfigs }, eanLookupMap, openAiRuntime] =
+    await Promise.all([
+      resolveEffectiveDepartmentsFast(tenantId, options.departments, products),
+      lookupCmedAndGlobalEanBatch(
+        products.map((p) => p.barcode || "").filter(Boolean),
+        tenantId
+      ),
+      resolveOpenAiCategorizerRuntime(tenantId),
+    ]);
+  const dbReadMs = Date.now() - dbReadStart;
+
+  const medDeptObj = effectiveTree.find((d) => isMedicationDepartmentName(d.name));
+
+  // Camada 0 (0 Tokens): CMED + Cache Global EAN + Regras determinísticas de alta precisão
+  const pass0Start = Date.now();
+  const contexts = buildPreparedContexts(products, eanLookupMap, effectiveTree, effectiveConfigs);
+  const preResolvedById = resolvePass0ForContexts({
+    contexts,
+    effectiveTree,
+    effectiveConfigs,
+    deterministicMode: isDeterministicOnly,
+  });
+  const pass0Ms = Date.now() - pass0Start;
+
   const pendingForAi = contexts.filter((ctx) => !preResolvedById.has(ctx.prod.id));
-  const aiById = new Map<string, any>();
+  const aiById = new Map<string, { department: string; category: string; conf: number }>();
+
   let providerUsed = "deterministic";
   let providerModel: string | undefined;
   let recommendedDelayMs = 0;
   let aiCascadeFailed = false;
   let aiFallbackNotice: string | undefined;
   let providerDiagnostics: string[] = [];
+  let openaiMs = 0;
+  let uniquePromptsCount = 0;
 
-  if (pendingForAi.length > 0 && enginePref !== "deterministic") {
-    const departmentTreeSummary = effectiveTree.map((d) => ({
-      department: d.name,
-      categories: d.categories,
-    }));
+  if (pendingForAi.length > 0 && !isDeterministicOnly) {
+    if (!openAiRuntime.apiKey) {
+      throw createAiCascadeError(
+        "OPENAI_API_KEY não configurada no servidor ou na loja.",
+        503,
+        { providerDiagnostics: ["OpenAI: OPENAI_API_KEY ausente."] }
+      );
+    }
 
-    const refToCtx = new Map<string, PreparedCategorizeContext>();
-    const payloadForPrompt = pendingForAi.map((ctx, idx) => {
-      const ref = `ITEM_${idx + 1}`;
-      refToCtx.set(ref, ctx);
-      return {
-        ref,
-        name: sanitizeTextHint(ctx.prod.name, 140),
-        currentDept: ctx.oldDepartment,
-        currentCategory: ctx.oldCategory,
-        ...(ctx.prod.manufacturer ? { manufacturer: sanitizeTextHint(ctx.prod.manufacturer, 60) } : {}),
-        ...(ctx.prod.drugType ? { drugType: sanitizeTextHint(ctx.prod.drugType, 40) } : {}),
-        antiMixRule: ctx.mustBeMedication
-          ? "LOCKED_TO_MEDICATION_DEPARTMENT"
-          : ctx.forbiddenInMedication
-          ? "FORBIDDEN_IN_MEDICATION_DEPARTMENT"
-          : "STANDARD",
-        ...(ctx.anvisa.found
-          ? {
-              cmedHint: `${ctx.anvisa.productName || ""} | ${ctx.anvisa.activePrinciple || ""} | ${ctx.anvisa.therapeuticClass || ""} | sug: ${ctx.atcHint?.suggestedSubcategory || ""}`,
-            }
-          : {}),
-      };
+    // Deduplicação intra-lote por nome normalizado (ex: dois SUFLAIR 50G viram 1 entrada no prompt)
+    const uniqueGroups: Array<{
+      key: string;
+      representative: PreparedCategorizeContext;
+      members: PreparedCategorizeContext[];
+    }> = [];
+    const groupByKey = new Map<string, number>();
+
+    for (const ctx of pendingForAi) {
+      const dedupKey = normalizeIntraBatchDedupKey(ctx);
+      const existingIdx = groupByKey.get(dedupKey);
+      if (existingIdx !== undefined) {
+        uniqueGroups[existingIdx].members.push(ctx);
+      } else {
+        groupByKey.set(dedupKey, uniqueGroups.length);
+        uniqueGroups.push({ key: dedupKey, representative: ctx, members: [ctx] });
+      }
+    }
+
+    uniquePromptsCount = uniqueGroups.length;
+
+    const indexedCategories = buildIndexedStoreCategoryList(effectiveTree);
+    const categoryByIndex = new Map<number, IndexedTreeCategory>();
+    const treeLines = indexedCategories.map((entry) => {
+      categoryByIndex.set(entry.index, entry);
+      return `${entry.index}:${entry.department}>${entry.category}`;
     });
 
-    const prompt = `Você é um Farmacêutico Auditor sênior especialista em taxonomia de farmácias e drogarias brasileiras (CMED/ANVISA + Varejo Farma).
-Classifique os produtos abaixo utilizando EXCLUSIVAMENTE os departamentos e subcategorias permitidos pela loja.
+    // Mensagem SYSTEM 100% estática entre lotes consecutivos da mesma loja -> ativa OpenAI Prompt Caching!
+    const staticSystemPrompt = [
+      "Auditor Farmacêutico FarmaFlow. Classifique cada produto usando EXCLUSIVAMENTE os índices `c` da ÁRVORE DA LOJA abaixo.",
+      "REGRAS ANTI-MISTURA OBRIGATÓRIAS:",
+      "1) lock=\"MED\" ou dica cmed: É MEDICAMENTO oficial. `c` DEVE apontar para departamento Medicamentos (nunca Perfumaria/Higiene/Conveniência).",
+      "2) lock=\"NO_MED\" ou perfumaria/higiene/cosmético/fralda/alimento/snack: NUNCA usar Medicamentos nem \"Outros Medicamentos\".",
+      "3) Se o nome for ambíguo ou sem certeza da subcategoria exata, retorne `conf` < 0.70 (ex: 0.40) para revisão manual em vez de chutar categoria genérica.",
+      "4) Responda APENAS JSON compacto no formato exato: {\"items\":[{\"i\":0,\"c\":3,\"conf\":0.95}]}",
+      "ÁRVORE DA LOJA:",
+      treeLines.join("\n"),
+    ].join("\n");
 
-ÁRVORE OFICIAL DA LOJA (use os nomes EXATOS de department e category):
-${JSON.stringify(departmentTreeSummary)}
+    const compactUserItems = uniqueGroups.map((grp, idx) => {
+      const ctx = grp.representative;
+      const obj: Record<string, any> = {
+        i: idx,
+        n: sanitizeTextHint(ctx.prod.name, 110),
+      };
+      if (ctx.prod.manufacturer) {
+        obj.m = sanitizeTextHint(ctx.prod.manufacturer, 40);
+      }
+      if (ctx.mustBeMedication) obj.lock = "MED";
+      else if (ctx.forbiddenInMedication) obj.lock = "NO_MED";
+      if (ctx.anvisa.found) {
+        obj.cmed = sanitizeTextHint(
+          `${ctx.anvisa.activePrinciple || ""}|${ctx.anvisa.therapeuticClass || ""}|${ctx.atcHint?.suggestedSubcategory || ""}`,
+          120
+        );
+      }
+      return obj;
+    });
 
-REGRAS CRÍTICAS ANTI-MISTURA:
-1. Se cmedHint estiver presente ou antiMixRule === "LOCKED_TO_MEDICATION_DEPARTMENT":
-   - O produto é OFICIALMENTE UM MEDICAMENTO. O "department" DEVE ser o departamento de Medicamentos da loja (nunca Perfumaria, Higiene, Beleza, Cabelos ou Mamãe e Bebê).
-2. Se antiMixRule === "FORBIDDEN_IN_MEDICATION_DEPARTMENT" ou o item for claramente de perfumaria, higiene pessoal, beleza, cosmético, bebê, fralda, desodorante, protetor solar, maquiagem, spray fixador, sabonete, creme dental ou preservativo:
-   - NUNCA coloque no departamento de Medicamentos nem em "Outros Medicamentos".
-3. NUNCA use "Outros Medicamentos" como depósito genérico para itens que NÃO são medicamentos!
-4. Retorne o campo "ref" EXATO recebido ("ITEM_1"...) e copie o nome recebido no campo "matched_product_name".
-5. Use confidence = "low" se o nome for ambíguo ou código interno indecifrável.
-6. Em "reason", informe um motivo curto.
+    const userPrompt = `Classifique os ${compactUserItems.length} itens:\n${JSON.stringify(
+      compactUserItems
+    )}`;
 
-PRODUTOS PARA CLASSIFICAR:
-${JSON.stringify(payloadForPrompt)}`;
-
-    const categorizeSchema = {
-      type: Type.ARRAY,
-      items: {
-        type: Type.OBJECT,
-        properties: {
-          ref: { type: Type.STRING },
-          matched_product_name: { type: Type.STRING },
-          department: { type: Type.STRING, enum: allowedDeptNames },
-          category: { type: Type.STRING },
-          confidence: { type: Type.STRING, enum: ["high", "medium", "low"] },
-          reason: { type: Type.STRING },
-        },
-        required: ["ref", "matched_product_name", "department", "category", "confidence", "reason"],
-      },
-    };
-
+    const openaiStart = Date.now();
     try {
-      const cascadeRes = await generateStructuredJsonWithCascade<any[]>({
-        prompt,
-        geminiSchema: categorizeSchema,
-        expectedType: "array",
-        maxOutputTokens: 8192,
-        timeoutMs: 30000,
-        enginePreference: enginePref,
-        openAiFormatInstruction: `Responda estritamente em JSON válido no formato {"results": [...]}, contendo um objeto para cada "ref" recebido ("ITEM_1"...) com as chaves: ref, matched_product_name, department (um de: ${JSON.stringify(allowedDeptNames)}), category, confidence ("high"|"medium"|"low"), reason.`,
+      const aiRes = await invokeOpenAiCategorizerPrompt({
+        runtime: openAiRuntime,
+        systemPrompt: staticSystemPrompt,
+        userPrompt,
+        uniqueItemCount: compactUserItems.length,
       });
+      openaiMs = Date.now() - openaiStart;
 
-      providerUsed = cascadeRes.providerUsed;
-      providerModel = cascadeRes.providerModel;
-      recommendedDelayMs = cascadeRes.recommendedDelayMs;
-      providerDiagnostics = cascadeRes.diagnostics || [];
+      providerUsed = "openai";
+      providerModel = aiRes.modelUsed;
+      recommendedDelayMs = 0;
+      providerDiagnostics = [`OpenAI (${aiRes.modelUsed}): OK (${uniquePromptsCount} únicos de ${pendingForAi.length}).`];
 
-      for (const item of cascadeRes.data) {
-        if (!item) continue;
-        const refKey = normalizeCategorizeRefKey(item.ref || item.id);
-        const matchedCtx = refToCtx.get(refKey);
-        if (matchedCtx && !aiById.has(matchedCtx.prod.id)) {
-          aiById.set(matchedCtx.prod.id, item);
+      for (const item of aiRes.items) {
+        const grp = uniqueGroups[item.i];
+        const catEntry = categoryByIndex.get(item.c);
+        if (!grp || !catEntry) continue;
+        const confNum = Number.isFinite(item.conf) ? item.conf : 0.9;
+        for (const member of grp.members) {
+          if (!aiById.has(member.prod.id)) {
+            aiById.set(member.prod.id, {
+              department: catEntry.department,
+              category: catEntry.category,
+              conf: confNum,
+            });
+          }
         }
       }
-    } catch (cascadeErr: any) {
-      // Fallback final seguro: finaliza os itens elegíveis via Camadas 0-Token (CMED + regras determinísticas)
-      // sem interromper o lote nem perder os itens já resolvidos na camada 0.
-      aiCascadeFailed = true;
-      providerUsed = "deterministic_fallback";
-      providerModel = undefined;
-      recommendedDelayMs = 250;
-      aiFallbackNotice =
-        cascadeErr?.message ||
-        "Provedores de IA externos indisponíveis neste lote; itens elegíveis concluídos via CMED e regras 0-Token.";
-      providerDiagnostics = Array.isArray(cascadeErr?.providerDiagnostics)
-        ? cascadeErr.providerDiagnostics
-        : [];
-      console.warn("[ProductCategorizer] Cascata IA falhou — aplicando fallback 0-Token (CMED/Regras):", aiFallbackNotice);
+    } catch (openAiErr: any) {
+      openaiMs = Date.now() - openaiStart;
+      // Erros de Rate Limit (429), Autenticação (401/403), Timeout/Parse (422/408/502) são propagados
+      // para o cliente aplicar retry com backoff / split 42->15 sem mascarar erro ou usar Gemini.
+      throw openAiErr;
     }
   }
 
-  const supabaseAdmin = getSupabaseAdmin();
-  const outcomes: CategorizeItemOutcome[] = [];
+  const preparedWrites: Array<{
+    outcome: CategorizeItemOutcome;
+    dbPatch: Record<string, any> | null;
+  }> = [];
 
   for (const ctx of contexts) {
     const {
@@ -1641,43 +3065,36 @@ ${JSON.stringify(payloadForPrompt)}`;
 
     const preResolved = preResolvedById.get(prod.id);
     if (preResolved) {
-      const outcome = await finalizeAndPersistCategorizeOutcome({
-        ctx,
-        chosenDepartment: preResolved.chosenDepartment,
-        chosenCategory: preResolved.chosenCategory,
-        confidence: preResolved.confidence,
-        reason: preResolved.reason,
-        shouldPersist,
-        tenantId,
-        supabaseAdmin,
-      });
-      outcomes.push(outcome);
+      preparedWrites.push(buildPendingOutcome(preResolved));
       continue;
     }
 
-    if (enginePref === "deterministic") {
-      outcomes.push({
-        id: prod.id,
-        name: prod.name,
-        barcode: prod.barcode,
-        status: "skipped_low_confidence",
-        oldDepartment,
-        oldCategory,
-        newDepartment: oldDepartment,
-        newCategory: oldCategory,
-        confidence: "low",
-        reason:
-          "Modo 0 Tokens: sem subcategoria específica conclusiva via CMED/regras; mantido intacto para revisão ou auditoria com IA.",
-        anvisaMatched: anvisa.found,
-        updatedFields: [],
-        patch: {},
+    if (isDeterministicOnly) {
+      preparedWrites.push({
+        outcome: {
+          id: prod.id,
+          name: prod.name,
+          barcode: prod.barcode,
+          status: "skipped_low_confidence",
+          oldDepartment,
+          oldCategory,
+          newDepartment: oldDepartment,
+          newCategory: oldCategory,
+          confidence: "low",
+          reason:
+            "Modo 0 Tokens: sem subcategoria específica conclusiva via CMED/Cache/regras; mantido para revisão manual.",
+          anvisaMatched: anvisa.found,
+          resolvedWithoutAi: false,
+          updatedFields: [],
+          patch: {},
+        },
+        dbPatch: null,
       });
       continue;
     }
 
     const aiItem = aiById.get(String(prod.id).trim());
     if (!aiItem) {
-      // Fallback seguro quando ANVISA CMED deu match em subcategoria específica mesmo se IA falhou/omitiu item
       if (anvisa.found) {
         const medFallback = buildMedicationDepartmentFallback(
           effectiveTree,
@@ -1686,20 +3103,18 @@ ${JSON.stringify(payloadForPrompt)}`;
           prod
         );
         if (medFallback && medFallback.isSpecificMatch) {
-          const outcome = await finalizeAndPersistCategorizeOutcome({
-            ctx,
-            chosenDepartment: medFallback.department,
-            chosenCategory: medFallback.category,
-            confidence: "high",
-            reason: `CMED oficial (${anvisa.therapeuticClass || anvisa.activePrinciple || "EAN validado"} • 0 tokens)`,
-            shouldPersist,
-            tenantId,
-            supabaseAdmin,
-          });
-          outcomes.push(outcome);
+          preparedWrites.push(
+            buildPendingOutcome({
+              ctx,
+              chosenDepartment: medFallback.department,
+              chosenCategory: medFallback.category,
+              confidence: "high",
+              reason: `CMED oficial (${anvisa.therapeuticClass || anvisa.activePrinciple || "EAN validado"} • 0 tokens)`,
+              resolvedWithoutAi: true,
+            })
+          );
           continue;
         }
-        // Se o produto já possui subcategoria específica, preserva como Já Correto (anti-rebaixamento)
         if (
           !isGenericOrFallbackCategory(oldCategory) &&
           shouldBlockGenericDowngrade({
@@ -1711,131 +3126,54 @@ ${JSON.stringify(payloadForPrompt)}`;
             isDermocosmetic: cmedMapping?.isDermocosmetic,
           })
         ) {
-          const outcome = await finalizeAndPersistCategorizeOutcome({
-            ctx,
-            chosenDepartment: oldDepartment,
-            chosenCategory: oldCategory,
-            confidence: "high",
-            reason: `Proteção anti-rebaixamento: subcategoria específica "${oldCategory}" mantida`,
-            shouldPersist,
-            tenantId,
-            supabaseAdmin,
-          });
-          outcomes.push(outcome);
+          preparedWrites.push(
+            buildPendingOutcome({
+              ctx,
+              chosenDepartment: oldDepartment,
+              chosenCategory: oldCategory,
+              confidence: "high",
+              reason: `Proteção anti-rebaixamento: subcategoria específica "${oldCategory}" mantida`,
+              resolvedWithoutAi: true,
+            })
+          );
           continue;
         }
       }
 
-      if (aiCascadeFailed) {
-        if (!mustBeMedication) {
-          const nonMedFallback = buildNonMedicationFallback(
-            effectiveTree,
-            effectiveConfigs,
-            prod
-          );
-          if (nonMedFallback && !isGenericOrFallbackCategory(nonMedFallback.category)) {
-            const outcome = await finalizeAndPersistCategorizeOutcome({
-              ctx,
-              chosenDepartment: nonMedFallback.department,
-              chosenCategory: nonMedFallback.category,
-              confidence: "medium",
-              reason: `Fallback 0-Token (regras FarmaFlow: ${nonMedFallback.category})`,
-              shouldPersist,
-              tenantId,
-              supabaseAdmin,
-            });
-            outcomes.push(outcome);
-            continue;
-          }
-        } else if (medDeptObj) {
-          const detFallback = classifyProductCategory(
-            prod.name || "",
-            prod.manufacturer || "",
-            "",
-            anvisa.activePrinciple || prod.activePrinciple || "",
-            prod.description || "",
-            anvisa.drugType || prod.drugType || ""
-          );
-          const medSubcat = findUnambiguousSubcategoryInDepartment(
-            medDeptObj,
-            detFallback.subcategory,
-            effectiveConfigs,
-            true
-          );
-          if (medSubcat && !isGenericOrFallbackCategory(medSubcat)) {
-            const outcome = await finalizeAndPersistCategorizeOutcome({
-              ctx,
-              chosenDepartment: medDeptObj.name,
-              chosenCategory: medSubcat,
-              confidence: "medium",
-              reason: `Fallback 0-Token medicamentoso (${medSubcat})`,
-              shouldPersist,
-              tenantId,
-              supabaseAdmin,
-            });
-            outcomes.push(outcome);
-            continue;
-          }
-        }
-      }
-
-      outcomes.push({
-        id: prod.id,
-        name: prod.name,
-        barcode: prod.barcode,
-        status: "skipped_low_confidence",
-        oldDepartment,
-        oldCategory,
-        newDepartment: oldDepartment,
-        newCategory: oldCategory,
-        confidence: "low",
-        reason: aiCascadeFailed
-          ? "Provedores de IA externos indisponíveis no lote e item sem regra CMED/determinística específica; mantido intacto."
-          : "Classe CMED/IA sem subcategoria específica conclusiva; mantido intacto para revisão manual.",
-        anvisaMatched: anvisa.found,
-        updatedFields: [],
-        patch: {},
-      });
-      continue;
-    }
-
-    const nameMatches = isMatchedProductNameValid(prod.name, aiItem.matched_product_name);
-    if (!nameMatches) {
-      outcomes.push({
-        id: prod.id,
-        name: prod.name,
-        barcode: prod.barcode,
-        status: "skipped_low_confidence",
-        oldDepartment,
-        oldCategory,
-        newDepartment: oldDepartment,
-        newCategory: oldCategory,
-        confidence: "low",
-        reason: "Nome validado pela IA divergiu do produto original; alteração bloqueada por segurança.",
-        anvisaMatched: anvisa.found,
-        updatedFields: [],
-        patch: {},
+      preparedWrites.push({
+        outcome: {
+          id: prod.id,
+          name: prod.name,
+          barcode: prod.barcode,
+          status: "skipped_low_confidence",
+          oldDepartment,
+          oldCategory,
+          newDepartment: oldDepartment,
+          newCategory: oldCategory,
+          confidence: "low",
+          reason: "Sem subcategoria específica segura — mantido para revisão manual.",
+          anvisaMatched: anvisa.found,
+          resolvedWithoutAi: false,
+          updatedFields: [],
+          patch: {},
+        },
+        dbPatch: null,
       });
       continue;
     }
 
     let confidence: AiConfidenceLevel =
-      aiItem.confidence === "high" || aiItem.confidence === "medium" ? aiItem.confidence : "low";
-    let reason = sanitizeTextHint(aiItem.reason, 200) || "Classificação validada";
-
-    // Localiza o departamento exato na árvore da loja
-    const rawDept = sanitizeTextHint(aiItem.department, 100);
-    const rawCat = sanitizeTextHint(aiItem.category, 100);
+      aiItem.conf >= 0.85 ? "high" : aiItem.conf >= 0.7 ? "medium" : "low";
+    let reason = `OpenAI (${providerModel || openAiRuntime.model}): ${aiItem.category}`;
 
     let targetDept = effectiveTree.find(
-      (d) => normalizeTaxonomyText(d.name) === normalizeTaxonomyText(rawDept)
+      (d) => normalizeTaxonomyText(d.name) === normalizeTaxonomyText(aiItem.department)
     );
     let targetCat = targetDept
-      ? findMatchingCategoryInList([rawCat], targetDept.categories)
+      ? findMatchingCategoryInList([aiItem.category], targetDept.categories)
       : "";
 
-    // Camada 2A: Se é medicamento travado (CMED / tarja / drugType+princípio ativo),
-    // PROÍBE sair do departamento de Medicamentos
+    // Camada 2A: Trava de Medicamento
     if (mustBeMedication && (!targetDept || !isMedicationDepartmentName(targetDept.name))) {
       if (anvisa.found) {
         const medFallback = buildMedicationDepartmentFallback(
@@ -1877,7 +3215,7 @@ ${JSON.stringify(payloadForPrompt)}`;
           targetDept = medDeptObj;
           targetCat =
             findMatchingCategoryInList([detMed.subcategory], medDeptObj.categories) || "";
-          reason = `Trava medicamentosa aplicada (${reason})`;
+          reason = `Trava medicamentosa aplicada (${targetCat})`;
         } else {
           confidence = "low";
           reason = "Trava anti-mistura: medicamento não pode ser movido para Perfumaria/Higiene.";
@@ -1885,8 +3223,7 @@ ${JSON.stringify(payloadForPrompt)}`;
       }
     }
 
-    // Camada 2B: Se NÃO é medicamento (ou é perfumaria/higiene/cosmético explícito),
-    // PROÍBE salvar em Medicamentos ou Outros Medicamentos
+    // Camada 2B: Bloqueia Não-Medicamento em Medicamentos / Outros Medicamentos
     if (
       !mustBeMedication &&
       ((targetDept && isMedicationDepartmentName(targetDept.name)) ||
@@ -1905,34 +3242,38 @@ ${JSON.stringify(payloadForPrompt)}`;
         } else {
           confidence = "low";
           reason =
-            "Bloqueado em Medicamentos/Outros Medicamentos: item não possui EAN na CMED nem evidência medicamentosa clara.";
+            "Bloqueado em Medicamentos/Outros Medicamentos: item sem EAN CMED nem evidência medicamentosa.";
         }
       }
     }
 
-    // Bloqueia categoria que pertence a Perfumaria/Higiene quando produto é medicamento
     if (mustBeMedication && targetDept && isPerfumeryOrHygieneDepartmentName(targetDept.name)) {
       confidence = "low";
       reason = "Bloqueado: medicamento não pode ser classificado em Perfumaria/Higiene.";
     }
 
     if (confidence === "low" || !targetDept || !targetCat) {
-      outcomes.push({
-        id: prod.id,
-        name: prod.name,
-        barcode: prod.barcode,
-        status: "skipped_low_confidence",
-        oldDepartment,
-        oldCategory,
-        newDepartment: oldDepartment,
-        newCategory: oldCategory,
-        confidence: "low",
-        reason:
-          reason ||
-          "Confiança insuficiente ou subcategoria fora da árvore oficial da loja; mantido para revisão manual.",
-        anvisaMatched: anvisa.found,
-        updatedFields: [],
-        patch: {},
+      preparedWrites.push({
+        outcome: {
+          id: prod.id,
+          name: prod.name,
+          barcode: prod.barcode,
+          status: "skipped_low_confidence",
+          oldDepartment,
+          oldCategory,
+          newDepartment: oldDepartment,
+          newCategory: oldCategory,
+          confidence: "low",
+          reason:
+            confidence === "low"
+              ? "Confiança insuficiente ou trava anti-mistura — mantido para revisão manual."
+              : reason,
+          anvisaMatched: anvisa.found,
+          resolvedWithoutAi: false,
+          updatedFields: [],
+          patch: {},
+        },
+        dbPatch: null,
       });
       continue;
     }
@@ -1945,71 +3286,77 @@ ${JSON.stringify(payloadForPrompt)}`;
     );
 
     if (!unambiguousCategory) {
-      outcomes.push({
-        id: prod.id,
-        name: prod.name,
-        barcode: prod.barcode,
-        status: "skipped_low_confidence",
-        oldDepartment,
-        oldCategory,
-        newDepartment: oldDepartment,
-        newCategory: oldCategory,
-        confidence: "low",
-        reason: `Subcategoria "${targetCat}" ambígua em relação à árvore de departamentos da loja; revisão manual recomendada.`,
-        anvisaMatched: anvisa.found,
-        updatedFields: [],
-        patch: {},
+      preparedWrites.push({
+        outcome: {
+          id: prod.id,
+          name: prod.name,
+          barcode: prod.barcode,
+          status: "skipped_low_confidence",
+          oldDepartment,
+          oldCategory,
+          newDepartment: oldDepartment,
+          newCategory: oldCategory,
+          confidence: "low",
+          reason: `Subcategoria "${targetCat}" ambígua em relação à árvore da loja; revisão manual recomendada.`,
+          anvisaMatched: anvisa.found,
+          resolvedWithoutAi: false,
+          updatedFields: [],
+          patch: {},
+        },
+        dbPatch: null,
       });
       continue;
     }
 
-    const finalDepartment = targetDept.name || getDepartmentForCategory(unambiguousCategory, effectiveConfigs);
-    if (
-      mustBeMedication &&
-      !isMedicationDepartmentName(finalDepartment)
-    ) {
-      outcomes.push({
-        id: prod.id,
-        name: prod.name,
-        barcode: prod.barcode,
-        status: "skipped_low_confidence",
-        oldDepartment,
-        oldCategory,
-        newDepartment: oldDepartment,
-        newCategory: oldCategory,
-        confidence: "low",
-        reason: "Bloqueado pela trava de departamento medicamentoso.",
-        anvisaMatched: anvisa.found,
-        updatedFields: [],
-        patch: {},
-      });
-      continue;
-    }
-    if (
-      forbiddenInMedication &&
-      isMedicationDepartmentName(finalDepartment)
-    ) {
-      outcomes.push({
-        id: prod.id,
-        name: prod.name,
-        barcode: prod.barcode,
-        status: "skipped_low_confidence",
-        oldDepartment,
-        oldCategory,
-        newDepartment: oldDepartment,
-        newCategory: oldCategory,
-        confidence: "low",
-        reason: "Bloqueado pela trava anti-mistura de Perfumaria/Higiene em Medicamentos.",
-        anvisaMatched: anvisa.found,
-        updatedFields: [],
-        patch: {},
+    const finalDepartment =
+      targetDept.name || getDepartmentForCategory(unambiguousCategory, effectiveConfigs);
+
+    if (mustBeMedication && !isMedicationDepartmentName(finalDepartment)) {
+      preparedWrites.push({
+        outcome: {
+          id: prod.id,
+          name: prod.name,
+          barcode: prod.barcode,
+          status: "skipped_low_confidence",
+          oldDepartment,
+          oldCategory,
+          newDepartment: oldDepartment,
+          newCategory: oldCategory,
+          confidence: "low",
+          reason: "Bloqueado pela trava de departamento medicamentoso.",
+          anvisaMatched: anvisa.found,
+          resolvedWithoutAi: false,
+          updatedFields: [],
+          patch: {},
+        },
+        dbPatch: null,
       });
       continue;
     }
 
-    // REGRA INVIOLÁVEL ANTI-REBAIXAMENTO:
-    // Se o produto já possui subcategoria específica e a IA sugeriu "Outros Medicamentos" / "Outros" / "Geral",
-    // preserva a categoria específica atual sem sobrescrever!
+    if (forbiddenInMedication && isMedicationDepartmentName(finalDepartment)) {
+      preparedWrites.push({
+        outcome: {
+          id: prod.id,
+          name: prod.name,
+          barcode: prod.barcode,
+          status: "skipped_low_confidence",
+          oldDepartment,
+          oldCategory,
+          newDepartment: oldDepartment,
+          newCategory: oldCategory,
+          confidence: "low",
+          reason: "Bloqueado pela trava anti-mistura de Perfumaria/Higiene em Medicamentos.",
+          anvisaMatched: anvisa.found,
+          resolvedWithoutAi: false,
+          updatedFields: [],
+          patch: {},
+        },
+        dbPatch: null,
+      });
+      continue;
+    }
+
     if (
       shouldBlockGenericDowngrade({
         oldCategory,
@@ -2020,23 +3367,19 @@ ${JSON.stringify(payloadForPrompt)}`;
         isDermocosmetic: cmedMapping?.isDermocosmetic,
       })
     ) {
-      const outcome = await finalizeAndPersistCategorizeOutcome({
-        ctx,
-        chosenDepartment: oldDepartment,
-        chosenCategory: oldCategory,
-        confidence: "high",
-        reason: `Proteção anti-rebaixamento: subcategoria específica "${oldCategory}" preservada`,
-        shouldPersist,
-        tenantId,
-        supabaseAdmin,
-      });
-      outcomes.push(outcome);
+      preparedWrites.push(
+        buildPendingOutcome({
+          ctx,
+          chosenDepartment: oldDepartment,
+          chosenCategory: oldCategory,
+          confidence: "high",
+          reason: `Proteção anti-rebaixamento: subcategoria específica "${oldCategory}" preservada`,
+          resolvedWithoutAi: false,
+        })
+      );
       continue;
     }
 
-    // Se o produto estava SEM categoria (ou em Geral/Outros) e a IA também devolveu categoria genérica
-    // ("Outros Medicamentos"/"Outros"), envia para Revisão Manual em vez de marcar como "corrigido",
-    // EXCETO quando estiver corrigindo um medicamento CMED jogado por engano em departamento incompatível (ex: Bebidas/Perfumaria/Higiene).
     const isRescuingMedFromWrongDept =
       mustBeMedication &&
       (INCOMPATIBLE_NON_MED_SUBCATEGORIES_NORM.has(normalizeTaxonomyText(oldCategory)) ||
@@ -2049,199 +3392,78 @@ ${JSON.stringify(payloadForPrompt)}`;
       !isRescuingMedFromWrongDept &&
       normalizeTaxonomyText(oldCategory) !== normalizeTaxonomyText(unambiguousCategory)
     ) {
-      confidence = "low";
-      outcomes.push({
-        id: prod.id,
-        name: prod.name,
-        barcode: prod.barcode,
-        status: "skipped_low_confidence",
-        oldDepartment,
-        oldCategory,
-        newDepartment: oldDepartment,
-        newCategory: oldCategory,
-        confidence: "low",
-        reason: "Sem subcategoria específica segura — mantido para revisão manual em vez de mover para Outros Medicamentos.",
-        anvisaMatched: anvisa.found,
-        updatedFields: [],
-        patch: {},
+      preparedWrites.push({
+        outcome: {
+          id: prod.id,
+          name: prod.name,
+          barcode: prod.barcode,
+          status: "skipped_low_confidence",
+          oldDepartment,
+          oldCategory,
+          newDepartment: oldDepartment,
+          newCategory: oldCategory,
+          confidence: "low",
+          reason:
+            "Sem subcategoria específica segura — mantido para revisão manual em vez de mover para Outros Medicamentos.",
+          anvisaMatched: anvisa.found,
+          resolvedWithoutAi: false,
+          updatedFields: [],
+          patch: {},
+        },
+        dbPatch: null,
       });
       continue;
     }
 
-    const outcome = await finalizeAndPersistCategorizeOutcome({
-      ctx,
-      chosenDepartment: finalDepartment,
-      chosenCategory: unambiguousCategory,
-      confidence,
-      reason,
-      shouldPersist,
-      tenantId,
-      supabaseAdmin,
-    });
-    outcomes.push(outcome);
+    preparedWrites.push(
+      buildPendingOutcome({
+        ctx,
+        chosenDepartment: finalDepartment,
+        chosenCategory: unambiguousCategory,
+        confidence,
+        reason,
+        resolvedWithoutAi: false,
+      })
+    );
   }
 
-  const resolvedWithoutAi = aiCascadeFailed ? outcomes.length : preResolvedById.size;
+  const dbWriteStart = Date.now();
+  const outcomes = await persistCategorizeOutcomesBatch({
+    prepared: preparedWrites,
+    shouldPersist,
+    tenantId,
+  });
+  const dbWriteMs = Date.now() - dbWriteStart;
+
+  const resolvedWithoutAi = aiCascadeFailed
+    ? outcomes.length
+    : outcomes.filter((o) => o.resolvedWithoutAi).length;
+  const totalMs = Date.now() - totalStart;
+
+  const metrics: CategorizePerfMetrics = {
+    dbReadMs,
+    pass0Ms,
+    openaiMs,
+    dbWriteMs,
+    totalMs,
+    batchSize: products.length,
+    uniquePrompts: uniquePromptsCount,
+    resolvedZeroTokens: resolvedWithoutAi,
+    model: providerModel || openAiRuntime.model,
+  };
+
+  console.info(
+    `[CAT_ORG_PERF] stage=batch tenant=${tenantId} model=${metrics.model} batchSize=${metrics.batchSize} uniquePrompts=${metrics.uniquePrompts} resolvedZeroTokens=${metrics.resolvedZeroTokens} dbReadMs=${metrics.dbReadMs} pass0Ms=${metrics.pass0Ms} openaiMs=${metrics.openaiMs} dbWriteMs=${metrics.dbWriteMs} totalMs=${metrics.totalMs}`
+  );
+
   return {
     outcomes,
     resolvedWithoutAi,
     providerUsed,
-    providerModel,
+    providerModel: providerModel || (isDeterministicOnly ? undefined : openAiRuntime.model),
     recommendedDelayMs,
     ...(aiFallbackNotice ? { aiFallbackNotice, providerDiagnostics } : {}),
-  };
-}
-
-async function finalizeAndPersistCategorizeOutcome(params: {
-  ctx: {
-    prod: ProductCategorizeInput;
-    oldCategory: string;
-    oldDepartment: string;
-    anvisa: AnvisaMatchInfo;
-    mustBeMedication?: boolean;
-    cmedMapping?: CmedTreeMappingResult | null;
-  };
-  chosenDepartment: string;
-  chosenCategory: string;
-  confidence: AiConfidenceLevel;
-  reason: string;
-  shouldPersist: boolean;
-  tenantId: string;
-  supabaseAdmin: ReturnType<typeof getSupabaseAdmin>;
-}): Promise<CategorizeItemOutcome> {
-  const {
-    ctx,
-    chosenDepartment,
-    chosenCategory,
-    confidence,
-    reason,
-    shouldPersist,
-    tenantId,
-    supabaseAdmin,
-  } = params;
-  const { prod, oldCategory, oldDepartment, anvisa, mustBeMedication, cmedMapping } = ctx;
-
-  // Barreira final inviolável Anti-Rebaixamento antes de montar qualquer patch no banco
-  const blockDowngrade = shouldBlockGenericDowngrade({
-    oldCategory,
-    oldDepartment,
-    newCategory: chosenCategory,
-    mustBeMedication,
-    isVitaminOrSupplement: cmedMapping?.isVitaminOrSupplement,
-    isDermocosmetic: cmedMapping?.isDermocosmetic,
-  });
-
-  const safeChosenCategory = blockDowngrade ? oldCategory : chosenCategory;
-  const safeChosenDepartment = blockDowngrade ? oldDepartment : chosenDepartment;
-  const safeReason = blockDowngrade
-    ? `Proteção anti-rebaixamento: subcategoria específica "${oldCategory}" preservada`
-    : reason;
-
-  const dbPatch: Record<string, any> = {};
-  const clientPatch: Record<string, any> = {};
-  const updatedFields: string[] = [];
-
-  if (
-    !blockDowngrade &&
-    String(prod.category || "").trim() !== safeChosenCategory
-  ) {
-    dbPatch.category = safeChosenCategory;
-    clientPatch.category = safeChosenCategory;
-    updatedFields.push("category");
-  }
-
-  // Aproveita match oficial CMED para corrigir drug_type e active_principle
-  // (requires_prescription é 100% manual e exclusivo por loja — nunca alterado por IA/EAN)
-  if (anvisa.found) {
-    const mappedDrugType = mapAnvisaTipoProdutoToDrugType(anvisa.drugType);
-    const currentDrugNorm = normalizeTaxonomyText(prod.drugType || "");
-    if (
-      mappedDrugType &&
-      (!currentDrugNorm ||
-        currentDrugNorm === "livre" ||
-        currentDrugNorm === "outros" ||
-        NON_MED_DRUG_TYPES_NORM.has(currentDrugNorm)) &&
-      prod.drugType !== mappedDrugType
-    ) {
-      dbPatch.drug_type = mappedDrugType;
-      clientPatch.drugType = mappedDrugType;
-      updatedFields.push("drugType");
-    }
-
-    const dcb = formatAnvisaSubstanceToDcb(anvisa.activePrinciple);
-    if (dcb && !sanitizeTextHint(prod.activePrinciple, 120)) {
-      dbPatch.active_principle = dcb;
-      clientPatch.activePrinciple = dcb;
-      updatedFields.push("activePrinciple");
-    }
-  }
-
-  stripPrescriptionAndControlledFields(dbPatch);
-  stripPrescriptionAndControlledFields(clientPatch);
-
-  if (updatedFields.length === 0) {
-    return {
-      id: prod.id,
-      name: prod.name,
-      barcode: prod.barcode,
-      status: "unchanged",
-      oldDepartment,
-      oldCategory,
-      newDepartment: safeChosenDepartment,
-      newCategory: safeChosenCategory,
-      confidence,
-      reason: safeReason,
-      anvisaMatched: anvisa.found,
-      updatedFields: [],
-      patch: {},
-    };
-  }
-
-  if (shouldPersist && supabaseAdmin && prod.id && tenantId) {
-    const { error } = await supabaseAdmin
-      .from("products")
-      .update(dbPatch)
-      .eq("id", prod.id)
-      .eq("tenant_id", tenantId);
-
-    if (error) {
-      return {
-        id: prod.id,
-        name: prod.name,
-        barcode: prod.barcode,
-        status: "error",
-        oldDepartment,
-        oldCategory,
-        newDepartment: oldDepartment,
-        newCategory: oldCategory,
-        confidence,
-        reason: safeReason,
-        anvisaMatched: anvisa.found,
-        updatedFields: [],
-        patch: {},
-        error: error.message || "Falha ao salvar categoria no Supabase.",
-      };
-    }
-  }
-
-  // Se apenas metadados técnicos CMED (drugType/activePrinciple/requires_prescription) foram preenchidos
-  // mas a categoria em si não mudou, contabiliza como "unchanged" no relatório De -> Para de categorias
-  const categoryActuallyChanged = updatedFields.includes("category");
-
-  return {
-    id: prod.id,
-    name: prod.name,
-    barcode: prod.barcode,
-    status: categoryActuallyChanged ? "updated" : "unchanged",
-    oldDepartment,
-    oldCategory,
-    newDepartment: safeChosenDepartment,
-    newCategory: safeChosenCategory,
-    confidence,
-    reason: safeReason,
-    anvisaMatched: anvisa.found,
-    updatedFields,
-    patch: clientPatch,
+    metrics,
   };
 }
 

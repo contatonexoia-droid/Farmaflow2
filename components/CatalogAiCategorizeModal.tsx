@@ -28,10 +28,7 @@ import {
   normalizeTaxonomyText,
 } from '../lib/departments';
 import {
-  AiProvidersHealthResponse,
   CatalogCategorizeOutcome,
-  categorizeCatalogMiniBatch,
-  checkCatalogAiHealth,
   revertCatalogCategoriesBatch,
 } from '../services/gemini';
 import { patchCachedProductsForTenant } from '../services/storage';
@@ -46,6 +43,21 @@ interface CatalogAiCategorizeModalProps {
   selectedProductIds: Set<string>;
   onProductsMerged: (updatedProducts: Product[]) => void;
   onDepartmentsUpdated?: (updatedDepartments: DepartmentConfig[]) => void;
+}
+
+type CategorizeOutcomeWithZeroTokenFlag = CatalogCategorizeOutcome & {
+  resolvedWithoutAi?: boolean;
+};
+
+interface OpenAiCategorizeHealthReport {
+  ok: boolean;
+  configured: boolean;
+  provider: 'openai';
+  model: string;
+  reasoningEffort?: 'minimal' | 'low' | null;
+  status: string;
+  latencyMs: number;
+  detail: string;
 }
 
 interface TemplateStoreOption {
@@ -71,7 +83,10 @@ type CategorizeScope = 'suspects' | 'uncategorized' | 'selected' | 'department' 
 type ModalStage = 'config' | 'running' | 'report';
 
 const QUANTITY_PRESETS = [20, 50, 100, 250, 500];
-const MINI_BATCH_SIZE = 15;
+const PASS0_CHUNK_SIZE = 400;
+const OPENAI_BATCH_SIZE = 42;
+const OPENAI_FALLBACK_SUBBATCH_SIZE = 15;
+const MAX_OPENAI_CONCURRENCY = 3;
 
 const PERFUMERY_SUSPECT_REGEX =
   /\b(?:SAB|SABONETE|SHAMPOO|SHAMP|CONDICIONADOR|DESOD|DESODORANTE|AEROSSOL|ANTITRANSPIRANTE|PO FACIAL|BATOM|ESMALTE|TINTURA|FRALDA|FRALDAS|LENCO UMED|PROTETOR SOLAR|FILTRO SOLAR|HIDRATANTE|CREME DENTAL|ESCOVA|ABSORVENTE|PRESERVATIVO|PERFUME|COLONIA|SPRAY FIXADOR|GEL CAPILAR|MAQUIAGEM|BARBEADOR|ALGODAO|COTONETE|BODY SPLASH)\b/i;
@@ -150,22 +165,24 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
   const [targetDepartment, setTargetDepartment] = useState<string>(OFFICIAL_DEPARTMENTS[0]);
   const [prioritizeInStock, setPrioritizeInStock] = useState<boolean>(true);
   const [quantityLimit, setQuantityLimit] = useState<number>(100);
-  const [aiEnginePreference, setAiEnginePreference] = useState<'auto' | 'openai' | 'deterministic'>('auto');
+  const [aiEnginePreference, setAiEnginePreference] = useState<'openai' | 'deterministic'>('openai');
 
   // Runtime state
   const [totalQueued, setTotalQueued] = useState<number>(0);
   const [processedCount, setProcessedCount] = useState<number>(0);
-  const [resolvedWithoutAiCount, setResolvedWithoutAiCount] = useState<number>(0);
   const [currentBatchNames, setCurrentBatchNames] = useState<string[]>([]);
-  const [outcomes, setOutcomes] = useState<CatalogCategorizeOutcome[]>([]);
+  const [outcomes, setOutcomes] = useState<CategorizeOutcomeWithZeroTokenFlag[]>([]);
   const [wasCancelled, setWasCancelled] = useState<boolean>(false);
   const [fatalError, setFatalError] = useState<string | null>(null);
   const [errorDiagnostics, setErrorDiagnostics] = useState<string[]>([]);
   const [waitCountdownSec, setWaitCountdownSec] = useState<number | null>(null);
+  const [executionPhase, setExecutionPhase] = useState<'pass0' | 'openai' | null>(null);
+  const [activeConcurrency, setActiveConcurrency] = useState<number>(MAX_OPENAI_CONCURRENCY);
+  const [activeOpenAiModel, setActiveOpenAiModel] = useState<string>('gpt-4.1-nano');
   const [activeProviderLabel, setActiveProviderLabel] = useState<string>('');
   const [fallbackNotice, setFallbackNotice] = useState<string | null>(null);
   const [isCheckingHealth, setIsCheckingHealth] = useState<boolean>(false);
-  const [healthReport, setHealthReport] = useState<AiProvidersHealthResponse | null>(null);
+  const [healthReport, setHealthReport] = useState<OpenAiCategorizeHealthReport | null>(null);
   const [healthError, setHealthError] = useState<string | null>(null);
 
   // Copiar Organização de Outra Loja (por EAN • 0 Tokens)
@@ -211,35 +228,103 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
     } catch (_) {}
   };
 
+  const productsRef = useRef<Product[]>(products);
+  productsRef.current = products;
+
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const cancelledFlagRef = useRef<boolean>(false);
+  const activeQueueSnapshotRef = useRef<Product[]>([]);
+  const processedIdsRef = useRef<Set<string>>(new Set());
+  const pendingMergedProductsRef = useRef<Map<string, Product>>(new Map());
+  const anvisaLoadedSessionRef = useRef<string>('');
+  const frozenScopeCountsRef = useRef<{ suspects: number; uncategorized: number; total: number }>({
+    suspects: 0,
+    uncategorized: 0,
+    total: 0,
+  });
+  const frozenEligibleProductsRef = useRef<Product[]>([]);
+
   useEffect(() => {
-    if (!isOpen || !tenantId || products.length === 0) return;
+    if (!isOpen) {
+      anvisaLoadedSessionRef.current = '';
+      return;
+    }
+    if (!tenantId) return;
+
+    const sessionKey = `${tenantId}:${productsRef.current.length > 0 ? 'has' : 'empty'}`;
+    if (anvisaLoadedSessionRef.current === sessionKey) return;
+    anvisaLoadedSessionRef.current = sessionKey;
+
     let isMounted = true;
-    const loadAnvisa = async () => {
-      setIsAnvisaLoading(true);
+
+    const loadInitialModalContext = async () => {
+      // 1) Consulta leve (0 tokens) qual modelo OpenAI real está ativo no backend
       try {
-        const barcodes = products.map((p) => String(p.barcode || '').replace(/\D/g, '')).filter((b) => b.length >= 8);
-        if (barcodes.length === 0) {
+        const headers = await getAuthHeadersForTemplateCopy(false);
+        const healthRes = await fetch(
+          `/api/ai/categorize-health?tenantId=${encodeURIComponent(tenantId)}`,
+          { method: 'GET', headers }
+        );
+        if (healthRes.ok) {
+          const data = await healthRes.json().catch(() => null);
+          if (isMounted && data?.model) {
+            setActiveOpenAiModel(String(data.model));
+            setHealthReport(data as OpenAiCategorizeHealthReport);
+          }
+        }
+      } catch (_) {}
+
+      // 2) Pré-carrega EANs CMED/ANVISA apenas 1x por abertura (nunca a cada lote!)
+      const currentProducts = productsRef.current;
+      if (currentProducts.length === 0) {
+        if (isMounted) setIsAnvisaLoading(false);
+        return;
+      }
+
+      if (isMounted) setIsAnvisaLoading(true);
+      try {
+        const uniqueBarcodes = Array.from(
+          new Set(
+            currentProducts
+              .map((p) => String(p.barcode || '').replace(/\D/g, ''))
+              .filter((b) => b.length >= 8 && !/^0+$/.test(b))
+          )
+        );
+
+        if (uniqueBarcodes.length === 0) {
           if (isMounted) setIsAnvisaLoading(false);
           return;
         }
-        const chunked = [];
-        for (let i = 0; i < barcodes.length; i += 100) {
-          chunked.push(barcodes.slice(i, i + 100));
+
+        const chunked: string[][] = [];
+        for (let i = 0; i < uniqueBarcodes.length; i += 120) {
+          chunked.push(uniqueBarcodes.slice(i, i + 120));
         }
+
         const set = new Set<string>();
-        for (const chunk of chunked) {
-          const { data } = await supabase
-            .from('anvisa_medicamentos')
-            .select('ean, ean2, ean3')
-            .or(chunk.map((e) => `ean.eq.${e},ean2.eq.${e},ean3.eq.${e}`).join(','));
-          if (Array.isArray(data)) {
-            for (const row of data) {
-              if (row.ean) set.add(row.ean);
-              if (row.ean2) set.add(row.ean2);
-              if (row.ean3) set.add(row.ean3);
+        const ANVISA_CONCURRENCY = 4;
+        let cursor = 0;
+        const workers = Array.from({ length: Math.min(ANVISA_CONCURRENCY, chunked.length) }, async () => {
+          while (cursor < chunked.length && isMounted) {
+            const idx = cursor++;
+            const chunk = chunked[idx];
+            const inList = chunk.join(',');
+            const { data } = await supabase
+              .from('anvisa_medicamentos')
+              .select('ean, ean2, ean3')
+              .or(`ean.in.(${inList}),ean2.in.(${inList}),ean3.in.(${inList})`);
+            if (Array.isArray(data)) {
+              for (const row of data) {
+                if (row.ean) set.add(row.ean);
+                if (row.ean2) set.add(row.ean2);
+                if (row.ean3) set.add(row.ean3);
+              }
             }
           }
-        }
+        });
+
+        await Promise.all(workers);
+
         if (isMounted) {
           setKnownAnvisaEans(set);
           setIsAnvisaLoading(false);
@@ -248,15 +333,12 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
         if (isMounted) setIsAnvisaLoading(false);
       }
     };
-    loadAnvisa();
+
+    void loadInitialModalContext();
     return () => {
       isMounted = false;
     };
-  }, [isOpen, tenantId, products]);
-
-  const abortControllerRef = useRef<AbortController | null>(null);
-  const cancelledFlagRef = useRef<boolean>(false);
-  const activeQueueSnapshotRef = useRef<Product[]>([]);
+  }, [isOpen, tenantId]);
 
   // Estado para reversão de alterações deste lote (Relatório De -> Para)
   const [revertedIds, setRevertedIds] = useState<Set<string>>(() => new Set());
@@ -378,7 +460,12 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
     return false;
   };
 
+  // Recálculo completo apenas fora de 'running' (ao abrir modal e ao pausar/concluir)
   const scopeCounts = useMemo(() => {
+    if (stage === 'running' && frozenScopeCountsRef.current.total > 0) {
+      return frozenScopeCountsRef.current;
+    }
+
     let suspects = 0;
     let uncategorized = 0;
 
@@ -391,10 +478,40 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
       }
     }
 
-    return { suspects, uncategorized, total: products.length };
-  }, [products, effectiveStoreDepartments, knownSubcategoriesSet, confirmedCorrectIds, knownAnvisaEans]);
+    const next = { suspects, uncategorized, total: products.length };
+    frozenScopeCountsRef.current = next;
+    return next;
+  }, [stage, products, effectiveStoreDepartments, knownSubcategoriesSet, confirmedCorrectIds, knownAnvisaEans]);
+
+  // Atualização estritamente incremental em memória enquanto 'running' (zero varredura no catálogo)
+  const displayScopeCounts = useMemo(() => {
+    if (stage !== 'running') return scopeCounts;
+    let resolvedSuspects = 0;
+    let resolvedGeneric = 0;
+    for (const o of outcomes) {
+      if (o.status === 'updated' || o.status === 'unchanged') {
+        resolvedSuspects++;
+        if (
+          o.status === 'updated' &&
+          isGenericCategory(o.oldCategory) &&
+          !isGenericCategory(o.newCategory)
+        ) {
+          resolvedGeneric++;
+        }
+      }
+    }
+    return {
+      total: scopeCounts.total,
+      suspects: Math.max(0, scopeCounts.suspects - resolvedSuspects),
+      uncategorized: Math.max(0, scopeCounts.uncategorized - resolvedGeneric),
+    };
+  }, [stage, scopeCounts, outcomes]);
 
   const eligibleProducts = useMemo(() => {
+    if (stage === 'running' && frozenEligibleProductsRef.current.length > 0) {
+      return frozenEligibleProductsRef.current;
+    }
+
     const pool = products.filter((p) => {
       if (!p || !p.id || !p.name || !p.name.trim()) return false;
       if (confirmedCorrectIds.has(p.id)) return false;
@@ -422,7 +539,7 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
       return true;
     });
 
-    return [...pool].sort((a, b) => {
+    const sorted = [...pool].sort((a, b) => {
       if (prioritizeInStock) {
         const aInStock = Number(a.stock) > 0 ? 1 : 0;
         const bInStock = Number(b.stock) > 0 ? 1 : 0;
@@ -436,7 +553,11 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
       }
       return 0;
     });
+
+    frozenEligibleProductsRef.current = sorted;
+    return sorted;
   }, [
+    stage,
     products,
     scope,
     selectedProductIds,
@@ -458,22 +579,25 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
     return eligibleProducts.slice(0, safeLimit);
   }, [eligibleProducts, quantityLimit]);
 
+  // Fonte única de verdade para todos os contadores do progresso e resumo (paridade 100%)
   const summary = useMemo(() => {
     let updated = 0;
     let unchanged = 0;
     let skippedLow = 0;
     let errors = 0;
     let anvisaHits = 0;
+    let resolvedWithoutAi = 0;
 
     for (const o of outcomes) {
       if (o.anvisaMatched) anvisaHits++;
+      if (o.resolvedWithoutAi) resolvedWithoutAi++;
       if (o.status === 'updated') updated++;
       else if (o.status === 'unchanged') unchanged++;
       else if (o.status === 'skipped_low_confidence') skippedLow++;
       else if (o.status === 'error') errors++;
     }
 
-    return { updated, unchanged, skippedLow, errors, anvisaHits };
+    return { updated, unchanged, skippedLow, errors, anvisaHits, resolvedWithoutAi };
   }, [outcomes]);
 
   const movedOutcomes = useMemo(
@@ -594,253 +718,6 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
     }
   };
 
-  const runCategorizationExecution = async (isQuickCleanOnly = false, startIndex = 0) => {
-    const activeQueue =
-      startIndex === 0 || activeQueueSnapshotRef.current.length === 0
-        ? [...queueToRun]
-        : activeQueueSnapshotRef.current;
-
-    if (activeQueue.length === 0 || startIndex >= activeQueue.length) return;
-    activeQueueSnapshotRef.current = activeQueue;
-
-    cancelledFlagRef.current = false;
-    abortControllerRef.current = new AbortController();
-
-    setStage('running');
-    setWaitCountdownSec(null);
-    setFatalError(null);
-    setErrorDiagnostics([]);
-    setWasCancelled(false);
-    setRevertError(null);
-
-    if (startIndex === 0) {
-      setTotalQueued(activeQueue.length);
-      setProcessedCount(0);
-      setResolvedWithoutAiCount(0);
-      setCurrentBatchNames([]);
-      setOutcomes([]);
-      setRevertedIds(new Set());
-      setRevertingIds(new Set());
-      setActiveProviderLabel('');
-      setFallbackNotice(null);
-    }
-
-    const accumulatedOutcomes: CatalogCategorizeOutcome[] =
-      startIndex === 0 ? [] : [...outcomes];
-    const productsById = new Map<string, Product>(products.map((p) => [p.id, p]));
-    const newConfirmed = new Set<string>(confirmedCorrectIds);
-    let totalResolvedNoAi = startIndex === 0 ? 0 : resolvedWithoutAiCount;
-    let adaptiveDelayMs = isQuickCleanOnly || aiEnginePreference === 'deterministic' ? 100 : 2000;
-
-    try {
-      for (let i = startIndex; i < activeQueue.length; i += MINI_BATCH_SIZE) {
-        if (cancelledFlagRef.current) {
-          setWasCancelled(true);
-          break;
-        }
-
-        // Antes de cada mini-lote, verifica se o token JWT está a menos de 60s de expirar e renova silenciosamente
-        await ensureFreshAuthSession(false);
-
-        const chunk = activeQueue.slice(i, i + MINI_BATCH_SIZE);
-        setCurrentBatchNames(chunk.map((p) => p.name));
-
-        const batchInput = chunk.map((p) => ({
-          id: p.id,
-          name: p.name,
-          barcode: p.barcode,
-          manufacturer: p.manufacturer,
-          category: p.category,
-          department: getDepartmentForCategory(p.category || '', effectiveStoreDepartments),
-          activePrinciple: p.activePrinciple,
-          drugType: p.drugType,
-          requires_prescription: p.requires_prescription,
-        }));
-
-        const effectiveEngine = isQuickCleanOnly ? 'deterministic' : aiEnginePreference;
-
-        let res: Awaited<ReturnType<typeof categorizeCatalogMiniBatch>> | null = null;
-        let rpmAttempt = 0;
-        let authRefreshAttempt = 0;
-        const MAX_RPM_RETRIES = 3;
-
-        while (!res) {
-          if (cancelledFlagRef.current) {
-            setWasCancelled(true);
-            break;
-          }
-          try {
-            res = await categorizeCatalogMiniBatch({
-              tenantId,
-              products: batchInput,
-              departments: effectiveStoreDepartments,
-              persist: true,
-              aiEnginePreference: effectiveEngine,
-              signal: abortControllerRef.current.signal,
-            });
-          } catch (batchErr: any) {
-            if (batchErr?.name === 'AbortError' || cancelledFlagRef.current) {
-              throw batchErr;
-            }
-            const errMsgNorm = String(batchErr?.message || '').toLowerCase();
-            const isUnauthorized =
-              Number(batchErr?.statusCode) === 401 ||
-              errMsgNorm.includes('sessão inválida') ||
-              errMsgNorm.includes('sessao invalida') ||
-              errMsgNorm.includes('sessão expirada') ||
-              errMsgNorm.includes('jwt expired');
-
-            if (isUnauthorized && authRefreshAttempt < 1) {
-              authRefreshAttempt++;
-              await ensureFreshAuthSession(true);
-              continue;
-            }
-
-            const isTransientRpm =
-              Number(batchErr?.statusCode) === 429 &&
-              !batchErr?.isQuotaExhausted &&
-              rpmAttempt < MAX_RPM_RETRIES;
-
-            if (isTransientRpm) {
-              rpmAttempt++;
-              const waitMs = Math.min(Math.max(Number(batchErr?.recommendedDelayMs) || 15000, 5000), 25000);
-              adaptiveDelayMs = Math.max(adaptiveDelayMs, 10000);
-              await sleepWithCountdown(waitMs);
-              continue;
-            }
-            throw batchErr;
-          }
-        }
-
-        if (!res || cancelledFlagRef.current) {
-          if (cancelledFlagRef.current) setWasCancelled(true);
-          break;
-        }
-
-        if (res.providerUsed) {
-          setActiveProviderLabel(
-            res.providerUsed === 'deterministic'
-              ? 'CMED + Regras (0 Tokens)'
-              : res.providerUsed === 'deterministic_fallback'
-              ? 'CMED + Regras 0 Tokens (Fallback Automático)'
-              : res.providerUsed === 'openai'
-              ? `OpenAI (${res.providerModel || 'gpt-4o-mini'})`
-              : res.providerModel
-              ? `Gemini (${res.providerModel})`
-              : 'Gemini Flash (Ativo na Chave)'
-          );
-        }
-
-        if (res.aiFallbackNotice) {
-          setFallbackNotice(res.aiFallbackNotice);
-        }
-
-        if (
-          res.providerUsed === 'deterministic' ||
-          res.providerUsed === 'deterministic_fallback'
-        ) {
-          adaptiveDelayMs = Math.min(adaptiveDelayMs, 250);
-        } else if (res.recommendedDelayMs) {
-          adaptiveDelayMs = Math.max(adaptiveDelayMs, res.recommendedDelayMs);
-        }
-
-        const chunkOutcomes = res.outcomes;
-        totalResolvedNoAi += res.resolvedWithoutAi || 0;
-        setResolvedWithoutAiCount(totalResolvedNoAi);
-
-        const mergedChunkProducts: Product[] = [];
-        for (const outcome of chunkOutcomes) {
-          accumulatedOutcomes.push(outcome);
-          newConfirmed.add(outcome.id);
-          if (outcome.status === 'updated' && outcome.patch && Object.keys(outcome.patch).length > 0) {
-            const orig = productsById.get(outcome.id);
-            if (orig) {
-              const {
-                requires_prescription: _ignoredRx,
-                requiresPrescription: _ignoredRxCamel,
-                ...safePatch
-              } = outcome.patch;
-              const updatedProd: Product = {
-                ...orig,
-                ...safePatch,
-              };
-              productsById.set(outcome.id, updatedProd);
-              mergedChunkProducts.push(updatedProd);
-            }
-          }
-        }
-
-        if (mergedChunkProducts.length > 0) {
-          onProductsMerged(mergedChunkProducts);
-          await patchCachedProductsForTenant(tenantId, mergedChunkProducts);
-        }
-
-        setOutcomes([...accumulatedOutcomes]);
-        setConfirmedCorrectIds(newConfirmed);
-        const currentDone = Math.min(i + chunk.length, activeQueue.length);
-        setProcessedCount(currentDone);
-
-        if (i + MINI_BATCH_SIZE < activeQueue.length && !cancelledFlagRef.current) {
-          const delayMs =
-            res.providerUsed === 'deterministic' ||
-            res.providerUsed === 'deterministic_fallback'
-              ? 120
-              : adaptiveDelayMs;
-          await new Promise((r) => setTimeout(r, delayMs));
-        }
-      }
-    } catch (err: any) {
-      if (err?.name === 'AbortError' || cancelledFlagRef.current) {
-        setWasCancelled(true);
-      } else {
-        const diags: string[] = Array.isArray(err?.providerDiagnostics)
-          ? err.providerDiagnostics
-          : [];
-        setErrorDiagnostics(diags);
-        setFatalError(
-          err?.message ||
-            (Number(err?.statusCode) === 429
-              ? 'Limite temporário de requisições à IA atingido (429). Os mini-lotes concluídos foram salvos.'
-              : 'Erro durante a organização de categorias.')
-        );
-      }
-    } finally {
-      setWaitCountdownSec(null);
-      setCurrentBatchNames([]);
-      abortControllerRef.current = null;
-      setStage('report');
-    }
-  };
-
-  const handleStart = async () => {
-    if (queueToRun.length === 0) return;
-    await runCategorizationExecution(false, 0);
-  };
-
-  const handleQuickCleanOnly = async () => {
-    if (queueToRun.length === 0) return;
-    await runCategorizationExecution(true, 0);
-  };
-
-  const handleResume = async () => {
-    if (processedCount >= totalQueued) return;
-    await runCategorizationExecution(aiEnginePreference === 'deterministic', processedCount);
-  };
-
-  const handleCheckProvidersHealth = async () => {
-    if (isCheckingHealth) return;
-    setIsCheckingHealth(true);
-    setHealthError(null);
-    try {
-      const report = await checkCatalogAiHealth(tenantId);
-      setHealthReport(report);
-    } catch (err: any) {
-      setHealthError(err?.message || 'Falha ao diagnosticar provedores de IA.');
-    } finally {
-      setIsCheckingHealth(false);
-    }
-  };
-
   const getAuthHeadersForTemplateCopy = async (forceRefresh = false): Promise<Record<string, string>> => {
     let token = '';
     try {
@@ -870,6 +747,453 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
       ...(tenantId ? { 'x-tenant-id': tenantId } : {}),
     };
+  };
+
+  const mapProductsToBatchPayload = (items: Product[]) =>
+    items.map((p) => ({
+      id: p.id,
+      name: p.name,
+      barcode: p.barcode,
+      manufacturer: p.manufacturer,
+      category: p.category,
+      department: getDepartmentForCategory(p.category || '', effectiveStoreDepartments),
+      activePrinciple: p.activePrinciple,
+      drugType: p.drugType,
+      requires_prescription: p.requires_prescription,
+    }));
+
+  const postCategorizeEndpoint = async <T,>(
+    url: string,
+    payload: Record<string, any>,
+    signal?: AbortSignal
+  ): Promise<T> => {
+    let headers = await getAuthHeadersForTemplateCopy(false);
+    let res = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+      signal,
+    });
+
+    if (res.status === 401) {
+      headers = await getAuthHeadersForTemplateCopy(true);
+      res = await fetch(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+        signal,
+      });
+    }
+
+    const data = await res.json().catch(() => null);
+    if (!res.ok) {
+      const retryHeader = res.headers.get('retry-after');
+      let retryAfterHeaderMs = 0;
+      if (retryHeader) {
+        const numeric = Number(retryHeader);
+        if (Number.isFinite(numeric) && numeric > 0) {
+          retryAfterHeaderMs = numeric * 1000;
+        } else {
+          const parsedDate = Date.parse(retryHeader);
+          if (Number.isFinite(parsedDate)) {
+            retryAfterHeaderMs = Math.max(0, parsedDate - Date.now());
+          }
+        }
+      }
+
+      const err = new Error(
+        data?.error || `Falha na requisição (${res.status}).`
+      ) as any;
+      err.statusCode = res.status;
+      err.isQuotaExhausted = Boolean(data?.isQuotaExhausted);
+      err.isRpmLimit = Boolean(data?.isRpmLimit);
+      err.providerDiagnostics = Array.isArray(data?.providerDiagnostics)
+        ? data.providerDiagnostics
+        : [];
+      err.recommendedDelayMs =
+        retryAfterHeaderMs ||
+        Number(data?.retryAfterMs) ||
+        Number(data?.recommendedDelayMs) ||
+        (res.status === 429 ? 4000 : 3000);
+      throw err;
+    }
+
+    return data as T;
+  };
+
+  const flushPendingMergedProducts = async () => {
+    const mergedList = Array.from(pendingMergedProductsRef.current.values());
+    if (mergedList.length === 0) return;
+    pendingMergedProductsRef.current.clear();
+    onProductsMerged(mergedList);
+    try {
+      await patchCachedProductsForTenant(tenantId, mergedList);
+    } catch (_) {}
+  };
+
+  const runCategorizationExecution = async (isQuickCleanOnly = false, isResume = false) => {
+    const activeQueue =
+      !isResume || activeQueueSnapshotRef.current.length === 0
+        ? [...queueToRun]
+        : activeQueueSnapshotRef.current;
+
+    if (activeQueue.length === 0) return;
+
+    if (!isResume) {
+      activeQueueSnapshotRef.current = activeQueue;
+      processedIdsRef.current = new Set();
+      pendingMergedProductsRef.current = new Map();
+      setTotalQueued(activeQueue.length);
+      setProcessedCount(0);
+      setCurrentBatchNames([]);
+      setOutcomes([]);
+      setRevertedIds(new Set());
+      setRevertingIds(new Set());
+      setActiveProviderLabel('');
+      setFallbackNotice(null);
+    }
+
+    const remainingProducts = activeQueue.filter(
+      (p) => !processedIdsRef.current.has(p.id)
+    );
+    if (remainingProducts.length === 0) return;
+
+    cancelledFlagRef.current = false;
+    abortControllerRef.current = new AbortController();
+
+    setStage('running');
+    setWaitCountdownSec(null);
+    setFatalError(null);
+    setErrorDiagnostics([]);
+    setWasCancelled(false);
+    setRevertError(null);
+    setActiveConcurrency(MAX_OPENAI_CONCURRENCY);
+
+    const accumulatedOutcomes: CategorizeOutcomeWithZeroTokenFlag[] = !isResume
+      ? []
+      : [...outcomes];
+
+    // Snapshot em memória com patches pendentes já aplicados
+    const productsById = new Map<string, Product>(
+      productsRef.current.map((p) => {
+        const pendingPatch = pendingMergedProductsRef.current.get(p.id);
+        return [p.id, pendingPatch || p];
+      })
+    );
+    const newConfirmed = new Set<string>(confirmedCorrectIds);
+    const effectiveDeterministicOnly =
+      isQuickCleanOnly || aiEnginePreference === 'deterministic';
+
+    const recordOutcomes = (chunkOutcomes: CategorizeOutcomeWithZeroTokenFlag[]) => {
+      if (!Array.isArray(chunkOutcomes) || chunkOutcomes.length === 0) return;
+      let added = false;
+      for (const outcome of chunkOutcomes) {
+        if (!outcome?.id || processedIdsRef.current.has(outcome.id)) continue;
+        processedIdsRef.current.add(outcome.id);
+        accumulatedOutcomes.push(outcome);
+        newConfirmed.add(outcome.id);
+        added = true;
+
+        if (
+          outcome.status === 'updated' &&
+          outcome.patch &&
+          Object.keys(outcome.patch).length > 0
+        ) {
+          const orig = productsById.get(outcome.id);
+          if (orig) {
+            const {
+              requires_prescription: _ignoredRx,
+              requiresPrescription: _ignoredRxCamel,
+              ...safePatch
+            } = outcome.patch;
+            const updatedProd: Product = {
+              ...orig,
+              ...safePatch,
+            };
+            productsById.set(outcome.id, updatedProd);
+            pendingMergedProductsRef.current.set(outcome.id, updatedProd);
+          }
+        }
+      }
+      if (added) {
+        setOutcomes([...accumulatedOutcomes]);
+        setProcessedCount(processedIdsRef.current.size);
+      }
+    };
+
+    try {
+      // FASE 1: PASSADA 0 EM MASSA (lotes de 400 itens, 0 tokens: CMED + Cache EAN + Regras)
+      setExecutionPhase('pass0');
+      setActiveProviderLabel('Passada 0 (CMED + Cache EAN + Regras • 0 Tokens)');
+
+      const pendingForOpenAiIds: string[] = [];
+
+      for (let i = 0; i < remainingProducts.length; i += PASS0_CHUNK_SIZE) {
+        if (cancelledFlagRef.current) {
+          setWasCancelled(true);
+          break;
+        }
+
+        await ensureFreshAuthSession(false);
+
+        const slice = remainingProducts
+          .slice(i, i + PASS0_CHUNK_SIZE)
+          .filter((p) => !processedIdsRef.current.has(p.id));
+        if (slice.length === 0) continue;
+
+        setCurrentBatchNames(slice.slice(0, 6).map((p) => p.name));
+
+        const pass0Res = await postCategorizeEndpoint<{
+          outcomes: CategorizeOutcomeWithZeroTokenFlag[];
+          pendingIds: string[];
+          resolvedWithoutAi: number;
+        }>(
+          '/api/ai/categorize-pass0',
+          {
+            tenantId,
+            products: mapProductsToBatchPayload(slice),
+            departments: effectiveStoreDepartments,
+            persist: true,
+            onlyDeterministic: effectiveDeterministicOnly,
+          },
+          abortControllerRef.current.signal
+        );
+
+        if (cancelledFlagRef.current) {
+          setWasCancelled(true);
+          break;
+        }
+
+        recordOutcomes(pass0Res.outcomes || []);
+        if (Array.isArray(pass0Res.pendingIds)) {
+          for (const pendingId of pass0Res.pendingIds) {
+            if (!processedIdsRef.current.has(pendingId)) {
+              pendingForOpenAiIds.push(pendingId);
+            }
+          }
+        }
+      }
+
+      // FASE 2: FILA PARALELA OPENAI PARA OS AMBIGUOS RESTANTES (lotes 42, CONCURRENCY = 3)
+      if (
+        !effectiveDeterministicOnly &&
+        !cancelledFlagRef.current &&
+        pendingForOpenAiIds.length > 0
+      ) {
+        const pendingProducts = pendingForOpenAiIds
+          .map((id) => productsById.get(id))
+          .filter((p): p is Product => Boolean(p) && !processedIdsRef.current.has(p.id));
+
+        if (pendingProducts.length > 0) {
+          setExecutionPhase('openai');
+          let currentConcurrency = MAX_OPENAI_CONCURRENCY;
+          setActiveConcurrency(currentConcurrency);
+          setActiveProviderLabel(`OpenAI (${activeOpenAiModel}) • x${currentConcurrency}`);
+
+          const taskQueue: Array<{ items: Product[]; rpmAttempt: number }> = [];
+          for (let i = 0; i < pendingProducts.length; i += OPENAI_BATCH_SIZE) {
+            taskQueue.push({
+              items: pendingProducts.slice(i, i + OPENAI_BATCH_SIZE),
+              rpmAttempt: 0,
+            });
+          }
+
+          let cooldownGate: Promise<void> | null = null;
+          let firstFatalError: any = null;
+          const MAX_RPM_RETRIES = 4;
+
+          const runWorker = async (workerIdx: number) => {
+            while (!cancelledFlagRef.current && !firstFatalError) {
+              if (workerIdx >= currentConcurrency) {
+                break;
+              }
+              if (cooldownGate) {
+                await cooldownGate;
+                continue;
+              }
+
+              const task = taskQueue.shift();
+              if (!task) break;
+
+              const cleanItems = task.items.filter(
+                (p) => !processedIdsRef.current.has(p.id)
+              );
+              if (cleanItems.length === 0) continue;
+
+              setCurrentBatchNames(cleanItems.slice(0, 6).map((p) => p.name));
+
+              try {
+                await ensureFreshAuthSession(false);
+                const res = await postCategorizeEndpoint<{
+                  outcomes: CategorizeOutcomeWithZeroTokenFlag[];
+                  resolvedWithoutAi: number;
+                  providerUsed?: string;
+                  providerModel?: string;
+                  aiFallbackNotice?: string;
+                }>(
+                  '/api/ai/categorize-batch',
+                  {
+                    tenantId,
+                    products: mapProductsToBatchPayload(cleanItems),
+                    departments: effectiveStoreDepartments,
+                    persist: true,
+                    aiEnginePreference: 'openai',
+                  },
+                  abortControllerRef.current?.signal
+                );
+
+                if (cancelledFlagRef.current) {
+                  setWasCancelled(true);
+                  break;
+                }
+
+                if (res.providerModel) {
+                  setActiveOpenAiModel(res.providerModel);
+                  setActiveProviderLabel(
+                    `OpenAI (${res.providerModel}) • x${currentConcurrency}`
+                  );
+                }
+                if (res.aiFallbackNotice) {
+                  setFallbackNotice(res.aiFallbackNotice);
+                }
+
+                recordOutcomes(res.outcomes || []);
+              } catch (batchErr: any) {
+                if (batchErr?.name === 'AbortError' || cancelledFlagRef.current) {
+                  setWasCancelled(true);
+                  break;
+                }
+
+                const status = Number(batchErr?.statusCode) || 500;
+
+                // 429 Transitório: reduz concorrência para 1, lê Retry-After e faz backoff curto sem abortar
+                if (
+                  status === 429 &&
+                  !batchErr?.isQuotaExhausted &&
+                  task.rpmAttempt < MAX_RPM_RETRIES
+                ) {
+                  const nextAttempt = task.rpmAttempt + 1;
+                  currentConcurrency = 1;
+                  setActiveConcurrency(1);
+                  setActiveProviderLabel(
+                    `OpenAI (${activeOpenAiModel}) • 1x (Backoff 429)`
+                  );
+
+                  const headerOrServerMs = Number(batchErr?.recommendedDelayMs) || 3500;
+                  const expMs = 2500 * Math.pow(2, nextAttempt - 1);
+                  const waitMs = Math.min(25000, Math.max(headerOrServerMs, expMs));
+
+                  taskQueue.unshift({ items: cleanItems, rpmAttempt: nextAttempt });
+                  if (!cooldownGate) {
+                    cooldownGate = sleepWithCountdown(waitMs).finally(() => {
+                      cooldownGate = null;
+                    });
+                  }
+                  await cooldownGate;
+                  continue;
+                }
+
+                // Falha de parse/validação em lote grande (42) -> divide automaticamente em sub-lotes de 15
+                if (
+                  (status === 422 || status === 502) &&
+                  !batchErr?.isQuotaExhausted &&
+                  cleanItems.length > OPENAI_FALLBACK_SUBBATCH_SIZE
+                ) {
+                  const subChunks: Array<{ items: Product[]; rpmAttempt: number }> = [];
+                  for (
+                    let s = 0;
+                    s < cleanItems.length;
+                    s += OPENAI_FALLBACK_SUBBATCH_SIZE
+                  ) {
+                    subChunks.push({
+                      items: cleanItems.slice(s, s + OPENAI_FALLBACK_SUBBATCH_SIZE),
+                      rpmAttempt: task.rpmAttempt,
+                    });
+                  }
+                  taskQueue.unshift(...subChunks);
+                  continue;
+                }
+
+                firstFatalError = batchErr;
+                abortControllerRef.current?.abort();
+                break;
+              }
+            }
+          };
+
+          await Promise.all(
+            Array.from({ length: MAX_OPENAI_CONCURRENCY }, (_, idx) => runWorker(idx))
+          );
+
+          if (firstFatalError && !cancelledFlagRef.current) {
+            throw firstFatalError;
+          }
+        }
+      }
+    } catch (err: any) {
+      if (err?.name === 'AbortError' || cancelledFlagRef.current) {
+        setWasCancelled(true);
+      } else {
+        const diags: string[] = Array.isArray(err?.providerDiagnostics)
+          ? err.providerDiagnostics
+          : [];
+        setErrorDiagnostics(diags);
+        setFatalError(
+          err?.message ||
+            (Number(err?.statusCode) === 429
+              ? 'Limite temporário da OpenAI atingido (429). Os lotes concluídos já foram salvos.'
+              : 'Erro durante a organização de categorias.')
+        );
+      }
+    } finally {
+      setWaitCountdownSec(null);
+      setExecutionPhase(null);
+      setCurrentBatchNames([]);
+      abortControllerRef.current = null;
+      setConfirmedCorrectIds(new Set(newConfirmed));
+      await flushPendingMergedProducts();
+      setStage('report');
+    }
+  };
+
+  const handleStart = async () => {
+    if (queueToRun.length === 0) return;
+    await runCategorizationExecution(false, false);
+  };
+
+  const handleQuickCleanOnly = async () => {
+    if (queueToRun.length === 0) return;
+    await runCategorizationExecution(true, false);
+  };
+
+  const handleResume = async () => {
+    if (processedCount >= totalQueued) return;
+    await runCategorizationExecution(aiEnginePreference === 'deterministic', true);
+  };
+
+  const handleCheckProvidersHealth = async () => {
+    if (isCheckingHealth) return;
+    setIsCheckingHealth(true);
+    setHealthError(null);
+    try {
+      const headers = await getAuthHeadersForTemplateCopy(false);
+      const res = await fetch(
+        `/api/ai/categorize-health?tenantId=${encodeURIComponent(tenantId)}&probe=1`,
+        { method: 'GET', headers }
+      );
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        throw new Error(data?.error || 'Falha ao testar conexão com a API da OpenAI.');
+      }
+      if (data?.model) {
+        setActiveOpenAiModel(String(data.model));
+      }
+      setHealthReport(data as OpenAiCategorizeHealthReport);
+    } catch (err: any) {
+      setHealthError(err?.message || 'Falha ao diagnosticar API da OpenAI.');
+    } finally {
+      setIsCheckingHealth(false);
+    }
   };
 
   const loadAvailableTemplateStores = async () => {
@@ -1008,19 +1332,22 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
     setStage('config');
     setOutcomes([]);
     setProcessedCount(0);
-    setResolvedWithoutAiCount(0);
     setTotalQueued(0);
     setFatalError(null);
     setErrorDiagnostics([]);
     setFallbackNotice(null);
     setWaitCountdownSec(null);
+    setExecutionPhase(null);
     setWasCancelled(false);
+    processedIdsRef.current = new Set();
+    activeQueueSnapshotRef.current = [];
   };
 
   const handleSafeClose = () => {
     if (stage === 'running') {
       handleCancel();
     }
+    void flushPendingMergedProducts();
     handleResetToConfig();
     onClose();
   };
@@ -1042,7 +1369,7 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
                 Organizar Categorias com IA + CMED
               </h2>
               <p className="text-xs font-bold text-white/80 uppercase tracking-widest mt-0.5">
-                3 Camadas Anti-Mistura • ANVISA/CMED por EAN + Árvore da Loja
+                3 Camadas Anti-Mistura • Passada 0 CMED/EAN + OpenAI ({activeOpenAiModel})
               </p>
             </div>
           </div>
@@ -1064,7 +1391,7 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
                 Catálogo Total
               </span>
               <span className="text-2xl font-black text-gray-900">
-                {scopeCounts.total.toLocaleString('pt-BR')}
+                {displayScopeCounts.total.toLocaleString('pt-BR')}
               </span>
             </div>
             <div>
@@ -1073,7 +1400,7 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
                 {isAnvisaLoading && <Loader2 size={11} className="animate-spin text-amber-600" />}
               </span>
               <span className="text-2xl font-black text-amber-700">
-                {scopeCounts.suspects.toLocaleString('pt-BR')}
+                {displayScopeCounts.suspects.toLocaleString('pt-BR')}
               </span>
             </div>
             <div>
@@ -1081,7 +1408,7 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
                 Geral / Outros / Sem Cat.
               </span>
               <span className="text-2xl font-black text-indigo-700">
-                {scopeCounts.uncategorized.toLocaleString('pt-BR')}
+                {displayScopeCounts.uncategorized.toLocaleString('pt-BR')}
               </span>
             </div>
           </div>
@@ -1413,7 +1740,7 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
                 </div>
               </div>
 
-              {/* Motor de IA e Memória */}
+              {/* Motor de IA e Memória (Exclusivo OpenAI + Passada 0) */}
               <div className="bg-slate-50 border border-slate-200 rounded-2xl p-4 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
@@ -1421,7 +1748,7 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
                       4. Motor de Classificação
                     </label>
                     <p className="text-[11px] font-medium text-gray-500 mt-0.5">
-                      Cascata dinâmica: CMED 0-tokens + Gemini Flash ativo na chave → Flash-Lite → OpenAI
+                      Passada 0 em massa (CMED + Cache Global EAN + Regras) → OpenAI ({activeOpenAiModel}) em paralelo (3x) apenas nos ambíguos
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
@@ -1445,29 +1772,12 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
                       ) : (
                         <Activity size={13} className="text-indigo-600" />
                       )}
-                      {isCheckingHealth ? 'Testando...' : 'Diagnosticar Provedores IA'}
+                      {isCheckingHealth ? 'Testando OpenAI...' : 'Testar Conexão OpenAI'}
                     </button>
                   </div>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                  <button
-                    type="button"
-                    onClick={() => setAiEnginePreference('auto')}
-                    className={`p-3 rounded-xl border-2 text-left transition-all cursor-pointer ${
-                      aiEnginePreference === 'auto'
-                        ? 'border-indigo-600 bg-indigo-50/70'
-                        : 'border-gray-200 bg-white hover:border-gray-300'
-                    }`}
-                  >
-                    <span className="block text-xs font-black text-gray-900">
-                      Automático (Gemini → OpenAI)
-                    </span>
-                    <span className="block text-[11px] text-gray-500 font-medium">
-                      Usa o modelo Gemini Flash ativo na chave com fallback automático para Flash-Lite / OpenAI
-                    </span>
-                  </button>
-
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                   <button
                     type="button"
                     onClick={() => setAiEnginePreference('openai')}
@@ -1478,10 +1788,10 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
                     }`}
                   >
                     <span className="block text-xs font-black text-gray-900">
-                      Priorizar OpenAI (gpt-4o-mini)
+                      Passada 0 + OpenAI ({activeOpenAiModel})
                     </span>
                     <span className="block text-[11px] text-gray-500 font-medium">
-                      CMED 0-tokens + OpenAI direto para itens ambíguos
+                      Resolve até 400 itens/vez sem IA e envia apenas os restantes para {activeOpenAiModel} em lotes de {OPENAI_BATCH_SIZE} (3x paralelo)
                     </span>
                   </button>
 
@@ -1498,7 +1808,7 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
                       Somente Grátis (0 Tokens)
                     </span>
                     <span className="block text-[11px] text-gray-500 font-medium">
-                      Apenas ANVISA/CMED + regras determinísticas sem IA
+                      Apenas ANVISA/CMED + Cache EAN + regras determinísticas sem chamadas à OpenAI
                     </span>
                   </button>
                 </div>
@@ -1509,134 +1819,59 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
                   </div>
                 )}
 
-                {healthReport && (() => {
-                  const activeGeminiProv = healthReport.providers.find(
-                    (p) => p.ok && p.provider !== 'openai'
-                  );
-                  const activeGeminiModel =
-                    healthReport.activeGeminiModel || activeGeminiProv?.model || null;
-                  const hasActiveGemini = Boolean(
-                    healthReport.anyGeminiHealthy || activeGeminiProv
-                  );
-                  const congestedModels = Array.isArray(healthReport.congestedModels)
-                    ? healthReport.congestedModels
-                    : [];
-                  const congestedSet = new Set(congestedModels.map((c) => c.model));
-
-                  return (
-                    <div className="space-y-2.5 pt-1">
-                      {hasActiveGemini && activeGeminiModel && (
-                        <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-300 text-emerald-900 flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex items-center gap-2">
-                            <CheckCircle2 size={16} className="text-emerald-600 shrink-0" />
-                            <div className="text-xs">
-                              <span className="font-black">
-                                Gemini Ativo: {activeGeminiModel} • ONLINE
-                              </span>
-                              {activeGeminiProv?.latencyMs ? (
-                                <span className="ml-1.5 text-[11px] font-bold text-emerald-700">
-                                  ({activeGeminiProv.latencyMs}ms)
-                                </span>
-                              ) : null}
-                              <span className="block text-[11px] font-medium text-emerald-800">
-                                Pronto para iniciar auditoria IA com fallback automático em cascata.
-                              </span>
-                            </div>
-                          </div>
-                          <span className="px-2 py-0.5 rounded-md bg-emerald-600 text-white text-[10px] font-black uppercase tracking-wide">
-                            ONLINE
+                {healthReport && (
+                  <div
+                    className={`p-3 rounded-xl border flex flex-wrap items-center justify-between gap-2 ${
+                      healthReport.ok
+                        ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
+                        : healthReport.status === '429 RPM'
+                        ? 'bg-amber-50 border-amber-200 text-amber-900'
+                        : 'bg-red-50 border-red-200 text-red-800'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2">
+                      {healthReport.ok ? (
+                        <CheckCircle2 size={16} className="text-emerald-600 shrink-0" />
+                      ) : (
+                        <AlertTriangle size={16} className="text-amber-600 shrink-0" />
+                      )}
+                      <div className="text-xs">
+                        <span className="font-black">
+                          OpenAI Ativo: {healthReport.model}
+                          {healthReport.reasoningEffort
+                            ? ` (reasoning: ${healthReport.reasoningEffort})`
+                            : ''}
+                          {' • '}
+                          {healthReport.status}
+                        </span>
+                        {healthReport.latencyMs > 0 && (
+                          <span className="ml-1.5 text-[11px] font-bold opacity-80">
+                            ({healthReport.latencyMs}ms)
                           </span>
-                        </div>
-                      )}
-
-                      {Array.isArray(healthReport.availableGeminiFlashModels) &&
-                        healthReport.availableGeminiFlashModels.length > 0 && (
-                          <div className="p-2.5 rounded-xl bg-white border border-slate-200 text-[11px] font-medium text-slate-600 flex flex-wrap items-center gap-1.5">
-                            <span className="font-black text-slate-800">
-                              Modelos Gemini Flash na cascata:
-                            </span>
-                            {healthReport.availableGeminiFlashModels.slice(0, 8).map((mName) => {
-                              const isActive = mName === activeGeminiModel && hasActiveGemini;
-                              const isCongested = congestedSet.has(mName);
-                              return (
-                                <span
-                                  key={mName}
-                                  className={`px-2 py-0.5 rounded-md border font-mono text-[10px] font-bold ${
-                                    isActive
-                                      ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
-                                      : isCongested
-                                      ? 'bg-amber-50 border-amber-200 text-amber-800'
-                                      : 'bg-indigo-50 border-indigo-200 text-indigo-800'
-                                  }`}
-                                >
-                                  {mName}
-                                  {isActive ? ' • ONLINE' : isCongested ? ' • lento/429' : ''}
-                                </span>
-                              );
-                            })}
-                          </div>
                         )}
-
-                      {congestedModels.length > 0 && (
-                        <div className="p-2.5 rounded-xl bg-amber-50/90 border border-amber-200 text-[11px] text-amber-900 space-y-1">
-                          <div className="font-black flex items-center gap-1.5">
-                            <AlertTriangle size={13} className="text-amber-600 shrink-0" />
-                            Avisos não bloqueantes (modelos congestionados ignorados automaticamente):
-                          </div>
-                          <div className="flex flex-wrap gap-1.5">
-                            {congestedModels.map((cw) => (
-                              <span
-                                key={cw.model}
-                                className="px-2 py-0.5 rounded-md bg-white/80 border border-amber-200 font-mono text-[10px] font-bold text-amber-900"
-                                title={cw.detail}
-                              >
-                                {cw.model} • {cw.status} ({cw.latencyMs}ms)
-                              </span>
-                            ))}
-                          </div>
-                        </div>
-                      )}
-
-                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                        {healthReport.providers.map((prov) => {
-                          const isNonBlockingOpenAi =
-                            prov.provider === 'openai' && !prov.ok && hasActiveGemini;
-                          return (
-                            <div
-                              key={prov.provider}
-                              className={`p-2.5 rounded-xl border text-xs ${
-                                prov.ok
-                                  ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
-                                  : isNonBlockingOpenAi
-                                  ? 'bg-slate-100 border-slate-200 text-slate-700'
-                                  : prov.status === '429 RPM' || prov.status === 'Indisponível'
-                                  ? 'bg-amber-50 border-amber-200 text-amber-900'
-                                  : 'bg-red-50 border-red-200 text-red-800'
-                              }`}
-                            >
-                              <div className="flex items-center justify-between gap-1 font-black">
-                                <span className="truncate">{prov.model}</span>
-                                <span className="px-1.5 py-0.5 rounded-md text-[10px] uppercase bg-white/80 border border-current/20 shrink-0">
-                                  {prov.status}
-                                </span>
-                              </div>
-                              <p className="text-[11px] font-medium mt-1 opacity-90 line-clamp-2">
-                                {prov.detail}
-                              </p>
-                            </div>
-                          );
-                        })}
+                        <span className="block text-[11px] font-medium opacity-90">
+                          {healthReport.detail}
+                        </span>
                       </div>
                     </div>
-                  );
-                })()}
+                    <span
+                      className={`px-2 py-0.5 rounded-md text-[10px] font-black uppercase tracking-wide ${
+                        healthReport.ok
+                          ? 'bg-emerald-600 text-white'
+                          : 'bg-white/80 text-current border border-current/20'
+                      }`}
+                    >
+                      {healthReport.status}
+                    </span>
+                  </div>
+                )}
               </div>
 
               {/* Aviso de travas */}
               <div className="flex items-start gap-3 p-4 rounded-2xl bg-teal-50 border border-teal-200 text-xs text-teal-900 font-medium">
                 <ShieldCheck size={18} className="text-teal-700 shrink-0 mt-0.5" />
                 <span>
-                  <strong>Camadas 0 Token + Cascata IA:</strong> Regras determinísticas e cruzamento CMED via EAN resolvem milhares de itens instantaneamente sem gasto de API. Mini-lotes de até {MINI_BATCH_SIZE} itens com cadência adaptativa, espera automática em 429 e fallback automático entre Gemini Flash ativo na chave → Flash-Lite → OpenAI.
+                  <strong>Passada 0 em Massa + OpenAI ({activeOpenAiModel}):</strong> CMED por EAN, Cache Global entre lojas e regras de alta precisão processam blocos de até {PASS0_CHUNK_SIZE} itens a 0 tokens antes da fila paralela OpenAI ({OPENAI_BATCH_SIZE} itens/lote, fallback automático em 429). As 3 travas anti-mistura e <code>requires_prescription</code> permanecem protegidos.
                 </span>
               </div>
 
@@ -1654,7 +1889,7 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
                   disabled={queueToRun.length === 0}
                   onClick={handleQuickCleanOnly}
                   className="px-5 py-3.5 rounded-2xl font-black text-xs uppercase tracking-wide bg-emerald-50 text-emerald-800 border border-emerald-200 hover:bg-emerald-100 disabled:opacity-50 transition-all flex items-center gap-2 cursor-pointer"
-                  title="Executa apenas a camada determinística CMED e regras (0 tokens / Grátis)"
+                  title="Executa apenas a Passada 0 determinística CMED/Cache/Regras (0 tokens)"
                 >
                   <Zap size={16} className="text-emerald-600" />
                   Limpeza Rápida CMED (0 Tokens)
@@ -1666,7 +1901,7 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
                   className="px-7 py-3.5 rounded-2xl font-black text-xs uppercase tracking-wide bg-indigo-600 text-white shadow-lg hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed transition-all flex items-center gap-2 cursor-pointer"
                 >
                   <Play size={16} />
-                  Iniciar Auditoria IA ({queueToRun.length} itens)
+                  Iniciar Auditoria OpenAI ({queueToRun.length} itens)
                 </button>
               </div>
             </div>
@@ -1681,11 +1916,13 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
                     <div>
                       <h4 className="text-base font-black text-gray-900">
                         {waitCountdownSec !== null
-                          ? `Aguardando janela da API (${waitCountdownSec}s)...`
-                          : 'Auditando e Organizando Categorias...'}
+                          ? `Aguardando janela da OpenAI (${waitCountdownSec}s)...`
+                          : executionPhase === 'pass0'
+                          ? 'Passada 0 em Massa (CMED + Cache EAN + Regras)...'
+                          : `Classificando ambíguos na OpenAI (${activeOpenAiModel})...`}
                       </h4>
                       <p className="text-xs font-bold text-indigo-800">
-                        {processedCount} de {totalQueued} produtos avaliados ({progressPercent}%) • Resolvidos sem IA: {resolvedWithoutAiCount}
+                        {processedCount} de {totalQueued} produtos avaliados ({progressPercent}%) • Resolvidos sem IA: {summary.resolvedWithoutAi}
                         {activeProviderLabel ? ` • Motor: ${activeProviderLabel}` : ''}
                       </p>
                     </div>
@@ -1708,14 +1945,16 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
 
                 {waitCountdownSec !== null && (
                   <div className="text-xs font-bold text-amber-900 bg-amber-50 p-3 rounded-2xl border border-amber-200">
-                    Limite temporário de requisições por minuto atingido (429). Retomando automaticamente o mesmo mini-lote em {waitCountdownSec}s...
+                    Limite temporário da OpenAI atingido (429). Concorrência reduzida para {activeConcurrency}x e retomando automaticamente em {waitCountdownSec}s...
                   </div>
                 )}
 
                 {currentBatchNames.length > 0 && (
                   <div className="text-xs font-medium text-gray-600 bg-white/80 p-3 rounded-2xl border border-indigo-100">
                     <span className="font-black text-indigo-800 uppercase text-[10px] block mb-1">
-                      Mini-Lote Atual ({currentBatchNames.length} itens):
+                      {executionPhase === 'pass0'
+                        ? `Bloco Passada 0 Atual (até ${PASS0_CHUNK_SIZE} itens):`
+                        : `Amostra do Lote OpenAI Atual (${activeConcurrency}x paralelo):`}
                     </span>
                     {currentBatchNames.join(' • ')}
                   </div>
@@ -1733,7 +1972,7 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
                   <span className="block text-[10px] font-black uppercase text-teal-700 flex items-center gap-1">
                     <ShieldCheck size={11} /> Resolvidos 0 Tokens
                   </span>
-                  <span className="text-2xl font-black text-teal-900">{resolvedWithoutAiCount}</span>
+                  <span className="text-2xl font-black text-teal-900">{summary.resolvedWithoutAi}</span>
                 </div>
                 <div className="bg-blue-50 p-4 rounded-2xl border border-blue-200">
                   <span className="block text-[10px] font-black uppercase text-blue-700">
@@ -1785,7 +2024,7 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
                   </h4>
                   <p className="text-xs font-medium mt-0.5">
                     {fatalError ||
-                      `${processedCount} de ${totalQueued} produtos avaliados (${resolvedWithoutAiCount} resolvidos sem IA - 0 tokens).`}
+                      `${processedCount} de ${totalQueued} produtos avaliados (${summary.resolvedWithoutAi} resolvidos sem IA - 0 tokens • modelo OpenAI: ${activeOpenAiModel}).`}
                   </p>
                   {fatalError && errorDiagnostics.length > 0 && (
                     <ul className="mt-2.5 space-y-1 bg-white/70 border border-red-200 rounded-xl p-3 text-[11px] font-mono text-red-900">
@@ -1815,7 +2054,7 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
                   <span className="block text-[10px] font-black uppercase text-teal-700 flex items-center gap-1">
                     <ShieldCheck size={11} /> Resolvidos 0 Tokens
                   </span>
-                  <span className="text-2xl font-black text-teal-900">{resolvedWithoutAiCount}</span>
+                  <span className="text-2xl font-black text-teal-900">{summary.resolvedWithoutAi}</span>
                 </div>
                 <div className="bg-blue-50 p-4 rounded-2xl border border-blue-200">
                   <span className="block text-[10px] font-black uppercase text-blue-700">

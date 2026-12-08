@@ -105,7 +105,9 @@ import {
   cleanCmedTarja,
 } from "./services/cmedParserService.js";
 import {
+  categorizePass0Batch,
   categorizeProductsBatchWithAi,
+  getOpenAiCategorizerHealth,
 } from "./services/productCategorizerService.js";
 import {
   checkAiProvidersHealth,
@@ -30927,14 +30929,85 @@ app.post(
   }
 );
 
-// Categorização / Auditoria inteligente de catálogo em mini-lotes (Camada 1 ANVISA/CMED + Camada 2 Anti-Mistura + Camada 3 Gemini)
+// Diagnóstico exclusivo do motor OpenAI para Organização de Categorias (0 tokens sem ?probe=1)
+app.get(
+  ["/api/ai/categorize-health", "/api/v1/ai/categorize-health"],
+  requireProductAiAuth,
+  async (req: any, res) => {
+    try {
+      const resolvedTenantId = String(
+        req.resolvedTenantId || req.query?.tenantId || req.headers["x-tenant-id"] || ""
+      ).trim();
+      const runLiveProbe = req.query?.probe === "1" || req.query?.probe === "true";
+      const report = await getOpenAiCategorizerHealth(resolvedTenantId, runLiveProbe);
+      return res.json({ success: true, ...report });
+    } catch (err: any) {
+      console.error("[API /api/ai/categorize-health Error]:", err?.message || err);
+      const status = Number(err?.statusCode) || Number(err?.status) || 500;
+      return res.status(status).json({
+        error: err?.message || "Erro ao verificar modelo OpenAI de categorização.",
+      });
+    }
+  }
+);
+
+// Passada 0 em Massa (até 500 itens, 0 Tokens): CMED em lote + Cache Global EAN + Regras determinísticas
+app.post(
+  ["/api/ai/categorize-pass0", "/api/v1/ai/categorize-pass0"],
+  requireProductAiAuth,
+  async (req: any, res) => {
+    try {
+      const { products, tenantId, departments, persist, onlyDeterministic } = req.body || {};
+      const resolvedTenantId = String(req.resolvedTenantId || tenantId || "").trim();
+
+      if (!resolvedTenantId) {
+        return res.status(400).json({
+          error: "O 'tenantId' da loja é obrigatório para executar a Passada 0.",
+        });
+      }
+
+      if (!Array.isArray(products) || products.length === 0) {
+        return res.status(400).json({ error: "Envie uma lista válida em 'products'." });
+      }
+
+      if (products.length > 500) {
+        return res.status(400).json({
+          error: "Envie no máximo 500 produtos por bloco na Passada 0.",
+        });
+      }
+
+      const result = await categorizePass0Batch(products, {
+        tenantId: resolvedTenantId,
+        departments: Array.isArray(departments) ? departments : undefined,
+        persist: persist !== false,
+        onlyDeterministic: Boolean(onlyDeterministic),
+      });
+
+      return res.json({
+        success: true,
+        outcomes: result.outcomes,
+        pendingIds: result.pendingIds,
+        resolvedWithoutAi: result.resolvedWithoutAi,
+        metrics: result.metrics,
+      });
+    } catch (err: any) {
+      console.error("[API /api/ai/categorize-pass0 Error]:", err?.message || err);
+      const status = Number(err?.statusCode) || Number(err?.status) || 500;
+      return res.status(status).json({
+        error: err?.message || "Erro ao executar Passada 0 de categorias.",
+      });
+    }
+  }
+);
+
+// Categorização / Auditoria inteligente de catálogo em lotes (Camada 0 + Camada 2 Anti-Mistura + OpenAI)
 app.post(
   ["/api/ai/categorize-batch", "/api/v1/ai/categorize-batch"],
   requireProductAiAuth,
   async (req: any, res) => {
     try {
       const { products, tenantId, departments, persist, aiEnginePreference } = req.body || {};
-      const resolvedTenantId = String(tenantId || req.resolvedTenantId || "").trim();
+      const resolvedTenantId = String(req.resolvedTenantId || tenantId || "").trim();
 
       if (!resolvedTenantId) {
         return res.status(400).json({
@@ -30946,17 +31019,20 @@ app.post(
         return res.status(400).json({ error: "Envie uma lista válida em 'products'." });
       }
 
-      if (products.length > 30) {
+      if (products.length > 60) {
         return res.status(400).json({
-          error: "Envie no máximo 30 produtos por mini-lote de categorização.",
+          error: "Envie no máximo 60 produtos por lote de categorização.",
         });
       }
+
+      const normalizedEngine =
+        aiEnginePreference === "deterministic" ? "deterministic" : "openai";
 
       const result = await categorizeProductsBatchWithAi(products, {
         tenantId: resolvedTenantId,
         departments: Array.isArray(departments) ? departments : undefined,
         persist: persist !== false,
-        aiEnginePreference,
+        aiEnginePreference: normalizedEngine,
       });
 
       return res.json({
@@ -30966,6 +31042,7 @@ app.post(
         providerUsed: result.providerUsed,
         providerModel: result.providerModel,
         recommendedDelayMs: result.recommendedDelayMs,
+        metrics: result.metrics,
         ...(result.aiFallbackNotice
           ? {
               aiFallbackNotice: result.aiFallbackNotice,
@@ -30976,12 +31053,17 @@ app.post(
     } catch (err: any) {
       console.error("[API /api/ai/categorize-batch Error]:", err?.message || err);
       const status = Number(err?.statusCode) || Number(err?.status) || 500;
+      const delayMs = Number(err?.recommendedDelayMs) || (status === 429 ? 4000 : 15000);
+      if (status === 429) {
+        res.setHeader("Retry-After", String(Math.max(1, Math.ceil(delayMs / 1000))));
+      }
       return res.status(status).json({
-        error: err?.message || "Erro ao organizar categorias com IA no servidor.",
+        error: err?.message || "Erro ao organizar categorias com OpenAI no servidor.",
         providerDiagnostics: err?.providerDiagnostics || [err?.message || String(err)],
         isQuotaExhausted: Boolean(err?.isQuotaExhausted),
         isRpmLimit: Boolean(err?.isRpmLimit),
-        recommendedDelayMs: err?.recommendedDelayMs || 15000,
+        recommendedDelayMs: delayMs,
+        retryAfterMs: delayMs,
       });
     }
   }
