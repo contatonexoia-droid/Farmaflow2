@@ -13,6 +13,14 @@ const {
     resolveIgnorePromotionCampaignsFlag,
     applyInovaFarmaStrictPromotionRules
 } = require('../shared/inovafarmaPromoResolver');
+const {
+    applyExplicitSiagoldV2Mapping,
+    fetchSiagoldCatalogRecords
+} = require('../shared/siagoldCatalogSource');
+const {
+    resolveSiagoldPresaleConfig,
+    writeSiagoldPresaleOrder
+} = require('../shared/siagoldPresaleWriter');
 
 sql.on('error', err => {
     console.error('Erro global na conexão MSSQL (Siagold):', err.message);
@@ -62,7 +70,7 @@ class SiagoldConnector {
                 enableArithAbort: true
             }
         };
-        this.viewName = dbConfig.viewName || 'vw_FarmaFlow_Itens';
+        this.viewName = process.env.SIAGOLD_VIEW_NAME || dbConfig.siagoldViewName || dbConfig.viewName || 'vw_FarmaFlow_Itens';
         const rawBranch = dbConfig.branchCode ?? dbConfig.branch_code ?? dbConfig.codigoFilial ?? dbConfig.codigo_filial;
         this.branchCode = (rawBranch !== undefined && rawBranch !== null && String(rawBranch).trim() !== '')
             ? String(rawBranch).trim()
@@ -72,6 +80,7 @@ class SiagoldConnector {
             String(process.env.ENABLE_PDV_PRESALE ?? dbConfig.enablePdvPreSale ?? 'false')
                 .trim()
                 .toLowerCase() === 'true';
+        this.siagoldPresaleConfig = resolveSiagoldPresaleConfig(dbConfig);
         this.defaultFuncionarioId =
             dbConfig.defaultFuncionarioId ||
             dbConfig.codigoFuncionario ||
@@ -80,6 +89,7 @@ class SiagoldConnector {
         this.knownActiveProductKeys = new Set();
         this._hasLoggedViewColumns = false;
         this._cachedInovaPromoSchema = null;
+        this._cachedSiagoldPresaleSchema = null;
         this._hasLoggedPromoRuleSummary = false;
         this._hasLoggedInovaSchemaDiag = false;
     }
@@ -144,49 +154,42 @@ class SiagoldConnector {
 
             const syncCacheItems = syncOptions.syncCacheItems || loadSyncCache().items || {};
 
-            const candidateViews = Array.from(new Set([
-                this.viewName,
-                'vw_FarmaFlow_Itens',
-                'VW_INTEGRACAO_FARMAFLOW'
-            ].filter(Boolean)));
+            const presaleCfg = resolveSiagoldPresaleConfig(this.rawDbConfig);
+            const catalogSourceRes = await fetchSiagoldCatalogRecords(pool, {
+                branchCode: this.branchCode,
+                viewName: this.viewName,
+                siagoldViewName: this.rawDbConfig?.siagoldViewName,
+                idEmpresa: presaleCfg.idEmpresa,
+                idVendaf: presaleCfg.idVendaf
+            });
 
-            let rawRecords = [];
-            let lastQueryError = null;
-            let usedView = this.viewName;
+            let rawRecords = catalogSourceRes.records || [];
+            const usedView = catalogSourceRes.usedView || this.viewName;
+            const sourceLabel = catalogSourceRes.sourceLabel || usedView;
 
-            for (const candidateView of candidateViews) {
-                try {
-                    const queryResult = await this.queryViewRecords(pool, candidateView);
-                    rawRecords = queryResult.records;
-                    usedView = candidateView;
-                    lastQueryError = null;
-                    break;
-                } catch (err) {
-                    lastQueryError = err;
-                }
-            }
-
-            if (lastQueryError && rawRecords.length === 0) {
-                throw lastQueryError;
-            }
+            console.log(`[SIAGOLD] Fonte ativa: ${sourceLabel} (${rawRecords.length} registro(s) lido(s))`);
 
             // Log de Diagnóstico das Colunas apenas no 1º ciclo para não poluir o console a cada minuto
             if (!this._hasLoggedViewColumns && rawRecords.length > 0 && rawRecords[0]) {
-                console.log(`[Siagold] Colunas detectadas na View (${usedView}): ${Object.keys(rawRecords[0]).join(', ')}`);
+                console.log(`[Siagold] Colunas detectadas na fonte (${sourceLabel}): ${Object.keys(rawRecords[0]).join(', ')}`);
                 this._hasLoggedViewColumns = true;
             }
 
-            // Se a base SQL Server for InovaFarma (possui dbo.Produto) ou Siagold nativa, resolve códigos internos e separa Venda vs Promoção
-            await applyInovaFarmaStrictPromotionRules(pool, rawRecords, {
-                connectorInstance: this,
-                dbConfig: this.rawDbConfig,
-                branchCode: this.branchCode,
-                usedView,
-                ignorePromotionCampaigns:
-                    typeof syncOptions.ignorePromotionCampaigns === 'boolean'
-                        ? syncOptions.ignorePromotionCampaigns
-                        : this.ignorePromotionCampaigns
-            });
+            if (catalogSourceRes.isExplicitV2OrNative) {
+                rawRecords = rawRecords.map(r => applyExplicitSiagoldV2Mapping(r));
+            } else {
+                // Se a base SQL Server for InovaFarma (possui dbo.Produto) ou view legada, resolve códigos internos e separa Venda vs Promoção
+                await applyInovaFarmaStrictPromotionRules(pool, rawRecords, {
+                    connectorInstance: this,
+                    dbConfig: this.rawDbConfig,
+                    branchCode: this.branchCode,
+                    usedView,
+                    ignorePromotionCampaigns:
+                        typeof syncOptions.ignorePromotionCampaigns === 'boolean'
+                            ? syncOptions.ignorePromotionCampaigns
+                            : this.ignorePromotionCampaigns
+                });
+            }
 
             let fallbackCount = 0;
             let skippedZeroPriceCount = 0;
@@ -1310,6 +1313,23 @@ class SiagoldConnector {
                 }
             }
         }
+    }
+
+    /**
+     * Grava pré-venda SiaGold em dbo.PVND + dbo.PVND_ITENS (SQL Server 2014).
+     * Ativo apenas quando SIAGOLD_PRESALE_ENABLED=true e com DRY_RUN seguro por padrão.
+     */
+    async writeSiagoldPresale(orderPayload) {
+        const result = await writeSiagoldPresaleOrder(
+            this.dbConfig,
+            orderPayload,
+            this._cachedSiagoldPresaleSchema
+        );
+        if (result && result.schema) {
+            this._cachedSiagoldPresaleSchema = result.schema;
+            delete result.schema;
+        }
+        return result;
     }
 }
 

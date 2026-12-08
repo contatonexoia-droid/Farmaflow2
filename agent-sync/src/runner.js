@@ -22,8 +22,11 @@ const {
     fetchPendingOrders,
     confirmOrderInErp,
     reportOrderErpError,
+    claimPresaleOrders,
+    ackPresaleOrder,
     BATCH_SIZE
 } = require('./shared/api');
+const { resolveSiagoldPresaleConfig } = require('./shared/siagoldPresaleWriter');
 
 const DEFAULT_SYNC_INTERVAL_MS = 5 * 60 * 1000; // 5 minutos por padrão (proteção para caixas / NFC-e)
 const LARGE_CATALOG_MIN_INTERVAL_MS = 5 * 60 * 1000; // Mínimo de 5 minutos para catálogos grandes (>= 2.000 itens)
@@ -331,6 +334,10 @@ async function startAgent(expectedErpType, ConnectorClass) {
     connector.branchCode = effectiveBranchCode;
     connector.ignorePromotionCampaigns = effectiveIgnorePromo;
     connector.enablePdvPreSale = enablePdvPreSale;
+    const siagoldPresaleCfg = resolveSiagoldPresaleConfig({
+        ...(config?.dbConfig || {}),
+        ...config
+    });
     const processedOrderIds = new Map();
     const syncCache = loadSyncCache();
     let syncTimer = null;
@@ -475,6 +482,71 @@ async function startAgent(expectedErpType, ConnectorClass) {
         }
 
         setTimeout(orderPollLoop, ORDER_POLL_INTERVAL_MS);
+    }
+
+    let isSiagoldPresaleRunning = false;
+    let hasLoggedSiagoldPresaleDisabled = false;
+
+    async function siagoldPresalePollLoop() {
+        if (!siagoldPresaleCfg.enabled || typeof connector.writeSiagoldPresale !== 'function') {
+            return;
+        }
+        if (isSiagoldPresaleRunning) {
+            setTimeout(siagoldPresalePollLoop, siagoldPresaleCfg.pollMs);
+            return;
+        }
+
+        isSiagoldPresaleRunning = true;
+        let nextDelayMs = siagoldPresaleCfg.pollMs;
+
+        try {
+            const claimRes = await claimPresaleOrders(config.apiKey);
+            if (!claimRes || claimRes.forbidden || claimRes.enabled === false) {
+                if (!hasLoggedSiagoldPresaleDisabled) {
+                    console.log('ℹ️ [SIAGOLD PRÉ-VENDA] Loja sem permissão erp_presale_enabled=true no backend. Worker em espera.');
+                    hasLoggedSiagoldPresaleDisabled = true;
+                }
+                nextDelayMs = Math.max(siagoldPresaleCfg.pollMs, 30000);
+                return;
+            }
+
+            hasLoggedSiagoldPresaleDisabled = false;
+            const claimedItems = Array.isArray(claimRes.items) ? claimRes.items : [];
+
+            for (const item of claimedItems) {
+                if (!item || !item.queueId || !item.orderId) continue;
+
+                try {
+                    const writeRes = await connector.writeSiagoldPresale(item);
+                    await ackPresaleOrder(config.apiKey, {
+                        queueId: item.queueId,
+                        status: writeRes.status,
+                        erpPresaleNumber: writeRes.erpPresaleNumber || null,
+                        errorMessage: writeRes.errorMessage || null,
+                        payloadPreview: writeRes.payloadPreview || null,
+                        permanent: Boolean(writeRes.permanent)
+                    });
+                } catch (orderErr) {
+                    const errMsg = orderErr?.message || 'Erro inesperado ao processar pré-venda no SiaGold.';
+                    console.error(`❌ [SIAGOLD PRÉ-VENDA] Falha no pedido #${item.orderCode || item.orderId}: ${errMsg}`);
+                    try {
+                        await ackPresaleOrder(config.apiKey, {
+                            queueId: item.queueId,
+                            status: 'failed',
+                            errorMessage: errMsg,
+                            permanent: false
+                        });
+                    } catch (ackErr) {
+                        console.error(`⚠️ [SIAGOLD PRÉ-VENDA] Falha ao enviar ACK de erro (${item.queueId}): ${ackErr.message}`);
+                    }
+                }
+            }
+        } catch (pollErr) {
+            console.warn(`⚠️ [SIAGOLD PRÉ-VENDA] Erro no polling da fila: ${pollErr.message}`);
+        } finally {
+            isSiagoldPresaleRunning = false;
+            setTimeout(siagoldPresalePollLoop, nextDelayMs);
+        }
     }
 
     async function loop() {
@@ -674,6 +746,14 @@ async function startAgent(expectedErpType, ConnectorClass) {
     if (enablePdvPreSale && typeof connector.insertPreSaleOrder === 'function') {
         console.log('🛒 Monitoramento de Pedidos para Pré-Venda do PDV ativo (ENABLE_PDV_PRESALE=true, a cada 5s).');
         orderPollLoop();
+    } else if (siagoldPresaleCfg.enabled && typeof connector.writeSiagoldPresale === 'function') {
+        console.log(
+            `🛒 [SIAGOLD PRÉ-VENDA] Worker ativo (Poll=${siagoldPresaleCfg.pollMs}ms | ` +
+            `DRY_RUN=${siagoldPresaleCfg.dryRun ? 'SIM (simulação segura)' : 'NÃO (gravação real em PVND)'} | ` +
+            `Empresa=${siagoldPresaleCfg.idEmpresa} | VendaF=${siagoldPresaleCfg.idVendaf} | ` +
+            `Usuario=${siagoldPresaleCfg.idUsuario} | Terminal=${siagoldPresaleCfg.idTerminal})`
+        );
+        siagoldPresalePollLoop();
     } else {
         console.log('ℹ️ Modo Somente Leitura de Catálogo/Estoque/Preços ativo. Gravação de pedidos no PDV desativada por padrão.');
     }

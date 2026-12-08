@@ -10769,6 +10769,594 @@ app.post(
   }
 );
 
+async function updatePresaleQueueRowCompat(
+  queueId: string,
+  tenantId: string,
+  patch: Record<string, any>,
+  expectedStatus?: string
+): Promise<{ data: any; error: any }> {
+  const statusFallbackMap: Record<string, string> = {
+    pending: "PENDING",
+    processing: "PROCESSING",
+    sent: "SYNCED",
+    failed: "ERROR",
+  };
+  const optionalCols = ["claimed_at", "next_retry_at", "sent_at", "payload_preview", "synced_at"];
+
+  let workingPatch: Record<string, any> = { ...patch };
+
+  for (let attempt = 0; attempt < 4; attempt++) {
+    let query = supabaseAdmin
+      .from("erp_presale_queue")
+      .update(workingPatch)
+      .eq("id", queueId)
+      .eq("tenant_id", tenantId);
+
+    if (expectedStatus !== undefined) {
+      query = query.eq("status", expectedStatus);
+    }
+
+    const { data, error } = await query.select("*").maybeSingle();
+    if (!error) {
+      return { data, error: null };
+    }
+
+    const code = String((error as any)?.code || "");
+    const msg = `${(error as any)?.message || ""} ${(error as any)?.details || ""}`.toLowerCase();
+
+    const isMissingCol =
+      code === "42703" ||
+      code === "PGRST204" ||
+      /does not exist|could not find|schema cache|column/i.test(msg);
+    const isStatusCheck =
+      code === "23514" || msg.includes("check constraint");
+
+    let mutated = false;
+    if (isMissingCol) {
+      for (const col of optionalCols) {
+        if (col in workingPatch && (msg.includes(col) || code === "42703" || code === "PGRST204")) {
+          delete workingPatch[col];
+          mutated = true;
+        }
+      }
+    }
+    if (isStatusCheck && typeof workingPatch.status === "string") {
+      const mapped = statusFallbackMap[workingPatch.status.toLowerCase()];
+      if (mapped && mapped !== workingPatch.status) {
+        workingPatch.status = mapped;
+        mutated = true;
+      }
+    }
+
+    if (!mutated) {
+      return { data: null, error };
+    }
+  }
+
+  return { data: null, error: new Error("Falha ao atualizar fila de pré-venda.") };
+}
+
+function buildPresaleOrderCode(orderId: string, orderRow?: any, payload?: any): string {
+  const explicit =
+    orderRow?.order_number ??
+    orderRow?.short_id ??
+    payload?.orderCode ??
+    payload?.order_code;
+  if (explicit !== undefined && explicit !== null && String(explicit).trim() !== "") {
+    return String(explicit).trim().replace(/^#/, "").slice(0, 20);
+  }
+  const cleanId = String(orderId || "").trim().replace(/[^a-zA-Z0-9]/g, "");
+  return (cleanId.slice(-8) || cleanId || "PEDIDO").toUpperCase().slice(0, 20);
+}
+
+function buildPresaleNotes(orderRow?: any, payload?: any): string {
+  const cust =
+    (payload?.customer && typeof payload.customer === "object" ? payload.customer : null) ||
+    (orderRow?.customer && typeof orderRow.customer === "object" ? orderRow.customer : {}) ||
+    {};
+  const fin = payload?.financial && typeof payload.financial === "object" ? payload.financial : {};
+
+  const parts: string[] = [];
+  const deliveryMode =
+    String(cust.deliveryMode || orderRow?.delivery_mode || "").toLowerCase() === "pickup"
+      ? "pickup"
+      : "delivery";
+
+  if (deliveryMode === "pickup") {
+    parts.push("Retirada na loja");
+  } else {
+    const addrParts = [
+      String(cust.address || "").trim(),
+      String(cust.addressNumber || "").trim(),
+      String(cust.neighborhood || "").trim(),
+      String(cust.complement || "").trim(),
+    ].filter(Boolean);
+    if (addrParts.length > 0) {
+      parts.push(`Ent: ${addrParts.join(", ")}`);
+    }
+  }
+
+  const changeFor = String(fin.changeFor || cust.changeFor || "").trim();
+  if (changeFor) {
+    parts.push(`Troco p/ ${changeFor}`);
+  }
+
+  const obs = String(payload?.observation || orderRow?.observation || "").trim();
+  if (obs) {
+    parts.push(obs);
+  }
+
+  return parts.join(" | ").replace(/\s+/g, " ").trim().slice(0, 600);
+}
+
+app.post(
+  [
+    "/api/v1/integration/presale/claim",
+    "/api/integration/presale/claim",
+  ],
+  authenticateIntegration,
+  async (req, res) => {
+    try {
+      const tenantId = String((req as any).tenantId || "").trim();
+      const tenantRow = (req as any).tenant || {};
+      if (!tenantId) {
+        return res.status(401).json({ success: false, error: "Tenant não identificado para esta chave." });
+      }
+
+      if (!isTenantErpPresaleEnabled(tenantRow)) {
+        return res.status(403).json({
+          success: false,
+          code: "ERP_PRESALE_DISABLED",
+          error: "A integração de Pré-Venda ERP não está habilitada para esta loja.",
+        });
+      }
+
+      const staleLockCutoffMs = Date.now() - 5 * 60 * 1000;
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+
+      const { data: candidates, error: queueErr } = await supabaseAdmin
+        .from("erp_presale_queue")
+        .select("*")
+        .eq("tenant_id", tenantId)
+        .in("status", ["pending", "PENDING", "failed", "FAILED", "ERROR", "processing", "PROCESSING"])
+        .order("created_at", { ascending: true })
+        .limit(30);
+
+      if (queueErr) {
+        if (
+          queueErr.code === "42P01" ||
+          queueErr.code === "PGRST205" ||
+          /does not exist|relation .* does not exist|schema cache/i.test(String(queueErr.message || ""))
+        ) {
+          return res.status(200).json({ success: true, enabled: true, items: [] });
+        }
+        return res.status(500).json({
+          success: false,
+          error: queueErr.message || "Erro ao consultar fila de pré-venda.",
+        });
+      }
+
+      const eligible = (candidates || [])
+        .filter((row: any) => {
+          const st = String(row.status || "").trim().toLowerCase();
+          const attempts = Number(row.attempts) || 0;
+          if (st === "pending") return true;
+          if (st === "failed" || st === "error") {
+            if (attempts >= 5) return false;
+            if (!row.next_retry_at) return true;
+            const retryTs = new Date(row.next_retry_at).getTime();
+            return Number.isNaN(retryTs) || retryTs <= nowMs;
+          }
+          if (st === "processing") {
+            if (attempts >= 5) return false;
+            const lockRef = row.claimed_at || row.locked_at || row.updated_at;
+            if (!lockRef) return true;
+            const lockTs = new Date(lockRef).getTime();
+            return Number.isNaN(lockTs) || lockTs < staleLockCutoffMs;
+          }
+          return false;
+        })
+        .slice(0, 5);
+
+      if (eligible.length === 0) {
+        return res.status(200).json({ success: true, enabled: true, items: [] });
+      }
+
+      const claimedRows: any[] = [];
+      for (const row of eligible) {
+        const nextAttempts = (Number(row.attempts) || 0) + 1;
+        const { data: updatedRow, error: claimErr } = await updatePresaleQueueRowCompat(
+          String(row.id),
+          tenantId,
+          {
+            status: "processing",
+            claimed_at: nowIso,
+            locked_at: nowIso,
+            attempts: nextAttempts,
+            updated_at: nowIso,
+          },
+          String(row.status)
+        );
+
+        if (!claimErr && updatedRow) {
+          claimedRows.push(updatedRow);
+        }
+      }
+
+      if (claimedRows.length === 0) {
+        return res.status(200).json({ success: true, enabled: true, items: [] });
+      }
+
+      const orderIds = Array.from(
+        new Set(claimedRows.map((r: any) => String(r.order_id || "").trim()).filter(Boolean))
+      );
+
+      const orderById = new Map<string, any>();
+      if (orderIds.length > 0) {
+        const { data: orderRows } = await supabaseAdmin
+          .from("orders")
+          .select("*")
+          .eq("tenant_id", tenantId)
+          .in("id", orderIds);
+
+        for (const ord of orderRows || []) {
+          orderById.set(String(ord.id), ord);
+        }
+      }
+
+      const missingProductIds = new Set<string>();
+      for (const qRow of claimedRows) {
+        const ord = orderById.get(String(qRow.order_id));
+        const rawItems: any[] = Array.isArray(qRow.payload?.items)
+          ? qRow.payload.items
+          : Array.isArray(ord?.items)
+            ? ord.items
+            : [];
+        for (const it of rawItems) {
+          const pid = String(it?.productId || it?.id || "").trim();
+          const hasCode = Boolean(String(it?.internalCode || it?.internal_code || "").trim());
+          const hasEan = Boolean(String(it?.ean || it?.barcode || "").trim());
+          if (pid && (!hasCode || !hasEan)) {
+            missingProductIds.add(pid);
+          }
+        }
+      }
+
+      const prodFallbackMap = new Map<string, any>();
+      if (missingProductIds.size > 0) {
+        try {
+          const { data: prodRows } = await supabaseAdmin
+            .from("products")
+            .select("id, internal_code, barcode, erp_product_id, name, price, promotional_price")
+            .eq("tenant_id", tenantId)
+            .in("id", Array.from(missingProductIds));
+          for (const pr of prodRows || []) {
+            prodFallbackMap.set(String(pr.id), pr);
+          }
+        } catch (_) {}
+      }
+
+      const round2 = (v: any): number => {
+        const n = Number(v);
+        if (!Number.isFinite(n)) return 0;
+        return Math.round((n + Number.EPSILON) * 100) / 100;
+      };
+
+      const formattedItems: any[] = [];
+      for (const qRow of claimedRows) {
+        const ord = orderById.get(String(qRow.order_id));
+        const payload = qRow.payload && typeof qRow.payload === "object" ? qRow.payload : {};
+        const cust =
+          (payload.customer && typeof payload.customer === "object" ? payload.customer : null) ||
+          (ord?.customer && typeof ord.customer === "object" ? ord.customer : {}) ||
+          {};
+        const fin = payload.financial && typeof payload.financial === "object" ? payload.financial : {};
+
+        const rawItems: any[] = Array.isArray(payload.items)
+          ? payload.items
+          : Array.isArray(ord?.items)
+            ? ord.items
+            : [];
+
+        const normalizedItems = rawItems.map((it: any) => {
+          const productId = String(it?.productId || it?.id || "").trim();
+          const prodDb = productId ? prodFallbackMap.get(productId) : null;
+          const qty = Math.max(1, Number(it?.quantity) || 1);
+
+          const rawOrig = Number(it?.originalPrice ?? it?.unitPrice ?? it?.price ?? prodDb?.price ?? 0) || 0;
+          const rawPromoCandidate = it?.promotionalPrice ?? it?.promotional_price ?? (it?.isPromotional ? it?.unitPrice : null) ?? prodDb?.promotional_price;
+          const promoVal =
+            rawPromoCandidate !== null && rawPromoCandidate !== undefined && Number(rawPromoCandidate) > 0
+              ? Number(rawPromoCandidate)
+              : null;
+
+          const isPromotional = Boolean(
+            promoVal !== null &&
+              promoVal > 0 &&
+              (rawOrig <= 0 || promoVal < rawOrig)
+          );
+
+          const effectiveUnit =
+            isPromotional && promoVal !== null
+              ? promoVal
+              : (Number(it?.unitPrice ?? it?.price ?? rawOrig) || 0);
+          const originalPrice = rawOrig > effectiveUnit ? rawOrig : effectiveUnit;
+          const itemDiscount = Math.max(
+            0,
+            Number(it?.discountAmount ?? it?.discount ?? it?.promotionDiscount ?? 0) || 0
+          );
+
+          const internalCode = String(
+            it?.internalCode ||
+              it?.internal_code ||
+              it?.erpProductId ||
+              prodDb?.internal_code ||
+              prodDb?.erp_product_id ||
+              ""
+          ).trim();
+          const ean = String(it?.ean || it?.barcode || prodDb?.barcode || "")
+            .replace(/\D/g, "")
+            .trim();
+
+          return {
+            productId,
+            internalCode,
+            ean,
+            name: String(it?.name || prodDb?.name || "Produto").trim(),
+            quantity: qty,
+            unitPrice: round2(effectiveUnit),
+            originalPrice: round2(originalPrice),
+            isPromotional,
+            discountAmount: round2(itemDiscount),
+          };
+        });
+
+        const erpSellerCode =
+          String(
+            qRow.erp_seller_code ??
+              ord?.erp_seller_code ??
+              payload.erpSellerCode ??
+              ""
+          ).trim() || null;
+
+        await mirrorErpPresaleStateToOrder(String(qRow.order_id), tenantId, {
+          erpSellerCode,
+          status: "PROCESSING",
+        });
+
+        formattedItems.push({
+          queueId: String(qRow.id),
+          orderId: String(qRow.order_id),
+          orderCode: buildPresaleOrderCode(String(qRow.order_id), ord, payload),
+          erpSellerCode,
+          customerName: String(cust.name || ord?.customer?.name || "Consumidor").trim(),
+          customerPhone: String(cust.phone || ord?.customer?.phone || "").trim(),
+          paymentMethod: String(
+            fin.paymentMethod || cust.paymentMethod || ord?.payment_method || "Não informado"
+          ).trim(),
+          deliveryFee: round2(fin.deliveryFee ?? cust.deliveryFee ?? ord?.delivery_fee ?? 0),
+          discountAmount: round2(fin.discount ?? cust.couponDiscount ?? ord?.coupon_discount ?? 0),
+          totalAmount: round2(fin.total ?? ord?.total ?? 0),
+          notes: buildPresaleNotes(ord, payload),
+          attempts: Number(qRow.attempts) || 1,
+          items: normalizedItems,
+        });
+      }
+
+      return res.status(200).json({
+        success: true,
+        enabled: true,
+        items: formattedItems,
+      });
+    } catch (err: any) {
+      console.error("[Agent Presale Claim POST] Error:", err);
+      return res.status(500).json({
+        success: false,
+        error: err?.message || "Erro interno ao reservar itens da fila de pré-venda.",
+      });
+    }
+  }
+);
+
+app.post(
+  [
+    "/api/v1/integration/presale/ack",
+    "/api/integration/presale/ack",
+  ],
+  authenticateIntegration,
+  async (req, res) => {
+    try {
+      const tenantId = String((req as any).tenantId || "").trim();
+      const tenantRow = (req as any).tenant || {};
+      if (!tenantId) {
+        return res.status(401).json({ success: false, error: "Tenant não identificado para esta chave." });
+      }
+
+      if (!isTenantErpPresaleEnabled(tenantRow)) {
+        return res.status(403).json({
+          success: false,
+          code: "ERP_PRESALE_DISABLED",
+          error: "A integração de Pré-Venda ERP não está habilitada para esta loja.",
+        });
+      }
+
+      const body = req.body || {};
+      const queueId = String(body.queueId ?? body.queue_id ?? "").trim();
+      const rawStatus = String(body.status || "").trim().toLowerCase();
+
+      if (!queueId || !["sent", "failed", "dry_run"].includes(rawStatus)) {
+        return res.status(400).json({
+          success: false,
+          error: "Parâmetros inválidos. Informe queueId e status ('sent' | 'failed' | 'dry_run').",
+        });
+      }
+
+      const { data: queueRow, error: findErr } = await supabaseAdmin
+        .from("erp_presale_queue")
+        .select("*")
+        .eq("tenant_id", tenantId)
+        .eq("id", queueId)
+        .maybeSingle();
+
+      if (findErr || !queueRow) {
+        return res.status(404).json({
+          success: false,
+          error: "Registro de pré-venda não encontrado para esta farmácia.",
+        });
+      }
+
+      const nowIso = new Date().toISOString();
+      let payloadPreviewStr: string | null = null;
+      if (body.payloadPreview !== undefined && body.payloadPreview !== null) {
+        payloadPreviewStr =
+          typeof body.payloadPreview === "string"
+            ? body.payloadPreview.slice(0, 4000)
+            : JSON.stringify(body.payloadPreview).slice(0, 4000);
+      }
+
+      if (rawStatus === "sent") {
+        const cleanPresaleNumber =
+          String(
+            body.erpPresaleNumber ??
+              body.erp_presale_number ??
+              body.idPvnd ??
+              ""
+          )
+            .trim()
+            .slice(0, 60) || "OK";
+
+        const sentPatch: Record<string, any> = {
+          status: "sent",
+          erp_presale_number: cleanPresaleNumber,
+          error_message: null,
+          sent_at: nowIso,
+          synced_at: nowIso,
+          next_retry_at: null,
+          locked_at: null,
+          updated_at: nowIso,
+        };
+        if (payloadPreviewStr !== null) {
+          sentPatch.payload_preview = payloadPreviewStr;
+        }
+
+        const { error: updErr } = await updatePresaleQueueRowCompat(queueRow.id, tenantId, sentPatch);
+        if (updErr) {
+          return res.status(500).json({ success: false, error: updErr.message });
+        }
+
+        await mirrorErpPresaleStateToOrder(String(queueRow.order_id), tenantId, {
+          erpSellerCode: queueRow.erp_seller_code,
+          status: "SYNCED",
+          presaleNumber: cleanPresaleNumber,
+          errorMessage: null,
+          sentAt: nowIso,
+        });
+
+        return res.status(200).json({
+          success: true,
+          queueId: queueRow.id,
+          orderId: queueRow.order_id,
+          status: "sent",
+          erpPresaleNumber: cleanPresaleNumber,
+        });
+      }
+
+      if (rawStatus === "dry_run") {
+        const currentAttempts = Number(queueRow.attempts) || 0;
+        const dryPatch: Record<string, any> = {
+          status: "pending",
+          claimed_at: null,
+          locked_at: null,
+          next_retry_at: null,
+          attempts: Math.max(0, currentAttempts - 1),
+          updated_at: nowIso,
+        };
+        if (payloadPreviewStr !== null) {
+          dryPatch.payload_preview = payloadPreviewStr;
+        }
+
+        const { error: updErr } = await updatePresaleQueueRowCompat(queueRow.id, tenantId, dryPatch);
+        if (updErr) {
+          return res.status(500).json({ success: false, error: updErr.message });
+        }
+
+        await mirrorErpPresaleStateToOrder(String(queueRow.order_id), tenantId, {
+          erpSellerCode: queueRow.erp_seller_code,
+          status: "PENDING",
+          errorMessage: null,
+        });
+
+        return res.status(200).json({
+          success: true,
+          queueId: queueRow.id,
+          orderId: queueRow.order_id,
+          status: "dry_run",
+          requeuedAs: "pending",
+        });
+      }
+
+      // rawStatus === 'failed'
+      const cleanError =
+        String(
+          body.errorMessage ??
+            body.error_message ??
+            body.error ??
+            "Falha ao gravar pré-venda no SiaGold."
+        )
+          .trim()
+          .slice(0, 500) || "Falha ao gravar pré-venda no SiaGold.";
+
+      const attempts = Math.max(1, Number(queueRow.attempts) || 1);
+      const isPermanent = Boolean(body.permanent) || attempts >= 5;
+      const backoffSeconds = [15, 60, 180, 600, 1800];
+      const delaySec = backoffSeconds[Math.min(attempts - 1, backoffSeconds.length - 1)];
+      const nextRetryIso = isPermanent
+        ? null
+        : new Date(Date.now() + delaySec * 1000).toISOString();
+
+      const failedPatch: Record<string, any> = {
+        status: "failed",
+        error_message: cleanError,
+        attempts: isPermanent ? Math.max(attempts, 5) : attempts,
+        next_retry_at: nextRetryIso,
+        locked_at: null,
+        updated_at: nowIso,
+      };
+      if (payloadPreviewStr !== null) {
+        failedPatch.payload_preview = payloadPreviewStr;
+      }
+
+      const { error: updErr } = await updatePresaleQueueRowCompat(queueRow.id, tenantId, failedPatch);
+      if (updErr) {
+        return res.status(500).json({ success: false, error: updErr.message });
+      }
+
+      await mirrorErpPresaleStateToOrder(String(queueRow.order_id), tenantId, {
+        erpSellerCode: queueRow.erp_seller_code,
+        status: "ERROR",
+        errorMessage: cleanError,
+      });
+
+      return res.status(200).json({
+        success: true,
+        queueId: queueRow.id,
+        orderId: queueRow.order_id,
+        status: "failed",
+        permanent: isPermanent,
+        nextRetryAt: nextRetryIso,
+        errorMessage: cleanError,
+      });
+    } catch (err: any) {
+      console.error("[Agent Presale ACK POST] Error:", err);
+      return res.status(500).json({
+        success: false,
+        error: err?.message || "Erro interno ao confirmar status da pré-venda.",
+      });
+    }
+  }
+);
+
 /**
  * @swagger
  * /sale:

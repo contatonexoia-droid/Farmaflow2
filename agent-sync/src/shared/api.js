@@ -581,6 +581,80 @@ async function reportOrderErpError(apiKey, orderId, errorMessage) {
     }
 }
 
+/**
+ * Reserva atomicamente até 5 pedidos da fila de Pré-Venda ERP no servidor FarmaFlow
+ */
+async function claimPresaleOrders(apiKey) {
+    const machineId = getMachineId();
+    try {
+        const { response } = await postWithFallback(
+            '/integration/presale/claim',
+            {
+                apiKey,
+                machineId,
+                machine_id: machineId
+            },
+            {
+                headers: {
+                    'x-api-key': apiKey,
+                    'x-machine-id': machineId,
+                    'Content-Type': 'application/json'
+                },
+                timeout: 20000
+            }
+        );
+
+        const data = response?.data || {};
+        return {
+            enabled: data.enabled !== false,
+            forbidden: false,
+            items: Array.isArray(data.items) ? data.items : []
+        };
+    } catch (error) {
+        if (error?.response?.status === 403) {
+            return {
+                enabled: false,
+                forbidden: true,
+                error: error.response?.data?.error || 'Pré-venda ERP desabilitada para esta loja.',
+                items: []
+            };
+        }
+        throw error;
+    }
+}
+
+/**
+ * Envia confirmação (sent, failed ou dry_run) de pré-venda ao servidor FarmaFlow
+ */
+async function ackPresaleOrder(apiKey, ackPayload = {}) {
+    const machineId = getMachineId();
+    const { response } = await postWithFallback(
+        '/integration/presale/ack',
+        {
+            apiKey,
+            machineId,
+            machine_id: machineId,
+            queueId: ackPayload.queueId,
+            status: ackPayload.status,
+            erpPresaleNumber: ackPayload.erpPresaleNumber ?? null,
+            errorMessage: ackPayload.errorMessage
+                ? String(ackPayload.errorMessage).slice(0, 500)
+                : null,
+            payloadPreview: ackPayload.payloadPreview ?? null,
+            permanent: Boolean(ackPayload.permanent)
+        },
+        {
+            headers: {
+                'x-api-key': apiKey,
+                'x-machine-id': machineId,
+                'Content-Type': 'application/json'
+            },
+            timeout: 20000
+        }
+    );
+    return response?.data || null;
+}
+
 module.exports = {
     BATCH_SIZE,
     BATCH_DELAY_MS,
@@ -593,6 +667,8 @@ module.exports = {
     fetchPendingOrders,
     confirmOrderInErp,
     reportOrderErpError,
+    claimPresaleOrders,
+    ackPresaleOrder,
     getMachineId,
     sanitizeBaseUrl,
     activeBaseUrl,

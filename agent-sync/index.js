@@ -18,6 +18,10 @@ const {
     normalizeAndSanitizeSiagoldRecord
 } = require('./src/shared/priceNormalizer');
 const { applyInovaFarmaStrictPromotionRules } = require('./src/shared/inovafarmaPromoResolver');
+const {
+    applyExplicitSiagoldV2Mapping,
+    fetchSiagoldCatalogRecords
+} = require('./src/shared/siagoldCatalogSource');
 const standalonePromoCtx = {};
 
 const BATCH_SIZE = 200;
@@ -94,7 +98,7 @@ function sanitizeUrl(raw) {
 
 const API_URL = sanitizeUrl(process.env.API_URL || process.env.API_BASE_URL);
 const API_KEY = process.env.API_KEY || '02ebf5a7-ccec-47e1-99ae-4e00729b4df1';
-const VIEW_NAME = process.env.DB_VIEW || 'vw_FarmaFlow_Itens';
+const VIEW_NAME = process.env.SIAGOLD_VIEW_NAME || process.env.DB_VIEW || 'vw_FarmaFlow_Itens';
 const DEFAULT_SYNC_INTERVAL_MS = 5 * 60 * 1000; // 5 minutos por padrão
 const LARGE_CATALOG_MIN_INTERVAL_MS = 5 * 60 * 1000;
 const LARGE_CATALOG_THRESHOLD = 2000;
@@ -312,7 +316,17 @@ async function syncData() {
 
         pool = await sql.connect(dbConfig);
 
-        const { records: rawRecords, viewName, isIncrementalQuery } = await fetchRecordsFromView(pool, lastSync);
+        const catalogSourceRes = await fetchSiagoldCatalogRecords(pool, {
+            viewName: VIEW_NAME,
+            siagoldViewName: process.env.SIAGOLD_VIEW_NAME,
+            branchCode: process.env.BRANCH_CODE || process.env.CODIGO_FILIAL || null
+        });
+        let rawRecords = catalogSourceRes.records || [];
+        const viewName = catalogSourceRes.usedView || VIEW_NAME;
+        const sourceLabel = catalogSourceRes.sourceLabel || viewName;
+        const isIncrementalQuery = false;
+
+        console.log(`[SIAGOLD] Fonte ativa: ${sourceLabel} (${rawRecords.length} registro(s) lido(s))`);
 
         if (!rawRecords || rawRecords.length === 0) {
             console.log('Tudo atualizado! Nenhum registro novo para sincronizar.');
@@ -325,14 +339,18 @@ async function syncData() {
         }
 
         if (rawRecords[0]) {
-            console.log(`[Siagold] Colunas detectadas na View: ${Object.keys(rawRecords[0]).join(', ')}`);
+            console.log(`[Siagold] Colunas detectadas na fonte (${sourceLabel}): ${Object.keys(rawRecords[0]).join(', ')}`);
         }
 
-        await applyInovaFarmaStrictPromotionRules(pool, rawRecords, {
-            connectorInstance: standalonePromoCtx,
-            dbConfig,
-            usedView: viewName
-        });
+        if (catalogSourceRes.isExplicitV2OrNative) {
+            rawRecords = rawRecords.map(r => applyExplicitSiagoldV2Mapping(r));
+        } else {
+            await applyInovaFarmaStrictPromotionRules(pool, rawRecords, {
+                connectorInstance: standalonePromoCtx,
+                dbConfig,
+                usedView: viewName
+            });
+        }
 
         const validRecords = [];
         let fallbackCount = 0;
