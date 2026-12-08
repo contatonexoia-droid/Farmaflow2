@@ -91,6 +91,8 @@ import {
   enrichProductWithAi,
   enrichProductsBatchWithAi,
   enrichProductsBatchDetailedWithAi,
+  enrichPass0Batch,
+  getOpenAiEnricherHealth,
   generateProductImageWithAi,
   isValidCommercialEan,
   propagateEnrichedSourcesToOtherStores,
@@ -30838,7 +30840,85 @@ app.post(["/api/ai/enrich-product", "/api/v1/ai/enrich-product"], requireProduct
   }
 });
 
-// Enriquecimento em lote / mini-lotes de produtos com IA (Server-Side)
+// Diagnóstico exclusivo do motor OpenAI para Enriquecimento de Catálogo (0 tokens sem ?probe=1)
+app.get(
+  ["/api/ai/enrich-health", "/api/v1/ai/enrich-health"],
+  requireProductAiAuth,
+  async (req: any, res) => {
+    try {
+      const resolvedTenantId = String(
+        req.resolvedTenantId || req.query?.tenantId || req.headers["x-tenant-id"] || ""
+      ).trim();
+      const runLiveProbe = req.query?.probe === "1" || req.query?.probe === "true";
+      const report = await getOpenAiEnricherHealth(resolvedTenantId, runLiveProbe);
+      return res.json({ success: true, ...report });
+    } catch (err: any) {
+      console.error("[API /api/ai/enrich-health Error]:", err?.message || err);
+      const status = Number(err?.statusCode) || Number(err?.status) || 500;
+      return res.status(status).json({
+        error: err?.message || "Erro ao verificar modelo OpenAI de enriquecimento.",
+      });
+    }
+  }
+);
+
+// Passada 0 em Massa de Enriquecimento (200 a 500 itens, 0 Tokens: Cache Global EAN + ANVISA/CMED)
+app.post(
+  ["/api/ai/enrich-pass0", "/api/v1/ai/enrich-pass0"],
+  requireProductAiAuth,
+  async (req: any, res) => {
+    try {
+      const {
+        products,
+        tenantId,
+        targetFields,
+        overwriteExisting,
+        persist,
+        propagateToOtherStores,
+        excludeIds,
+      } = req.body || {};
+
+      if (!Array.isArray(products) || products.length === 0) {
+        return res.status(400).json({ error: "Envie uma lista válida em 'products'." });
+      }
+      if (products.length > 500) {
+        return res.status(400).json({
+          error: "Envie no máximo 500 produtos por bloco na Passada 0 de enriquecimento.",
+        });
+      }
+
+      const resolvedTenantId = String(req.resolvedTenantId || tenantId || "").trim() || undefined;
+      const shouldPersist = Boolean(persist !== false && resolvedTenantId);
+
+      const result = await enrichPass0Batch(products, {
+        tenantId: resolvedTenantId,
+        targetFields: Array.isArray(targetFields) ? targetFields : undefined,
+        overwriteExisting: Boolean(overwriteExisting),
+        persist: shouldPersist,
+        propagateToOtherStores: propagateToOtherStores !== false,
+        excludeIds: Array.isArray(excludeIds) ? excludeIds : undefined,
+      });
+
+      return res.json({
+        success: true,
+        outcomes: result.outcomes,
+        pendingIds: result.pendingIds,
+        reusedCacheCount: result.reusedCacheCount,
+        skippedLowCount: result.skippedLowCount,
+        propagation: result.propagation,
+        metrics: result.metrics,
+      });
+    } catch (err: any) {
+      console.error("[API /api/ai/enrich-pass0 Error]:", err?.message || err);
+      const status = Number(err?.statusCode) || Number(err?.status) || 500;
+      return res.status(status).json({
+        error: err?.message || "Erro ao executar Passada 0 de enriquecimento.",
+      });
+    }
+  }
+);
+
+// Enriquecimento em lote de produtos com OpenAI (Server-Side, lote único de 15 itens, sem Gemini)
 app.post(
   [
     "/api/ai/enrich-batch",
@@ -30856,24 +30936,32 @@ app.post(
         overwriteExisting,
         persist,
         propagateToOtherStores,
-        aiEnginePreference,
+        excludeIds,
       } = req.body || {};
       if (!Array.isArray(products) || products.length === 0) {
         return res.status(400).json({ error: "Envie uma lista válida em 'products'." });
       }
 
-      const resolvedTenantId = String(tenantId || req.resolvedTenantId || "").trim() || undefined;
+      const resolvedTenantId = String(req.resolvedTenantId || tenantId || "").trim() || undefined;
       const shouldPersist = Boolean(persist && resolvedTenantId);
 
-      const { items, outcomes, propagation, providerUsed, providerModel, recommendedDelayMs } =
-        await enrichProductsBatchDetailedWithAi(products, {
-          tenantId: resolvedTenantId,
-          targetFields: Array.isArray(targetFields) ? targetFields : undefined,
-          overwriteExisting: Boolean(overwriteExisting),
-          persist: shouldPersist,
-          propagateToOtherStores: propagateToOtherStores !== false,
-          aiEnginePreference: aiEnginePreference === "openai" ? "openai" : "auto",
-        });
+      const {
+        items,
+        outcomes,
+        propagation,
+        providerUsed,
+        providerModel,
+        recommendedDelayMs,
+        metrics,
+      } = await enrichProductsBatchDetailedWithAi(products, {
+        tenantId: resolvedTenantId,
+        targetFields: Array.isArray(targetFields) ? targetFields : undefined,
+        overwriteExisting: Boolean(overwriteExisting),
+        persist: shouldPersist,
+        propagateToOtherStores: propagateToOtherStores !== false,
+        aiEnginePreference: "openai",
+        excludeIds: Array.isArray(excludeIds) ? excludeIds : undefined,
+      });
 
       return res.json({
         success: true,
@@ -30883,16 +30971,22 @@ app.post(
         providerUsed,
         providerModel,
         recommendedDelayMs,
+        metrics,
       });
     } catch (err: any) {
       console.error("[API /api/ai/enrich-batch Error]:", err?.message || err);
-      const status = Number(err?.statusCode) || 500;
+      const status = Number(err?.statusCode) || Number(err?.status) || 500;
+      const delayMs = Number(err?.recommendedDelayMs) || (status === 429 ? 4000 : 15000);
+      if (status === 429) {
+        res.setHeader("Retry-After", String(Math.max(1, Math.ceil(delayMs / 1000))));
+      }
       return res.status(status).json({
-        error: err?.message || "Erro ao enriquecer lote de produtos com IA no servidor.",
+        error: err?.message || "Erro ao enriquecer lote de produtos com OpenAI no servidor.",
         providerDiagnostics: err?.providerDiagnostics || [err?.message || String(err)],
         isQuotaExhausted: Boolean(err?.isQuotaExhausted),
         isRpmLimit: Boolean(err?.isRpmLimit),
-        recommendedDelayMs: Number(err?.recommendedDelayMs) || 15000,
+        recommendedDelayMs: delayMs,
+        retryAfterMs: delayMs,
       });
     }
   }

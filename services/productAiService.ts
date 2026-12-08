@@ -8,17 +8,36 @@ import {
   isEnrichableFieldEmpty,
   isMedicationProduct,
   isShallowOrDuplicateDescription,
+  resolveProductOfficialDepartment,
 } from "../utils/productCompleteness.js";
 import {
   AiEnginePreference,
   blacklistUnavailableGeminiModel,
+  cleanAiJsonResponse,
   createAiCascadeError,
   extractAiErrorDetails,
   generateStructuredJsonWithCascade,
   resolveGeminiImageModelCandidates,
 } from "./aiProviderService.js";
 
-const MAX_BATCH_SIZE = 5;
+const MAX_BATCH_SIZE = 15;
+const MAX_PASS0_ENRICH_BATCH_SIZE = 500;
+const DEFAULT_OPENAI_ENRICHER_MODEL = "gpt-4.1-mini";
+const FALLBACK_OPENAI_ENRICHER_MODEL = "gpt-4o-mini";
+const OPENAI_ENRICHER_TIMEOUT_MS = 45000;
+
+export interface EnrichPerfMetrics {
+  dbReadMs: number;
+  cmedMs: number;
+  openaiMs: number;
+  dbWriteMs: number;
+  propagateMs: number;
+  totalMs: number;
+  batchSize: number;
+  reusedCache: number;
+  skippedLow: number;
+  model?: string;
+}
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -99,6 +118,7 @@ export interface CatalogBatchEnrichOptions {
   persist?: boolean;
   propagateToOtherStores?: boolean;
   aiEnginePreference?: AiEnginePreference;
+  excludeIds?: string[];
 }
 
 export interface EanPropagationSummary {
@@ -619,11 +639,13 @@ function buildLockedAnvisaContext(anvisa: AnvisaMatchInfo) {
 }
 
 /**
- * Camada 1: Cruzamento prévio por EAN em `anvisa_medicamentos` (`ean`, `ean2`, `ean3`) e em `products` já validados.
+ * Camada 1: Cruzamento prévio em massa por EAN em `anvisa_medicamentos` e no cache global de `products` (`IN (...)`).
+ * Se `anvisaCandidateEans` for informado, pula a consulta à ANVISA para itens claramente de conveniência/perfumaria/balas/acessórios.
  */
 export async function lookupEanReferenceBatch(
   barcodes: string[],
-  excludeTenantId?: string
+  excludeTenantId?: string,
+  anvisaCandidateEans?: Set<string>
 ): Promise<Map<string, EanLookupResult>> {
   const resultMap = new Map<string, EanLookupResult>();
   const cleanEans = Array.from(
@@ -642,113 +664,230 @@ export async function lookupEanReferenceBatch(
   const supabaseAdmin = getSupabaseAdmin();
   if (!supabaseAdmin) return resultMap;
 
-  // 1a. Lookup em `anvisa_medicamentos` (busca oficial por `ean`, `ean2` ou `ean3`, com fallbacks seguros)
-  try {
-    const { data: anvisaRows, error } = await supabaseAdmin
-      .from("anvisa_medicamentos")
-      .select("*")
-      .or(
-        cleanEans
-          .flatMap((ean) => [`ean.eq.${ean}`, `ean2.eq.${ean}`, `ean3.eq.${ean}`])
-          .join(",")
-      )
-      .limit(50);
+  const eansForAnvisa = anvisaCandidateEans
+    ? cleanEans.filter((e) => anvisaCandidateEans.has(e))
+    : cleanEans;
 
-    let matchedRows: any[] = [];
-    if (!error && Array.isArray(anvisaRows)) {
-      matchedRows = anvisaRows;
-    } else if (error) {
-      // Fallback caso ean2/ean3 ainda não existam na tabela
-      const { data: altRows } = await supabaseAdmin
-        .from("anvisa_medicamentos")
-        .select("*")
-        .in("ean", cleanEans)
-        .limit(50);
-      if (Array.isArray(altRows)) matchedRows = altRows;
-    }
-
-    for (const row of matchedRows) {
-      const candidateEans = [
-        row.ean,
-        row.ean2,
-        row.ean3,
-        row.ean_1,
-        row.ean_2,
-        row.ean_3,
-        row.barcode,
-      ]
-        .map((v) => normalizeEanDigits(v))
-        .filter(Boolean);
-
-      for (const ean of candidateEans) {
-        const entry = resultMap.get(ean);
-        if (entry && !entry.anvisa.found) {
-          entry.anvisa = {
-            found: true,
-            activePrinciple: sanitizeTextHint(
-              row.principio_ativo || row.substancia || row.active_principle || "",
-              200
-            ),
-            presentation: sanitizeTextHint(row.apresentacao || row.presentation || "", 200),
-            therapeuticClass: sanitizeTextHint(
-              row.classe_terapeutica || row.therapeutic_class || "",
-              160
-            ),
-            manufacturer: sanitizeTextHint(
-              row.laboratorio || row.detentor_registro || row.manufacturer || "",
-              140
-            ),
-            drugType: sanitizeTextHint(row.tipo_produto || row.drug_type || "", 80),
-            tarja: sanitizeTextHint(row.tarja || "", 80),
-            registroAnvisa: sanitizeTextHint(row.registro_anvisa || row.registro || "", 60),
-            productName: sanitizeTextHint(row.nome_comercial || row.produto || row.name || "", 200),
-          };
-        }
-      }
-    }
-  } catch (_) {
-    // Tabela anvisa_medicamentos opcional; segue normalmente sem interromper
+  const CHUNK_SIZE = 120;
+  const anvisaChunks: string[][] = [];
+  for (let i = 0; i < eansForAnvisa.length; i += CHUNK_SIZE) {
+    anvisaChunks.push(eansForAnvisa.slice(i, i + CHUNK_SIZE));
   }
 
-  // 1b. Lookup em produtos já enriquecidos e validados por EAN na base de dados (reuso 0 tokens)
-  try {
-    const { data: peerRows } = await supabaseAdmin
-      .from("products")
-      .select(
-        "id, tenant_id, name, barcode, active_principle, drug_type, manufacturer, presentation, category, description, indications, usage, is_ai_enriched"
-      )
-      .in("barcode", cleanEans)
-      .eq("is_ai_enriched", true)
-      .limit(100);
+  const peerChunks: string[][] = [];
+  for (let i = 0; i < cleanEans.length; i += CHUNK_SIZE) {
+    peerChunks.push(cleanEans.slice(i, i + CHUNK_SIZE));
+  }
 
-    if (Array.isArray(peerRows)) {
-      for (const peer of peerRows) {
-        const ean = isValidCommercialEan(peer.barcode);
-        if (!ean) continue;
+  const anvisaTask = async () => {
+    const DB_CONCURRENCY = 4;
+    let cursor = 0;
+    const workers = Array.from(
+      { length: Math.min(DB_CONCURRENCY, anvisaChunks.length) },
+      async () => {
+        while (cursor < anvisaChunks.length) {
+          const chunk = anvisaChunks[cursor++];
+          const inList = chunk.join(",");
+          let matchedRows: any[] = [];
+          try {
+            const { data: anvisaRows, error } = await supabaseAdmin
+              .from("anvisa_medicamentos")
+              .select("*")
+              .or(`ean.in.(${inList}),ean2.in.(${inList}),ean3.in.(${inList})`);
+
+            if (!error && Array.isArray(anvisaRows)) {
+              matchedRows = anvisaRows;
+            } else if (error) {
+              const { data: altRows } = await supabaseAdmin
+                .from("anvisa_medicamentos")
+                .select("*")
+                .in("ean", chunk);
+              if (Array.isArray(altRows)) matchedRows = altRows;
+            }
+          } catch (_) {}
+
+          for (const row of matchedRows) {
+            const candidateEans = [
+              row.ean,
+              row.ean2,
+              row.ean3,
+              row.ean_1,
+              row.ean_2,
+              row.ean_3,
+              row.barcode,
+            ]
+              .map((v) => normalizeEanDigits(v))
+              .filter(Boolean);
+
+            for (const ean of candidateEans) {
+              const entry = resultMap.get(ean);
+              if (entry && !entry.anvisa.found) {
+                entry.anvisa = {
+                  found: true,
+                  activePrinciple: sanitizeTextHint(
+                    row.principio_ativo || row.substancia || row.active_principle || "",
+                    200
+                  ),
+                  presentation: sanitizeTextHint(row.apresentacao || row.presentation || "", 200),
+                  therapeuticClass: sanitizeTextHint(
+                    row.classe_terapeutica || row.therapeutic_class || "",
+                    160
+                  ),
+                  manufacturer: sanitizeTextHint(
+                    row.laboratorio || row.detentor_registro || row.manufacturer || "",
+                    140
+                  ),
+                  drugType: sanitizeTextHint(row.tipo_produto || row.drug_type || "", 80),
+                  tarja: sanitizeTextHint(row.tarja || "", 80),
+                  registroAnvisa: sanitizeTextHint(row.registro_anvisa || row.registro || "", 60),
+                  productName: sanitizeTextHint(
+                    row.nome_comercial || row.produto || row.name || "",
+                    200
+                  ),
+                };
+              }
+            }
+          }
+        }
+      }
+    );
+    await Promise.all(workers);
+  };
+
+  const peersTask = async () => {
+    try {
+      const manipulacaoTenants = await fetchManipulacaoTenantIds(supabaseAdmin);
+      const peersByEan = new Map<string, any[]>();
+      const DB_CONCURRENCY = 4;
+      let cursor = 0;
+
+      const workers = Array.from(
+        { length: Math.min(DB_CONCURRENCY, peerChunks.length) },
+        async () => {
+          while (cursor < peerChunks.length) {
+            const chunk = peerChunks[cursor++];
+            let query = supabaseAdmin
+              .from("products")
+              .select(
+                "id, tenant_id, name, barcode, active_principle, drug_type, manufacturer, presentation, category, description, indications, usage, is_ai_enriched"
+              )
+              .in("barcode", chunk)
+              .not("description", "is", null)
+              .neq("description", "")
+              .limit(1000);
+
+            if (excludeTenantId) {
+              query = query.neq("tenant_id", excludeTenantId);
+            }
+
+            const { data: peerRows } = await query;
+            if (Array.isArray(peerRows)) {
+              for (const peer of peerRows) {
+                if (manipulacaoTenants.has(String(peer.tenant_id || "").trim())) continue;
+                const ean = isValidCommercialEan(peer.barcode);
+                if (!ean) continue;
+                const arr = peersByEan.get(ean);
+                if (arr) arr.push(peer);
+                else peersByEan.set(ean, [peer]);
+              }
+            }
+          }
+        }
+      );
+      await Promise.all(workers);
+
+      for (const [ean, peers] of peersByEan.entries()) {
         const entry = resultMap.get(ean);
         if (!entry) continue;
 
-        // Prioriza peer mais completo (especialmente com description rica >= 40 chars e diferente do nome + indications + usage + presentation)
-        const completenessScore = (row: any) =>
-          (!isShallowOrDuplicateDescription(row.description, row.name) ? 2 : 0) +
-          (row.presentation && String(row.presentation).trim().length >= 2 ? 1 : 0) +
-          (row.indications && String(row.indications).trim().length >= 5 ? 1 : 0) +
-          (row.usage && String(row.usage).trim().length >= 5 ? 1 : 0) +
-          (row.active_principle && String(row.active_principle).trim().length >= 2 ? 1 : 0) +
-          (excludeTenantId && row.tenant_id !== excludeTenantId ? 0.5 : 0);
+        let bestName = "";
+        let bestDesc = "";
+        let bestActive = "";
+        let bestDrugType = "";
+        let bestPres = "";
+        let bestInd = "";
+        let bestUsage = "";
+        let bestCat = "";
+        let bestMfg = "";
+        let bestScore = -1;
 
-        if (
-          completenessScore(peer) >= 4 &&
-          (!entry.cachedPeer || completenessScore(peer) > completenessScore(entry.cachedPeer))
-        ) {
-          entry.cachedPeer = peer;
+        for (const row of peers) {
+          const rowName = String(row.name || "").trim();
+          if (!bestName && rowName) bestName = rowName;
+
+          const desc = String(row.description || "").trim();
+          const hasRichDesc = Boolean(desc && !isShallowOrDuplicateDescription(desc, rowName));
+          const pres = String(row.presentation || "").trim();
+          const ind = String(row.indications || "").trim();
+          const usage = String(row.usage || "").trim();
+          const act = String(row.active_principle || "").trim();
+
+          const rowScore =
+            (row.is_ai_enriched ? 2 : 0) +
+            (hasRichDesc ? 2 : 0) +
+            (pres.length >= 2 ? 1 : 0) +
+            (ind.length >= 5 ? 1 : 0) +
+            (usage.length >= 5 ? 1 : 0) +
+            (act.length >= 2 ? 1 : 0);
+
+          if (hasRichDesc && desc.length > bestDesc.length) bestDesc = desc;
+          if (act.length >= 2 && act.length > bestActive.length) bestActive = act;
+          if (
+            pres.length >= 2 &&
+            pres.length > bestPres.length &&
+            validatePresentationCoherence(rowName, pres).valid
+          ) {
+            bestPres = pres;
+          }
+          if (ind.length >= 5 && ind.length > bestInd.length) bestInd = ind;
+          if (usage.length >= 5 && usage.length > bestUsage.length) bestUsage = usage;
+
+          const dt = String(row.drug_type || "").trim();
+          if (dt && !GENERIC_DRUG_TYPE_VALUES.has(dt.toLowerCase()) && !bestDrugType) {
+            bestDrugType = dt;
+          }
+          const cat = String(row.category || "").trim();
+          if (cat && !["geral", "outros", "outros medicamentos"].includes(cat.toLowerCase()) && !bestCat) {
+            bestCat = cat;
+          }
+          const mfg = String(row.manufacturer || "").trim();
+          if (mfg && mfg.toLowerCase() !== "outros" && !bestMfg) {
+            bestMfg = mfg;
+          }
+          if (rowScore > bestScore) bestScore = rowScore;
+        }
+
+        const aggregatedSignals =
+          (bestDesc ? 2 : 0) +
+          (bestPres ? 1 : 0) +
+          (bestInd ? 1 : 0) +
+          (bestUsage ? 1 : 0);
+
+        if (aggregatedSignals >= 4 && bestDesc) {
+          entry.cachedPeer = {
+            name: bestName,
+            barcode: ean,
+            description: bestDesc,
+            active_principle: bestActive,
+            drug_type: bestDrugType,
+            presentation: bestPres,
+            indications: bestInd,
+            usage: bestUsage,
+            category: bestCat,
+            manufacturer: bestMfg,
+            is_ai_enriched: true,
+          };
         }
       }
+    } catch (err: any) {
+      console.warn(
+        "[ProductAiService] Aviso ao consultar cache de EAN em products:",
+        err?.message || err
+      );
     }
-  } catch (err: any) {
-    console.warn("[ProductAiService] Aviso ao consultar cache de EAN em products:", err?.message || err);
-  }
+  };
 
+  await Promise.all([anvisaTask(), peersTask()]);
   return resultMap;
 }
 
@@ -1137,6 +1276,349 @@ interface PendingBatchAiEntry {
   input: ProductAiBatchInput & { id: string };
   authRow: Record<string, any>;
   eanInfo?: EanLookupResult;
+  likelyNonMedication?: boolean;
+}
+
+interface OpenAiEnricherRuntime {
+  apiKey: string;
+  model: string;
+  reasoningEffort: "minimal" | "low" | null;
+  supportsTemperature: boolean;
+  usesMaxCompletionTokens: boolean;
+}
+
+const tenantEnrichOpenAiCache = new Map<
+  string,
+  { fetchedAt: number; apiKey: string; configuredModel: string }
+>();
+const unavailableEnrichOpenAiModels = new Set<string>();
+
+function isValidOpenAiEnricherModel(rawModel?: string | null): string {
+  const clean = String(rawModel || "").trim();
+  if (!clean) return "";
+  const lower = clean.toLowerCase();
+  if (lower === "auto" || lower.includes("gemini") || lower.includes("claude")) return "";
+  if (/^(?:gpt-|o[134](?:-|$)|chatgpt-)/i.test(clean)) return clean;
+  return "";
+}
+
+function buildOpenAiEnricherRuntimeSpecs(
+  apiKey: string,
+  rawModel: string
+): OpenAiEnricherRuntime {
+  let model = isValidOpenAiEnricherModel(rawModel) || DEFAULT_OPENAI_ENRICHER_MODEL;
+  if (unavailableEnrichOpenAiModels.has(model.toLowerCase())) {
+    model = FALLBACK_OPENAI_ENRICHER_MODEL;
+  }
+  const isGpt5 = /^gpt-5/i.test(model);
+  const isReasoningO = /^o[134](?:-|$)/i.test(model);
+  return {
+    apiKey,
+    model,
+    reasoningEffort: isGpt5 ? "minimal" : isReasoningO ? "low" : null,
+    supportsTemperature: !(isGpt5 || isReasoningO),
+    usesMaxCompletionTokens: isGpt5 || isReasoningO,
+  };
+}
+
+async function resolveOpenAiEnricherRuntime(
+  tenantId?: string
+): Promise<OpenAiEnricherRuntime> {
+  const envKey = (process.env.OPENAI_API_KEY || "").trim();
+  const envModel =
+    isValidOpenAiEnricherModel(process.env.OPENAI_ENRICHER_MODEL) ||
+    isValidOpenAiEnricherModel(process.env.OPENAI_MODEL);
+
+  let tenantApiKey = "";
+  let tenantModel = "";
+
+  if (tenantId) {
+    const cached = tenantEnrichOpenAiCache.get(tenantId);
+    if (cached && Date.now() - cached.fetchedAt < 60000) {
+      tenantApiKey = cached.apiKey;
+      tenantModel = cached.configuredModel;
+    } else {
+      const supabaseAdmin = getSupabaseAdmin();
+      if (supabaseAdmin) {
+        try {
+          const { data: tRow } = await supabaseAdmin
+            .from("tenants")
+            .select("*")
+            .eq("id", tenantId)
+            .maybeSingle();
+
+          if (tRow) {
+            const parseObj = (val: any) => {
+              if (!val) return {};
+              if (typeof val === "object") return val;
+              try {
+                return JSON.parse(String(val));
+              } catch (_) {
+                return {};
+              }
+            };
+            const aiCfg = parseObj(
+              tRow.ai_agent_config || tRow.ai_agent_settings || tRow.ai_config
+            );
+            const settings = parseObj(tRow.settings);
+
+            tenantApiKey = String(
+              settings?.openai_api_key ||
+                tRow.openai_api_key ||
+                aiCfg?.openai_api_key ||
+                (typeof aiCfg?.apiKey === "string" && aiCfg.apiKey.startsWith("sk-")
+                  ? aiCfg.apiKey
+                  : "") ||
+                (aiCfg?.provider === "openai"
+                  ? aiCfg.apiKey || aiCfg.api_key || ""
+                  : "") ||
+                ""
+            ).trim();
+
+            tenantModel =
+              isValidOpenAiEnricherModel(aiCfg?.enricher_model) ||
+              isValidOpenAiEnricherModel(settings?.openai_enricher_model) ||
+              (aiCfg?.provider === "openai" ? isValidOpenAiEnricherModel(aiCfg?.model) : "");
+          }
+
+          tenantEnrichOpenAiCache.set(tenantId, {
+            fetchedAt: Date.now(),
+            apiKey: tenantApiKey,
+            configuredModel: tenantModel,
+          });
+        } catch (_) {}
+      }
+    }
+  }
+
+  const finalKey = tenantApiKey || envKey;
+  const finalModel = envModel || tenantModel || DEFAULT_OPENAI_ENRICHER_MODEL;
+  return buildOpenAiEnricherRuntimeSpecs(finalKey, finalModel);
+}
+
+export async function getOpenAiEnricherHealth(
+  tenantId?: string,
+  runLiveProbe = false
+): Promise<{
+  ok: boolean;
+  configured: boolean;
+  provider: "openai";
+  model: string;
+  reasoningEffort: "minimal" | "low" | null;
+  status: string;
+  latencyMs: number;
+  detail: string;
+}> {
+  const runtime = await resolveOpenAiEnricherRuntime(String(tenantId || "").trim() || undefined);
+  if (!runtime.apiKey) {
+    return {
+      ok: false,
+      configured: false,
+      provider: "openai",
+      model: runtime.model,
+      reasoningEffort: runtime.reasoningEffort,
+      status: "Não Configurada",
+      latencyMs: 0,
+      detail: "Variável OPENAI_API_KEY ausente no servidor e na loja.",
+    };
+  }
+
+  if (!runLiveProbe) {
+    return {
+      ok: true,
+      configured: true,
+      provider: "openai",
+      model: runtime.model,
+      reasoningEffort: runtime.reasoningEffort,
+      status: "Configurada",
+      latencyMs: 0,
+      detail: `Pronta na API OpenAI (${runtime.model}${
+        runtime.reasoningEffort ? ` • reasoning:${runtime.reasoningEffort}` : ""
+      }).`,
+    };
+  }
+
+  const startedAt = Date.now();
+  const tryProbe = async (targetRuntime: OpenAiEnricherRuntime) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 12000);
+    try {
+      const bodyPayload: Record<string, any> = {
+        model: targetRuntime.model,
+        messages: [{ role: "user", content: "OK" }],
+      };
+      if (targetRuntime.usesMaxCompletionTokens) {
+        bodyPayload.max_completion_tokens = 12;
+        if (targetRuntime.reasoningEffort) {
+          bodyPayload.reasoning_effort = targetRuntime.reasoningEffort;
+        }
+      } else {
+        bodyPayload.max_tokens = 8;
+        bodyPayload.temperature = 0;
+      }
+
+      const resp = await fetch("https://api.openai.com/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${targetRuntime.apiKey}`,
+          "Content-Type": "application/json",
+        },
+        signal: controller.signal,
+        body: JSON.stringify(bodyPayload),
+      });
+      const rawText = await resp.text();
+      let payload: any = null;
+      try {
+        payload = rawText ? JSON.parse(rawText) : null;
+      } catch (_) {}
+
+      if (!resp.ok) {
+        const err = new Error(
+          payload?.error?.message || rawText || `HTTP ${resp.status} da OpenAI`
+        ) as any;
+        err.status = resp.status;
+        err.statusCode = resp.status;
+        err.error = payload?.error;
+        err.headers = resp.headers;
+        throw err;
+      }
+      return targetRuntime;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  try {
+    let usedRuntime = runtime;
+    try {
+      usedRuntime = await tryProbe(runtime);
+    } catch (probeErr: any) {
+      const details = extractAiErrorDetails(probeErr);
+      if (
+        details.kind === "model_unavailable" &&
+        runtime.model !== FALLBACK_OPENAI_ENRICHER_MODEL
+      ) {
+        unavailableEnrichOpenAiModels.add(runtime.model.toLowerCase());
+        const fallbackRuntime = buildOpenAiEnricherRuntimeSpecs(
+          runtime.apiKey,
+          FALLBACK_OPENAI_ENRICHER_MODEL
+        );
+        usedRuntime = await tryProbe(fallbackRuntime);
+      } else {
+        throw probeErr;
+      }
+    }
+
+    const latencyMs = Date.now() - startedAt;
+    return {
+      ok: true,
+      configured: true,
+      provider: "openai",
+      model: usedRuntime.model,
+      reasoningEffort: usedRuntime.reasoningEffort,
+      status: "OK",
+      latencyMs,
+      detail: `OpenAI operacional (${usedRuntime.model}) em ${latencyMs}ms.`,
+    };
+  } catch (err: any) {
+    const details = extractAiErrorDetails(err);
+    const status =
+      details.kind === "rpm_limit"
+        ? "429 RPM"
+        : details.kind === "quota_exhausted"
+        ? "Cota/Saldo Esgotado"
+        : details.kind === "auth_error"
+        ? "Chave Inválida"
+        : "Indisponível";
+
+    return {
+      ok: false,
+      configured: true,
+      provider: "openai",
+      model: runtime.model,
+      reasoningEffort: runtime.reasoningEffort,
+      status,
+      latencyMs: Date.now() - startedAt,
+      detail: details.sanitizedDetail || details.message,
+    };
+  }
+}
+
+const CLEAR_NON_MED_NAME_REGEX =
+  /\b(?:BALA|BALAS|CHICLETE|PIRULITO|BOMBOM|CHOCOLATE|CHOC\b|SUFLAIR|PICOLE|SORVETE|REFRIG|REFRIGERANTE|ENERGETICO|AGUA MINERAL|SALGADINHO|BISCOITO|BOLACHA|SHAMPOO|SHAMP\b|CONDICIONADOR|CREME PENTEAR|SABONETE|SAB\b|DESODORANTE|DESOD\b|ANTITRANSPIRANTE|AEROSSOL|BATOM|ESMALTE|TINTURA|MAQUIAGEM|FRALDA|FRALDAS|ABSORVENTE|LENCO UMED|PROTETOR SOLAR|FILTRO SOLAR|CREME DENTAL|ESCOVA DENT|ESCOVA DE DENTE|FIO DENTAL|BARBEADOR|PRESERVATIVO|PERFUME|COLONIA|BODY SPLASH|ALGODAO|COTONETE|ATADURA|ATAD\b|CURATIVO|BAND-AID|ESPARADRAPO|SERINGA|AGULHA|TERMOMETRO|INALADOR|MEIA ELASTICA|BENGALA|MULETA|COPO|MAMADEIRA|CHUPETA)\b/i;
+
+const CLEAR_PHARMA_HINT_REGEX =
+  /\b(?:MG|MCG|UG|UI|COMPRIMIDO|CPR|COMP|CAPSULA|CAP|XAROPE|GOTAS|POMADA|COLIRIO|SPRAY NASAL|DIPIRONA|PARACETAMOL|IBUPROFENO|AMOXICILINA|AZITROMICINA|LOSARTANA|METFORMINA|OMEPRAZOL|SIMETICONA|LORATADINA|NIMESULIDA|CEFALEXINA|CLONAZEPAM|ALPRAZOLAM)\b/i;
+
+function isLikelyNonMedicationForEnrichment(item: {
+  name?: string;
+  department?: string;
+  category?: string;
+  drugType?: string;
+  activePrinciple?: string;
+  requires_prescription?: boolean;
+}): boolean {
+  if (item.requires_prescription) return false;
+  if (String(item.activePrinciple || "").trim().length >= 3) return false;
+
+  const drugTypeLower = String(item.drugType || "").trim().toLowerCase();
+  if (
+    [
+      "referência",
+      "referencia",
+      "genérico",
+      "generico",
+      "similar",
+      "fitoterápico",
+      "fitoterapico",
+      "biológico",
+      "biologico",
+      "específico",
+      "especifico",
+      "controlado",
+    ].includes(drugTypeLower)
+  ) {
+    return false;
+  }
+
+  const nameClean = String(item.name || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "");
+
+  if (CLEAR_PHARMA_HINT_REGEX.test(nameClean)) {
+    return false;
+  }
+
+  if (
+    ["cosmético", "cosmetico", "higiene", "correlato", "perfumaria", "alimento"].includes(
+      drugTypeLower
+    )
+  ) {
+    return true;
+  }
+
+  const dept = resolveProductOfficialDepartment({
+    name: item.name,
+    category: item.category,
+    department: item.department,
+    drug_type: item.drugType,
+    active_principle: item.activePrinciple,
+    requires_prescription: item.requires_prescription,
+  });
+
+  if (
+    [
+      "Conveniência",
+      "Dermocosméticos e Beleza",
+      "Higiene e Cuidados Pessoais",
+      "Mamãe e Bebê",
+      "Saúde, Ortopedia e Primeiros Socorros",
+    ].includes(dept)
+  ) {
+    return true;
+  }
+
+  return CLEAR_NON_MED_NAME_REGEX.test(nameClean);
 }
 
 function normalizeBatchRefKey(rawRef: unknown): string {
@@ -1147,9 +1629,263 @@ function normalizeBatchRefKey(rawRef: unknown): string {
   return raw;
 }
 
+const STATIC_ENRICH_SYSTEM_PROMPT = [
+  "Você é um Farmacêutico Sênior Especialista em Catálogo Farmacêutico e Conversão de E-commerce (FarmaFlow).",
+  "REGRAS OBRIGATÓRIAS E IMUTÁVEIS (5 CAMADAS DE SEGURANÇA):",
+  "1. IDENTIFICAÇÃO ESTRITA: para cada item recebido, devolva exatamente o `batch_ref` (`ITEM_1`...) e `matched_product_name` fiel ao `name` original.",
+  "2. PROIBIDO CHUTAR: defina `confidence` (`high` | `medium` | `low`) e `confidence_reason` curto. Se o nome for genérico/truncado e não houver `cmed`, use `confidence=\"low\"` e deixe campos incertos vazios.",
+  "3. TRAVA ANVISA/CMED (`cmed`): quando presente, `confidence=\"high\"`; mantenha EXATAMENTE o `principio_ativo_dcb`, `nome_comercial`, `apresentacao`, `laboratorio` e `tipo_legal_mapeado` oficiais sem trocar o fármaco.",
+  "4. MEDICAMENTO vs NÃO-MEDICAMENTO (`non_med=true`):",
+  "   - Se `is_medication=true`: `activePrinciple` DEVE seguir DCB em PT-BR sem dosagem e sem marca (ex: \"Dipirona Monoidratada + Cafeína\").",
+  "   - Se `non_med=true` ou Cosmético/Higiene/Perfumaria/Conveniência/Balas/Acessórios (`is_medication=false`): retorne `activePrinciple=\"\"` e preencha rapidamente apenas `description`, `presentation`, `indications`, `usage`, `drugType`, `department`, `category`, `manufacturer` aplicáveis.",
+  "5. COERÊNCIA NUMÉRICA: `presentation` NÃO pode contradizer dosagens, volumes ou quantidades do nome (ex: 200MG, 14 CAP, 250ML).",
+  "6. TEXTOS OBJETIVOS E CONCISOS (PT-BR): economize tokens com descrições diretas de alto valor:",
+  "   - `description`: 1 a 2 frases curtas e persuasivas para compra online (entre 60 e 220 caracteres), sem promessas milagrosas.",
+  "   - `indications`: 1 frase objetiva indicando para que serve.",
+  "   - `usage`: 1 frase objetiva de modo de uso; em medicamentos inclua recomendação de seguir bula/prescrição médica ou farmacêutica.",
+  "7. TAXONOMIA OFICIAL:",
+  "   - `drugType`: ['Referência','Genérico','Similar','Fitoterápico','Biológico','Específico','Cosmético','Higiene','Suplemento','Correlato','Outros'].",
+  "   - `department`: 'Medicamentos' | 'Saúde e Bem-Estar' | 'Dermocosméticos e Beleza' | 'Higiene e Cuidados Pessoais' | 'Mamãe e Bebê' | 'Saúde, Ortopedia e Primeiros Socorros' | 'Conveniência'.",
+  "   - Medicamentos: ['Dor e Febre','Gripe e Resfriado','Alergias','Saúde Digestiva','Saúde Respiratória','Diabetes','Pressão e Coração','Saúde da Mulher','Saúde do Homem','Outros Medicamentos']",
+  "   - Saúde e Bem-Estar: ['Vitaminas e Minerais','Suplementos','Imunidade','Saúde Digestiva','Energia e Disposição','Sono e Relaxamento','Controle de Peso','Esporte e Performance','Saúde da Mulher','Saúde do Homem']",
+  "   - Dermocosméticos e Beleza: ['Cuidados com o Rosto','Cuidados com o Corpo','Proteção Solar','Cabelos','Maquiagem','Perfumes','Cuidados com as Unhas','Beleza Masculina']",
+  "   - Higiene e Cuidados Pessoais: ['Higiene Bucal','Banho e Corpo','Desodorantes','Higiene Íntima','Cuidados Masculinos','Absorventes e Cuidados Femininos','Lenços e Algodão']",
+  "   - Mamãe e Bebê: ['Fraldas','Higiene do Bebê','Alimentação Infantil','Amamentação','Cuidados com a Mamãe']",
+  "   - Saúde, Ortopedia e Primeiros Socorros: ['Primeiros Socorros','Aparelhos de Saúde','Ortopédicos','Cuidados para Idosos','Outros Acessórios de Saúde']",
+  "   - Conveniência: ['Alimentos e Bebidas','Snacks','Produtos para o Dia a Dia','Acessórios','Utilidades']",
+  "RESPONDA APENAS JSON VÁLIDO NO FORMATO: {\"results\":[{\"batch_ref\":\"ITEM_1\",\"matched_product_name\":\"...\",\"confidence\":\"high\",\"confidence_reason\":\"...\",\"is_medication\":true,\"description\":\"...\",\"activePrinciple\":\"...\",\"drugType\":\"...\",\"department\":\"...\",\"category\":\"...\",\"manufacturer\":\"...\",\"presentation\":\"...\",\"indications\":\"...\",\"usage\":\"...\"}]}",
+].join("\n");
+
 /**
- * Chama o Gemini mapeando internamente os itens para `batch_ref` curto ("ITEM_1".."ITEM_5")
- * e reconvertendo para o UUID real no servidor via Map (evita erros de eco de UUID de 36 chars).
+ * Chamada exclusiva à API da OpenAI em lote único (até 15 itens) com Prompt Caching estático,
+ * json_object, timeout de 45s e suporte a `reasoning_effort` em modelos de raciocínio.
+ */
+async function invokeOpenAiEnrichBatch(
+  entries: PendingBatchAiEntry[],
+  tenantId?: string
+): Promise<{
+  aiById: Map<string, any>;
+  providerUsed: "openai";
+  providerModel: string;
+  recommendedDelayMs: number;
+}> {
+  const aiById = new Map<string, any>();
+  if (entries.length === 0) {
+    return {
+      aiById,
+      providerUsed: "openai",
+      providerModel: DEFAULT_OPENAI_ENRICHER_MODEL,
+      recommendedDelayMs: 0,
+    };
+  }
+
+  const runtime = await resolveOpenAiEnricherRuntime(tenantId);
+  if (!runtime.apiKey) {
+    throw createAiCascadeError(
+      "OPENAI_API_KEY não configurada no servidor ou na loja.",
+      503,
+      { providerDiagnostics: ["OpenAI: OPENAI_API_KEY ausente."] }
+    );
+  }
+
+  const refToEntry = new Map<string, PendingBatchAiEntry>();
+  const compactPayload = entries.map((entry, idx) => {
+    const batchRef = `ITEM_${idx + 1}`;
+    refToEntry.set(batchRef, entry);
+    const { input, authRow, eanInfo, likelyNonMedication } = entry;
+    const itemObj: Record<string, any> = {
+      batch_ref: batchRef,
+      name: input.name,
+    };
+    const ean = normalizeEanDigits(input.barcode || authRow.barcode);
+    if (ean) itemObj.ean = ean;
+    const mfg = input.manufacturer || authRow.manufacturer;
+    if (mfg) itemObj.mfg = sanitizeTextHint(mfg, 60);
+    if (input.department) itemObj.dept = input.department;
+    const cat = input.category || authRow.category;
+    if (cat) itemObj.cat = sanitizeTextHint(cat, 60);
+    const dt = input.drugType || authRow.drug_type;
+    if (dt) itemObj.dt = sanitizeTextHint(dt, 40);
+    const pres = input.presentation || authRow.presentation;
+    if (pres) itemObj.pres = sanitizeTextHint(pres, 80);
+    const act = input.activePrinciple || authRow.active_principle;
+    if (act) itemObj.act = sanitizeTextHint(act, 80);
+    if (Array.isArray(input.missingFields) && input.missingFields.length > 0) {
+      itemObj.need = input.missingFields;
+    }
+    if (likelyNonMedication && !eanInfo?.anvisa?.found) {
+      itemObj.non_med = true;
+    }
+    if (eanInfo?.anvisa?.found) {
+      itemObj.cmed = buildLockedAnvisaContext(eanInfo.anvisa);
+    }
+    return itemObj;
+  });
+
+  const userPrompt = `Processe TODOS os ${compactPayload.length} itens abaixo (${compactPayload
+    .map((p) => p.batch_ref)
+    .join(", ")}):\n${JSON.stringify(compactPayload)}`;
+
+  const callOpenAiModel = async (targetRuntime: OpenAiEnricherRuntime) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), OPENAI_ENRICHER_TIMEOUT_MS);
+    try {
+      const scaledTokens = Math.min(4096, Math.max(1200, entries.length * 260));
+      const bodyPayload: Record<string, any> = {
+        model: targetRuntime.model,
+        messages: [
+          { role: "system", content: STATIC_ENRICH_SYSTEM_PROMPT },
+          { role: "user", content: userPrompt },
+        ],
+        response_format: { type: "json_object" },
+      };
+
+      if (targetRuntime.usesMaxCompletionTokens) {
+        bodyPayload.max_completion_tokens = scaledTokens;
+        if (targetRuntime.reasoningEffort) {
+          bodyPayload.reasoning_effort = targetRuntime.reasoningEffort;
+        }
+      } else {
+        bodyPayload.max_tokens = scaledTokens;
+        bodyPayload.temperature = 0;
+      }
+
+      const resp = await fetch("https://api.openai.com/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${targetRuntime.apiKey}`,
+          "Content-Type": "application/json",
+        },
+        signal: controller.signal,
+        body: JSON.stringify(bodyPayload),
+      });
+
+      const rawText = await resp.text();
+      let payload: any = null;
+      try {
+        payload = rawText ? JSON.parse(rawText) : null;
+      } catch (_) {}
+
+      if (!resp.ok) {
+        const err = new Error(
+          payload?.error?.message || rawText || `HTTP ${resp.status} da OpenAI`
+        ) as any;
+        err.status = resp.status;
+        err.statusCode = resp.status;
+        err.error = payload?.error;
+        err.headers = resp.headers;
+        throw err;
+      }
+
+      const content = String(payload?.choices?.[0]?.message?.content || "").trim();
+      if (!content) {
+        const emptyErr = new Error(
+          `OpenAI (${targetRuntime.model}) retornou resposta vazia.`
+        ) as any;
+        emptyErr.statusCode = 422;
+        throw emptyErr;
+      }
+
+      const cleaned = cleanAiJsonResponse(content);
+      let parsed: any = null;
+      try {
+        parsed = JSON.parse(cleaned);
+      } catch (_) {
+        const parseErr = new Error(
+          `OpenAI (${targetRuntime.model}) retornou JSON inválido no lote.`
+        ) as any;
+        parseErr.statusCode = 422;
+        throw parseErr;
+      }
+
+      const rows = Array.isArray(parsed)
+        ? parsed
+        : Array.isArray(parsed?.results)
+        ? parsed.results
+        : Array.isArray(parsed?.items)
+        ? parsed.items
+        : null;
+
+      if (!Array.isArray(rows) || rows.length === 0) {
+        const structErr = new Error(
+          `OpenAI (${targetRuntime.model}) não retornou array 'results' válido.`
+        ) as any;
+        structErr.statusCode = 422;
+        throw structErr;
+      }
+
+      for (const row of rows) {
+        if (!row || row.batch_ref === undefined || row.batch_ref === null) continue;
+        const refKey = normalizeBatchRefKey(row.batch_ref);
+        const entry = refToEntry.get(refKey);
+        if (entry && !aiById.has(entry.input.id)) {
+          aiById.set(entry.input.id, row);
+        }
+      }
+
+      if (aiById.size === 0) {
+        const refErr = new Error(
+          `OpenAI (${targetRuntime.model}) não correspondeu a nenhum batch_ref válido neste lote.`
+        ) as any;
+        refErr.statusCode = 422;
+        throw refErr;
+      }
+
+      return {
+        aiById,
+        providerUsed: "openai" as const,
+        providerModel: targetRuntime.model,
+        recommendedDelayMs: 0,
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  try {
+    return await callOpenAiModel(runtime);
+  } catch (err: any) {
+    const details = extractAiErrorDetails(err);
+    if (
+      details.kind === "model_unavailable" &&
+      runtime.model !== FALLBACK_OPENAI_ENRICHER_MODEL
+    ) {
+      unavailableEnrichOpenAiModels.add(runtime.model.toLowerCase());
+      const fallbackRuntime = buildOpenAiEnricherRuntimeSpecs(
+        runtime.apiKey,
+        FALLBACK_OPENAI_ENRICHER_MODEL
+      );
+      return await callOpenAiModel(fallbackRuntime);
+    }
+    if (details.kind === "rpm_limit" || details.kind === "quota_exhausted") {
+      throw createAiCascadeError(details.message, 429, {
+        providerDiagnostics: [`OpenAI (${runtime.model}): ${details.sanitizedDetail}`],
+        isQuotaExhausted: details.kind === "quota_exhausted",
+        isRpmLimit: details.kind === "rpm_limit",
+        recommendedDelayMs: details.retryAfterMs || 4000,
+      });
+    }
+    if (details.kind === "auth_error") {
+      throw createAiCascadeError(
+        "Chave da OpenAI inválida ou sem permissão.",
+        details.statusCode,
+        { providerDiagnostics: [`OpenAI (${runtime.model}): ${details.sanitizedDetail}`] }
+      );
+    }
+    const statusOut = Number(err?.statusCode) || details.statusCode || 502;
+    throw createAiCascadeError(
+      details.message || "Falha na OpenAI ao enriquecer lote.",
+      statusOut,
+      {
+        providerDiagnostics: [`OpenAI (${runtime.model}): ${details.sanitizedDetail}`],
+        recommendedDelayMs: details.retryAfterMs || 3000,
+      }
+    );
+  }
+}
+
+/**
+ * Chamada legada com cascata (mantida apenas se algum caller explícito usar 'auto').
  */
 async function invokeGeminiEnrichMiniBatch(
   entries: PendingBatchAiEntry[],
@@ -1283,7 +2019,6 @@ REGRAS OBRIGATÓRIAS DAS 5 CAMADAS DE SEGURANÇA:
     );
   }
 
-  // Camada 2: Indexa resposta ESTRITAMENTE por `batch_ref` e reconverte para o UUID real via Map
   for (const row of parsed) {
     if (!row || row.batch_ref === undefined || row.batch_ref === null) continue;
     const refKey = normalizeBatchRefKey(row.batch_ref);
@@ -1309,9 +2044,438 @@ REGRAS OBRIGATÓRIAS DAS 5 CAMADAS DE SEGURANÇA:
   };
 }
 
+function tryResolveFromPeerCache(params: {
+  inp: ProductAiBatchInput & { id: string };
+  authRow: Record<string, any>;
+  eanInfo?: EanLookupResult;
+  targetFields: EnrichableFieldKey[];
+  overwriteExisting: boolean;
+}): {
+  matched: boolean;
+  anvisaMatched: boolean;
+  cleanEan: string;
+  patch: Record<string, any>;
+  dbUpdate: Record<string, any>;
+  updatedFieldNames: string[];
+  classifiedDepartment: string;
+  classifiedSubcategory: string;
+} {
+  const { inp, authRow, eanInfo, targetFields, overwriteExisting } = params;
+  const cleanEan = normalizeEanDigits(inp.barcode || authRow.barcode);
+  const anvisaMatched = Boolean(eanInfo?.anvisa?.found);
+
+  if (!eanInfo?.cachedPeer) {
+    return {
+      matched: false,
+      anvisaMatched,
+      cleanEan,
+      patch: {},
+      dbUpdate: {},
+      updatedFieldNames: [],
+      classifiedDepartment: "",
+      classifiedSubcategory: "",
+    };
+  }
+
+  const peer = eanInfo.cachedPeer;
+  const lockedAnvisaActive = anvisaMatched
+    ? formatAnvisaSubstanceToDcb(eanInfo?.anvisa?.activePrinciple)
+    : "";
+  const lockedAnvisaDrugType = anvisaMatched
+    ? mapAnvisaTipoProdutoToDrugType(eanInfo?.anvisa?.drugType)
+    : "";
+
+  const resolvedPeerDrugType = lockedAnvisaDrugType || String(peer.drug_type || "").trim();
+  const isMed =
+    anvisaMatched ||
+    isMedicationProduct({
+      name: inp.name,
+      department: inp.department,
+      category: authRow.category,
+      drugType: resolvedPeerDrugType || authRow.drug_type,
+      requires_prescription: Boolean(authRow.requires_prescription),
+    });
+
+  const presCoherence = validatePresentationCoherence(inp.name, peer.presentation || "");
+  const candidateFields = {
+    description: String(peer.description || "").trim(),
+    activePrinciple:
+      lockedAnvisaActive || standardizeActivePrinciple(peer.active_principle, isMed, inp.name),
+    presentation: presCoherence.valid ? String(peer.presentation || "").trim() : "",
+    indications: String(peer.indications || "").trim(),
+    usage: ensureMedicationSafetyGuidance(String(peer.usage || "").trim(), isMed),
+    drugType: resolvedPeerDrugType,
+    category: String(peer.category || "").trim(),
+    manufacturer:
+      (anvisaMatched && eanInfo?.anvisa?.manufacturer) || String(peer.manufacturer || "").trim(),
+    cacheReused: true,
+  };
+
+  const classified = classifyProductTaxonomy({
+    name: inp.name,
+    activePrinciple: candidateFields.activePrinciple,
+    description: candidateFields.description,
+    rawCategory: candidateFields.category || authRow.category,
+    drugType: candidateFields.drugType,
+    indications: candidateFields.indications,
+    manufacturer: candidateFields.manufacturer || authRow.manufacturer,
+  });
+  candidateFields.category = classified.subcategory;
+
+  const { patch, dbUpdate, updatedFieldNames } = buildValidatedPatch(
+    authRow,
+    candidateFields,
+    targetFields,
+    overwriteExisting,
+    "high",
+    anvisaMatched
+  );
+
+  // Aceita reaproveitamento 0 tokens quando o cache preenche os campos principais alvo (ou pelo menos descrição + indicação/uso)
+  const stillMissingAfterPeer = targetFields.filter((f) => {
+    if (f === "activePrinciple" && !isMed) return false;
+    const resultingVal = patch[f] ?? authRow[f === "activePrinciple" ? "active_principle" : f];
+    return isEnrichableFieldEmpty({ name: inp.name, [f]: resultingVal }, f);
+  });
+
+  const canAcceptCache =
+    stillMissingAfterPeer.length === 0 ||
+    (updatedFieldNames.includes("description") &&
+      stillMissingAfterPeer.length <= 1 &&
+      !stillMissingAfterPeer.includes("description"));
+
+  if (!canAcceptCache) {
+    return {
+      matched: false,
+      anvisaMatched,
+      cleanEan,
+      patch: {},
+      dbUpdate: {},
+      updatedFieldNames: [],
+      classifiedDepartment: classified.department,
+      classifiedSubcategory: classified.subcategory,
+    };
+  }
+
+  return {
+    matched: true,
+    anvisaMatched,
+    cleanEan,
+    patch,
+    dbUpdate,
+    updatedFieldNames,
+    classifiedDepartment: classified.department,
+    classifiedSubcategory: classified.subcategory,
+  };
+}
+
 /**
- * Processa um mini-lote de até 5 produtos com todas as 5 Camadas Anti-Erro.
- * Se `options.persist === true` e `options.tenantId` informado, persiste imediatamente no Supabase.
+ * Passada 0 em Massa (200 a 500 EANs por bloco, 0 Tokens):
+ * Resolve em consulta única `IN (...)` Cache Global EAN + Base ANVISA/CMED + Bloqueio genérico,
+ * persiste em lote e retorna apenas `pendingIds` restantes para a fila da OpenAI.
+ */
+export async function enrichPass0Batch(
+  products: ProductAiBatchInput[],
+  options: CatalogBatchEnrichOptions = {}
+): Promise<{
+  outcomes: CatalogBatchItemOutcome[];
+  pendingIds: string[];
+  reusedCacheCount: number;
+  skippedLowCount: number;
+  propagation: EanPropagationSummary;
+  metrics: EnrichPerfMetrics;
+}> {
+  const totalStart = Date.now();
+  if (!Array.isArray(products) || products.length === 0) {
+    return {
+      outcomes: [],
+      pendingIds: [],
+      reusedCacheCount: 0,
+      skippedLowCount: 0,
+      propagation: { updatedProducts: 0, updatedStores: 0, fieldsFilled: 0, eansPropagated: 0 },
+      metrics: {
+        dbReadMs: 0,
+        cmedMs: 0,
+        openaiMs: 0,
+        dbWriteMs: 0,
+        propagateMs: 0,
+        totalMs: 0,
+        batchSize: 0,
+        reusedCache: 0,
+        skippedLow: 0,
+      },
+    };
+  }
+
+  if (products.length > MAX_PASS0_ENRICH_BATCH_SIZE) {
+    throw createProductAiError(
+      `Envie no máximo ${MAX_PASS0_ENRICH_BATCH_SIZE} produtos por bloco na Passada 0.`,
+      400
+    );
+  }
+
+  const excludeSet = new Set(
+    Array.isArray(options.excludeIds)
+      ? options.excludeIds.map((id) => String(id).trim()).filter(Boolean)
+      : []
+  );
+
+  const targetFields: EnrichableFieldKey[] =
+    Array.isArray(options.targetFields) && options.targetFields.length > 0
+      ? options.targetFields.filter((f): f is EnrichableFieldKey =>
+          ALL_ENRICHABLE_FIELDS.includes(f as EnrichableFieldKey)
+        )
+      : [...ALL_ENRICHABLE_FIELDS];
+
+  const overwriteExisting = Boolean(options.overwriteExisting);
+  const shouldPersist = Boolean(options.persist !== false && options.tenantId);
+  const tenantId = options.tenantId ? String(options.tenantId).trim() : "";
+
+  const normalizedInputs = products
+    .filter((item) => {
+      const id = String(item?.id || "").trim();
+      return !id || !excludeSet.has(id);
+    })
+    .map((item, idx) => {
+      const id = sanitizeTextHint(item?.id || `idx_${idx}`, 120);
+      return {
+        ...item,
+        id,
+        name: sanitizeTextHint(item?.name, 220),
+        barcode: sanitizeTextHint(item?.barcode, 40),
+        manufacturer: sanitizeTextHint(item?.manufacturer, 120),
+        category: sanitizeTextHint(item?.category, 120),
+        department: sanitizeTextHint(item?.department, 120),
+        presentation: sanitizeTextHint(item?.presentation, 140),
+        activePrinciple: sanitizeTextHint(item?.activePrinciple, 140),
+        drugType: sanitizeTextHint(item?.drugType, 60),
+      };
+    });
+
+  if (normalizedInputs.length === 0) {
+    return {
+      outcomes: [],
+      pendingIds: [],
+      reusedCacheCount: 0,
+      skippedLowCount: 0,
+      propagation: { updatedProducts: 0, updatedStores: 0, fieldsFilled: 0, eansPropagated: 0 },
+      metrics: {
+        dbReadMs: 0,
+        cmedMs: 0,
+        openaiMs: 0,
+        dbWriteMs: 0,
+        propagateMs: 0,
+        totalMs: Date.now() - totalStart,
+        batchSize: 0,
+        reusedCache: 0,
+        skippedLow: 0,
+      },
+    };
+  }
+
+  const supabaseAdmin = getSupabaseAdmin();
+  const dbReadStart = Date.now();
+  const dbRowsById = new Map<string, any>();
+  if (shouldPersist && supabaseAdmin && tenantId) {
+    const realIds = normalizedInputs
+      .map((i) => i.id)
+      .filter((id) => id && !id.startsWith("idx_"));
+    const idChunks: string[][] = [];
+    for (let i = 0; i < realIds.length; i += 200) {
+      idChunks.push(realIds.slice(i, i + 200));
+    }
+    const readResults = await Promise.all(
+      idChunks.map((chunk) =>
+        supabaseAdmin
+          .from("products")
+          .select("*")
+          .eq("tenant_id", tenantId)
+          .in("id", chunk)
+      )
+    );
+    for (const res of readResults) {
+      if (Array.isArray(res.data)) {
+        res.data.forEach((r) => dbRowsById.set(String(r.id), r));
+      }
+    }
+  }
+  const dbReadMs = Date.now() - dbReadStart;
+
+  const anvisaCandidateEans = new Set<string>();
+  const allBarcodes: string[] = [];
+  for (const inp of normalizedInputs) {
+    const authRow = dbRowsById.get(inp.id) || inp;
+    const cleanEan = normalizeEanDigits(inp.barcode || authRow.barcode);
+    if (!cleanEan) continue;
+    allBarcodes.push(cleanEan);
+    const nonMed = isLikelyNonMedicationForEnrichment({
+      name: inp.name,
+      department: inp.department,
+      category: inp.category || authRow.category,
+      drugType: inp.drugType || authRow.drug_type,
+      activePrinciple: inp.activePrinciple || authRow.active_principle,
+      requires_prescription: Boolean(authRow.requires_prescription),
+    });
+    if (!nonMed) {
+      anvisaCandidateEans.add(cleanEan);
+    }
+  }
+
+  const cmedStart = Date.now();
+  const eanLookupMap = await lookupEanReferenceBatch(
+    allBarcodes,
+    tenantId || undefined,
+    anvisaCandidateEans
+  );
+  const cmedMs = Date.now() - cmedStart;
+
+  const outcomes: CatalogBatchItemOutcome[] = [];
+  const pendingIds: string[] = [];
+  const pendingUpdates: PendingRowUpdate[] = [];
+  const propagationSources: EanPropagationSource[] = [];
+  let reusedCacheCount = 0;
+  let skippedLowCount = 0;
+
+  for (const inp of normalizedInputs) {
+    const authRow = dbRowsById.get(inp.id) || inp;
+    const cleanEan = normalizeEanDigits(inp.barcode || authRow.barcode);
+    const eanInfo = cleanEan ? eanLookupMap.get(cleanEan) : undefined;
+    const anvisaMatched = Boolean(eanInfo?.anvisa?.found);
+
+    const peerRes = tryResolveFromPeerCache({
+      inp,
+      authRow,
+      eanInfo,
+      targetFields,
+      overwriteExisting,
+    });
+
+    if (peerRes.matched) {
+      stripPrescriptionAndControlledFields(peerRes.dbUpdate);
+      if (
+        shouldPersist &&
+        supabaseAdmin &&
+        Object.keys(peerRes.dbUpdate).length > 0 &&
+        !inp.id.startsWith("idx_")
+      ) {
+        pendingUpdates.push({
+          id: inp.id,
+          tenantId,
+          dbUpdate: peerRes.dbUpdate,
+          fieldsCount: peerRes.updatedFieldNames.length,
+        });
+      }
+
+      reusedCacheCount++;
+      outcomes.push({
+        id: inp.id,
+        name: inp.name,
+        barcode: cleanEan || inp.barcode,
+        status: "reused_cache",
+        confidence: "high",
+        confidenceReason: anvisaMatched
+          ? "Cache global EAN + validação oficial ANVISA/CMED (0 tokens)."
+          : "Reaproveitado do Cache Global EAN validado em outras lojas (0 tokens).",
+        anvisaMatched,
+        updatedFields: peerRes.updatedFieldNames,
+        patch: peerRes.patch,
+      });
+
+      const validEan = isValidCommercialEan(inp.barcode || authRow.barcode || cleanEan);
+      if (shouldPersist && options.propagateToOtherStores !== false && validEan && anvisaMatched) {
+        propagationSources.push({
+          sourceTenantId: tenantId || undefined,
+          ean: validEan,
+          name: String(eanInfo?.anvisa?.productName || inp.name || authRow.name || "").trim(),
+          activePrinciple:
+            String(peerRes.patch?.activePrinciple || authRow.active_principle || "").trim() ||
+            undefined,
+          drugType:
+            String(peerRes.patch?.drugType || authRow.drug_type || "").trim() || undefined,
+          presentation:
+            String(peerRes.patch?.presentation || authRow.presentation || "").trim() || undefined,
+          description:
+            String(peerRes.patch?.description || authRow.description || "").trim() || undefined,
+          indications:
+            String(peerRes.patch?.indications || authRow.indications || "").trim() || undefined,
+          usage: String(peerRes.patch?.usage || authRow.usage || "").trim() || undefined,
+          confidence: "high",
+          anvisaMatched,
+        });
+      }
+      continue;
+    }
+
+    const ambiguousReason = isAmbiguousOrGenericSkuName(inp.name, cleanEan, anvisaMatched);
+    if (ambiguousReason) {
+      skippedLowCount++;
+      outcomes.push({
+        id: inp.id,
+        name: inp.name,
+        barcode: cleanEan || inp.barcode,
+        status: "skipped_low_confidence",
+        confidence: "low",
+        confidenceReason: ambiguousReason,
+        anvisaMatched,
+        updatedFields: [],
+        patch: {},
+      });
+      continue;
+    }
+
+    pendingIds.push(inp.id);
+  }
+
+  const dbWriteStart = Date.now();
+  if (shouldPersist && supabaseAdmin && pendingUpdates.length > 0) {
+    await executeGroupedProductUpdates(supabaseAdmin, pendingUpdates);
+  }
+  const dbWriteMs = Date.now() - dbWriteStart;
+
+  const propagateStart = Date.now();
+  let propagation: EanPropagationSummary = {
+    updatedProducts: 0,
+    updatedStores: 0,
+    fieldsFilled: 0,
+    eansPropagated: 0,
+  };
+  if (shouldPersist && options.propagateToOtherStores !== false && propagationSources.length > 0) {
+    try {
+      propagation = await propagateEnrichedSourcesToOtherStores(propagationSources);
+    } catch (_) {}
+  }
+  const propagateMs = Date.now() - propagateStart;
+  const totalMs = Date.now() - totalStart;
+
+  const metrics: EnrichPerfMetrics = {
+    dbReadMs,
+    cmedMs,
+    openaiMs: 0,
+    dbWriteMs,
+    propagateMs,
+    totalMs,
+    batchSize: normalizedInputs.length,
+    reusedCache: reusedCacheCount,
+    skippedLow: skippedLowCount,
+  };
+
+  console.info(
+    `[ENRICH_PERF] stage=pass0 tenant=${tenantId} batchSize=${metrics.batchSize} pendingOpenAi=${pendingIds.length} reusedCache=${reusedCacheCount} skippedLow=${skippedLowCount} dbReadMs=${dbReadMs} cmedMs=${cmedMs} openaiMs=0 dbWriteMs=${dbWriteMs} propagateMs=${propagateMs} totalMs=${totalMs}`
+  );
+
+  return {
+    outcomes,
+    pendingIds,
+    reusedCacheCount,
+    skippedLowCount,
+    propagation,
+    metrics,
+  };
+}
+
+/**
+ * Processa um lote de até 15 produtos (1 única chamada OpenAI) com todas as 5 Camadas Anti-Erro.
+ * Agrupa leituras (`IN`), gravações (`executeGroupedProductUpdates`) e registra `[ENRICH_PERF]`.
  */
 async function processMiniBatchInternal(
   miniBatch: ProductAiBatchInput[],
@@ -1323,35 +2487,72 @@ async function processMiniBatchInternal(
   providerUsed: string;
   providerModel?: string;
   recommendedDelayMs: number;
+  metrics: EnrichPerfMetrics;
 }> {
+  const totalStart = Date.now();
   const targetFields: EnrichableFieldKey[] =
     Array.isArray(options.targetFields) && options.targetFields.length > 0
-      ? (options.targetFields.filter((f): f is EnrichableFieldKey =>
+      ? options.targetFields.filter((f): f is EnrichableFieldKey =>
           ALL_ENRICHABLE_FIELDS.includes(f as EnrichableFieldKey)
-        ))
+        )
       : [...ALL_ENRICHABLE_FIELDS];
   const overwriteExisting = Boolean(options.overwriteExisting);
   const shouldPersist = Boolean(options.persist && options.tenantId);
   const tenantId = options.tenantId ? String(options.tenantId).trim() : "";
 
-  const normalizedInputs = miniBatch.slice(0, MAX_BATCH_SIZE).map((item, idx) => {
-    const id = sanitizeTextHint(item?.id || `idx_${idx}`, 120);
+  const excludeSet = new Set(
+    Array.isArray(options.excludeIds)
+      ? options.excludeIds.map((id) => String(id).trim()).filter(Boolean)
+      : []
+  );
+
+  const normalizedInputs = miniBatch
+    .filter((item) => {
+      const id = String(item?.id || "").trim();
+      return !id || !excludeSet.has(id);
+    })
+    .slice(0, MAX_BATCH_SIZE)
+    .map((item, idx) => {
+      const id = sanitizeTextHint(item?.id || `idx_${idx}`, 120);
+      return {
+        ...item,
+        id,
+        name: sanitizeTextHint(item?.name, 220),
+        barcode: sanitizeTextHint(item?.barcode, 40),
+        manufacturer: sanitizeTextHint(item?.manufacturer, 120),
+        category: sanitizeTextHint(item?.category, 120),
+        department: sanitizeTextHint(item?.department, 120),
+        presentation: sanitizeTextHint(item?.presentation, 140),
+        activePrinciple: sanitizeTextHint(item?.activePrinciple, 140),
+        drugType: sanitizeTextHint(item?.drugType, 60),
+      };
+    });
+
+  if (normalizedInputs.length === 0) {
     return {
-      ...item,
-      id,
-      name: sanitizeTextHint(item?.name, 220),
-      barcode: sanitizeTextHint(item?.barcode, 40),
-      manufacturer: sanitizeTextHint(item?.manufacturer, 120),
-      category: sanitizeTextHint(item?.category, 120),
-      department: sanitizeTextHint(item?.department, 120),
-      presentation: sanitizeTextHint(item?.presentation, 140),
-      activePrinciple: sanitizeTextHint(item?.activePrinciple, 140),
-      drugType: sanitizeTextHint(item?.drugType, 60),
+      items: [],
+      outcomes: [],
+      propagation: { updatedProducts: 0, updatedStores: 0, fieldsFilled: 0, eansPropagated: 0 },
+      providerUsed: "cache",
+      providerModel: undefined,
+      recommendedDelayMs: 0,
+      metrics: {
+        dbReadMs: 0,
+        cmedMs: 0,
+        openaiMs: 0,
+        dbWriteMs: 0,
+        propagateMs: 0,
+        totalMs: Date.now() - totalStart,
+        batchSize: 0,
+        reusedCache: 0,
+        skippedLow: 0,
+      },
     };
-  });
+  }
 
   // Busca dados autoritativos no banco quando persistindo (Camada 4: preservação estrita)
   const supabaseAdmin = getSupabaseAdmin();
+  const dbReadStart = Date.now();
   const dbRowsById = new Map<string, any>();
   if (shouldPersist && supabaseAdmin && tenantId) {
     const realIds = normalizedInputs.map((i) => i.id).filter((id) => !id.startsWith("idx_"));
@@ -1366,20 +2567,47 @@ async function processMiniBatchInternal(
       }
     }
   }
+  const dbReadMs = Date.now() - dbReadStart;
 
-  // Camada 1: Cruzamento EAN em anvisa_medicamentos + cache validado na rede
+  const nonMedMap = new Map<string, boolean>();
+  const anvisaCandidateEans = new Set<string>();
+  const allBarcodes: string[] = [];
+
+  for (const inp of normalizedInputs) {
+    const authRow = dbRowsById.get(inp.id) || inp;
+    const cleanEan = normalizeEanDigits(inp.barcode || authRow.barcode);
+    const likelyNonMed = isLikelyNonMedicationForEnrichment({
+      name: inp.name,
+      department: inp.department,
+      category: inp.category || authRow.category,
+      drugType: inp.drugType || authRow.drug_type,
+      activePrinciple: inp.activePrinciple || authRow.active_principle,
+      requires_prescription: Boolean(authRow.requires_prescription),
+    });
+    nonMedMap.set(inp.id, likelyNonMed);
+    if (cleanEan) {
+      allBarcodes.push(cleanEan);
+      if (!likelyNonMed) {
+        anvisaCandidateEans.add(cleanEan);
+      }
+    }
+  }
+
+  // Camada 1: Cruzamento EAN em anvisa_medicamentos (pulando não-meds) + cache validado na rede
+  const cmedStart = Date.now();
   const eanLookupMap = await lookupEanReferenceBatch(
-    normalizedInputs.map((p) => p.barcode || ""),
-    tenantId || undefined
+    allBarcodes,
+    tenantId || undefined,
+    anvisaCandidateEans
   );
+  const cmedMs = Date.now() - cmedStart;
 
   const outcomeById = new Map<string, CatalogBatchItemOutcome>();
   const legacyItemById = new Map<string, Record<string, any>>();
-  const pendingForAi: Array<{
-    input: (typeof normalizedInputs)[number];
-    authRow: Record<string, any>;
-    eanInfo?: EanLookupResult;
-  }> = [];
+  const pendingDbUpdates: PendingRowUpdate[] = [];
+  const pendingForAi: PendingBatchAiEntry[] = [];
+  let reusedCacheCount = 0;
+  let skippedLowCount = 0;
 
   for (const inp of normalizedInputs) {
     const authRow = dbRowsById.get(inp.id) || inp;
@@ -1387,123 +2615,57 @@ async function processMiniBatchInternal(
     const eanInfo = cleanEan ? eanLookupMap.get(cleanEan) : undefined;
     const anvisaMatched = Boolean(eanInfo?.anvisa?.found);
 
-    // Verifica Reuso 0 tokens por EAN já validado no banco
-    if (eanInfo?.cachedPeer) {
-      const peer = eanInfo.cachedPeer;
-      const lockedAnvisaActive = anvisaMatched
-        ? formatAnvisaSubstanceToDcb(eanInfo?.anvisa?.activePrinciple)
-        : "";
-      const lockedAnvisaDrugType = anvisaMatched
-        ? mapAnvisaTipoProdutoToDrugType(eanInfo?.anvisa?.drugType)
-        : "";
+    // Reuso 0 tokens por EAN já validado no banco
+    const peerRes = tryResolveFromPeerCache({
+      inp,
+      authRow,
+      eanInfo,
+      targetFields,
+      overwriteExisting,
+    });
 
-      const resolvedPeerDrugType = lockedAnvisaDrugType || String(peer.drug_type || "").trim();
-      const isMed =
-        anvisaMatched ||
-        isMedicationProduct({
-          name: inp.name,
-          department: inp.department,
-          category: authRow.category,
-          drugType: resolvedPeerDrugType || authRow.drug_type,
-          requires_prescription: Boolean(authRow.requires_prescription),
-        });
-
-      const presCoherence = validatePresentationCoherence(inp.name, peer.presentation || "");
-      const candidateFields = {
-        description: String(peer.description || "").trim(),
-        activePrinciple:
-          lockedAnvisaActive || standardizeActivePrinciple(peer.active_principle, isMed, inp.name),
-        presentation: presCoherence.valid ? String(peer.presentation || "").trim() : "",
-        indications: String(peer.indications || "").trim(),
-        usage: ensureMedicationSafetyGuidance(
-          String(peer.usage || "").trim(),
-          isMed
-        ),
-        drugType: resolvedPeerDrugType,
-        category: String(peer.category || "").trim(),
-        manufacturer:
-          (anvisaMatched && eanInfo?.anvisa?.manufacturer) || String(peer.manufacturer || "").trim(),
-        cacheReused: true,
-      };
-
-      const classified = classifyProductTaxonomy({
-        name: inp.name,
-        activePrinciple: candidateFields.activePrinciple,
-        description: candidateFields.description,
-        rawCategory: candidateFields.category || authRow.category,
-        drugType: candidateFields.drugType,
-        indications: candidateFields.indications,
-        manufacturer: candidateFields.manufacturer || authRow.manufacturer,
-      });
-      candidateFields.category = classified.subcategory;
-
-      const { patch, dbUpdate, updatedFieldNames } = buildValidatedPatch(
-        authRow,
-        candidateFields,
-        targetFields,
-        overwriteExisting,
-        "high",
-        anvisaMatched
-      );
-
-      // Só reaproveita cache 0 tokens se ele realmente supre todos os campos alvo faltantes!
-      const stillMissingAfterPeer = targetFields.filter((f) => {
-        if (f === "activePrinciple" && !isMed) return false;
-        const resultingVal = patch[f] ?? authRow[f === "activePrinciple" ? "active_principle" : f];
-        return isEnrichableFieldEmpty({ name: inp.name, [f]: resultingVal }, f);
-      });
-
-      if (stillMissingAfterPeer.length === 0) {
-        stripPrescriptionAndControlledFields(dbUpdate);
-        if (shouldPersist && supabaseAdmin && Object.keys(dbUpdate).length > 0 && !inp.id.startsWith("idx_")) {
-          const { error: upErr } = await supabaseAdmin
-            .from("products")
-            .update(dbUpdate)
-            .eq("id", inp.id)
-            .eq("tenant_id", tenantId);
-          if (upErr) {
-            outcomeById.set(inp.id, {
-              id: inp.id,
-              name: inp.name,
-              barcode: cleanEan || inp.barcode,
-              status: "error",
-              confidence: "high",
-              confidenceReason: "Falha ao gravar atualização reaproveitada por EAN.",
-              anvisaMatched,
-              updatedFields: [],
-              patch: {},
-              error: upErr.message,
-            });
-            legacyItemById.set(inp.id, {});
-            continue;
-          }
-        }
-
-        outcomeById.set(inp.id, {
+    if (peerRes.matched) {
+      stripPrescriptionAndControlledFields(peerRes.dbUpdate);
+      if (
+        shouldPersist &&
+        supabaseAdmin &&
+        Object.keys(peerRes.dbUpdate).length > 0 &&
+        !inp.id.startsWith("idx_")
+      ) {
+        pendingDbUpdates.push({
           id: inp.id,
-          name: inp.name,
-          barcode: cleanEan || inp.barcode,
-          status: "reused_cache",
-          confidence: "high",
-          confidenceReason: "Reaproveitado de produto validado com o mesmo EAN (0 tokens gastos).",
-          anvisaMatched,
-          updatedFields: updatedFieldNames,
-          patch,
+          tenantId,
+          dbUpdate: peerRes.dbUpdate,
+          fieldsCount: peerRes.updatedFieldNames.length,
         });
-        legacyItemById.set(inp.id, {
-          ...patch,
-          department: classified.department,
-          category: patch.category || classified.subcategory,
-          confidence: "high",
-          confidenceReason: "Reaproveitado por EAN validado",
-        });
-        continue;
       }
+
+      reusedCacheCount++;
+      outcomeById.set(inp.id, {
+        id: inp.id,
+        name: inp.name,
+        barcode: cleanEan || inp.barcode,
+        status: "reused_cache",
+        confidence: "high",
+        confidenceReason: "Reaproveitado de produto validado com o mesmo EAN (0 tokens gastos).",
+        anvisaMatched,
+        updatedFields: peerRes.updatedFieldNames,
+        patch: peerRes.patch,
+      });
+      legacyItemById.set(inp.id, {
+        ...peerRes.patch,
+        department: peerRes.classifiedDepartment,
+        category: peerRes.patch.category || peerRes.classifiedSubcategory,
+        confidence: "high",
+        confidenceReason: "Reaproveitado por EAN validado",
+      });
+      continue;
     }
 
     // Camada 3: Bloqueia nomes genéricos/ambíguos antes de chamar a IA
     const ambiguousReason = isAmbiguousOrGenericSkuName(inp.name, cleanEan, anvisaMatched);
     if (ambiguousReason) {
+      skippedLowCount++;
       outcomeById.set(inp.id, {
         id: inp.id,
         name: inp.name,
@@ -1519,34 +2681,33 @@ async function processMiniBatchInternal(
       continue;
     }
 
-    pendingForAi.push({ input: inp, authRow, eanInfo });
+    pendingForAi.push({
+      input: inp,
+      authRow,
+      eanInfo,
+      likelyNonMedication: Boolean(nonMedMap.get(inp.id)),
+    });
   }
 
-  // Chama cascata de IA apenas para os itens restantes (máx 5 por requisição)
-  // IMPORTANTE: Falhas de provedor (429/502/401/403/503/timeout/JSON inválido) NUNCA são engolidas como skipped_low_confidence!
+  // 1 única chamada à OpenAI (nunca loop por produto, nunca Gemini)
   let providerUsed = "cache";
   let providerModel: string | undefined;
-  let recommendedDelayMs = 350;
+  let recommendedDelayMs = 0;
+  let openaiMs = 0;
 
   if (pendingForAi.length > 0) {
-    const enginePref: AiEnginePreference = options.aiEnginePreference || "auto";
-    const batchRes = await invokeGeminiEnrichMiniBatch(pendingForAi, enginePref);
+    const enginePref: AiEnginePreference = options.aiEnginePreference || "openai";
+    const openaiStart = Date.now();
+    const batchRes =
+      enginePref === "openai"
+        ? await invokeOpenAiEnrichBatch(pendingForAi, tenantId || undefined)
+        : await invokeGeminiEnrichMiniBatch(pendingForAi, enginePref);
+    openaiMs = Date.now() - openaiStart;
+
     const aiById = batchRes.aiById;
     providerUsed = batchRes.providerUsed;
     providerModel = batchRes.providerModel;
     recommendedDelayMs = batchRes.recommendedDelayMs;
-
-    // 1 retentativa individual automática APENAS para itens pontualmente omitidos em resposta parcial válida
-    const missingFromBatch = pendingForAi.filter((entry) => !aiById.has(entry.input.id));
-    if (missingFromBatch.length > 0) {
-      for (const missingEntry of missingFromBatch) {
-        const singleRes = await invokeGeminiEnrichMiniBatch([missingEntry], enginePref);
-        const retriedRow = singleRes.aiById.get(missingEntry.input.id);
-        if (retriedRow) {
-          aiById.set(missingEntry.input.id, retriedRow);
-        }
-      }
-    }
 
     for (const { input, authRow, eanInfo } of pendingForAi) {
       const anvisaMatched = Boolean(eanInfo?.anvisa?.found);
@@ -1554,6 +2715,7 @@ async function processMiniBatchInternal(
       const aiItem = aiById.get(input.id);
 
       if (!aiItem) {
+        skippedLowCount++;
         outcomeById.set(input.id, {
           id: input.id,
           name: input.name,
@@ -1561,7 +2723,7 @@ async function processMiniBatchInternal(
           status: "skipped_low_confidence",
           confidence: "low",
           confidenceReason:
-            "Item não retornado pela IA mesmo após retentativa individual (bloqueado para evitar troca entre SKUs).",
+            "Item omitido pela IA neste lote (bloqueado para revisão manual sem risco de troca de SKU).",
           anvisaMatched,
           updatedFields: [],
           patch: {},
@@ -1577,6 +2739,7 @@ async function processMiniBatchInternal(
           isMatchedProductNameValid(eanInfo!.anvisa!.productName!, aiItem.matched_product_name));
 
       if (!nameMatchesOriginal) {
+        skippedLowCount++;
         outcomeById.set(input.id, {
           id: input.id,
           name: input.name,
@@ -1605,6 +2768,7 @@ async function processMiniBatchInternal(
 
       // Camada 3: Itens "low" são estritamente bloqueados de gravação
       if (confidence === "low") {
+        skippedLowCount++;
         outcomeById.set(input.id, {
           id: input.id,
           name: input.name,
@@ -1700,29 +2864,18 @@ async function processMiniBatchInternal(
       );
 
       stripPrescriptionAndControlledFields(dbUpdate);
-      if (shouldPersist && supabaseAdmin && Object.keys(dbUpdate).length > 0 && !input.id.startsWith("idx_")) {
-        const { error: upErr } = await supabaseAdmin
-          .from("products")
-          .update(dbUpdate)
-          .eq("id", input.id)
-          .eq("tenant_id", tenantId);
-
-        if (upErr) {
-          outcomeById.set(input.id, {
-            id: input.id,
-            name: input.name,
-            barcode: cleanEan || input.barcode,
-            status: "error",
-            confidence,
-            confidenceReason,
-            anvisaMatched,
-            updatedFields: [],
-            patch: {},
-            error: upErr.message,
-          });
-          legacyItemById.set(input.id, {});
-          continue;
-        }
+      if (
+        shouldPersist &&
+        supabaseAdmin &&
+        Object.keys(dbUpdate).length > 0 &&
+        !input.id.startsWith("idx_")
+      ) {
+        pendingDbUpdates.push({
+          id: input.id,
+          tenantId,
+          dbUpdate,
+          fieldsCount: updatedFieldNames.length,
+        });
       }
 
       outcomeById.set(input.id, {
@@ -1747,7 +2900,15 @@ async function processMiniBatchInternal(
     }
   }
 
+  // Gravação agrupada em lote no Supabase (`IN (...)` + `Promise.all`)
+  const dbWriteStart = Date.now();
+  if (shouldPersist && supabaseAdmin && pendingDbUpdates.length > 0) {
+    await executeGroupedProductUpdates(supabaseAdmin, pendingDbUpdates);
+  }
+  const dbWriteMs = Date.now() - dbWriteStart;
+
   // Propagação automática em lote (0 tokens) para outras drogarias com o mesmo EAN comercial válido
+  const propagateStart = Date.now();
   let propagation: EanPropagationSummary = {
     updatedProducts: 0,
     updatedStores: 0,
@@ -1818,6 +2979,7 @@ async function processMiniBatchInternal(
       }
     }
   }
+  const propagateMs = Date.now() - propagateStart;
 
   const orderedOutcomes = normalizedInputs.map(
     (inp) =>
@@ -1835,6 +2997,24 @@ async function processMiniBatchInternal(
   );
 
   const orderedItems = normalizedInputs.map((inp) => legacyItemById.get(inp.id) || {});
+  const totalMs = Date.now() - totalStart;
+  const metrics: EnrichPerfMetrics = {
+    dbReadMs,
+    cmedMs,
+    openaiMs,
+    dbWriteMs,
+    propagateMs,
+    totalMs,
+    batchSize: normalizedInputs.length,
+    reusedCache: reusedCacheCount,
+    skippedLow: skippedLowCount,
+    model: providerModel,
+  };
+
+  console.info(
+    `[ENRICH_PERF] stage=batch tenant=${tenantId} model=${providerModel || providerUsed} batchSize=${metrics.batchSize} dbReadMs=${dbReadMs} cmedMs=${cmedMs} openaiMs=${openaiMs} dbWriteMs=${dbWriteMs} propagateMs=${propagateMs} totalMs=${totalMs} reusedCache=${reusedCacheCount} skippedLow=${skippedLowCount}`
+  );
+
   return {
     items: orderedItems,
     outcomes: orderedOutcomes,
@@ -1842,11 +3022,12 @@ async function processMiniBatchInternal(
     providerUsed,
     providerModel,
     recommendedDelayMs,
+    metrics,
   };
 }
 
 /**
- * Processa um lote com segurança em mini-lotes de até 5 itens por chamada à IA.
+ * Processa um lote com segurança em lotes de até 15 itens por chamada única à OpenAI.
  */
 export async function enrichProductsBatchDetailedWithAi(
   productsToEnrich: ProductAiBatchInput[],
@@ -1858,6 +3039,7 @@ export async function enrichProductsBatchDetailedWithAi(
   providerUsed?: string;
   providerModel?: string;
   recommendedDelayMs?: number;
+  metrics?: EnrichPerfMetrics;
 }> {
   if (!Array.isArray(productsToEnrich) || productsToEnrich.length === 0) {
     return {
@@ -1880,19 +3062,49 @@ export async function enrichProductsBatchDetailedWithAi(
   };
   let lastProviderUsed = "cache";
   let lastProviderModel: string | undefined;
-  let lastRecommendedDelayMs = 350;
+  let lastRecommendedDelayMs = 0;
+  const metricsAgg: EnrichPerfMetrics = {
+    dbReadMs: 0,
+    cmedMs: 0,
+    openaiMs: 0,
+    dbWriteMs: 0,
+    propagateMs: 0,
+    totalMs: 0,
+    batchSize: 0,
+    reusedCache: 0,
+    skippedLow: 0,
+  };
 
   try {
-    const capped = productsToEnrich.slice(0, 25);
+    const capped = productsToEnrich.slice(0, 60);
     for (let i = 0; i < capped.length; i += MAX_BATCH_SIZE) {
       const slice = capped.slice(i, i + MAX_BATCH_SIZE);
-      const { items, outcomes, propagation, providerUsed, providerModel, recommendedDelayMs } =
-        await processMiniBatchInternal(slice, options);
+      const {
+        items,
+        outcomes,
+        propagation,
+        providerUsed,
+        providerModel,
+        recommendedDelayMs,
+        metrics,
+      } = await processMiniBatchInternal(slice, options);
       allItems.push(...items);
       allOutcomes.push(...outcomes);
       lastProviderUsed = providerUsed;
       if (providerModel) lastProviderModel = providerModel;
       lastRecommendedDelayMs = recommendedDelayMs;
+      if (metrics) {
+        metricsAgg.dbReadMs += metrics.dbReadMs;
+        metricsAgg.cmedMs += metrics.cmedMs;
+        metricsAgg.openaiMs += metrics.openaiMs;
+        metricsAgg.dbWriteMs += metrics.dbWriteMs;
+        metricsAgg.propagateMs += metrics.propagateMs;
+        metricsAgg.totalMs += metrics.totalMs;
+        metricsAgg.batchSize += metrics.batchSize;
+        metricsAgg.reusedCache += metrics.reusedCache;
+        metricsAgg.skippedLow += metrics.skippedLow;
+        if (metrics.model) metricsAgg.model = metrics.model;
+      }
       if (propagation) {
         propagationAgg.updatedProducts += propagation.updatedProducts;
         propagationAgg.updatedStores = Math.max(
@@ -1910,10 +3122,12 @@ export async function enrichProductsBatchDetailedWithAi(
       providerUsed: lastProviderUsed,
       providerModel: lastProviderModel,
       recommendedDelayMs: lastRecommendedDelayMs,
+      metrics: metricsAgg,
     };
   } catch (err: any) {
     console.error("[ProductAiService enrichProductsBatchDetailedWithAi Error]:", err?.message || err);
-    throw mapGeminiException(err, "Não foi possível enriquecer o lote de produtos com a IA.");
+    if (err?.statusCode) throw err;
+    throw mapGeminiException(err, "Não foi possível enriquecer o lote de produtos com a OpenAI.");
   }
 }
 
@@ -1941,11 +3155,15 @@ export interface EanPropagationSource {
 
 const GENERIC_DRUG_TYPE_VALUES = new Set(["", "outros", "livre", "outro"]);
 
+let cachedManipulacaoTenants: { fetchedAt: number; ids: Set<string> } | null = null;
+
 /**
- * Busca IDs de lojas configuradas como Farmácia de Manipulação (`store_type === 'manipulacao'`).
- * Faz fallback seguro caso a coluna `store_type` ainda não exista.
+ * Busca IDs de lojas configuradas como Farmácia de Manipulação (`store_type === 'manipulacao'`) com cache de 2 minutos.
  */
 async function fetchManipulacaoTenantIds(supabaseAdmin: SupabaseClient): Promise<Set<string>> {
+  if (cachedManipulacaoTenants && Date.now() - cachedManipulacaoTenants.fetchedAt < 120000) {
+    return cachedManipulacaoTenants.ids;
+  }
   const blocked = new Set<string>();
   try {
     const { data, error } = await supabaseAdmin
@@ -1962,6 +3180,7 @@ async function fetchManipulacaoTenantIds(supabaseAdmin: SupabaseClient): Promise
   } catch (_) {
     // Fallback seguro: nenhuma loja bloqueada se a coluna store_type ainda não existir
   }
+  cachedManipulacaoTenants = { fetchedAt: Date.now(), ids: blocked };
   return blocked;
 }
 
