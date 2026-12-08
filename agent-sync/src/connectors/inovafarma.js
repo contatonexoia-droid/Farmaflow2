@@ -164,6 +164,7 @@ class InovaFarmaConnector {
                 connectorInstance: this,
                 dbConfig: this.rawDbConfig,
                 branchCode: this.branchCode,
+                usedView,
                 ignorePromotionCampaigns:
                     typeof syncOptions.ignorePromotionCampaigns === 'boolean'
                         ? syncOptions.ignorePromotionCampaigns

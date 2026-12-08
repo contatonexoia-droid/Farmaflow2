@@ -330,7 +330,8 @@ async function syncData() {
 
         await applyInovaFarmaStrictPromotionRules(pool, rawRecords, {
             connectorInstance: standalonePromoCtx,
-            dbConfig
+            dbConfig,
+            usedView: viewName
         });
 
         const validRecords = [];

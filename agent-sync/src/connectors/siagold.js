@@ -176,11 +176,12 @@ class SiagoldConnector {
                 this._hasLoggedViewColumns = true;
             }
 
-            // Se a base SQL Server for InovaFarma (possui dbo.Produto), aplica a validação estrita de campanhas por data + dia da semana
+            // Se a base SQL Server for InovaFarma (possui dbo.Produto) ou Siagold nativa, resolve códigos internos e separa Venda vs Promoção
             await applyInovaFarmaStrictPromotionRules(pool, rawRecords, {
                 connectorInstance: this,
                 dbConfig: this.rawDbConfig,
                 branchCode: this.branchCode,
+                usedView,
                 ignorePromotionCampaigns:
                     typeof syncOptions.ignorePromotionCampaigns === 'boolean'
                         ? syncOptions.ignorePromotionCampaigns

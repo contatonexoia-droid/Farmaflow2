@@ -5,6 +5,8 @@ const {
     parseStockValue,
     extractBarcode,
     extractInternalCode,
+    isValidErpInternalCode,
+    normalizeErpInternalCodeValue,
     getFieldIgnoreCase
 } = require('./priceNormalizer');
 
@@ -99,49 +101,45 @@ function saveSyncCache(cacheData) {
 }
 
 /**
- * Extrai a chave única do produto (priorizando código interno e fallback para EAN/barcode)
+ * Extrai a chave única do produto (priorizando código interno válido e fallback para EAN/barcode)
  */
 function extractProductKey(record) {
     if (!record || typeof record !== 'object') return null;
     const directInternal = record.internal_code || record.codigo_interno || record.codigo;
     const directBarcode = record.barcode || record.ean || record.codigo_barras;
+    const productName = record.name || record.nome || record.descricao_produto || record.descricao || '';
 
-    if (directInternal && String(directInternal).trim()) {
-        return String(directInternal).trim();
-    }
-    if (directBarcode && String(directBarcode).trim()) {
-        return String(directBarcode).trim();
+    const cleanBarcode = directBarcode ? String(directBarcode).trim() : extractBarcode(record);
+
+    if (directInternal && isValidErpInternalCode(directInternal, cleanBarcode, productName)) {
+        return normalizeErpInternalCodeValue(directInternal);
     }
 
-    const bc = extractBarcode(record);
-    const code = extractInternalCode(record, bc);
-    return code || bc || null;
+    const code = extractInternalCode(record, cleanBarcode);
+    if (code) return code;
+    if (cleanBarcode) return cleanBarcode;
+    return null;
 }
 
 /**
  * Constrói a assinatura determinística dos dados reais do produto:
- * `${estoque}|${preco}|${precoOriginal}|${precoPromocional}|${promotionType}|${nome}`
+ * `${estoque}|${preco}|${precoOriginal}|${precoPromocional}|${promotionType}|${nome}|${codigoInterno}`
  * Mantém `${estoque}|` na primeira posição por compatibilidade com checagem de estoque zero.
  */
 function buildProductSignature(record) {
     if (!record || typeof record !== 'object') return '';
 
-    const rawStock =
-        record.stock ??
-        record.estoque ??
-        getFieldIgnoreCase(record, [
-            'estoque', 'Estoque_Atual', 'estoque_atual', 'Qtd_Estoque', 'qtd_estoque',
-            'saldo', 'Saldo_Estoque', 'quantidade', 'stock'
-        ]);
-    const estoque = record.active === false ? 0 : parseStockValue(rawStock);
+    const estoque = record.active === false ? 0 : parseStockValue(record);
 
     const rawPrice =
+        record.regular_price ??
+        record.regularPrice ??
         record.price ??
         record.preco_venda ??
         record.preco ??
         getFieldIgnoreCase(record, [
-            'preco_venda', 'Preco_Venda', 'vl_venda', 'Vl_Venda', 'valor_venda',
-            'preco', 'Preco', 'price'
+            'regular_price', 'Venda', 'venda', 'preco_venda', 'Preco_Venda',
+            'vl_venda', 'Vl_Venda', 'valor_venda', 'preco', 'Preco', 'price'
         ]);
     const preco = parsePriceValue(rawPrice).toFixed(2);
 
@@ -159,12 +157,13 @@ function buildProductSignature(record) {
     const precoOriginal = originalVal > 0 ? originalVal.toFixed(2) : preco;
 
     const rawPromo =
+        record.promo_price ??
+        record.promoPrice ??
         record.promotional_price ??
         record.preco_promocional ??
-        record.promoPrice ??
         getFieldIgnoreCase(record, [
-            'preco_promocional', 'Preco_Promocional', 'vl_promocao', 'Vl_Promocao',
-            'preco_oferta', 'Preco_Oferta', 'promotional_price', 'promoPrice'
+            'promo_price', 'Promocao', 'promocao', 'preco_promocional', 'Preco_Promocional',
+            'vl_promocao', 'Vl_Promocao', 'preco_oferta', 'Preco_Oferta', 'promotional_price', 'promoPrice'
         ]);
     const promoVal = parsePriceValue(rawPromo);
     const precoPromocional = promoVal > 0 ? promoVal.toFixed(2) : '0.00';
@@ -179,16 +178,23 @@ function buildProductSignature(record) {
     const rawName =
         record.name ??
         record.nome ??
+        record.descricao_produto ??
+        record.Descricao_Produto ??
         record.descricao ??
         record.Descricao ??
         getFieldIgnoreCase(record, [
+            'descricao_produto', 'Descricao_Produto', 'DESCRICAO_PRODUTO',
+            'nome_produto', 'Nome_Produto', 'NomeProduto',
             'nome', 'Nome', 'descricao', 'Descricao', 'DESCRICAO',
             'produto', 'Produto', 'ds_produto', 'Ds_Produto', 'name'
         ]) ??
         '';
     const nome = String(rawName).trim().replace(/\s+/g, ' ').toUpperCase();
 
-    return `${estoque}|${preco}|${precoOriginal}|${precoPromocional}|${promotionType}|${nome}`;
+    const bc = extractBarcode(record);
+    const codigoInterno = extractInternalCode(record, bc);
+
+    return `${estoque}|${preco}|${precoOriginal}|${precoPromocional}|${promotionType}|${nome}|${codigoInterno}`;
 }
 
 module.exports = {

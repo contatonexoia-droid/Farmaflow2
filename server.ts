@@ -16264,6 +16264,93 @@ const normalizeDeltaCodeNoLeadingZeros = (val: any): string => {
   return s;
 };
 
+const normalizeErpInternalCodeServer = (val: any): string => {
+  const s = normalizeDeltaCode(val);
+  if (!s) return "";
+  if (/^\d+$/.test(s)) {
+    const stripped = s.replace(/^0+/, "");
+    return stripped || "";
+  }
+  return s;
+};
+
+/**
+ * Identifica se um internal_code está corrompido (ex: nome do produto "LAVITAN 5G MULHER",
+ * igual ao EAN/código de barras, com espaços, > 20 chars ou palavra descritiva).
+ */
+const isCorruptedErpInternalCode = (
+  rawCode: any,
+  barcode = "",
+  productName = "",
+): boolean => {
+  const s = normalizeDeltaCode(rawCode);
+  if (!s) return true;
+  if (/\s/.test(s)) return true;
+  if (s.length > 20) return true;
+
+  const norm = normalizeErpInternalCodeServer(s);
+  if (!norm) return true;
+
+  const cleanName = normalizeDeltaCode(productName);
+  if (
+    cleanName &&
+    (s.toLowerCase() === cleanName.toLowerCase() ||
+      norm.toLowerCase() === cleanName.toLowerCase())
+  ) {
+    return true;
+  }
+
+  // Rejeita palavras descritivas alfabéticas (ex: "LAVITAN", "GENERICO")
+  if (/^[A-Za-zÀ-ÿ]{3,}$/.test(s) || /[A-Za-zÀ-ÿ]{5,}/.test(s)) {
+    return true;
+  }
+
+  const cleanBc = String(barcode || "").replace(/\D/g, "").trim();
+  const normBc = normalizeErpInternalCodeServer(cleanBc);
+  if (cleanBc && (s === cleanBc || norm === normBc)) {
+    return true;
+  }
+
+  // EAN-13 / GTIN-14 (12 a 14 dígitos) nunca é código interno sequencial do ERP
+  if (/^\d{12,14}$/.test(norm)) {
+    return true;
+  }
+
+  return false;
+};
+
+/**
+ * Resolve o internal_code final na atualização de um produto existente:
+ * - Se incomingCode for um código ERP válido, aplica (autocorrigindo registros com nome/EAN/vazio).
+ * - Se incomingCode estiver ausente ou corrompido, PRESERVA existingCode caso seja válido.
+ * - NUNCA sobrescreve um internal_code válido existente com EAN ou nome do produto.
+ */
+const resolveSanitizedUpdatedInternalCode = (
+  incomingCode: any,
+  incomingBarcode: any,
+  existingCode: any,
+  existingBarcode: any,
+  productName = "",
+): string | null => {
+  const cleanInCode = normalizeDeltaCode(incomingCode);
+  const cleanInBc = normalizeDeltaCode(incomingBarcode);
+  const cleanExCode = normalizeDeltaCode(existingCode);
+  const cleanExBc = normalizeDeltaCode(existingBarcode);
+  const refBc = cleanInBc || cleanExBc;
+
+  const inValid = !isCorruptedErpInternalCode(cleanInCode, refBc, productName);
+  const exValid = !isCorruptedErpInternalCode(cleanExCode, refBc, productName);
+
+  if (inValid) {
+    return normalizeErpInternalCodeServer(cleanInCode);
+  }
+  if (exValid) {
+    return cleanExCode;
+  }
+  // Ambos ausentes ou corrompidos: mantém o valor atual se não-vazio (sem injetar nome/EAN novo)
+  return cleanExCode || null;
+};
+
 const normalizeDeltaName = (val: any): string => {
   if (val === null || val === undefined) return "";
   return String(val).trim().replace(/\s+/g, " ").toLowerCase();
@@ -16370,8 +16457,7 @@ const isProductUnchangedInDelta = (
       return false;
     }
 
-    // Só considera alteração de original_price (PMC) quando o agente enviou um valor > 0 diferente do banco
-    // e que não seja apenas o fallback `original_price = price` sobre um banco onde original_price estava 0.00/null
+    // Considera alteração de original_price sempre que o valor regular/PMC diferir do banco
     if (incomingOrigNum > 0) {
       const effectiveOrig = normalizeDeltaPrice(effectiveOrigNum);
       const isFallbackSameAsPrice =
@@ -16382,22 +16468,22 @@ const isProductUnchangedInDelta = (
     }
   }
 
-  // 3. Código Interno (respeitando preservação de código distinto do EAN e zeros à esquerda)
+  // 3. Código Interno (autocorrige códigos corrompidos como nome/EAN e preserva código válido existente)
   const incomingCode = normalizeDeltaCode(incomingItem.internal_code);
   const incomingBarcode = normalizeDeltaCode(incomingItem.barcode);
   const existingCode = cached.internalCode;
   const existingBarcode = cached.barcode;
-
-  let resolvedCode = incomingCode || existingCode;
-  if (incomingCode && incomingBarcode && incomingCode !== incomingBarcode) {
-    resolvedCode = incomingCode;
-  } else if (existingCode && existingBarcode && existingCode !== existingBarcode) {
-    resolvedCode = existingCode;
-  }
+  const resolvedCode =
+    resolveSanitizedUpdatedInternalCode(
+      incomingCode,
+      incomingBarcode,
+      existingCode,
+      existingBarcode,
+      incomingItem.name || cached.name,
+    ) || "";
 
   if (
     resolvedCode &&
-    existingCode &&
     normalizeDeltaCodeNoLeadingZeros(resolvedCode) !==
       normalizeDeltaCodeNoLeadingZeros(existingCode)
   ) {
@@ -16933,35 +17019,41 @@ const handleProductIntegration = async (req: express.Request, res: express.Respo
        ]);
        const cleanedEan = sanitizeInovafarmaEan(rawEan) || (rawEan !== undefined && rawEan !== null ? String(rawEan).trim() : "");
 
-       // 2. Código Interno em O(1) via currentProductNormMap (evita colidir com EAN)
+       // 2. Nome/Descrição extraído antes do internal_code para validação cruzada (proíbe gravar nome do produto em internal_code)
+       const rawName = getValFromProduct(p, [
+         'descricao_produto', 'nome', 'Nome_do_Produto', 'nome_do_produto', 'Nome_do_Sku', 'nome_do_sku',
+         'NomeProduto', 'DESCRICAO', 'NOME', 'PRODUTO', 'APRESENTACAO',
+         'name', 'descricao', 'nome_produto', 'produto',
+         'descrio', 'descr', 'title'
+       ]);
+       const rawNameClean = rawName !== undefined && rawName !== null ? String(rawName).trim() : "";
+
+       // 3. Código Interno estrito em O(1) via currentProductNormMap
+       // PROÍBE gravar nome do produto (ex: "LAVITAN 5G MULHER") ou EAN dentro de internal_code.
        let internalCode = "";
-       let fallbackCodeSameAsEan = "";
        for (let kIdx = 0; kIdx < INTERNAL_CODE_NORM_PRIORITY_KEYS.length; kIdx++) {
          const candidateVal = currentProductNormMap[INTERNAL_CODE_NORM_PRIORITY_KEYS[kIdx]];
          if (candidateVal !== undefined && candidateVal !== null) {
            const cleanCandidate = String(candidateVal).trim();
            if (!cleanCandidate) continue;
-           if (cleanedEan && cleanCandidate === cleanedEan) {
-             if (!fallbackCodeSameAsEan) fallbackCodeSameAsEan = cleanCandidate;
+           if (isCorruptedErpInternalCode(cleanCandidate, cleanedEan, rawNameClean)) {
              continue;
            }
-           internalCode = cleanCandidate;
+           internalCode = normalizeErpInternalCodeServer(cleanCandidate);
            break;
          }
-       }
-       if (!internalCode) {
-         internalCode = fallbackCodeSameAsEan || cleanedEan;
        }
 
        const ean = cleanedEan || internalCode;
        if (!ean) continue;
-       
-       // 6. Estoque e Status Ativo/Inativo (estoque, Estoque_Atual, Qtd_Estoque, Saldo_Estoque, ativo, situacao, status, bloqueado, inativo)
+       const name = rawNameClean || `Produto ${ean}`;
+
+       // 4. Estoque e Status Ativo/Inativo (estoque, Estoque_Atual, Qtd_Estoque, Saldo_Estoque, ativo, situacao, status, bloqueado, inativo)
        let stock = Math.floor(parseAgentNumber(getValFromProduct(p, [
          'estoque', 'Estoque_Atual', 'estoque_atual', 'Qtd_Estoque', 'qtd_estoque',
          'Saldo_Estoque', 'saldo_estoque', 'Quantidade_do_estoque', 'quantidade_do_estoque',
          'EstoqueAtual', 'SALDO_ESTOQUE', 'ESTOQUE', 'QTD_ESTOQUE', 'QUANTIDADE',
-         'stock', 'estoque_disponivel', 'saldo', 'quantidade', 'qtd', 'quantidade_estoque', 'quant'
+         'stock', 'estoque_disponivel', 'saldo', 'Saldo', 'SALDO', 'quantidade', 'qtd', 'quantidade_estoque', 'quant'
        ]), 0));
        if (isNaN(stock) || stock < 0) stock = 0;
 
@@ -16984,15 +17076,6 @@ const handleProductIntegration = async (req: express.Request, res: express.Respo
        if (isExplicitlyInactive) {
          stock = 0;
        }
-       
-       // 3. Nome/Descrição, Fabricante, Apresentação, Unidade e Fração (extraídos antes do preço para aplicar regras de divisão de fração)
-       const rawName = getValFromProduct(p, [
-         'descricao_produto', 'nome', 'Nome_do_Produto', 'nome_do_produto', 'Nome_do_Sku', 'nome_do_sku',
-         'NomeProduto', 'DESCRICAO', 'NOME', 'PRODUTO', 'APRESENTACAO',
-         'name', 'descricao', 'nome_produto', 'produto',
-         'descrio', 'descr', 'title'
-       ]);
-       const name = rawName !== undefined && rawName !== null ? String(rawName).trim() : `Produto ${ean}`;
 
        const rawManufacturer = getValFromProduct(p, [
          'fabricante', 'laboratorio', 'Marca', 'marca',
@@ -17014,13 +17097,39 @@ const handleProductIntegration = async (req: express.Request, res: express.Respo
          'divisor_preco', 'price_divisor', 'divisorPreco', 'priceDivisor'
        ]), 0);
 
-       // 4. Preço de Venda (preco, preco_venda, Preco_Bruto; se vier <= 0 ou nulo, usa Preco_Liquido ou preco_original / PMC)
+       // 5. Separação estrita dos 3 campos de preço conforme contrato da Vitrine / Carrinho / Admin:
+       //    - price (Preço de Venda cheio / regular_price / Venda, ex: 89.99)
+       //    - original_price (Preço De: / PMC quando > price, ou igual a price, ex: 89.99)
+       //    - promotional_price (Preço Por: / promo_price / Promocao, ex: 39.99, APENAS quando > 0, < price e válido; senão null)
+       const hasExplicitSeparatedPrices = Boolean(
+         p._hasExplicitSeparatedPrices === true ||
+         p.regular_price !== undefined ||
+         p.regularPrice !== undefined ||
+         p.promo_price !== undefined ||
+         p.promoPrice !== undefined ||
+         p.Promocao !== undefined ||
+         p.promocao !== undefined ||
+         p.PROMOCAO !== undefined ||
+         p.promotional_price !== undefined ||
+         p.preco_promocional !== undefined
+       );
+
+       let rawExplicitRegularPrice = parseAgentNumber(getValFromProduct(p, [
+         'regular_price', 'regularPrice', 'Venda', 'venda', 'VENDA', 'PrecoVendaEstoque',
+         'Preco_Bruto', 'preco_bruto', 'PrecoBruto', 'PRECO_BRUTO', 'Vl_Bruto', 'vl_bruto'
+       ]), 0);
+       if (isNaN(rawExplicitRegularPrice) || rawExplicitRegularPrice < 0) rawExplicitRegularPrice = 0;
+
        let rawPriceBruto = parseAgentNumber(getValFromProduct(p, [
-         'preco', 'preco_venda', 'Preco_Bruto', 'preco_bruto', 'PrecoBruto', 'PRECO_BRUTO',
-         'PrecoVenda', 'PRECO_VENDA', 'PRECO', 'VALOR', 'Vl_Venda', 'vl_venda', 'Vlr_Venda', 'vlr_venda',
-         'price', 'preco_por', 'preco_unitario', 'valor', 'valor_venda', 'venda', 'preco_venda_unitario', 'MENORPRECOVENDA', 'menor_preco_venda'
+         'regular_price', 'regularPrice', 'Venda', 'venda', 'VENDA',
+         'Preco_Bruto', 'preco_bruto', 'PrecoBruto', 'PRECO_BRUTO',
+         'PrecoVenda', 'preco_venda', 'PRECO_VENDA', 'Vl_Venda', 'vl_venda', 'Vlr_Venda', 'vlr_venda', 'valor_venda',
+         'preco', 'PRECO', 'price', 'preco_unitario', 'VALOR', 'valor', 'preco_venda_unitario'
        ]), 0);
        if (isNaN(rawPriceBruto) || rawPriceBruto < 0) rawPriceBruto = 0;
+       if (rawExplicitRegularPrice > rawPriceBruto) {
+         rawPriceBruto = rawExplicitRegularPrice;
+       }
 
        let rawPrecoLiquidoFallback = parseAgentNumber(getValFromProduct(p, [
          'Preco_Liquido', 'preco_liquido', 'PrecoLiquido', 'PRECO_LIQUIDO', 'PRECO_LIQUido', 'Vl_Liquido', 'vl_liquido'
@@ -17044,13 +17153,35 @@ const handleProductIntegration = async (req: express.Request, res: express.Respo
          if (isNaN(originalPrice) || originalPrice < 0) originalPrice = 0;
        }
 
-       // 5. Preço Promocional bruto antes da validação
-       let rawPromoPrice = parseAgentNumber(getValFromProduct(p, [
-         'preco_promocional', 'Preco_Liquido', 'preco_liquido', 'PrecoLiquido',
-         'PrecoPromocao', 'PRECO_PROMOCAO', 'PRECO_DESCONTO', 'PRECO_LIQUido', 'PRECO_LIQUIDO', 'VL_PROMOCAO',
-         'promotional_price', 'promotionalPrice', 'promo_price', 'preco_promo', 'promocional', 'valor_promocional', 'preco_oferta', 'vl_promo', 'preco_por', 'preco_vitrine'
+       // 6. Preço Promocional explícito antes da validação
+       let rawExplicitPromoPrice = parseAgentNumber(getValFromProduct(p, [
+         'promo_price', 'promoPrice',
+         'Promocao', 'Promoção', 'promocao', 'PROMOCAO', 'PROMOÇÃO',
+         'preco_promocional', 'Preco_Promocional', 'PRECO_PROMOCIONAL',
+         'promotional_price', 'promotionalPrice',
+         'PrecoPromocao', 'preco_promocao', 'PRECO_PROMOCAO',
+         'VL_PROMOCAO', 'vl_promocao', 'Valor_Promocao', 'valor_promocional',
+         'Oferta', 'oferta', 'preco_oferta', 'PRECO_DESCONTO',
+         'vl_promo', 'preco_promo', 'promocional', 'preco_por', 'preco_vitrine'
        ]), 0);
-       if (isNaN(rawPromoPrice) || rawPromoPrice < 0) rawPromoPrice = 0;
+       if (isNaN(rawExplicitPromoPrice) || rawExplicitPromoPrice < 0) rawExplicitPromoPrice = 0;
+
+       // Se o agente novo já enviou os campos separados (promo_price=0 / promotional_price=null),
+       // NÃO permite que Preco_Liquido reintroduza uma promoção expirada.
+       // Para agentes antigos que não enviam campos separados, mantém compatibilidade com Preco_Liquido.
+       let rawPromoPrice = rawExplicitPromoPrice > 0
+         ? rawExplicitPromoPrice
+         : (hasExplicitSeparatedPrices ? 0 : rawPrecoLiquidoFallback);
+
+       // Salvaguarda contra views antigas que enviaram preco_venda=39.99 (igual a Promocao) e original_price=89.99:
+       // restaura rawPriceBruto para 89.99 para preservar De 89,99 Por 39,99.
+       if (
+         rawExplicitPromoPrice > 0 &&
+         Math.abs(rawPriceBruto - rawExplicitPromoPrice) < 0.005 &&
+         originalPrice > rawPriceBruto
+       ) {
+         rawPriceBruto = originalPrice;
+       }
 
        let rawProgPrice = parseAgentNumber(getValFromProduct(p, [
          'promo_progressive_price', 'preco_atacado', 'preco_progressivo', 'valor_atacado', 'vl_atacado', 'promoProgressivePrice'
@@ -17094,26 +17225,35 @@ const handleProductIntegration = async (req: express.Request, res: express.Respo
                  ? rawPromoPrice
                  : 0;
 
+       // Garante que original_price (De:) nunca seja menor que o preço regular de venda (ex: 89,99)
+       if (price > 0 && originalPrice < price) {
+         originalPrice = price;
+       }
+
        // Normalização e extração de colunas de promoção do ERP (com retrocompatibilidade total)
        const rawStartDate = getValFromProduct(p, [
-         'promo_start_date', 'promo_data_inicio', 'data_inicio_promo', 'dt_inicio_promo', 'inicio_promo', 'data_inicio', 'promo_start'
+         'promo_start_date', 'promo_data_inicio', 'data_inicio_promo', 'dt_inicio_promo',
+         'Data_Inicio_Promocao', 'Dt_Inicio_Promocao', 'DataPromocaoInicio', 'DataInicioPromocao',
+         'inicio_promo', 'data_inicio', 'promo_start'
        ]);
        const rawEndDate = getValFromProduct(p, [
-         'promo_end_date', 'promo_data_fim', 'data_fim_promo', 'dt_fim_promo', 'fim_promo', 'data_fim', 'promo_end'
+         'promo_end_date', 'promo_data_fim', 'data_fim_promo', 'dt_fim_promo',
+         'Data_Fim_Promocao', 'Dt_Fim_Promocao', 'DataPromocaoFim', 'DataFimPromocao',
+         'Validade_Promocao', 'fim_promo', 'data_fim', 'promo_end'
        ]);
 
        let isPromoValid = true;
        const now = new Date();
        if (rawStartDate) {
          const sDate = new Date(rawStartDate);
-         if (!isNaN(sDate.getTime()) && now < sDate) isPromoValid = false;
+         if (!isNaN(sDate.getTime()) && sDate.getFullYear() > 1900 && now < sDate) isPromoValid = false;
        }
        if (rawEndDate) {
          let eDate = new Date(rawEndDate);
          if (typeof rawEndDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(rawEndDate.trim())) {
            eDate = new Date(`${rawEndDate.trim()}T23:59:59.999Z`);
          }
-         if (!isNaN(eDate.getTime()) && now > eDate) isPromoValid = false;
+         if (!isNaN(eDate.getTime()) && eDate.getFullYear() > 1900 && now > eDate) isPromoValid = false;
        }
 
        const promoPrice = (!isNaN(rawPromoPrice) && rawPromoPrice > 0 && rawPromoPrice < price && isPromoValid) ? rawPromoPrice : null;
@@ -17177,6 +17317,8 @@ const handleProductIntegration = async (req: express.Request, res: express.Respo
        } else if (promoType === 'simple' && promoPrice && price > 0 && promoPrice < price) {
          dbPromotionType = 'DISCOUNT';
          finalPromotionalPrice = promoPrice;
+       } else {
+         promoType = 'none';
        }
 
        const promotionalPrice = finalPromotionalPrice;
@@ -17273,7 +17415,8 @@ const handleProductIntegration = async (req: express.Request, res: express.Respo
        ]);
        const image = (rawImage !== undefined && rawImage !== null && String(rawImage).trim().length > 0) ? String(rawImage).trim() : null;
 
-       const resolvedInternalCode = internalCode || ean;
+       // NUNCA grava EAN nem nome do produto em internal_code: só envia internal_code quando for código ERP válido
+       const resolvedInternalCode: string | null = internalCode || null;
        const resolvedBarcode = ean;
 
        // Desduplicação estrita por internal_code E barcode para evitar erro ON CONFLICT DO UPDATE no PostgreSQL
@@ -17284,7 +17427,7 @@ const handleProductIntegration = async (req: express.Request, res: express.Respo
          uniquePayloadMap.delete(existingKeyByBarcode);
        }
 
-       const dedupKey = existingKeyByCode || existingKeyByBarcode || (internalCode ? `COD:${internalCode}` : `EAN:${ean}`);
+       const dedupKey = existingKeyByCode || existingKeyByBarcode || (resolvedInternalCode ? `COD:${resolvedInternalCode}` : `EAN:${ean}`);
        if (resolvedInternalCode) internalCodeToKeyMap.set(resolvedInternalCode, dedupKey);
        if (resolvedBarcode) barcodeToKeyMap.set(resolvedBarcode, dedupKey);
 
@@ -17347,7 +17490,19 @@ const handleProductIntegration = async (req: express.Request, res: express.Respo
 
     const processProductChunk = async (chunk: any[], targetTenantId: string, targetIgnoreErpPrices: boolean) => {
       const barcodes = Array.from(new Set(chunk.map(p => p.barcode).filter(Boolean)));
-      const internalCodes = Array.from(new Set(chunk.map(p => p.internal_code).filter(Boolean)));
+      const internalCodesSet = new Set<string>();
+      for (const p of chunk) {
+        if (!p.internal_code) continue;
+        const rawC = String(p.internal_code).trim();
+        if (!rawC) continue;
+        internalCodesSet.add(rawC);
+        const noZero = normalizeDeltaCodeNoLeadingZeros(rawC);
+        if (noZero) internalCodesSet.add(noZero);
+        if (/^\d{1,6}$/.test(noZero)) {
+          internalCodesSet.add(noZero.padStart(6, '0'));
+        }
+      }
+      const internalCodes = Array.from(internalCodesSet);
 
       const [{ data: existingByBc }, { data: existingByCode }] = await Promise.all([
         barcodes.length > 0
@@ -17362,14 +17517,21 @@ const handleProductIntegration = async (req: express.Request, res: express.Respo
       const existingInternalMap = new Map();
       for (const p of [...(existingByBc || []), ...(existingByCode || [])]) {
         if (p.barcode) existingMap.set(String(p.barcode).trim(), p);
-        if (p.internal_code) existingInternalMap.set(String(p.internal_code).trim(), p);
+        if (p.internal_code) {
+          const pc = String(p.internal_code).trim();
+          existingInternalMap.set(pc, p);
+          const pcNoZero = normalizeDeltaCodeNoLeadingZeros(pc);
+          if (pcNoZero && !existingInternalMap.has(pcNoZero)) {
+            existingInternalMap.set(pcNoZero, p);
+          }
+        }
       }
 
       // Regra de Ouro: Se produto novo (e com estoque > 0) vier sem foto mas tiver barcode, busca se já existe foto para aquele barcode em outra loja no Supabase
       const newBarcodesNeedingImage = chunk
         .filter(item =>
           !existingMap.has(item.barcode) &&
-          !existingInternalMap.has(item.internal_code) &&
+          !(item.internal_code && (existingInternalMap.has(item.internal_code) || existingInternalMap.has(normalizeDeltaCodeNoLeadingZeros(item.internal_code)))) &&
           Number(item.stock) > 0 &&
           !item._isExplicitlyInactive &&
           (!item.image || String(item.image).trim().length === 0)
@@ -17410,7 +17572,7 @@ const handleProductIntegration = async (req: express.Request, res: express.Respo
            (itemCodeClean && (existingInternalMap.get(itemCodeClean) || existingInternalMap.get(itemCodeNoZeros))) ||
            (itemBcClean && existingMap.get(itemBcClean));
          if (existing) {
-            // Produto JÁ EXISTE no banco do tenant: faz UPDATE apenas se houver alteração real após normalização
+            // Produto JÁ EXISTE no banco do tenant: faz UPDATE no mesmo ID preservando foto e autocorrige internal_code/preços
             let finalPrice = item.price;
             let finalOriginalPrice = Number(item.original_price) > 0
               ? Number(item.original_price)
@@ -17456,6 +17618,10 @@ const handleProductIntegration = async (req: express.Request, res: express.Respo
                    finalPrice = Number(existing.original_price);
                  }
                }
+               // Garante que original_price (De:) nunca fique abaixo do preço regular de venda (ex: curando 39.99 -> 89.99)
+               if (Number(finalPrice) > 0 && Number(finalOriginalPrice) < Number(finalPrice)) {
+                 finalOriginalPrice = Number(finalPrice);
+               }
             }
             
             const finalImage = (item.image && typeof item.image === 'string' && item.image.trim().length > 0)
@@ -17475,19 +17641,16 @@ const handleProductIntegration = async (req: express.Request, res: express.Respo
             const isZeroPrice = Number(finalPrice) <= 0 || isNaN(Number(finalPrice));
             const updatedStock = _isExplicitlyInactive ? 0 : Math.max(0, Math.floor(Number(item.stock) || 0));
 
-            // Resolução inteligente de internal_code:
-            // Se o agente enviou um código interno real diferente do barcode (ex: '20325'), atualiza o banco (corrigindo itens que estavam com internal_code === barcode).
-            const incomingCode = item.internal_code ? String(item.internal_code).trim() : '';
-            const incomingBarcode = item.barcode ? String(item.barcode).trim() : '';
-            const existingCode = existing.internal_code ? String(existing.internal_code).trim() : '';
-            const existingBarcode = existing.barcode ? String(existing.barcode).trim() : '';
-
-            let resolvedUpdatedInternalCode = incomingCode || existingCode;
-            if (incomingCode && incomingBarcode && incomingCode !== incomingBarcode) {
-              resolvedUpdatedInternalCode = incomingCode;
-            } else if (existingCode && existingBarcode && existingCode !== existingBarcode) {
-              resolvedUpdatedInternalCode = existingCode;
-            }
+            // Autocorreção estrita de internal_code:
+            // - Se o agente enviou um código interno real válido (ex: '45867'), corrige registros que estavam com nome do produto (ex: 'LAVITAN 5G MULHER'), EAN ou vazios.
+            // - Se o agente não enviou código interno válido, preserva o código interno válido já gravado (NUNCA sobrescreve com EAN ou nome).
+            const resolvedUpdatedInternalCode = resolveSanitizedUpdatedInternalCode(
+              item.internal_code,
+              item.barcode,
+              existing.internal_code,
+              existing.barcode,
+              item.name || existing.name,
+            );
 
             const mergedRow = {
                ...existing,
@@ -17528,6 +17691,8 @@ const handleProductIntegration = async (req: express.Request, res: express.Respo
             const isSamePromoRule =
               String(finalPromotionType || "NONE").toUpperCase() ===
                 String(existing.promotion_type || "NONE").toUpperCase() &&
+              String(finalPromoType || "none").toLowerCase() ===
+                String(existing.promo_type || "none").toLowerCase() &&
               (Number(finalBuyX) || 0) === (Number(existing.buy_x) || 0) &&
               (Number(finalPayY) || 0) === (Number(existing.pay_y) || 0) &&
               (Number(finalDiscountThreshold) || 0) === (Number(existing.discount_qty_threshold) || 0);
@@ -17592,79 +17757,113 @@ const handleProductIntegration = async (req: express.Request, res: express.Respo
 
       if (newProductsPayload.length > 0) {
          let persistedNewRows: any[] = [];
-         const dedupedNewByCode = deduplicateByConflictField(newProductsPayload, 'internal_code');
-         const { error } = await supabaseAdmin
-           .from('products')
-           .upsert(dedupedNewByCode, { 
-              onConflict: 'tenant_id,internal_code', 
-              ignoreDuplicates: false 
-           });
-         if (!error) {
-            persistedNewRows = dedupedNewByCode;
-         } else {
-            const dedupedNewByBarcode = deduplicateByConflictField(newProductsPayload, 'barcode');
-            const { error: fallbackErr } = await supabaseAdmin
-              .from('products')
-              .upsert(dedupedNewByBarcode, { 
-                 onConflict: 'tenant_id,barcode', 
-                 ignoreDuplicates: false 
-              });
-            if (!fallbackErr) {
-              persistedNewRows = dedupedNewByBarcode;
-            } else {
-              chunkItemFallbackCount++;
-              console.warn(
-                `[Integration Fallback] Tenant ${targetTenantId}: lote de ${newProductsPayload.length} novo(s) falhou (${fallbackErr.message}). Executando fallback item a item...`
-              );
-              for (const row of newProductsPayload) {
-                const { id: _id, ...rowWithoutId } = row;
-                const { error: itemCodeErr } = await supabaseAdmin
-                  .from('products')
-                  .upsert(rowWithoutId, { onConflict: 'tenant_id,internal_code', ignoreDuplicates: false });
-                if (!itemCodeErr) {
-                  persistedNewRows.push(row);
-                  continue;
-                }
-                const { error: itemBcErr } = await supabaseAdmin
-                  .from('products')
-                  .upsert(rowWithoutId, { onConflict: 'tenant_id,barcode', ignoreDuplicates: false });
-                if (!itemBcErr) {
-                  persistedNewRows.push(row);
-                  continue;
-                }
-                let recovered = false;
-                try {
-                  const orParts: string[] = [];
-                  if (row.internal_code) orParts.push(`internal_code.eq.${row.internal_code}`);
-                  if (row.barcode) orParts.push(`barcode.eq.${row.barcode}`);
-                  if (orParts.length > 0) {
-                    const { data: matchRows } = await supabaseAdmin
-                      .from('products')
-                      .select('id')
-                      .eq('tenant_id', targetTenantId)
-                      .or(orParts.join(','))
-                      .limit(1);
-                    if (matchRows && matchRows.length > 0) {
-                      const { error: updMatchErr } = await supabaseAdmin
-                        .from('products')
-                        .update(rowWithoutId)
-                        .eq('id', matchRows[0].id);
-                      if (!updMatchErr) {
-                        persistedNewRows.push({ ...row, id: matchRows[0].id });
-                        recovered = true;
-                      }
-                    }
-                  }
-                } catch (_) {}
-                if (!recovered) {
-                  chunkFailedItemsCount++;
-                  console.warn(
-                    `[Integration Item Fallback Error] Tenant ${targetTenantId} | novo internal_code=${row.internal_code} barcode=${row.barcode}: ${itemBcErr.message}`
-                  );
-                }
-              }
-            }
+         const newRowsWithCode = newProductsPayload.filter(
+           (r) => r.internal_code && String(r.internal_code).trim().length > 0
+         );
+         const newRowsBarcodeOnly = newProductsPayload.filter(
+           (r) => !r.internal_code || String(r.internal_code).trim().length === 0
+         );
+
+         const runItemByItemNewFallback = async (rowsToRecover: any[]) => {
+           chunkItemFallbackCount++;
+           for (const row of rowsToRecover) {
+             const { id: _id, ...rowWithoutId } = row;
+             if (rowWithoutId.internal_code) {
+               const { error: itemCodeErr } = await supabaseAdmin
+                 .from('products')
+                 .upsert(rowWithoutId, { onConflict: 'tenant_id,internal_code', ignoreDuplicates: false });
+               if (!itemCodeErr) {
+                 persistedNewRows.push(row);
+                 continue;
+               }
+             }
+             const { error: itemBcErr } = await supabaseAdmin
+               .from('products')
+               .upsert(rowWithoutId, { onConflict: 'tenant_id,barcode', ignoreDuplicates: false });
+             if (!itemBcErr) {
+               persistedNewRows.push(row);
+               continue;
+             }
+             let recovered = false;
+             try {
+               const orParts: string[] = [];
+               if (row.internal_code) orParts.push(`internal_code.eq.${row.internal_code}`);
+               if (row.barcode) orParts.push(`barcode.eq.${row.barcode}`);
+               if (orParts.length > 0) {
+                 const { data: matchRows } = await supabaseAdmin
+                   .from('products')
+                   .select('id')
+                   .eq('tenant_id', targetTenantId)
+                   .or(orParts.join(','))
+                   .limit(1);
+                 if (matchRows && matchRows.length > 0) {
+                   const { error: updMatchErr } = await supabaseAdmin
+                     .from('products')
+                     .update(rowWithoutId)
+                     .eq('id', matchRows[0].id);
+                   if (!updMatchErr) {
+                     persistedNewRows.push({ ...row, id: matchRows[0].id });
+                     recovered = true;
+                   }
+                 }
+               }
+             } catch (_) {}
+             if (!recovered) {
+               chunkFailedItemsCount++;
+               console.warn(
+                 `[Integration Item Fallback Error] Tenant ${targetTenantId} | novo internal_code=${row.internal_code} barcode=${row.barcode}: ${itemBcErr.message}`
+               );
+             }
+           }
+         };
+
+         if (newRowsWithCode.length > 0) {
+           const dedupedNewByCode = deduplicateByConflictField(newRowsWithCode, 'internal_code');
+           const { error } = await supabaseAdmin
+             .from('products')
+             .upsert(dedupedNewByCode, {
+               onConflict: 'tenant_id,internal_code',
+               ignoreDuplicates: false
+             });
+           if (!error) {
+             persistedNewRows.push(...dedupedNewByCode);
+           } else {
+             const dedupedNewByBarcode = deduplicateByConflictField(newRowsWithCode, 'barcode');
+             const { error: fallbackErr } = await supabaseAdmin
+               .from('products')
+               .upsert(dedupedNewByBarcode, {
+                 onConflict: 'tenant_id,barcode',
+                 ignoreDuplicates: false
+               });
+             if (!fallbackErr) {
+               persistedNewRows.push(...dedupedNewByBarcode);
+             } else {
+               console.warn(
+                 `[Integration Fallback] Tenant ${targetTenantId}: lote de ${newRowsWithCode.length} novo(s) com código falhou (${fallbackErr.message}). Executando fallback item a item...`
+               );
+               await runItemByItemNewFallback(newRowsWithCode);
+             }
+           }
          }
+
+         if (newRowsBarcodeOnly.length > 0) {
+           const dedupedBcOnly = deduplicateByConflictField(newRowsBarcodeOnly, 'barcode');
+           const { error: bcOnlyErr } = await supabaseAdmin
+             .from('products')
+             .upsert(dedupedBcOnly, {
+               onConflict: 'tenant_id,barcode',
+               ignoreDuplicates: false
+             });
+           if (!bcOnlyErr) {
+             persistedNewRows.push(...dedupedBcOnly);
+           } else {
+             console.warn(
+               `[Integration Fallback] Tenant ${targetTenantId}: lote de ${newRowsBarcodeOnly.length} novo(s) sem internal_code falhou (${bcOnlyErr.message}). Executando fallback item a item...`
+             );
+             await runItemByItemNewFallback(newRowsBarcodeOnly);
+           }
+         }
+
          chunkInsertedCount = persistedNewRows.length;
          if (persistedNewRows.length > 0) {
            updateTenantDeltaCacheWithRows(targetTenantId, persistedNewRows, targetIgnoreErpPrices);

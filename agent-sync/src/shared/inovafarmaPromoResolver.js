@@ -197,21 +197,37 @@ async function inspectInovaFarmaSchema(pool) {
             };
         }
 
+        const prodBarcodeCol = findMatchingColumn(produtoCols, [
+            'CodigoBarra', 'Codigo_Barra', 'CodigoBarras', 'Codigo_Barras', 'Cod_Barras', 'Barras', 'EAN', 'GTIN'
+        ]);
+        const prodPmcCol = findMatchingColumn(produtoCols, [
+            'PrecoMaximo', 'Preco_Maximo', 'PMC', 'Vl_PMC', 'Valor_PMC', 'PrecoPMC', 'Preco_PMC', 'PrecoTabela', 'Preco_Tabela'
+        ]);
         const prodSellingPriceCol = findMatchingColumn(produtoCols, [
-            'PrecoVenda', 'Preco_Venda', 'ValorVenda', 'VlVenda', 'Preco', 'PrecoBruto'
+            'PrecoVenda', 'Preco_Venda', 'ValorVenda', 'VlVenda', 'Venda', 'Preco', 'PrecoBruto'
         ]);
         const prodPromoPriceCol = findMatchingColumn(produtoCols, [
             'PrecoPromocao', 'PrecoPromocional', 'Preco_Promocao', 'Preco_Promocional',
-            'ValorPromocao', 'VlPromocao', 'PrecoOferta', 'PrecoDesconto', 'PrecoEspecial'
+            'Promocao', 'ValorPromocao', 'VlPromocao', 'PrecoOferta', 'Oferta', 'PrecoDesconto', 'PrecoEspecial'
         ]);
         const prodPromoStartCol = findMatchingColumn(produtoCols, [
             'DataPromocaoInicio', 'DataInicioPromocao', 'DataInicialPromocao', 'InicioPromocao',
-            'DtInicioPromocao', 'PromocaoDataInicial', 'PromocaoDataInicio', 'DataOfertaInicio'
+            'Data_Inicio_Promocao', 'Dt_Inicio_Promocao', 'DtInicioPromocao', 'PromocaoDataInicial', 'PromocaoDataInicio', 'DataOfertaInicio'
         ]);
         const prodPromoEndCol = findMatchingColumn(produtoCols, [
             'DataPromocaoFim', 'DataFimPromocao', 'DataFinalPromocao', 'FimPromocao',
-            'DtFimPromocao', 'ValidadePromocao', 'PromocaoDataFinal', 'PromocaoDataFim', 'DataOfertaFim'
+            'Data_Fim_Promocao', 'Dt_Fim_Promocao', 'DtFimPromocao', 'ValidadePromocao', 'Validade_Promocao', 'PromocaoDataFinal', 'PromocaoDataFim', 'DataOfertaFim'
         ]);
+
+        let hasProdutoCodigoBarraTable = false;
+        try {
+            const pcbCheck = await pool.request().query(`
+                SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
+                SET NOCOUNT ON;
+                SELECT CASE WHEN OBJECT_ID('dbo.Produto_CodigoBarra', 'U') IS NOT NULL THEN 1 ELSE 0 END AS HasPcb;
+            `);
+            hasProdutoCodigoBarraTable = Boolean(pcbCheck?.recordset?.[0]?.HasPcb);
+        } catch (_) {}
 
         // Verifica tabela de preço/estoque por filial (priorizando dbo.Produto_Estoque confirmado no InovaFarma)
         let branchStockTable = null;
@@ -496,6 +512,9 @@ async function inspectInovaFarmaSchema(pool) {
             produto: {
                 tableName: 'Produto',
                 prodIdCol,
+                barcodeCol: prodBarcodeCol,
+                pmcCol: prodPmcCol,
+                hasProdutoCodigoBarraTable,
                 sellingPriceCol: prodSellingPriceCol,
                 promoPriceCol: prodPromoPriceCol,
                 promoStartCol: prodPromoStartCol,
@@ -920,6 +939,22 @@ function buildStrictInovaFarmaPriceQuery(schemaMeta, options = {}) {
     const campValidExpr = `camp.PrecoCampanhaHoje IS NOT NULL AND camp.PrecoCampanhaHoje > 0 AND camp.PrecoCampanhaHoje < (${finalSellingExpr})`;
     const stockValidExpr = `(${finalStockPromoExpr}) > 0 AND (${finalStockPromoExpr}) < (${finalSellingExpr})`;
 
+    let barcodeSelectExpr = 'CAST(NULL AS VARCHAR(40))';
+    let barcodeOuterApplySql = '';
+    if (p.barcodeCol && p.hasProdutoCodigoBarraTable) {
+        barcodeSelectExpr = `COALESCE(NULLIF(LTRIM(RTRIM(CAST(p.[${p.barcodeCol}] AS VARCHAR(40)))), ''), pcb.CodigoBarraExtra)`;
+        barcodeOuterApplySql = `OUTER APPLY (SELECT TOP 1 LTRIM(RTRIM(CAST(CodigoBarra AS VARCHAR(40)))) AS CodigoBarraExtra FROM dbo.Produto_CodigoBarra WITH (NOLOCK) WHERE CodigoProduto = p.[${p.prodIdCol}] AND CodigoBarra IS NOT NULL AND LTRIM(RTRIM(CAST(CodigoBarra AS VARCHAR(40)))) <> '') pcb`;
+    } else if (p.barcodeCol) {
+        barcodeSelectExpr = `LTRIM(RTRIM(CAST(p.[${p.barcodeCol}] AS VARCHAR(40))))`;
+    } else if (p.hasProdutoCodigoBarraTable) {
+        barcodeSelectExpr = `pcb.CodigoBarraExtra`;
+        barcodeOuterApplySql = `OUTER APPLY (SELECT TOP 1 LTRIM(RTRIM(CAST(CodigoBarra AS VARCHAR(40)))) AS CodigoBarraExtra FROM dbo.Produto_CodigoBarra WITH (NOLOCK) WHERE CodigoProduto = p.[${p.prodIdCol}] AND CodigoBarra IS NOT NULL AND LTRIM(RTRIM(CAST(CodigoBarra AS VARCHAR(40)))) <> '') pcb`;
+    }
+
+    const pmcSelectExpr = p.pmcCol
+        ? `ISNULL(CAST(p.[${p.pmcCol}] AS DECIMAL(18, 2)), 0)`
+        : 'CAST(0 AS DECIMAL(18, 2))';
+
     return `
         SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
         SET NOCOUNT ON;
@@ -933,6 +968,8 @@ function buildStrictInovaFarmaPriceQuery(schemaMeta, options = {}) {
 
         SELECT
             p.[${p.prodIdCol}] AS CodigoProduto,
+            ${barcodeSelectExpr} AS CodigoBarraProduto,
+            ${pmcSelectExpr} AS PrecoPmcEstoque,
             CAST(${finalSellingExpr} AS DECIMAL(18, 2)) AS PrecoVendaEstoque,
             CASE
                 WHEN ${stockValidExpr}
@@ -966,14 +1003,451 @@ function buildStrictInovaFarmaPriceQuery(schemaMeta, options = {}) {
             END AS PrecoPromocionalFinal
         FROM dbo.[${p.tableName}] p WITH (NOLOCK)
         ${branchJoinSql}
+        ${barcodeOuterApplySql}
         ${campaignOuterApplySql};
     `;
 }
 
 /**
+ * Inspeciona dinamicamente no SQL Server a tabela base de produtos do Siagold
+ * (ex: dbo.Produtos, dbo.Itens, dbo.Mercadorias, dbo.Cad_Produtos ou a tabela referenciada pela View vw_FarmaFlow_Itens)
+ * para extrair separadamente:
+ * - Código interno numérico do ERP (Codigo, ex: 045867 -> 45867)
+ * - Preço cheio normal (Venda, ex: 89.99)
+ * - Preço promocional (Promocao, ex: 39.99) e eventuais colunas de validade (Data_Inicio_Promocao / Data_Fim_Promocao)
+ * - PMC / Preço Tabela (se existir)
+ * Isso garante que mesmo quando a View no SQL Server usa COALESCE(Promocao, Venda) AS preco_venda e omite a coluna Codigo,
+ * o agente recupera o Código interno real e separa Venda (89,99) de Promoção (39,99).
+ */
+async function inspectSiagoldNativeCatalogSchema(pool, usedViewName = 'vw_FarmaFlow_Itens') {
+    try {
+        const cleanViewName = String(usedViewName || 'vw_FarmaFlow_Itens')
+            .replace(/^dbo\./i, '')
+            .replace(/[\[\]]/g, '')
+            .trim();
+
+        const depTablesRes = await pool
+            .request()
+            .input('viewName', sql.NVarChar(128), cleanViewName)
+            .query(`
+                SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
+                SET NOCOUNT ON;
+
+                SELECT DISTINCT
+                    OBJECT_SCHEMA_NAME(d.referenced_id) AS RefSchema,
+                    OBJECT_NAME(d.referenced_id) AS RefTable
+                FROM sys.sql_expression_dependencies d
+                INNER JOIN sys.objects o ON o.object_id = d.referenced_id
+                WHERE d.referencing_id = OBJECT_ID(@viewName)
+                  AND o.type = 'U';
+            `);
+
+        const referencedTables = (depTablesRes?.recordset || [])
+            .map(r => r.RefTable)
+            .filter(Boolean);
+
+        // Também extrai nomes de tabelas da definição SQL da View caso sys.sql_expression_dependencies esteja vazio
+        try {
+            const defRes = await pool
+                .request()
+                .input('viewName', sql.NVarChar(128), cleanViewName)
+                .query(`
+                    SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
+                    SET NOCOUNT ON;
+                    SELECT OBJECT_DEFINITION(OBJECT_ID(@viewName)) AS ViewDef;
+                `);
+            const viewDef = String(defRes?.recordset?.[0]?.ViewDef || '');
+            if (viewDef) {
+                const fromJoinRegex = /\b(?:FROM|JOIN)\s+(?:\[?dbo\]?\.)?\[?([A-Za-z0-9_]+)\]?/gi;
+                let m;
+                while ((m = fromJoinRegex.exec(viewDef)) !== null) {
+                    const tCandidate = m[1];
+                    if (
+                        tCandidate &&
+                        tCandidate.toLowerCase() !== cleanViewName.toLowerCase() &&
+                        !referencedTables.includes(tCandidate)
+                    ) {
+                        referencedTables.push(tCandidate);
+                    }
+                }
+            }
+        } catch (_) {}
+
+        const colsRes = await pool.request().query(`
+            SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
+            SET NOCOUNT ON;
+            SELECT
+                c.TABLE_SCHEMA,
+                c.TABLE_NAME,
+                c.COLUMN_NAME,
+                LOWER(c.DATA_TYPE) AS DATA_TYPE
+            FROM INFORMATION_SCHEMA.COLUMNS c
+            INNER JOIN INFORMATION_SCHEMA.TABLES t
+                ON t.TABLE_SCHEMA = c.TABLE_SCHEMA
+               AND t.TABLE_NAME = c.TABLE_NAME
+            WHERE t.TABLE_TYPE = 'BASE TABLE'
+              AND c.TABLE_SCHEMA = 'dbo'
+            ORDER BY c.TABLE_NAME, c.ORDINAL_POSITION;
+        `);
+
+        const tablesMap = new Map();
+        for (const row of colsRes?.recordset || []) {
+            const tName = row.TABLE_NAME;
+            if (!tablesMap.has(tName)) {
+                tablesMap.set(tName, []);
+            }
+            tablesMap.get(tName).push(row);
+        }
+
+        const priorityTableNames = Array.from(
+            new Set([
+                ...referencedTables,
+                'Produtos',
+                'Produto',
+                'Itens',
+                'Item',
+                'Mercadorias',
+                'Mercadoria',
+                'Cad_Produtos',
+                'CadProdutos',
+                'Cadastro_Produtos',
+                'Tab_Produtos',
+                'Tabela_Produtos',
+                'Estoque',
+                'Produtos_Estoque'
+            ])
+        );
+
+        // Adiciona demais tabelas do banco para avaliação caso a tabela tenha outro nome no Siagold
+        for (const tName of tablesMap.keys()) {
+            if (!priorityTableNames.includes(tName)) {
+                priorityTableNames.push(tName);
+            }
+        }
+
+        let bestMatch = null;
+        let bestScore = -1;
+
+        for (const tName of priorityTableNames) {
+            if (!tablesMap.has(tName)) continue;
+            const cols = tablesMap.get(tName);
+
+            const codeCol = findMatchingColumn(cols, [
+                'Codigo', 'Cod_Item', 'Codigo_Item', 'Cod_Produto', 'Codigo_Produto',
+                'Codigo_Interno', 'Cod_Interno', 'CodigoProduto', 'Cd_Produto', 'Cd_Item',
+                'Id_Produto', 'Id_Item', 'Cod', 'ID'
+            ]);
+            const eanCol = findMatchingColumn(cols, [
+                'Codigo_Barras', 'Cod_Barras', 'CodBarras', 'CodigoBarras', 'Barras',
+                'CodigoBarra', 'Codigo_Barra', 'Cod_Barra', 'EAN', 'EAN13', 'GTIN'
+            ]);
+            const sellingCol = findMatchingColumn(cols, [
+                'Venda', 'Preco_Venda', 'PrecoVenda', 'Vl_Venda', 'Valor_Venda',
+                'Vlr_Venda', 'Pr_Venda', 'Preco_Bruto', 'PrecoBruto', 'Preco'
+            ]);
+            const promoCol = findMatchingColumn(cols, [
+                'Promocao', 'Promoção', 'Preco_Promocao', 'PrecoPromocao',
+                'Preco_Promocional', 'PrecoPromocional', 'Vl_Promocao', 'Valor_Promocao',
+                'Vlr_Promocao', 'Preco_Oferta', 'Oferta', 'Preco_Por', 'Promocional'
+            ]);
+            const pmcCol = findMatchingColumn(cols, [
+                'PMC', 'Vl_PMC', 'Valor_PMC', 'Vlr_PMC', 'Preco_PMC', 'Pr_PMC',
+                'Preco_Maximo', 'PrecoMaximo', 'Preco_Tabela', 'Vl_Tabela', 'Preco_Consumidor'
+            ]);
+            const promoStartCol = findMatchingColumn(cols, [
+                'Data_Inicio_Promocao', 'Dt_Inicio_Promocao', 'DataPromocaoInicio',
+                'DataInicioPromocao', 'Data_Inicial_Promocao', 'Inicio_Promocao',
+                'Dt_Ini_Promocao', 'Data_Inicio_Oferta', 'Inicio_Oferta', 'Dt_Inicio_Oferta'
+            ]);
+            const promoEndCol = findMatchingColumn(cols, [
+                'Data_Fim_Promocao', 'Dt_Fim_Promocao', 'DataPromocaoFim',
+                'DataFimPromocao', 'Data_Final_Promocao', 'Fim_Promocao',
+                'Validade_Promocao', 'ValidadePromocao', 'Dt_Fim_Oferta',
+                'Data_Fim_Oferta', 'Fim_Oferta'
+            ]);
+            const branchCol = findMatchingColumn(cols, [
+                'Codigo_Filial', 'Cod_Filial', 'CodigoFilial', 'Codigo_Empresa',
+                'CodigoEmpresa', 'Codigo_Loja', 'CodigoLoja', 'Filial', 'Loja', 'Empresa'
+            ]);
+
+            if (!codeCol || !sellingCol || (!eanCol && !promoCol)) {
+                continue;
+            }
+
+            let score = 0;
+            if (referencedTables.some(rt => rt.toLowerCase() === tName.toLowerCase())) score += 50;
+            if (/^(produtos?|itens|mercadorias|cad_?produtos)$/i.test(tName)) score += 30;
+            if (codeCol) score += 10;
+            if (eanCol) score += 15;
+            if (sellingCol) score += 15;
+            if (promoCol) score += 20;
+            if (/^venda$/i.test(sellingCol)) score += 10;
+            if (/^promocao$/i.test(normalizeIdentifier(promoCol || ''))) score += 10;
+
+            if (score > bestScore) {
+                bestScore = score;
+                bestMatch = {
+                    hasSiagoldTable: true,
+                    tableName: tName,
+                    codeCol,
+                    eanCol,
+                    sellingCol,
+                    promoCol,
+                    pmcCol,
+                    promoStartCol,
+                    promoEndCol,
+                    branchCol
+                };
+            }
+        }
+
+        if (!bestMatch) {
+            return {
+                hasSiagoldTable: false,
+                reason: 'Nenhuma tabela base com colunas (Codigo, Venda, Promocao/Codigo_Barras) localizada.'
+            };
+        }
+
+        return bestMatch;
+    } catch (err) {
+        return {
+            hasSiagoldTable: false,
+            reason: err.message
+        };
+    }
+}
+
+/**
+ * Enriquece os registros lidos da View do Siagold consultando a tabela nativa do Siagold em modo READ UNCOMMITTED.
+ * Resolve simultaneamente:
+ * 1) Separação estrita entre Preço de Venda (De: 89,99) e Preço de Promoção (Por: 39,99), desfazendo qualquer COALESCE(Promocao, Venda) da View.
+ * 2) Recuperação do Código Interno numérico real do ERP (ex: 045867 -> 45867) pelo código de barras (EAN) quando a View omitiu a coluna Codigo.
+ */
+async function applySiagoldNativeCatalogAndPromoRules(pool, rawRecords, options = {}) {
+    if (!Array.isArray(rawRecords) || rawRecords.length === 0) {
+        return rawRecords;
+    }
+
+    try {
+        if (!options.connectorInstance?._cachedSiagoldNativeSchema) {
+            const siagoldMeta = await inspectSiagoldNativeCatalogSchema(pool, options.usedView || options.viewName);
+            if (options.connectorInstance) {
+                options.connectorInstance._cachedSiagoldNativeSchema = siagoldMeta;
+            }
+            if (!options.connectorInstance?._hasLoggedSiagoldNativeDiag) {
+                if (siagoldMeta?.hasSiagoldTable) {
+                    console.log(
+                        `✅ [Siagold Catálogo Nativo] Tabela dbo.${siagoldMeta.tableName} detectada | ` +
+                        `Código: [${siagoldMeta.codeCol}] | EAN: [${siagoldMeta.eanCol || 'N/A'}] | ` +
+                        `Venda (De): [${siagoldMeta.sellingCol}] | Promoção (Por): [${siagoldMeta.promoCol || 'N/A'}] | ` +
+                        `Vigência Promo: [${siagoldMeta.promoStartCol || 'Sem coluna Data Início'} .. ${siagoldMeta.promoEndCol || 'Sem coluna Data Fim'}]`
+                    );
+                }
+                if (options.connectorInstance) {
+                    options.connectorInstance._hasLoggedSiagoldNativeDiag = true;
+                }
+            }
+        }
+
+        const meta =
+            options.connectorInstance?._cachedSiagoldNativeSchema ||
+            (await inspectSiagoldNativeCatalogSchema(pool, options.usedView || options.viewName));
+
+        if (!meta || !meta.hasSiagoldTable) {
+            return rawRecords;
+        }
+
+        const codeExpr = `LTRIM(RTRIM(CAST(t.[${meta.codeCol}] AS VARCHAR(40))))`;
+        const eanExpr = meta.eanCol
+            ? `LTRIM(RTRIM(CAST(t.[${meta.eanCol}] AS VARCHAR(40))))`
+            : `CAST(NULL AS VARCHAR(40))`;
+        const sellingExpr = `ISNULL(CAST(t.[${meta.sellingCol}] AS DECIMAL(18, 2)), 0)`;
+        const pmcExpr = meta.pmcCol
+            ? `ISNULL(CAST(t.[${meta.pmcCol}] AS DECIMAL(18, 2)), 0)`
+            : `CAST(0 AS DECIMAL(18, 2))`;
+
+        let rawPromoExpr = meta.promoCol
+            ? `ISNULL(CAST(t.[${meta.promoCol}] AS DECIMAL(18, 2)), 0)`
+            : `CAST(0 AS DECIMAL(18, 2))`;
+
+        const dateChecks = [];
+        if (meta.promoStartCol) {
+            dateChecks.push(
+                `(t.[${meta.promoStartCol}] IS NULL OR YEAR(t.[${meta.promoStartCol}]) <= 1900 OR @HojeData >= CAST(t.[${meta.promoStartCol}] AS DATE))`
+            );
+        }
+        if (meta.promoEndCol) {
+            dateChecks.push(
+                `(t.[${meta.promoEndCol}] IS NULL OR YEAR(t.[${meta.promoEndCol}]) <= 1900 OR @HojeData <= CAST(t.[${meta.promoEndCol}] AS DATE))`
+            );
+        }
+        if (dateChecks.length > 0 && meta.promoCol) {
+            rawPromoExpr = `CASE WHEN ${dateChecks.join(' AND ')} THEN ${rawPromoExpr} ELSE 0 END`;
+        }
+
+        const branchWhereSql =
+            options.branchCode && meta.branchCol
+                ? `WHERE (t.[${meta.branchCol}] IS NULL OR LTRIM(RTRIM(CAST(t.[${meta.branchCol}] AS VARCHAR(20)))) IN ('', '0') OR LTRIM(RTRIM(CAST(t.[${meta.branchCol}] AS VARCHAR(20)))) = @branchCode)`
+                : '';
+
+        const querySql = `
+            SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
+            SET NOCOUNT ON;
+
+            DECLARE @HojeData DATE = CAST(GETDATE() AS DATE);
+
+            SELECT
+                ${codeExpr} AS CodigoInterno,
+                ${eanExpr} AS CodigoBarras,
+                CAST(${sellingExpr} AS DECIMAL(18, 2)) AS PrecoVendaRegular,
+                CAST(${pmcExpr} AS DECIMAL(18, 2)) AS PrecoOriginalPmc,
+                CASE
+                    WHEN (${rawPromoExpr}) > 0 AND (${rawPromoExpr}) < (${sellingExpr})
+                        THEN CAST(${rawPromoExpr} AS DECIMAL(18, 2))
+                    ELSE NULL
+                END AS PrecoPromocionalAtivo
+            FROM dbo.[${meta.tableName}] t WITH (NOLOCK)
+            ${branchWhereSql};
+        `;
+
+        const req = pool.request();
+        if (options.branchCode && meta.branchCol) {
+            req.input('branchCode', sql.VarChar(20), String(options.branchCode).trim());
+        }
+
+        const res = await req.query(querySql);
+        const rows = res?.recordset || [];
+        if (rows.length === 0) {
+            return rawRecords;
+        }
+
+        const byCodeMap = new Map();
+        const byBarcodeMap = new Map();
+
+        for (const r of rows) {
+            const rawCode = String(r.CodigoInterno || '').trim();
+            const normCode = rawCode.replace(/^0+/, '') || rawCode;
+            const rawEan = String(r.CodigoBarras || '').replace(/\D/g, '').trim();
+            const normEan = rawEan.replace(/^0+/, '') || rawEan;
+
+            const entry = {
+                internalCode: normCode && !/\s/.test(normCode) ? normCode : '',
+                rawInternalCode: rawCode,
+                precoVendaRegular: roundMoney(r.PrecoVendaRegular),
+                precoOriginalPmc: roundMoney(r.PrecoOriginalPmc),
+                precoPromocionalAtivo:
+                    r.PrecoPromocionalAtivo !== null && r.PrecoPromocionalAtivo !== undefined
+                        ? roundMoney(r.PrecoPromocionalAtivo)
+                        : null
+            };
+
+            if (rawCode) byCodeMap.set(rawCode, entry);
+            if (normCode) byCodeMap.set(normCode, entry);
+            if (rawEan) byBarcodeMap.set(rawEan, entry);
+            if (normEan) byBarcodeMap.set(normEan, entry);
+        }
+
+        for (const row of rawRecords) {
+            if (!row || typeof row !== 'object') continue;
+            const bc = extractBarcode(row);
+            const cleanBc = String(bc || '').replace(/\D/g, '').trim();
+            const normBc = cleanBc.replace(/^0+/, '') || cleanBc;
+
+            const extractedCode = extractInternalCode(row, cleanBc);
+            const normExtractedCode = String(extractedCode || '').replace(/^0+/, '') || String(extractedCode || '').trim();
+
+            const matched =
+                (extractedCode && (byCodeMap.get(extractedCode) || byCodeMap.get(normExtractedCode))) ||
+                (cleanBc && (byBarcodeMap.get(cleanBc) || byBarcodeMap.get(normBc)));
+
+            if (!matched) continue;
+
+            // 1. Garante o código interno numérico real do Siagold (ex: "45867")
+            if (matched.internalCode && (!extractedCode || extractedCode === cleanBc)) {
+                row.internal_code = matched.internalCode;
+                row.codigo_interno = matched.internalCode;
+                row.codigo = matched.internalCode;
+                row.Codigo = matched.internalCode;
+            }
+
+            // 2. Separa estritamente Venda (preço cheio regular, ex: 89.99) de Promoção (ex: 39.99)
+            const regularPrice = matched.precoVendaRegular;
+            const validPromo =
+                matched.precoPromocionalAtivo !== null &&
+                matched.precoPromocionalAtivo > 0 &&
+                (regularPrice <= 0 || matched.precoPromocionalAtivo < regularPrice)
+                    ? matched.precoPromocionalAtivo
+                    : null;
+
+            if (regularPrice > 0) {
+                row.regular_price = regularPrice;
+                row.regularPrice = regularPrice;
+                row.Venda = regularPrice;
+                row.venda = regularPrice;
+                row.PrecoVenda = regularPrice;
+                row.preco_venda = regularPrice;
+                row.Preco_Bruto = regularPrice;
+                row.preco_bruto = regularPrice;
+                row.price = regularPrice;
+                const origPrice = matched.precoOriginalPmc > regularPrice ? matched.precoOriginalPmc : regularPrice;
+                row.original_price = origPrice;
+                row.preco_original = origPrice;
+            }
+
+            const promoFieldsToSync = [
+                'promo_price', 'promoPrice', 'Promocao', 'Promoção', 'promocao', 'PROMOCAO',
+                'preco_promocional', 'Preco_Promocional', 'PRECO_PROMOCIONAL',
+                'PrecoPromocao', 'preco_promocao', 'PRECO_PROMOCAO',
+                'promotional_price', 'promotionalPrice',
+                'vl_promocao', 'Vl_Promocao', 'VL_PROMOCAO',
+                'Vlr_Promocao', 'vlr_promocao', 'VLR_PROMOCAO',
+                'preco_oferta', 'Preco_Oferta', 'PRECO_OFERTA', 'Oferta', 'oferta',
+                'preco_por', 'Preco_Por', 'PRECO_POR',
+                'valor_promocional', 'Valor_Promocional', 'VALOR_PROMOCIONAL',
+                'preco_promo', 'promocional'
+            ];
+            for (const field of promoFieldsToSync) {
+                if (
+                    field in row ||
+                    field === 'promo_price' ||
+                    field === 'preco_promocional' ||
+                    field === 'promotional_price' ||
+                    field === 'Promocao'
+                ) {
+                    row[field] = validPromo;
+                }
+            }
+
+            const liquidPrice = validPromo !== null ? validPromo : (regularPrice > 0 ? regularPrice : row.Preco_Liquido);
+            const liquidFieldsToSync = [
+                'Preco_Liquido', 'preco_liquido', 'PRECO_LIQUIDO',
+                'PrecoLiquido', 'precoLiquido', 'PRECOLIQUIDO',
+                'Vl_Liquido', 'vl_liquido', 'VL_LIQUIDO',
+                'Vlr_Liquido', 'vlr_liquido', 'VLR_LIQUIDO',
+                'Pr_Liquido', 'pr_liquido', 'PR_LIQUIDO'
+            ];
+            for (const liqField of liquidFieldsToSync) {
+                if (liqField in row || liqField === 'Preco_Liquido') {
+                    row[liqField] = liquidPrice;
+                }
+            }
+
+            row._promoRuleValidated = true;
+        }
+
+        return rawRecords;
+    } catch (err) {
+        console.warn(`[Siagold Catálogo Nativo] Aviso ao resolver preços/códigos na tabela base: ${err.message}`);
+        return rawRecords;
+    }
+}
+
+/**
  * Aplica a validação estrita de promoções por data + dia da semana (ou a opção de ignorar campanhas da aba Promoção)
- * sobre todos os registros lidos da View do InovaFarma, garantindo que campanhas de outros dias da semana
- * (como "SEXTOU COM FORÇA" na segunda-feira) NUNCA sobrescrevam o "PREÇO PROM." da aba Estoque.
+ * sobre todos os registros lidos da View do InovaFarma / Siagold, garantindo:
+ * 1) Que campanhas de outros dias da semana (como "SEXTOU COM FORÇA" na segunda-feira) NUNCA sobrescrevam o "PREÇO PROM." da aba Estoque.
+ * 2) Que Preço Regular (Venda = 89,99) e Preço Promocional (Promoção = 39,99) nunca sejam esmagados num único campo mesmo quando a View usa COALESCE.
+ * 3) Que o código interno numérico real do ERP (Codigo / CodigoProduto, ex: 45867) seja recuperado pelo EAN caso a View o tenha omitido.
  */
 async function applyInovaFarmaStrictPromotionRules(pool, rawRecords, options = {}) {
     if (!Array.isArray(rawRecords) || rawRecords.length === 0) {
@@ -998,14 +1472,14 @@ async function applyInovaFarmaStrictPromotionRules(pool, rawRecords, options = {
 
         const schemaMeta = options.connectorInstance?._cachedInovaPromoSchema || await inspectInovaFarmaSchema(pool);
         if (!schemaMeta || !schemaMeta.isInovaFarma) {
-            return rawRecords;
+            return await applySiagoldNativeCatalogAndPromoRules(pool, rawRecords, options);
         }
 
         const querySql = buildStrictInovaFarmaPriceQuery(schemaMeta, {
             branchCode: options.branchCode
         });
         if (!querySql) {
-            return rawRecords;
+            return await applySiagoldNativeCatalogAndPromoRules(pool, rawRecords, options);
         }
 
         const req = pool.request();
@@ -1021,10 +1495,15 @@ async function applyInovaFarmaStrictPromotionRules(pool, rawRecords, options = {
         }
 
         const priceByCodigoMap = new Map();
+        const priceByBarcodeMap = new Map();
         for (const pr of priceRows) {
             const cod = Number(pr.CodigoProduto);
+            const rawBc = String(pr.CodigoBarraProduto || '').replace(/\D/g, '').trim();
+            const normBc = rawBc.replace(/^0+/, '') || rawBc;
             if (Number.isInteger(cod) && cod > 0) {
-                priceByCodigoMap.set(cod, {
+                const priceEntry = {
+                    codigoProduto: cod,
+                    precoPmcEstoque: roundMoney(pr.PrecoPmcEstoque),
                     precoVendaEstoque: roundMoney(pr.PrecoVendaEstoque),
                     precoPromocaoEstoque: pr.PrecoPromocaoEstoque !== null && pr.PrecoPromocaoEstoque !== undefined
                         ? roundMoney(pr.PrecoPromocaoEstoque)
@@ -1035,7 +1514,10 @@ async function applyInovaFarmaStrictPromotionRules(pool, rawRecords, options = {
                     precoPromocionalFinal: pr.PrecoPromocionalFinal !== null && pr.PrecoPromocionalFinal !== undefined
                         ? roundMoney(pr.PrecoPromocionalFinal)
                         : null
-                });
+                };
+                priceByCodigoMap.set(cod, priceEntry);
+                if (rawBc) priceByBarcodeMap.set(rawBc, priceEntry);
+                if (normBc) priceByBarcodeMap.set(normBc, priceEntry);
             }
         }
 
@@ -1061,19 +1543,33 @@ async function applyInovaFarmaStrictPromotionRules(pool, rawRecords, options = {
         for (const row of rawRecords) {
             if (!row || typeof row !== 'object') continue;
             const bc = extractBarcode(row);
-            const rawCode =
-                getFieldIgnoreCase(row, [
-                    'CodigoProduto', 'codigo_produto', 'cod_produto', 'codigo_interno', 'cod_interno',
-                    'id_produto', 'ID_PRODUTO', 'codigo', 'CODIGO', 'internal_code'
-                ]) || extractInternalCode(row, bc);
+            const cleanBc = String(bc || '').replace(/\D/g, '').trim();
+            const normBc = cleanBc.replace(/^0+/, '') || cleanBc;
 
+            const rawCode = extractInternalCode(row, cleanBc);
             const codNum = Number(String(rawCode || '').trim());
-            if (!Number.isInteger(codNum) || codNum <= 0) continue;
 
-            const strictPrices = priceByCodigoMap.get(codNum);
+            let strictPrices =
+                Number.isInteger(codNum) && codNum > 0
+                    ? priceByCodigoMap.get(codNum)
+                    : null;
+
+            if (!strictPrices && cleanBc) {
+                strictPrices = priceByBarcodeMap.get(cleanBc) || priceByBarcodeMap.get(normBc) || null;
+            }
+
             if (!strictPrices) continue;
 
-            const { precoVendaEstoque, precoPromocionalFinal } = strictPrices;
+            // Se a View não trouxe o código interno real (ou trouxe EAN/nome), restaura o CodigoProduto numérico real
+            if (strictPrices.codigoProduto > 0 && (!rawCode || rawCode === cleanBc)) {
+                const codStr = String(strictPrices.codigoProduto);
+                row.internal_code = codStr;
+                row.codigo_interno = codStr;
+                row.codigo = codStr;
+                row.CodigoProduto = strictPrices.codigoProduto;
+            }
+
+            const { precoVendaEstoque, precoPmcEstoque, precoPromocionalFinal } = strictPrices;
             const validPromo =
                 precoPromocionalFinal !== null &&
                 precoPromocionalFinal > 0 &&
@@ -1083,15 +1579,22 @@ async function applyInovaFarmaStrictPromotionRules(pool, rawRecords, options = {
 
             // Garante que o preço de venda base (PREÇO VENDA da aba Estoque) não seja sobrescrito pelo preço da campanha
             if (precoVendaEstoque > 0) {
+                row.regular_price = precoVendaEstoque;
+                row.regularPrice = precoVendaEstoque;
+                row.Venda = precoVendaEstoque;
                 row.PrecoVenda = precoVendaEstoque;
                 row.preco_venda = precoVendaEstoque;
                 row.Preco_Bruto = precoVendaEstoque;
                 row.preco_bruto = precoVendaEstoque;
                 row.price = precoVendaEstoque;
+                const origPrice = precoPmcEstoque > precoVendaEstoque ? precoPmcEstoque : precoVendaEstoque;
+                row.original_price = origPrice;
+                row.preco_original = origPrice;
             }
 
             // Sobrescreve todos os campos de preço promocional/líquido com o valor validado para HOJE (ou PREÇO PROM. da aba Estoque)
             const promoFieldsToSync = [
+                'promo_price', 'promoPrice', 'Promocao', 'Promoção', 'promocao', 'PROMOCAO',
                 'preco_promocional', 'Preco_Promocional', 'PRECO_PROMOCIONAL',
                 'PrecoPromocao', 'preco_promocao', 'PRECO_PROMOCAO',
                 'promotional_price', 'promotionalPrice',
@@ -1100,10 +1603,16 @@ async function applyInovaFarmaStrictPromotionRules(pool, rawRecords, options = {
                 'preco_oferta', 'Preco_Oferta', 'PRECO_OFERTA',
                 'preco_por', 'Preco_Por', 'PRECO_POR',
                 'valor_promocional', 'Valor_Promocional', 'VALOR_PROMOCIONAL',
-                'promo_price', 'preco_promo', 'promocional'
+                'preco_promo', 'promocional'
             ];
             for (const field of promoFieldsToSync) {
-                if (field in row || field === 'preco_promocional' || field === 'promotional_price' || field === 'PrecoPromocao') {
+                if (
+                    field in row ||
+                    field === 'promo_price' ||
+                    field === 'preco_promocional' ||
+                    field === 'promotional_price' ||
+                    field === 'PrecoPromocao'
+                ) {
                     row[field] = validPromo;
                 }
             }
@@ -1136,7 +1645,10 @@ async function applyInovaFarmaStrictPromotionRules(pool, rawRecords, options = {
 module.exports = {
     resolveIgnorePromotionCampaignsFlag,
     inspectInovaFarmaSchema,
+    inspectSiagoldNativeCatalogSchema,
     logInovaFarmaSchemaDetection,
     buildStrictInovaFarmaPriceQuery,
+    applySiagoldNativeCatalogAndPromoRules,
     applyInovaFarmaStrictPromotionRules
 };
+
