@@ -84,7 +84,14 @@ import {
   DEPARTMENT_MAPPING,
 } from "../lib/departments";
 import { StorefrontFooter } from "./StorefrontFooter";
-import { findProductBySlugOrId, extractProductLookupToken, notifySeoUrlChange } from "../lib/store";
+import {
+  findProductBySlugOrId,
+  extractProductLookupToken,
+  notifySeoUrlChange,
+  getCanonicalProductUrl,
+  getCanonicalStoreUrl,
+  isValidGtinCode,
+} from "../lib/store";
 import { captureAndPersistOrderOrigin } from "../lib/orderOrigin";
 import {
   parseRepeatOrderParam,
@@ -4247,7 +4254,11 @@ export const Storefront: React.FC<StorefrontProps> = ({
         : basePrice > 0
           ? basePrice
           : origPrice;
-    const formattedPrice = effectivePrice > 0 ? effectivePrice.toFixed(2) : "0.00";
+    if (effectivePrice <= 0) {
+      removeDynamicProductJsonLd();
+      return;
+    }
+    const formattedPrice = effectivePrice.toFixed(2);
 
     const toAbsoluteHttpsImage = (raw?: string | null): string | null => {
       const val = String(raw || "").trim();
@@ -4273,13 +4284,18 @@ export const Storefront: React.FC<StorefrontProps> = ({
     const productImageUrl = toAbsoluteHttpsImage(selectedProduct.image) || fallbackLogoUrl;
 
     const inStock = Number(selectedProduct.stock ?? 0) > 0;
-    const currentHref = window.location.href;
+    const canonicalStoreHref = getCanonicalStoreUrl(tenant || undefined, window.location.hostname);
+    const canonicalProductHref = getCanonicalProductUrl(
+      tenant || undefined,
+      selectedProduct,
+      window.location.hostname
+    );
     const storeName = String(tenant?.name || "FarmaFlow").trim();
     const locParts = [tenant?.neighborhood, tenant?.city, tenant?.state].filter(Boolean);
     const locationStr = locParts.join(" - ");
     const descriptionText =
       String(selectedProduct.description || "").trim() ||
-      `Compre ${selectedProduct.name}${selectedProduct.presentation ? ` (${selectedProduct.presentation})` : ""}${effectivePrice > 0 ? ` por R$ ${formattedPrice.replace(".", ",")}` : ""} na ${storeName}${locationStr ? ` em ${locationStr}` : ""}.`;
+      `Compre ${selectedProduct.name}${selectedProduct.presentation ? ` (${selectedProduct.presentation})` : ""} por R$ ${formattedPrice.replace(".", ",")} na ${storeName}${locationStr ? ` em ${locationStr}` : ""}.`;
 
     const streetParts = [tenant?.street, tenant?.address_number].filter(Boolean);
     let streetAddress = streetParts.join(", ");
@@ -4301,7 +4317,8 @@ export const Storefront: React.FC<StorefrontProps> = ({
     const sellerObj: Record<string, any> = {
       "@type": "Pharmacy",
       name: storeName,
-      url: origin,
+      url: canonicalStoreHref,
+      image: fallbackLogoUrl,
       logo: fallbackLogoUrl,
       ...(tenant?.telefone_contato || tenant?.phone || tenant?.whatsapp
         ? { telephone: String(tenant.telefone_contato || tenant.phone || tenant.whatsapp) }
@@ -4309,7 +4326,22 @@ export const Storefront: React.FC<StorefrontProps> = ({
       ...(postalAddress ? { address: postalAddress } : {}),
     };
 
-    const cleanBarcode = String(selectedProduct.barcode || "").replace(/\D/g, "");
+    const validGtin = isValidGtinCode(selectedProduct.barcode);
+    const gtinField =
+      validGtin?.length === 13
+        ? { gtin13: validGtin }
+        : validGtin?.length === 14
+          ? { gtin14: validGtin }
+          : validGtin?.length === 12
+            ? { gtin12: validGtin }
+            : validGtin?.length === 8
+              ? { gtin8: validGtin }
+              : {};
+
+    const rawDeliveryFee = Number((tenant as any)?.deliveryFee ?? (tenant as any)?.delivery_fee ?? 0);
+    const shippingFeeValue = Number.isFinite(rawDeliveryFee) && rawDeliveryFee >= 0 ? rawDeliveryFee.toFixed(2) : "0.00";
+    const priceValidUntil = `${new Date().getFullYear() + 1}-12-31`;
+
     const productJsonLd: Record<string, any> = {
       "@context": "https://schema.org",
       "@type": "Product",
@@ -4317,21 +4349,53 @@ export const Storefront: React.FC<StorefrontProps> = ({
       description: descriptionText.slice(0, 500),
       image: [productImageUrl],
       sku: String(selectedProduct.internalCode || selectedProduct.id),
-      ...(cleanBarcode.length === 13
-        ? { gtin13: cleanBarcode }
-        : cleanBarcode.length >= 8 && cleanBarcode.length <= 14
-          ? { gtin: cleanBarcode }
-          : {}),
+      ...gtinField,
       ...(selectedProduct.manufacturer && selectedProduct.manufacturer.trim() !== "Outros"
         ? { brand: { "@type": "Brand", name: selectedProduct.manufacturer.trim() } }
         : {}),
       offers: {
         "@type": "Offer",
-        url: currentHref,
+        url: canonicalProductHref,
         priceCurrency: "BRL",
         price: formattedPrice,
+        priceValidUntil,
         availability: inStock ? "https://schema.org/InStock" : "https://schema.org/OutOfStock",
         itemCondition: "https://schema.org/NewCondition",
+        hasMerchantReturnPolicy: {
+          "@type": "MerchantReturnPolicy",
+          applicableCountry: "BR",
+          returnPolicyCategory: "https://schema.org/MerchantReturnFiniteReturnWindow",
+          merchantReturnDays: 7,
+          returnMethod: "https://schema.org/ReturnByMail",
+          returnFees: "https://schema.org/FreeReturn",
+        },
+        shippingDetails: {
+          "@type": "OfferShippingDetails",
+          shippingRate: {
+            "@type": "MonetaryAmount",
+            value: shippingFeeValue,
+            currency: "BRL",
+          },
+          shippingDestination: {
+            "@type": "DefinedRegion",
+            addressCountry: "BR",
+          },
+          deliveryTime: {
+            "@type": "ShippingDeliveryTime",
+            handlingTime: {
+              "@type": "QuantitativeValue",
+              minValue: 0,
+              maxValue: 1,
+              unitCode: "DAY",
+            },
+            transitTime: {
+              "@type": "QuantitativeValue",
+              minValue: 0,
+              maxValue: 2,
+              unitCode: "DAY",
+            },
+          },
+        },
         seller: sellerObj,
       },
     };

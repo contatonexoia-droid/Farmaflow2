@@ -1552,24 +1552,29 @@ const App: React.FC = () => {
     setSelectedProduct(product);
     try {
       if (typeof window !== "undefined" && product) {
-        const targetPath = getProductFriendlyPath(currentTenant || undefined, product);
-        const currentFullPath = window.location.pathname + window.location.search;
-        if (targetPath && currentFullPath !== targetPath) {
-          // Se já estamos em uma URL de produto (ex.: trocando de variação/sugestão no modal), substitui; caso contrário, pushState para o botão Voltar fechar o modal
-          if (/\/produto\//i.test(window.location.pathname)) {
-            window.history.replaceState(
-              { isModal: true, productId: product.id, view, adminTab },
-              "",
-              targetPath,
-            );
-          } else {
-            window.history.pushState(
-              { isModal: true, productId: product.id, view, adminTab },
-              "",
-              targetPath,
-            );
+        const currentPathname = window.location.pathname || "/";
+        const isLojaPathWithoutTenant = /^\/loja\/[^/?#]+/i.test(currentPathname) && !currentTenant;
+        if (!isLojaPathWithoutTenant) {
+          const targetPath = getProductFriendlyPath(currentTenant || undefined, product);
+          const normalizedCurrentPath = currentPathname.replace(/\/+$/, "") || "/";
+          const normalizedTargetPath = (targetPath || "").replace(/\/+$/, "") || "/";
+          if (targetPath && normalizedCurrentPath.toLowerCase() !== normalizedTargetPath.toLowerCase()) {
+            // Se já estamos em uma URL de produto (ex.: trocando de variação/sugestão no modal), substitui; caso contrário, pushState para o botão Voltar fechar o modal
+            if (/\/produto\//i.test(currentPathname)) {
+              window.history.replaceState(
+                { isModal: true, productId: product.id, view, adminTab },
+                "",
+                targetPath,
+              );
+            } else {
+              window.history.pushState(
+                { isModal: true, productId: product.id, view, adminTab },
+                "",
+                targetPath,
+              );
+            }
+            notifySeoUrlChange();
           }
-          notifySeoUrlChange();
         }
       }
     } catch (_) {}
@@ -3163,24 +3168,26 @@ const App: React.FC = () => {
     const pathname = window.location.pathname || "/";
     const lowerPath = pathname.toLowerCase();
     const search = window.location.search || "";
+    const isProductSegmentPath = /\/produto\/[^/?#]+/i.test(lowerPath);
     const isExplicitPrivatePath =
-      lowerPath.startsWith("/admin") ||
-      lowerPath.startsWith("/painel") ||
-      lowerPath.startsWith("/super-admin") ||
-      lowerPath.startsWith("/dashboard") ||
-      lowerPath.startsWith("/login") ||
-      lowerPath.startsWith("/auth") ||
-      lowerPath.startsWith("/cadastro") ||
-      lowerPath.startsWith("/checkout") ||
-      lowerPath.startsWith("/cart") ||
-      lowerPath.startsWith("/carrinho") ||
-      lowerPath.startsWith("/meus-pedidos") ||
-      lowerPath.startsWith("/conta") ||
-      /\/(admin|painel|super-admin|dashboard|login|auth|cadastro|checkout|cart|carrinho|meus-pedidos|conta)(\/|$)/i.test(lowerPath);
+      !isProductSegmentPath &&
+      (lowerPath.startsWith("/admin") ||
+        lowerPath.startsWith("/painel") ||
+        lowerPath.startsWith("/super-admin") ||
+        lowerPath.startsWith("/dashboard") ||
+        lowerPath.startsWith("/login") ||
+        lowerPath.startsWith("/auth") ||
+        lowerPath.startsWith("/cadastro") ||
+        lowerPath.startsWith("/checkout") ||
+        lowerPath.startsWith("/cart") ||
+        lowerPath.startsWith("/carrinho") ||
+        lowerPath.startsWith("/meus-pedidos") ||
+        lowerPath.startsWith("/conta") ||
+        /\/(admin|painel|super-admin|dashboard|login|auth|cadastro|checkout|cart|carrinho|meus-pedidos|conta)(\/|$)/i.test(lowerPath));
     const isPublicStoreOrProductPath =
       !isExplicitPrivatePath &&
       (lowerPath.startsWith("/loja/") || lowerPath.startsWith("/produto/"));
-    const isProductUrlPath = !isExplicitPrivatePath && /\/produto\/[^/?#]+/i.test(lowerPath);
+    const isProductUrlPath = !isExplicitPrivatePath && isProductSegmentPath;
     const isPrivateOrCheckoutRoute =
       isExplicitPrivatePath ||
       view === ViewMode.CART ||

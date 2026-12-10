@@ -1965,7 +1965,7 @@ const isSocialPreviewBot = (userAgent: string = ""): boolean => {
 const SEO_LOOKUP_TIMEOUT_MS = 6500;
 const SEO_PRODUCT_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutos para produto encontrado
 const SEO_PRODUCT_MISS_CACHE_TTL_MS = 15 * 1000; // 15 segundos apenas para miss confirmado sem erro de rede
-const SITEMAP_CACHE_TTL_MS = 60 * 60 * 1000; // 1 hora
+const SITEMAP_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutos para refletir renomeações ERP/IA sem URLs 301 obsoletas
 const GOOGLE_SHOPPING_CACHE_TTL_MS = 60 * 60 * 1000; // 1 hora
 const GOOGLE_SHOPPING_TIMEOUT_MS = 4000;
 
@@ -1973,6 +1973,32 @@ const seoProductRamCache = new Map<string, { product: any | null; expiresAt: num
 const sitemapIndexRamCache = new Map<string, { xml: string; expiresAt: number }>();
 const storeSitemapRamCache = new Map<string, { xml: string; expiresAt: number }>();
 const googleShoppingRamCache = new Map<string, { xml: string; expiresAt: number }>();
+
+function invalidateTenantProductSeoCaches(tenantId: string): void {
+  const cleanIdLower = String(tenantId || "").trim().toLowerCase();
+  if (!cleanIdLower) return;
+  try {
+    for (const key of Array.from(seoProductRamCache.keys())) {
+      if (key.toLowerCase().startsWith(`${cleanIdLower}|`)) {
+        seoProductRamCache.delete(key);
+      }
+    }
+  } catch (_) {}
+  try {
+    for (const key of Array.from(storeSitemapRamCache.keys())) {
+      if (key.toLowerCase().endsWith(`|${cleanIdLower}`)) {
+        storeSitemapRamCache.delete(key);
+      }
+    }
+  } catch (_) {}
+  try {
+    for (const key of Array.from(googleShoppingRamCache.keys())) {
+      if (key.toLowerCase().includes(cleanIdLower)) {
+        googleShoppingRamCache.delete(key);
+      }
+    }
+  } catch (_) {}
+}
 
 async function withSeoTimeout<T>(promise: Promise<T>, ms = SEO_LOOKUP_TIMEOUT_MS): Promise<T | null> {
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -2337,7 +2363,7 @@ async function fetchProductForSeoWithStatus(
       }
     }
 
-    // 2. Tentativa rápida em paralelo por internal_code (com e sem zeros à esquerda) e barcode (EAN)
+    // 2. Tentativa rápida em paralelo por internal_code (com e sem zeros à esquerda), barcode (EAN) e prefixo hex de UUID
     if (token && /^[a-zA-Z0-9_-]{1,32}$/.test(token)) {
       const strippedZeroToken = /^\d+$/.test(token) ? token.replace(/^0+/, "") : "";
       const codeQueries: Promise<any>[] = [
@@ -2347,7 +2373,7 @@ async function fetchProductForSeoWithStatus(
             .select(selectCols)
             .eq("tenant_id", tenantId)
             .ilike("internal_code", token)
-            .limit(5)
+            .limit(25)
         ),
       ];
 
@@ -2359,7 +2385,7 @@ async function fetchProductForSeoWithStatus(
               .select(selectCols)
               .eq("tenant_id", tenantId)
               .ilike("internal_code", strippedZeroToken)
-              .limit(5)
+              .limit(25)
           )
         );
       }
@@ -2372,7 +2398,7 @@ async function fetchProductForSeoWithStatus(
               .select(selectCols)
               .eq("tenant_id", tenantId)
               .eq("barcode", token)
-              .limit(5)
+              .limit(25)
           )
         );
       }
@@ -2388,17 +2414,40 @@ async function fetchProductForSeoWithStatus(
               .limit(1)
           )
         );
+      } else if (token !== raw && /^[0-9a-f]{8}$/i.test(token)) {
+        const hexPrefix = token.toLowerCase();
+        codeQueries.push(
+          Promise.resolve(
+            supabaseAdmin
+              .from("products")
+              .select(selectCols)
+              .eq("tenant_id", tenantId)
+              .gte("id", `${hexPrefix}-0000-0000-0000-000000000000`)
+              .lte("id", `${hexPrefix}-ffff-ffff-ffff-ffffffffffff`)
+              .limit(10)
+          )
+        );
       }
 
       try {
         const results = await Promise.all(codeQueries);
         const combinedRows: any[] = [];
+        const seenRowIds = new Set<string>();
         for (const res of results) {
           if (res?.error) {
-            hadQueryError = true;
+            const msg = String(res.error.message || "");
+            if (!msg.includes("invalid input syntax for type uuid")) {
+              hadQueryError = true;
+            }
           }
           if (Array.isArray(res?.data) && res.data.length > 0) {
-            combinedRows.push(...res.data);
+            for (const row of res.data) {
+              const rid = String(row?.id || "");
+              if (rid && !seenRowIds.has(rid)) {
+                seenRowIds.add(rid);
+                combinedRows.push(row);
+              }
+            }
           }
         }
         if (combinedRows.length > 0) {
@@ -2406,24 +2455,51 @@ async function fetchProductForSeoWithStatus(
           const exactSlug = combinedRows.find(
             (r) => buildSeoProductSlug(r).toLowerCase() === lowerRaw
           );
-          return rememberFound(exactSlug || combinedRows[0]);
+          if (exactSlug) return rememberFound(exactSlug);
+
+          if (combinedRows.length > 1 && nameWords.length > 0) {
+            let bestRow = combinedRows[0];
+            let bestScore = -1;
+            for (const r of combinedRows) {
+              const rNameSlug = slugifySeoTextServer(r?.name || "", 100);
+              let score = 0;
+              for (const w of nameWords) {
+                if (rNameSlug.includes(w.toLowerCase())) score++;
+              }
+              if (score > bestScore) {
+                bestScore = score;
+                bestRow = r;
+              }
+            }
+            return rememberFound(bestRow);
+          }
+
+          return rememberFound(combinedRows[0]);
         }
       } catch {
         hadQueryError = true;
       }
     }
 
-    // 3. Fallback para slugs com prefixo curto de UUID (ex.: dipirona-500mg-a1b2c3d4) ou nome editado
+    // 3. Fallback para slugs com prefixo curto ou nome editado (tenta até 2 palavras distintas para ser resiliente a acentos na 1ª palavra)
     if (nameWords.length > 0) {
-      const searchWord = nameWords[0].replace(/[%_]/g, "");
-      if (searchWord.length >= 3) {
+      const searchWords = Array.from(
+        new Set(
+          [...nameWords]
+            .map((w) => w.replace(/[%_]/g, "").trim())
+            .filter((w) => w.length >= 3)
+            .sort((a, b) => b.length - a.length)
+        )
+      ).slice(0, 2);
+
+      for (const searchWord of searchWords) {
         try {
           const { data: candidates, error } = await supabaseAdmin
             .from("products")
             .select(selectCols)
             .eq("tenant_id", tenantId)
             .ilike("name", `%${searchWord}%`)
-            .limit(30);
+            .limit(60);
           if (error) hadQueryError = true;
           if (Array.isArray(candidates) && candidates.length > 0) {
             const lowerRaw = raw.toLowerCase();
@@ -2683,39 +2759,88 @@ function buildTenantMetaRecordFromTenant(
     const sellerSchema = buildPharmacyJsonLd(tenant, storeName, storeUrl, storeLogoUrl);
     delete sellerSchema["@context"];
 
-    const offerSchema: Record<string, any> = {
-      "@type": "Offer",
-      url: productCanonicalUrl,
-      priceCurrency: "BRL",
-      price: formattedPriceDecimal,
-      availability: inStock ? "https://schema.org/InStock" : "https://schema.org/OutOfStock",
-      itemCondition: "https://schema.org/NewCondition",
-      seller: sellerSchema,
-    };
+    if (effectivePrice > 0) {
+      const rawDeliveryFee = Number(tenant?.delivery_fee ?? tenant?.deliveryFee ?? 0);
+      const shippingFeeValue =
+        Number.isFinite(rawDeliveryFee) && rawDeliveryFee >= 0 ? rawDeliveryFee.toFixed(2) : "0.00";
+      const priceValidUntil = `${new Date().getFullYear() + 1}-12-31`;
 
-    const productSchema: Record<string, any> = {
-      "@context": "https://schema.org",
-      "@type": "Product",
-      name: productName,
-      description: String(product.description || description).trim().slice(0, 500),
-      image: [logoUrl],
-      sku: String(product.internal_code || product.id || productSlug),
-      offers: offerSchema,
-    };
-    const cleanBarcode = String(product.barcode || "").replace(/\D/g, "");
-    if (cleanBarcode.length === 13) {
-      productSchema.gtin13 = cleanBarcode;
-    } else if (cleanBarcode.length >= 8 && cleanBarcode.length <= 14) {
-      productSchema.gtin = cleanBarcode;
-    }
-    if (product.manufacturer && String(product.manufacturer).trim() && String(product.manufacturer).trim() !== "Outros") {
-      productSchema.brand = {
-        "@type": "Brand",
-        name: String(product.manufacturer).trim(),
+      const offerSchema: Record<string, any> = {
+        "@type": "Offer",
+        url: productCanonicalUrl,
+        priceCurrency: "BRL",
+        price: formattedPriceDecimal,
+        priceValidUntil,
+        availability: inStock ? "https://schema.org/InStock" : "https://schema.org/OutOfStock",
+        itemCondition: "https://schema.org/NewCondition",
+        hasMerchantReturnPolicy: {
+          "@type": "MerchantReturnPolicy",
+          applicableCountry: "BR",
+          returnPolicyCategory: "https://schema.org/MerchantReturnFiniteReturnWindow",
+          merchantReturnDays: 7,
+          returnMethod: "https://schema.org/ReturnByMail",
+          returnFees: "https://schema.org/FreeReturn",
+        },
+        shippingDetails: {
+          "@type": "OfferShippingDetails",
+          shippingRate: {
+            "@type": "MonetaryAmount",
+            value: shippingFeeValue,
+            currency: "BRL",
+          },
+          shippingDestination: {
+            "@type": "DefinedRegion",
+            addressCountry: "BR",
+          },
+          deliveryTime: {
+            "@type": "ShippingDeliveryTime",
+            handlingTime: {
+              "@type": "QuantitativeValue",
+              minValue: 0,
+              maxValue: 1,
+              unitCode: "DAY",
+            },
+            transitTime: {
+              "@type": "QuantitativeValue",
+              minValue: 0,
+              maxValue: 2,
+              unitCode: "DAY",
+            },
+          },
+        },
+        seller: sellerSchema,
       };
-    }
 
-    jsonLd = productSchema;
+      const productSchema: Record<string, any> = {
+        "@context": "https://schema.org",
+        "@type": "Product",
+        name: productName,
+        description: String(product.description || description).trim().slice(0, 500),
+        image: [logoUrl],
+        sku: String(product.internal_code || product.id || productSlug),
+        offers: offerSchema,
+      };
+      const validGtin = isValidGtinCode(product.barcode);
+      if (validGtin) {
+        if (validGtin.length === 13) {
+          productSchema.gtin13 = validGtin;
+        } else if (validGtin.length === 14) {
+          productSchema.gtin14 = validGtin;
+        } else if (validGtin.length === 12) {
+          productSchema.gtin12 = validGtin;
+        } else if (validGtin.length === 8) {
+          productSchema.gtin8 = validGtin;
+        }
+      }
+      if (product.manufacturer && String(product.manufacturer).trim() && String(product.manufacturer).trim() !== "Outros") {
+        productSchema.brand = {
+          "@type": "Brand",
+          name: String(product.manufacturer).trim(),
+        };
+      }
+
+      jsonLd = productSchema;
+    }
   } else if (options?.productLookupTimedOut && options?.requestedProductIdentifier) {
     // Em caso raro de timeout transitório numa rota /loja/:slug/produto/:productSlug, preserva canonical e index, follow
     const cleanReqSlug = slugifySeoTextServer(options.requestedProductIdentifier, 90) || options.requestedProductIdentifier;
@@ -3149,7 +3274,7 @@ app.get("/sitemap.xml", async (req, res) => {
   const now = Date.now();
 
   res.setHeader("Content-Type", "application/xml; charset=utf-8");
-  res.setHeader("Cache-Control", "public, max-age=3600, stale-while-revalidate=7200");
+  res.setHeader("Cache-Control", "public, max-age=300, must-revalidate");
 
   try {
     const cached = sitemapIndexRamCache.get(cacheKey);
@@ -3227,7 +3352,7 @@ app.get("/loja/:tenantSlug/sitemap.xml", async (req, res) => {
   const now = Date.now();
 
   res.setHeader("Content-Type", "application/xml; charset=utf-8");
-  res.setHeader("Cache-Control", "public, max-age=3600, stale-while-revalidate=7200");
+  res.setHeader("Cache-Control", "public, max-age=300, must-revalidate");
 
   try {
     const tenant = await withSeoTimeout(getTenantCachedOrFetch(tenantSlugParam), 4500);
@@ -3282,6 +3407,7 @@ app.get("/loja/:tenantSlug/sitemap.xml", async (req, res) => {
             .eq("tenant_id", tenant.id)
             .gt("stock", 0)
             .gt("price", 0)
+            .order("id", { ascending: true })
             .range(offset, offset + pageSize - 1)
         ),
         5000
@@ -3729,8 +3855,10 @@ app.get(
     const reqPath = String(req.path || "");
     const cleanReqPath = reqPath.replace(/\/+$/, "") || "/";
 
-    // Se for sub-rota privada dentro de /loja/:slug (ex.: /loja/:slug/checkout, /loja/:slug/carrinho, /loja/:slug/admin)
+    // Se for sub-rota privada dentro de /loja/:slug (ex.: /loja/:slug/checkout, /loja/:slug/carrinho, /loja/:slug/admin), nunca aplica a rotas públicas /produto/:productSlug
+    const isDedicatedProductPath = /\/produto\/[^/?#]+/i.test(cleanReqPath);
     if (
+      !isDedicatedProductPath &&
       /\/(admin|painel|super-admin|dashboard|login|auth|cadastro|checkout|cart|carrinho|meus-pedidos|conta)(\/|$)/i.test(
         cleanReqPath
       )
@@ -3815,7 +3943,7 @@ app.get(
             return res.status(404).send("Página ou produto não encontrado.");
           }
 
-          // 2. Se o produto existe (encontrado por internal_code/barcode/id), mas o slug na URL mudou (ex.: nome atualizado no ERP), redireciona 301 para a URL canônica atual
+          // 2. Se o produto existe (encontrado por internal_code/barcode/id), mas o slug na URL mudou (ex.: nome atualizado no ERP), redireciona em salto único (301) para a URL canônica final
           if (
             meta.rawProduct &&
             meta.canonicalProductSlug &&
@@ -3826,6 +3954,7 @@ app.get(
             try {
               decodedReqProdSlug = decodeURIComponent(rawProductSlugParam).trim();
             } catch {}
+            decodedReqProdSlug = decodedReqProdSlug.replace(/\/+$/, "").trim();
             if (
               decodedReqProdSlug &&
               decodedReqProdSlug.toLowerCase() !== meta.canonicalProductSlug.toLowerCase()
@@ -3835,8 +3964,16 @@ app.get(
                 (lowerHost === "localhost" || lowerHost === "127.0.0.1" || lowerHost.includes("run.app"))
                   ? meta.canonicalUrl.slice(CANONICAL_PUBLIC_ORIGIN.length) || "/"
                   : meta.canonicalUrl;
-              res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
-              return res.redirect(301, targetPath);
+              const currentNormalizedUrl = `${CANONICAL_PUBLIC_ORIGIN}${cleanReqPath}`;
+              if (
+                targetPath &&
+                targetPath.toLowerCase() !== cleanReqPath.toLowerCase() &&
+                targetPath.toLowerCase() !== currentNormalizedUrl.toLowerCase()
+              ) {
+                res.removeHeader("X-Robots-Tag");
+                res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+                return res.redirect(301, targetPath);
+              }
             }
           }
 
@@ -7554,6 +7691,10 @@ app.put("/api/v1/tenants/:tenantId/products/bulk", checkTenantAccess, async (req
       }
     }
 
+    if (savedCount > 0 && tenantId) {
+      invalidateTenantProductSeoCaches(String(tenantId));
+    }
+
     res.json({
       success: true,
       totalReceived: products.length,
@@ -10300,6 +10441,9 @@ async function processRestore(
     restoredCount += chunk.length;
     job.progress = 20 + Math.floor((restoredCount / totalItems) * 70);
     job.message = `Restaurando produtos: ${restoredCount} de ${totalItems}...`;
+  }
+  if (restoredCount > 0 && tenantId) {
+    invalidateTenantProductSeoCaches(String(tenantId));
   }
 
   let categoriesRestored = 0;
@@ -18536,6 +18680,9 @@ const handleProductIntegration = async (req: express.Request, res: express.Respo
          if (persistedExistingRows.length > 0) {
            updateTenantDeltaCacheWithRows(targetTenantId, persistedExistingRows, targetIgnoreErpPrices);
          }
+      }
+      if ((chunkInsertedCount > 0 || chunkUpdatedCount > 0) && targetTenantId) {
+        invalidateTenantProductSeoCaches(String(targetTenantId));
       }
 
       // Libera o event loop entre lotes para não bloquear /api/v1/integration/heartbeat

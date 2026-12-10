@@ -365,4 +365,18 @@ export const notifySeoUrlChange = (): void => {
   }
 };
 
+export const isValidGtinCode = (rawBarcode?: string | null): string | null => {
+  const digits = String(rawBarcode || '').replace(/\D/g, '');
+  if (!/^(\d{8}|\d{12}|\d{13}|\d{14})$/.test(digits)) return null;
+  if (/^0+$/.test(digits)) return null;
 
+  const body = digits.slice(0, -1);
+  const checkDigit = Number(digits[digits.length - 1]);
+  let sum = 0;
+  for (let i = 0; i < body.length; i++) {
+    const num = Number(body[body.length - 1 - i]);
+    sum += i % 2 === 0 ? num * 3 : num;
+  }
+  const expected = (10 - (sum % 10)) % 10;
+  return checkDigit === expected ? digits : null;
+};
