@@ -7337,6 +7337,9 @@ export const ChatCentral = ({
             fetchConversations();
             fetchInboxes();
           }}
+          onHistorySynced={() => {
+            fetchConversations();
+          }}
           tenantId={tenantId}
         />
       )}

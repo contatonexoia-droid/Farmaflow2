@@ -21188,6 +21188,113 @@ app.post("/api/v1/chat/instance/configure-webhook", requireChatEnabled, requireN
   }
 });
 
+app.post("/api/v1/chat/sync-history", checkTenantAccess, requireChatEnabled, requireNonRestrictedChatAdmin, async (req, res) => {
+  try {
+    const rawTenantId = String(
+      (req as any).tenant?.id ||
+      (req as any).tenantId ||
+      req.body?.tenantId ||
+      req.headers["x-tenant-id"] ||
+      ""
+    ).trim();
+
+    if (!rawTenantId) {
+      return res.status(400).json({ ok: false, error: "Identificador da loja (tenantId) é obrigatório." });
+    }
+
+    // Resolve storeId canônico da loja autenticada com consultas parametrizadas
+    let canonicalStoreId = rawTenantId;
+    try {
+      const cleanRaw = rawTenantId.replace(/^store_/, "").replace(/^tenant_/, "").trim();
+      const dashRaw = cleanRaw.replace(/_/g, "-");
+      const idCandidates = Array.from(new Set([rawTenantId, cleanRaw, dashRaw].filter(Boolean)));
+      const { data: tenantById } = await supabaseAdmin
+        .from("tenants")
+        .select("id")
+        .in("id", idCandidates)
+        .limit(1)
+        .maybeSingle();
+      if (tenantById?.id) {
+        canonicalStoreId = String(tenantById.id).trim();
+      } else {
+        const slugCandidates = Array.from(new Set([rawTenantId, cleanRaw, dashRaw].filter(Boolean)));
+        const { data: tenantBySlug } = await supabaseAdmin
+          .from("tenants")
+          .select("id")
+          .in("slug", slugCandidates)
+          .limit(1)
+          .maybeSingle();
+        if (tenantBySlug?.id) {
+          canonicalStoreId = String(tenantBySlug.id).trim();
+        }
+      }
+    } catch (_) {}
+
+    // Resolve URL base, API Key e instância ativa exclusivamente a partir da configuração confiável do servidor/banco
+    const safeConfigInput: Record<string, any> = {};
+    if (typeof req.body?.inboxId === "string" && req.body.inboxId.trim()) {
+      safeConfigInput.inboxId = req.body.inboxId.trim();
+    }
+    if (typeof req.body?.instanceName === "string" && req.body.instanceName.trim()) {
+      const requestedInstance = req.body.instanceName.trim();
+      try {
+        const { data: instOwner } = await supabaseAdmin
+          .from("whatsapp_instances")
+          .select("store_id")
+          .eq("instance_name", requestedInstance)
+          .limit(1)
+          .maybeSingle();
+        if (instOwner?.store_id) {
+          const allowedStoreIds = await resolveStoreCandidateIds(canonicalStoreId);
+          if (!allowedStoreIds.includes(String(instOwner.store_id).trim())) {
+            return res.status(403).json({
+              ok: false,
+              error: "A instância informada não pertence à loja autenticada.",
+            });
+          }
+        }
+      } catch (_) {}
+      safeConfigInput.instanceName = requestedInstance;
+    }
+    if (req.body?.exclusive === true || req.body?.exclusive === "true") {
+      safeConfigInput.exclusive = true;
+    }
+
+    const evoConfig = await resolveEvolutionConfig(canonicalStoreId, safeConfigInput);
+
+    if (!evoConfig.evolutionUrl || !evoConfig.evolutionKey || !evoConfig.instanceName) {
+      return res.status(400).json({
+        ok: false,
+        error: "Configuração ativa da Evolution API ou instância não encontrada para esta loja.",
+      });
+    }
+
+    const summary = await chatStore.syncRecentHistoryFromEvolution({
+      storeId: canonicalStoreId,
+      evolutionUrl: evoConfig.evolutionUrl,
+      evolutionKey: evoConfig.evolutionKey,
+      instanceName: evoConfig.instanceName,
+      inboxId: safeConfigInput.inboxId || null,
+      maxChats: 30,
+      maxMessagesPerChat: 20,
+    });
+
+    return res.status(200).json({
+      ok: true,
+      success: true,
+      syncedChats: summary.syncedChats,
+      syncedMessages: summary.syncedMessages,
+      skippedDuplicates: summary.skippedDuplicates,
+    });
+  } catch (err: any) {
+    console.error("[Chat Sync History Error]:", err?.message || err);
+    return res.status(500).json({
+      ok: false,
+      error: err?.message || "Erro ao sincronizar histórico recente na Evolution API.",
+    });
+  }
+});
+
 app.post("/api/v1/chat/instance/confirm", requireChatEnabled, requireNonRestrictedChatAdmin, async (req, res) => {
   try {
     const tenantId = (req as any).tenantId || req.body.tenantId || (req.headers["x-tenant-id"] as string);

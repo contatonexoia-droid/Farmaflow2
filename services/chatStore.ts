@@ -4027,6 +4027,592 @@ class ChatStore {
       conversationId: matchedRow.conversation_id,
     };
   }
+
+  /**
+   * Sincronização sob demanda do histórico recente via Evolution API v2.
+   * Limites rígidos: máximo 30 conversas recentes x 20 mensagens por conversa.
+   * Deduplicação obrigatória por key.id (remote_id / UUID determinístico).
+   * ZERO disparo de IA, bot, boas-vindas, CSAT, áudio ou notificações.
+   */
+  public async syncRecentHistoryFromEvolution(params: {
+    storeId: string;
+    evolutionUrl: string;
+    evolutionKey: string;
+    instanceName: string;
+    inboxId?: string | null;
+    maxChats?: number;
+    maxMessagesPerChat?: number;
+  }): Promise<{ syncedChats: number; syncedMessages: number; skippedDuplicates: number }> {
+    const storeId = String(params.storeId || "").trim();
+    const cleanStoreId = storeId.replace(/^store_/, "").trim();
+    const baseUrl = String(params.evolutionUrl || "").trim().replace(/\/+$/, "");
+    const apiKey = String(params.evolutionKey || "").trim();
+    const cleanInstance = String(params.instanceName || "").trim();
+
+    if (!cleanStoreId || !baseUrl || !apiKey || !cleanInstance) {
+      throw new Error("Configuração da Evolution API incompleta para sincronização de histórico.");
+    }
+
+    // Limites rígidos server-side para proteção de memória e Supabase
+    const MAX_CHATS = Math.min(Math.max(1, Number(params.maxChats || 30)), 30);
+    const MAX_MESSAGES_PER_CHAT = Math.min(Math.max(1, Number(params.maxMessagesPerChat || 20)), 20);
+    const BATCH_SIZE = 3;
+
+    const parseTimestampMs = (raw: any): number => {
+      if (raw === null || raw === undefined) return 0;
+      if (typeof raw === "object" && typeof raw.low === "number") {
+        const val = Number(raw.low);
+        if (!Number.isFinite(val) || val <= 0) return 0;
+        return val < 1e12 ? val * 1000 : val;
+      }
+      if (typeof raw === "number") {
+        if (!Number.isFinite(raw) || raw <= 0) return 0;
+        return raw < 1e12 ? raw * 1000 : raw;
+      }
+      const str = String(raw).trim();
+      if (!str) return 0;
+      if (/^\d+$/.test(str)) {
+        const num = Number(str);
+        if (!Number.isFinite(num) || num <= 0) return 0;
+        return num < 1e12 ? num * 1000 : num;
+      }
+      const parsed = Date.parse(str);
+      return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+    };
+
+    const evoPostJson = async (endpointPath: string, bodyObj: Record<string, any>, timeoutMs: number): Promise<any> => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const resp = await fetch(`${baseUrl}${endpointPath}`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            apikey: apiKey,
+          },
+          body: JSON.stringify(bodyObj),
+          signal: controller.signal,
+        });
+        const text = await resp.text().catch(() => "");
+        let parsed: any = null;
+        try {
+          parsed = text ? JSON.parse(text) : null;
+        } catch {
+          parsed = null;
+        }
+        if (!resp.ok) {
+          const detail = parsed?.message || parsed?.error || text.slice(0, 180) || `HTTP ${resp.status}`;
+          throw new Error(`Evolution API retornou HTTP ${resp.status}: ${detail}`);
+        }
+        return parsed;
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+
+    const unwrapInnerMessage = (msgNode: any): any => {
+      let cur = msgNode;
+      for (let depth = 0; depth < 5 && cur && typeof cur === "object"; depth++) {
+        if (cur.ephemeralMessage?.message) {
+          cur = cur.ephemeralMessage.message;
+        } else if (cur.viewOnceMessage?.message) {
+          cur = cur.viewOnceMessage.message;
+        } else if (cur.viewOnceMessageV2?.message) {
+          cur = cur.viewOnceMessageV2.message;
+        } else if (cur.documentWithCaptionMessage?.message) {
+          cur = cur.documentWithCaptionMessage.message;
+        } else {
+          break;
+        }
+      }
+      return cur && typeof cur === "object" ? cur : {};
+    };
+
+    const isDirectPublicMediaUrl = (urlStr?: string): boolean => {
+      if (!urlStr || typeof urlStr !== "string") return false;
+      if (urlStr.startsWith("http://") || urlStr.startsWith("https://")) {
+        return !(
+          urlStr.includes("whatsapp.net") ||
+          urlStr.includes("whatsapp.com") ||
+          urlStr.includes("localhost") ||
+          urlStr.includes("127.0.0.1")
+        );
+      }
+      return false;
+    };
+
+    // Resolve inbox_id padrão para conversas novas criadas pelo histórico (sem alterar conversas existentes)
+    let defaultInboxId: string | null = isValidUuid(params.inboxId) ? String(params.inboxId).trim() : null;
+    if (!defaultInboxId) {
+      try {
+        const { data: instRow } = await supabaseAdmin
+          .from("whatsapp_instances")
+          .select("id")
+          .eq("instance_name", cleanInstance)
+          .limit(1)
+          .maybeSingle();
+
+        if (instRow?.id && isValidUuid(instRow.id)) {
+          const { data: linkedInbox } = await supabaseAdmin
+            .from("inboxes")
+            .select("id")
+            .eq("whatsapp_instance_id", instRow.id)
+            .limit(1)
+            .maybeSingle();
+          if (isValidUuid(linkedInbox?.id)) {
+            defaultInboxId = linkedInbox.id;
+          }
+        }
+      } catch (_) {}
+    }
+    if (!defaultInboxId) {
+      try {
+        const candidateStoreIds = Array.from(new Set([storeId, cleanStoreId].filter(Boolean)));
+        const { data: firstInbox } = await supabaseAdmin
+          .from("inboxes")
+          .select("id")
+          .in("store_id", candidateStoreIds)
+          .order("created_at", { ascending: true })
+          .limit(1)
+          .maybeSingle();
+        if (isValidUuid(firstInbox?.id)) {
+          defaultInboxId = firstInbox.id;
+        }
+      } catch (_) {}
+    }
+
+    // PASSO A: Buscar lista de conversas recentes na Evolution API v2
+    const findChatsRaw = await evoPostJson(
+      `/chat/findChats/${encodeURIComponent(cleanInstance)}`,
+      {},
+      12000
+    );
+
+    const rawChatList: any[] = Array.isArray(findChatsRaw)
+      ? findChatsRaw
+      : Array.isArray(findChatsRaw?.chats)
+        ? findChatsRaw.chats
+        : Array.isArray(findChatsRaw?.records)
+          ? findChatsRaw.records
+          : Array.isArray(findChatsRaw?.data)
+            ? findChatsRaw.data
+            : [];
+
+    const normalizedChatsMap = new Map<string, { remoteJid: string; isGroup: boolean; nameHint: string; sortTs: number }>();
+
+    for (const chat of rawChatList) {
+      if (!chat || typeof chat !== "object") continue;
+
+      const rawJidCandidate = String(
+        chat.remoteJid ||
+        chat.jid ||
+        (typeof chat.id === "string" && chat.id.includes("@") ? chat.id : "") ||
+        chat.lastMessage?.key?.remoteJid ||
+        ""
+      ).trim();
+
+      if (!rawJidCandidate) continue;
+      const lowerJid = rawJidCandidate.toLowerCase();
+      if (
+        lowerJid === "status@broadcast" ||
+        lowerJid.endsWith("@broadcast") ||
+        lowerJid.endsWith("@newsletter")
+      ) {
+        continue;
+      }
+
+      let resolvedJid = rawJidCandidate;
+      if (lowerJid.endsWith("@lid")) {
+        const altJid = String(chat.lastMessage?.key?.remoteJidAlt || chat.remoteJidAlt || "").trim();
+        if (altJid.toLowerCase().endsWith("@s.whatsapp.net")) {
+          resolvedJid = altJid;
+        } else {
+          continue; // Ignora @lid sem número resolvido para não poluir chat_contacts
+        }
+      }
+
+      const isGroup = resolvedJid.endsWith("@g.us");
+      const isPrivate = resolvedJid.endsWith("@s.whatsapp.net");
+      if (!isGroup && !isPrivate) continue;
+
+      if (isPrivate) {
+        const digitsOnly = resolvedJid.split("@")[0].split(":")[0].replace(/\D/g, "");
+        if (digitsOnly.length < 8) continue;
+      }
+
+      const sortTs = Math.max(
+        parseTimestampMs(chat.updatedAt),
+        parseTimestampMs(chat.lastMsgTimestamp),
+        parseTimestampMs(chat.conversationTimestamp),
+        parseTimestampMs(chat.t),
+        parseTimestampMs(chat.lastMessage?.messageTimestamp),
+        parseTimestampMs(chat.lastMessage?.timestamp)
+      );
+
+      const rawNameHint = isGroup
+        ? String(chat.subject || chat.name || "").trim()
+        : String(chat.name || chat.pushName || chat.verifiedName || "").trim();
+
+      const existing = normalizedChatsMap.get(resolvedJid);
+      if (!existing || sortTs > existing.sortTs) {
+        normalizedChatsMap.set(resolvedJid, {
+          remoteJid: resolvedJid,
+          isGroup,
+          nameHint: rawNameHint || existing?.nameHint || "",
+          sortTs,
+        });
+      }
+    }
+
+    const selectedChats = Array.from(normalizedChatsMap.values())
+      .sort((a, b) => b.sortTs - a.sortTs)
+      .slice(0, MAX_CHATS);
+
+    let syncedChats = 0;
+    let syncedMessages = 0;
+    let skippedDuplicates = 0;
+
+    // PASSO B & C: Processa em pequenos lotes de 3 com try/catch individual por conversa
+    const processSingleChat = async (chatItem: { remoteJid: string; isGroup: boolean; nameHint: string; sortTs: number }) => {
+      try {
+        const { remoteJid, isGroup, nameHint } = chatItem;
+        const phone = isGroup
+          ? remoteJid
+          : remoteJid.split("@")[0].split(":")[0].replace(/\D/g, "");
+        if (!phone) return;
+
+        const findMsgsRaw = await evoPostJson(
+          `/chat/findMessages/${encodeURIComponent(cleanInstance)}`,
+          {
+            where: { key: { remoteJid } },
+            limit: MAX_MESSAGES_PER_CHAT,
+            offset: MAX_MESSAGES_PER_CHAT,
+            page: 1,
+          },
+          9000
+        );
+
+        const rawMsgList: any[] = Array.isArray(findMsgsRaw)
+          ? findMsgsRaw
+          : Array.isArray(findMsgsRaw?.messages?.records)
+            ? findMsgsRaw.messages.records
+            : Array.isArray(findMsgsRaw?.messages)
+              ? findMsgsRaw.messages
+              : Array.isArray(findMsgsRaw?.records)
+                ? findMsgsRaw.records
+                : Array.isArray(findMsgsRaw?.data)
+                  ? findMsgsRaw.data
+                  : [];
+
+        interface ParsedHistMsg {
+          externalId: string;
+          fromMe: boolean;
+          senderType: "USER" | "CUSTOMER";
+          content: string;
+          mediaType: string;
+          mediaUrl: string | null;
+          tsMs: number;
+          createdAtIso: string;
+          inboundPushName: string;
+        }
+
+        const parsedMsgs: ParsedHistMsg[] = [];
+        for (const m of rawMsgList) {
+          if (!m || typeof m !== "object") continue;
+          const externalId = String(m.key?.id || m.id || "").trim();
+          if (!externalId) continue;
+
+          if (m.messageStubType === 1 || m.messageStubType === 68) continue;
+
+          const inner = unwrapInnerMessage(m.message || {});
+          if (
+            inner.protocolMessage ||
+            inner.reactionMessage ||
+            m.messageType === "reactionMessage" ||
+            m.messageType === "protocolMessage"
+          ) {
+            continue;
+          }
+
+          let mediaType = "text";
+          let mediaUrl: string | null = null;
+          let text = "";
+
+          if (inner.imageMessage || m.messageType === "imageMessage") {
+            mediaType = "image";
+            const img = inner.imageMessage || {};
+            text = String(img.caption || m.caption || "[Imagem]").trim() || "[Imagem]";
+            if (isDirectPublicMediaUrl(img.url)) mediaUrl = img.url;
+          } else if (inner.audioMessage || m.messageType === "audioMessage") {
+            mediaType = "audio";
+            const aud = inner.audioMessage || {};
+            text = "[Áudio]";
+            if (isDirectPublicMediaUrl(aud.url)) mediaUrl = aud.url;
+          } else if (inner.videoMessage || m.messageType === "videoMessage") {
+            mediaType = "video";
+            const vid = inner.videoMessage || {};
+            text = String(vid.caption || "[Vídeo]").trim() || "[Vídeo]";
+            if (isDirectPublicMediaUrl(vid.url)) mediaUrl = vid.url;
+          } else if (inner.documentMessage || m.messageType === "documentMessage") {
+            mediaType = "document";
+            const doc = inner.documentMessage || {};
+            text = String(doc.fileName || doc.title || "[Documento]").trim() || "[Documento]";
+            if (isDirectPublicMediaUrl(doc.url)) mediaUrl = doc.url;
+          } else if (inner.stickerMessage || m.messageType === "stickerMessage") {
+            mediaType = "sticker";
+            text = "[Figurinha]";
+          } else {
+            mediaType = "text";
+            text = String(
+              inner.conversation ||
+              inner.extendedTextMessage?.text ||
+              inner.buttonsResponseMessage?.selectedDisplayText ||
+              inner.listResponseMessage?.title ||
+              inner.templateButtonReplyMessage?.selectedDisplayText ||
+              m.text ||
+              m.body ||
+              ""
+            ).trim();
+            if (!text) continue; // Pula eventos internos sem texto nem mídia
+          }
+
+          const fromMe = Boolean(m.key?.fromMe ?? m.fromMe ?? false);
+          const rawSenderPush = String(m.pushName || m.verifiedName || "").trim();
+
+          if (isGroup && !fromMe) {
+            const rawParticipant = String(
+              m.key?.participantAlt ||
+              m.key?.participant ||
+              m.participantAlt ||
+              m.participant ||
+              ""
+            ).trim();
+            const participantDigits = rawParticipant.split("@")[0].split(":")[0].replace(/\D/g, "");
+            const senderLabel = rawSenderPush || participantDigits || "Participante";
+            const expectedPrefix = `[${senderLabel}]:`;
+            if (!text.startsWith(expectedPrefix)) {
+              text = `${expectedPrefix} ${text}`.trim();
+            }
+          }
+
+          const tsMs =
+            parseTimestampMs(m.messageTimestamp) ||
+            parseTimestampMs(m.timestamp) ||
+            parseTimestampMs(m.createdAt) ||
+            chatItem.sortTs ||
+            Date.now();
+
+          parsedMsgs.push({
+            externalId,
+            fromMe,
+            senderType: fromMe ? "USER" : "CUSTOMER",
+            content: text,
+            mediaType,
+            mediaUrl,
+            tsMs,
+            createdAtIso: new Date(tsMs).toISOString(),
+            inboundPushName: !fromMe ? rawSenderPush : "",
+          });
+        }
+
+        // Garante limite rígido das 20 mensagens mais recentes e ordena cronologicamente (antiga -> recente)
+        const latestMsgs = parsedMsgs
+          .sort((a, b) => b.tsMs - a.tsMs)
+          .slice(0, MAX_MESSAGES_PER_CHAT)
+          .reverse();
+
+        if (latestMsgs.length === 0) return;
+
+        const newestMsg = latestMsgs[latestMsgs.length - 1];
+        const oldestMsg = latestMsgs[0];
+        const contactId = stringToUuid(`contact_${phone}_${cleanStoreId}`);
+        const convId = stringToUuid(`conv_${phone}_${cleanStoreId}`);
+        const nowIso = new Date().toISOString();
+
+        // 1. Upsert seguro em chat_contacts (respeitando store_id e sem sobrescrever nome real de grupo com pushName)
+        let finalContactName = "";
+        const { data: existingContact } = await supabaseAdmin
+          .from("chat_contacts")
+          .select("id, name")
+          .eq("id", contactId)
+          .maybeSingle();
+
+        if (isGroup) {
+          const currentName = String(existingContact?.name || "").trim();
+          const needsLookup =
+            !currentName ||
+            currentName === remoteJid ||
+            currentName === "Grupo WhatsApp";
+
+          let resolvedSubject = nameHint && nameHint !== remoteJid && nameHint !== "Grupo WhatsApp" ? nameHint : "";
+          if (!resolvedSubject && needsLookup) {
+            try {
+              const groupInfo = await evolutionApiService.fetchGroupInfo(cleanInstance, remoteJid, 3000);
+              if (groupInfo?.subject && groupInfo.subject.trim()) {
+                resolvedSubject = groupInfo.subject.trim();
+              }
+            } catch (_) {}
+          }
+
+          if (existingContact) {
+            if (needsLookup && resolvedSubject) {
+              finalContactName = resolvedSubject;
+              await supabaseAdmin.from("chat_contacts").update({ name: finalContactName }).eq("id", contactId);
+            } else {
+              finalContactName = currentName || "Grupo WhatsApp";
+            }
+          } else {
+            finalContactName = resolvedSubject || "Grupo WhatsApp";
+            await supabaseAdmin.from("chat_contacts").insert([{
+              id: contactId,
+              store_id: cleanStoreId,
+              phone_number: phone,
+              name: finalContactName,
+              created_at: oldestMsg.createdAtIso || nowIso,
+            }]);
+          }
+        } else {
+          const lastInboundName = [...latestMsgs].reverse().find((x) => x.inboundPushName)?.inboundPushName || "";
+          const bestPrivateName = (nameHint && nameHint !== remoteJid ? nameHint : "") || lastInboundName || phone;
+          if (existingContact) {
+            const currentName = String(existingContact.name || "").trim();
+            if (!currentName || currentName === phone) {
+              if (bestPrivateName && bestPrivateName !== currentName) {
+                finalContactName = bestPrivateName;
+                await supabaseAdmin.from("chat_contacts").update({ name: finalContactName }).eq("id", contactId);
+              } else {
+                finalContactName = currentName || phone;
+              }
+            } else {
+              finalContactName = currentName;
+            }
+          } else {
+            finalContactName = bestPrivateName;
+            await supabaseAdmin.from("chat_contacts").insert([{
+              id: contactId,
+              store_id: cleanStoreId,
+              phone_number: phone,
+              name: finalContactName,
+              created_at: oldestMsg.createdAtIso || nowIso,
+            }]);
+          }
+        }
+
+        // 2. Upsert seguro em chat_conversations (sem reabrir conversas finalizadas e sem ativar bot/IA)
+        const { data: existingConv } = await supabaseAdmin
+          .from("chat_conversations")
+          .select("id, status, kanban_stage, stage, last_message_at, last_message_content, unread_count")
+          .eq("id", convId)
+          .maybeSingle();
+
+        if (!existingConv) {
+          const newConvPayload = sanitizeChatConversationPayload({
+            id: convId,
+            store_id: storeId,
+            contact_id: contactId,
+            inbox_id: defaultInboxId,
+            last_message_at: newestMsg.createdAtIso,
+            last_message_content: newestMsg.content.slice(0, 500),
+            unread_count: 0,
+            is_bot_active: false,
+            is_human_controlled: true,
+            status: "human",
+            kanban_stage: "em_atendimento",
+            stage: "em_atendimento",
+            bot_interaction_count: 0,
+            bot_handoff_reason: isGroup ? "GROUP_MANUAL_ONLY" : "HISTORY_SYNC_IMPORT",
+            created_at: oldestMsg.createdAtIso || newestMsg.createdAtIso,
+            updated_at: newestMsg.createdAtIso,
+          });
+
+          const { error: convInsErr } = await supabaseAdmin
+            .from("chat_conversations")
+            .insert([newConvPayload]);
+
+          if (convInsErr && convInsErr.code !== "23505") {
+            console.warn(`[HistorySync] Aviso ao criar conversa ${convId}:`, convInsErr.message);
+            return;
+          }
+        } else {
+          // Conversa já existe: NÃO reabre finalizadas e NÃO altera status/bot; atualiza preview apenas se a mensagem importada for mais recente
+          const existingLastMs = parseTimestampMs(existingConv.last_message_at);
+          if (!existingLastMs || newestMsg.tsMs > existingLastMs) {
+            const updatePayload = sanitizeChatConversationPayload({
+              last_message_at: newestMsg.createdAtIso,
+              last_message_content: newestMsg.content.slice(0, 500),
+              updated_at: newestMsg.createdAtIso,
+            });
+            await supabaseAdmin
+              .from("chat_conversations")
+              .update(updatePayload)
+              .eq("id", convId);
+          }
+        }
+
+        // 3. Inserção deduplicada de cada mensagem preservando created_at original (sem disparar IA nem notificações)
+        let chatHadAnyActivity = false;
+        for (const msgItem of latestMsgs) {
+          const deterministicMsgId = /^[0-9a-f-]{36}$/i.test(msgItem.externalId)
+            ? msgItem.externalId
+            : stringToUuid(`msg_${msgItem.externalId}_${convId}`);
+
+          const alreadyExists = await this.findExistingMessageByRemoteId(
+            convId,
+            msgItem.externalId,
+            deterministicMsgId
+          );
+
+          if (alreadyExists) {
+            skippedDuplicates++;
+            continue;
+          }
+
+          const insertRes = await this.safeInsertChatMessage({
+            id: deterministicMsgId,
+            conversation_id: convId,
+            sender_type: msgItem.senderType,
+            content: msgItem.content,
+            media_url: msgItem.mediaUrl,
+            media_type: msgItem.mediaType,
+            remote_id: msgItem.externalId,
+            message_ack: msgItem.fromMe ? "SENT" : undefined,
+            is_private: false,
+            created_at: msgItem.createdAtIso,
+          });
+
+          if (insertRes.duplicate) {
+            skippedDuplicates++;
+          } else if (insertRes.inserted) {
+            syncedMessages++;
+            chatHadAnyActivity = true;
+            rememberRemoteKeyMapping(convId, msgItem.externalId, deterministicMsgId);
+          }
+        }
+
+        if (chatHadAnyActivity || !existingConv) {
+          syncedChats++;
+        }
+      } catch (chatErr: any) {
+        console.warn(`[HistorySync] Falha isolada ao sincronizar conversa ${chatItem.remoteJid}:`, chatErr?.message || chatErr);
+      }
+    };
+
+    for (let i = 0; i < selectedChats.length; i += BATCH_SIZE) {
+      const batch = selectedChats.slice(i, i + BATCH_SIZE);
+      await Promise.all(batch.map((c) => processSingleChat(c)));
+    }
+
+    console.log(
+      `[HistorySync] ✅ Sincronização sob demanda concluída para loja "${storeId}" (instância "${cleanInstance}"): ` +
+      `syncedChats=${syncedChats}, syncedMessages=${syncedMessages}, skippedDuplicates=${skippedDuplicates}`
+    );
+
+    return {
+      syncedChats,
+      syncedMessages,
+      skippedDuplicates,
+    };
+  }
 }
 
 export const chatStore = new ChatStore();
