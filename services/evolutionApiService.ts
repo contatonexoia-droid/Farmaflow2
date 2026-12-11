@@ -545,6 +545,77 @@ export class EvolutionApiService {
   }
 
   /**
+   * Formata o destinatário para a Evolution API preservando JIDs de grupo (@g.us) integralmente
+   * e mantendo 100% o comportamento atual (apenas dígitos) para contatos individuais.
+   */
+  private formatRecipientNumber(phoneNumber: string): string {
+    const raw = String(phoneNumber || "").trim();
+    if (raw.endsWith("@g.us")) {
+      return raw;
+    }
+    return raw.replace(/\D/g, "");
+  }
+
+  /**
+   * Busca informações de um grupo WhatsApp (subject/nome) via Evolution API v2
+   * com timeout curto e fallback seguro (nunca lança exceção).
+   */
+  public async fetchGroupInfo(
+    instanceName: string,
+    groupJid: string,
+    timeoutMs: number = 3500
+  ): Promise<{ subject?: string; id?: string; desc?: string } | null> {
+    try {
+      const cleanInstance = String(instanceName || "").trim();
+      const cleanGroupJid = String(groupJid || "").trim();
+      if (!cleanInstance || !cleanGroupJid || !cleanGroupJid.endsWith("@g.us")) {
+        return null;
+      }
+      if (/^[0-9a-f-]{36}$/i.test(cleanInstance)) {
+        return null;
+      }
+
+      const { url, key: apiKeyToUse } = await this.getInstanceConfig(cleanInstance);
+      const targetUrl = `${url}/group/findGroupInfos/${encodeURIComponent(cleanInstance)}?groupJid=${encodeURIComponent(cleanGroupJid)}`;
+
+      const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+      try {
+        const response = await fetch(targetUrl, {
+          method: "GET",
+          headers: {
+            "Content-Type": "application/json",
+            "apikey": apiKeyToUse,
+          },
+          ...(controller ? { signal: controller.signal } : {}),
+        });
+        if (timer) clearTimeout(timer);
+        if (!response.ok) {
+          return null;
+        }
+        const data: any = await response.json().catch(() => null);
+        const info = Array.isArray(data) ? data[0] : (data?.group || data?.data || data);
+        const subject = typeof info?.subject === "string" ? info.subject.trim() : "";
+        if (subject) {
+          return {
+            subject,
+            id: info?.id || cleanGroupJid,
+            desc: typeof info?.desc === "string" ? info.desc : undefined,
+          };
+        }
+        return null;
+      } catch (err: any) {
+        if (timer) clearTimeout(timer);
+        console.warn(`[EvolutionAPI] Aviso não-bloqueante ao buscar nome do grupo ${cleanGroupJid}:`, err?.message || err);
+        return null;
+      }
+    } catch (outerErr: any) {
+      console.warn(`[EvolutionAPI] Fallback seguro em fetchGroupInfo:`, outerErr?.message || outerErr);
+      return null;
+    }
+  }
+
+  /**
    * Envia uma mensagem de texto simples via Evolution API com tratamento completo de erros e logs.
    * Suporta chamada posicional (instanceName, phone, text, options) ou com objeto ({ number, text, linkPreview, ... }).
    */
@@ -590,7 +661,7 @@ export class EvolutionApiService {
       options = fourthParam;
     }
 
-    const cleanNumber = String(phoneNumber || "").replace(/\D/g, "");
+    const cleanNumber = this.formatRecipientNumber(phoneNumber);
     if (!cleanNumber) {
       const err = `Número de telefone inválido ou vazio: "${phoneNumber}"`;
       console.error(`[EvolutionAPI] [ERRO EVOLUTION] Falha ao disparar mensagem para o WhatsApp: ${err}`);
@@ -693,7 +764,7 @@ export class EvolutionApiService {
     presence: "composing" | "recording" | "available" | "unavailable" = "composing",
     delay: number = 1200
   ): Promise<{ success: boolean; data?: any; error?: string }> {
-    const cleanNumber = String(phoneNumber || "").replace(/\D/g, "");
+    const cleanNumber = this.formatRecipientNumber(phoneNumber);
     if (!cleanNumber) {
       return { success: false, error: "Número inválido" };
     }
@@ -742,7 +813,7 @@ export class EvolutionApiService {
     buttonUrl: string,
     footer?: string
   ): Promise<{ success: boolean; data?: any; error?: string; status?: number; isFallback?: boolean }> {
-    const cleanNumber = String(phoneNumber || "").replace(/\D/g, "");
+    const cleanNumber = this.formatRecipientNumber(phoneNumber);
     if (!cleanNumber) {
       const err = `Número de telefone inválido ou vazio: "${phoneNumber}"`;
       console.error(`[EvolutionAPI] [ERRO EVOLUTION] Falha ao disparar sendInteractive: ${err}`);
@@ -931,7 +1002,7 @@ export class EvolutionApiService {
       };
     }
 
-    const cleanNumber = phoneNumber.replace(/\D/g, "");
+    const cleanNumber = this.formatRecipientNumber(phoneNumber);
     if (!instanceName || !cleanNumber || !audio) {
       const err = `Parâmetros inválidos para sendWhatsAppAudio: instance="${instanceName}", number="${cleanNumber}", audioPresent=${Boolean(audio)}`;
       console.error(`[EvolutionAPI] ${err}`);
@@ -1061,7 +1132,7 @@ export class EvolutionApiService {
     caption: string = "",
     fileName?: string
   ): Promise<{ success: boolean; data?: any; error?: string; status?: number }> {
-    const cleanNumber = String(phoneNumber || "").replace(/\D/g, "");
+    const cleanNumber = this.formatRecipientNumber(phoneNumber);
     if (!instanceName || !cleanNumber || !mediaUrlOrBase64) {
       return { success: false, error: "Parâmetros inválidos para sendMediaMessage" };
     }

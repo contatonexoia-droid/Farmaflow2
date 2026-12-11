@@ -561,7 +561,9 @@ export const ChatCentral = ({
 
   const getContactCacheKey = (conv: any): string => {
     if (!conv) return '';
-    const rawPhone = String(conv.contact?.phone_number || '').replace(/\D/g, '');
+    const rawContactPhone = String(conv.contact?.phone_number || '').trim();
+    if (rawContactPhone.endsWith('@g.us')) return `group_${rawContactPhone}`;
+    const rawPhone = rawContactPhone.replace(/\D/g, '');
     if (rawPhone) return `phone_${rawPhone}`;
     if (conv.contact?.id) return `contact_${conv.contact.id}`;
     return `conv_${conv.id}`;
@@ -5217,6 +5219,10 @@ export const ChatCentral = ({
               {displayedConversations.map((conv) => {
                 const convSlaAlert = computeConversationSlaAlert(conv, nowTs, slaSettings);
                 const inboxName = inboxes.find((i) => i.id === conv.inbox_id)?.name || 'Geral';
+                const isGroup = Boolean(
+                  conv.contact?.phone_number &&
+                  String(conv.contact.phone_number).trim().endsWith('@g.us')
+                );
                 const contactDisplayName =
                   conv.contact?.name || conv.contact?.phone_number || 'Cliente';
                 const isSelected = selectedConversation?.id === conv.id;
@@ -5258,13 +5264,26 @@ export const ChatCentral = ({
                     <div className="flex-1 min-w-0">
                       {/* Linha 1: Nome em destaque + Horário à direita */}
                       <div className="flex items-center justify-between gap-2">
-                        <span
-                          className={`font-semibold text-[14px] truncate ${
-                            isDarkTheme ? 'text-[#e9edef]' : 'text-[#111b21]'
-                          }`}
-                        >
-                          {contactDisplayName}
-                        </span>
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span
+                            className={`font-semibold text-[14px] truncate ${
+                              isDarkTheme ? 'text-[#e9edef]' : 'text-[#111b21]'
+                            }`}
+                          >
+                            {contactDisplayName}
+                          </span>
+                          {isGroup && (
+                            <span
+                              className={`text-[9px] font-bold px-1.5 py-0.5 rounded shrink-0 ${
+                                isDarkTheme
+                                  ? 'bg-[#00a884]/20 text-[#00a884] border border-[#00a884]/30'
+                                  : 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                              }`}
+                            >
+                              Grupo
+                            </span>
+                          )}
+                        </div>
                         <span
                           className={`text-[11px] shrink-0 ${
                             conv.unread_count > 0
@@ -5469,6 +5488,17 @@ export const ChatCentral = ({
                         >
                           {selectedConversation.contact?.name}
                         </h3>
+                        {String(selectedConversation.contact?.phone_number || '').trim().endsWith('@g.us') && (
+                          <span
+                            className={`text-[9px] font-bold px-1.5 py-0.5 rounded shrink-0 ${
+                              isDarkTheme
+                                ? 'bg-[#00a884]/20 text-[#00a884] border border-[#00a884]/30'
+                                : 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                            }`}
+                          >
+                            Grupo
+                          </span>
+                        )}
                         {selectedConversation.labels &&
                           selectedConversation.labels.map((lbl: any) => (
                             <span

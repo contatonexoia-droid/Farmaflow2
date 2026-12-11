@@ -1578,22 +1578,33 @@ class ChatStore {
 
     // Robust extraction for Evolution API and other providers
     let fromMe = Boolean(msg.key?.fromMe ?? msg.fromMe ?? false);
-    const remoteJid = msg.key?.remoteJid || msg.remoteJid || msg.sender || msg.participant || "";
-    
-    if (!remoteJid || remoteJid.includes("@g.us") || remoteJid === "status@broadcast") {
+    const rawRemoteJid = String(msg.key?.remoteJid || msg.remoteJid || msg.sender || msg.participant || "").trim();
+    const remoteJid = rawRemoteJid;
+
+    if (!remoteJid || remoteJid === "status@broadcast") {
        if (!remoteJid) console.error('[WEBHOOK EXTRACT ERROR] No remoteJid found in message:', JSON.stringify(msg, null, 2));
        return null;
     }
 
-    // Evolution API multi-device format often includes a colon, e.g., 5511988887777:2@s.whatsapp.net
-    let phone = remoteJid.replace("@s.whatsapp.net", "").replace("@g.us", "");
-    if (phone.includes(":")) {
-      phone = phone.split(":")[0];
-    }
-    // Garante que a string do telefone só contenha números
-    phone = phone.replace(/\D/g, "");
+    const isGroup = Boolean(remoteJid && remoteJid.endsWith("@g.us"));
 
-    const pushName = msg.pushName || msg.verifiedName || phone || "Contato WhatsApp";
+    let phone = "";
+    if (isGroup) {
+      // Grupos WhatsApp: preserva integralmente o JID completo com @g.us (sem strip de dígitos nem normalização DDI/DDD)
+      phone = remoteJid;
+    } else {
+      // Evolution API multi-device format often includes a colon, e.g., 5511988887777:2@s.whatsapp.net
+      phone = remoteJid.replace("@s.whatsapp.net", "").replace("@g.us", "");
+      if (phone.includes(":")) {
+        phone = phone.split(":")[0];
+      }
+      // Garante que a string do telefone só contenha números
+      phone = phone.replace(/\D/g, "");
+    }
+
+    const pushName = isGroup
+      ? "Grupo WhatsApp"
+      : (msg.pushName || msg.verifiedName || phone || "Contato WhatsApp");
     
     // Extração estruturada de Mídia e Texto (Evolution API v2)
     const rawMsg = msg.message || msg.data?.message || msg.data || {};
@@ -1769,11 +1780,34 @@ class ChatStore {
     }
 
     // Apenas considera fromMe se o WhatsApp marcou key.fromMe = true ou se o telefone emissor for o próprio número da instância
-    if (instancePhoneNumber && phone && phone === instancePhoneNumber) {
+    if (!isGroup && instancePhoneNumber && phone && phone === instancePhoneNumber) {
       fromMe = true;
     }
 
-    console.log('[PAYLOAD EXTRAÍDO COM SUCESSO]:', { phone, pushName, text: typeof text === 'string' ? text.slice(0, 60) : '', fromMe, instanceName });
+    // Em grupos WhatsApp, identifica visualmente o remetente no conteúdo salvo (sem alterar schema de chat_messages)
+    if (isGroup && !fromMe) {
+      const rawSenderPushName = String(msg.pushName || msg.verifiedName || "").trim();
+      const rawParticipant = String(
+        msg.key?.participantAlt ||
+        msg.key?.participant ||
+        msg.participantAlt ||
+        msg.participant ||
+        msg.sender ||
+        ""
+      ).trim();
+      const cleanParticipantDigits = rawParticipant
+        .split("@")[0]
+        .split(":")[0]
+        .replace(/\D/g, "");
+      const groupSenderLabel = rawSenderPushName || cleanParticipantDigits || "Participante";
+      const safeTextStr = typeof text === "string" ? text : String(text || "");
+      const expectedPrefix = `[${groupSenderLabel}]:`;
+      if (!safeTextStr.startsWith(expectedPrefix)) {
+        text = `${expectedPrefix} ${safeTextStr}`.trim();
+      }
+    }
+
+    console.log('[PAYLOAD EXTRAÍDO COM SUCESSO]:', { phone, isGroup, pushName, text: typeof text === 'string' ? text.slice(0, 60) : '', fromMe, instanceName });
 
     const now = new Date().toISOString();
 
@@ -1797,7 +1831,50 @@ class ChatStore {
         .eq("id", contactId)
         .maybeSingle();
 
-      if (existingContact) {
+      if (isGroup) {
+        // Grupos: NUNCA sobrescreve nome do grupo com pushName do remetente.
+        const currentStoredName = String(existingContact?.name || "").trim();
+        const needsGroupSubjectLookup =
+          !existingContact ||
+          !currentStoredName ||
+          currentStoredName === remoteJid ||
+          currentStoredName === "Grupo WhatsApp";
+
+        let resolvedGroupSubject: string | null = null;
+        if (needsGroupSubjectLookup) {
+          const targetInstForGroup = instanceName || instanceNameFromDb;
+          if (targetInstForGroup) {
+            try {
+              const groupInfo = await evolutionApiService.fetchGroupInfo(targetInstForGroup, remoteJid, 3500);
+              if (groupInfo?.subject && groupInfo.subject.trim()) {
+                resolvedGroupSubject = groupInfo.subject.trim();
+              }
+            } catch (grpErr: any) {
+              console.warn(`[ChatStore] Aviso não-bloqueante ao buscar subject do grupo ${remoteJid}:`, grpErr?.message || grpErr);
+            }
+          }
+        }
+
+        if (existingContact) {
+          if (resolvedGroupSubject && needsGroupSubjectLookup) {
+            finalContactName = resolvedGroupSubject;
+            await supabaseAdmin.from("chat_contacts").update({
+              name: finalContactName,
+            }).eq("id", contactId);
+          } else {
+            finalContactName = currentStoredName || "Grupo WhatsApp";
+          }
+        } else {
+          finalContactName = resolvedGroupSubject || "Grupo WhatsApp";
+          await supabaseAdmin.from("chat_contacts").insert([{
+            id: contactId,
+            store_id: cleanStoreId,
+            phone_number: phone,
+            name: finalContactName,
+            created_at: now
+          }]);
+        }
+      } else if (existingContact) {
         // Se for uma mensagem enviada por mim ou não tiver pushName novo útil, mantenha o nome existente.
         if (fromMe || !msg.pushName) {
           finalContactName = existingContact.name;
@@ -2116,6 +2193,15 @@ class ChatStore {
       finalStatus = "bot";
     }
 
+    // Trava absoluta para grupos (@g.us): atendimento 100% manual, nunca ativa bot nem fluxo de pedido Webloja
+    if (isGroup) {
+      isWeblojaOrder = false;
+      isBotActive = false;
+      isHuman = true;
+      finalStage = "em_atendimento";
+      finalStatus = "human";
+    }
+
     const conv: ChatConversation = {
       id: convId,
       store_id: storeId,
@@ -2127,7 +2213,7 @@ class ChatStore {
       kanban_stage: finalStage,
       stage: finalStage,
       bot_interaction_count: (wasReopened || isWeblojaOrder || isNewSessionAfterInactivity) ? 0 : (convInfo?.bot_interaction_count || 0),
-      bot_handoff_reason: isWeblojaOrder ? "WEBLOJA_ORDER_RECEIVED" : ((fromMe && !isBotEcho && isHuman) ? "HUMAN_OPERATOR_MESSAGE" : (wasReopened ? null : (convInfo?.bot_handoff_reason || null))),
+      bot_handoff_reason: isGroup ? "GROUP_MANUAL_ONLY" : (isWeblojaOrder ? "WEBLOJA_ORDER_RECEIVED" : ((fromMe && !isBotEcho && isHuman) ? "HUMAN_OPERATOR_MESSAGE" : (wasReopened ? null : (convInfo?.bot_handoff_reason || null)))),
       bot_handoff_at: (isWeblojaOrder || (fromMe && !isBotEcho && isHuman)) ? now : (wasReopened ? null : (convInfo?.bot_handoff_at || null)),
       assigned_user_id: wasReopened ? null : (isHuman ? (convInfo?.assigned_user_id || null) : (convInfo?.assigned_user_id || null)),
       last_message_at: now,
@@ -2154,13 +2240,13 @@ class ChatStore {
           unread_count: newUnreadCount,
           updated_at: now,
           created_at: now,
-          is_bot_active: isWeblojaOrder ? false : (fromMe ? isBotEcho : true),
-          is_human_controlled: isWeblojaOrder ? true : (fromMe ? !isBotEcho : false),
-          status: isWeblojaOrder ? "em_separacao" : (fromMe && !isBotEcho ? "human_takeover" : "bot"),
-          kanban_stage: isWeblojaOrder ? "saiu_entrega" : (fromMe && !isBotEcho ? "em_atendimento" : "ia_atendendo"),
-          stage: isWeblojaOrder ? "saiu_entrega" : (fromMe && !isBotEcho ? "em_atendimento" : "ia_atendendo"),
+          is_bot_active: isGroup ? false : (isWeblojaOrder ? false : (fromMe ? isBotEcho : true)),
+          is_human_controlled: isGroup ? true : (isWeblojaOrder ? true : (fromMe ? !isBotEcho : false)),
+          status: isGroup ? "human" : (isWeblojaOrder ? "em_separacao" : (fromMe && !isBotEcho ? "human_takeover" : "bot")),
+          kanban_stage: isGroup ? "em_atendimento" : (isWeblojaOrder ? "saiu_entrega" : (fromMe && !isBotEcho ? "em_atendimento" : "ia_atendendo")),
+          stage: isGroup ? "em_atendimento" : (isWeblojaOrder ? "saiu_entrega" : (fromMe && !isBotEcho ? "em_atendimento" : "ia_atendendo")),
           bot_interaction_count: 0,
-          bot_handoff_reason: isWeblojaOrder ? "WEBLOJA_ORDER_RECEIVED" : (fromMe && !isBotEcho ? "HUMAN_OPERATOR_MESSAGE" : null),
+          bot_handoff_reason: isGroup ? "GROUP_MANUAL_ONLY" : (isWeblojaOrder ? "WEBLOJA_ORDER_RECEIVED" : (fromMe && !isBotEcho ? "HUMAN_OPERATOR_MESSAGE" : null)),
           bot_handoff_at: (isWeblojaOrder || (fromMe && !isBotEcho)) ? now : null
         };
 
@@ -2235,7 +2321,16 @@ class ChatStore {
           convUpdateData.inbox_id = effectiveInboxId;
         }
 
-        if (isWeblojaOrder) {
+        if (isGroup) {
+          convUpdateData.is_bot_active = false;
+          convUpdateData.is_human_controlled = true;
+          convUpdateData.status = "human";
+          convUpdateData.kanban_stage = "em_atendimento";
+          convUpdateData.stage = "em_atendimento";
+          if (wasReopened) {
+            convUpdateData.assigned_user_id = null;
+          }
+        } else if (isWeblojaOrder) {
           convUpdateData.kanban_stage = "saiu_entrega";
           convUpdateData.stage = "saiu_entrega";
           convUpdateData.status = "em_separacao";
@@ -2439,6 +2534,85 @@ class ChatStore {
   }
 
   /**
+   * Atualiza ou cria o nome (subject) de um grupo WhatsApp (@g.us) em chat_contacts
+   * ao receber eventos GROUPS_UPSERT / GROUPS_UPDATE da Evolution API.
+   */
+  public async upsertGroupSubject(
+    storeId: string,
+    groupJid: string,
+    subject: string
+  ): Promise<boolean> {
+    try {
+      const cleanStoreId = typeof storeId === "string" ? storeId.trim().replace(/^store_/, "") : "";
+      const cleanJid = String(groupJid || "").trim();
+      const cleanSubject = String(subject || "").trim();
+      if (!cleanStoreId || !cleanJid.endsWith("@g.us") || !cleanSubject) {
+        return false;
+      }
+
+      const contactId = stringToUuid(`contact_${cleanJid}_${cleanStoreId}`);
+      const now = new Date().toISOString();
+
+      const { data: existingContact } = await supabaseAdmin
+        .from("chat_contacts")
+        .select("id, name")
+        .eq("id", contactId)
+        .maybeSingle();
+
+      if (existingContact) {
+        if (String(existingContact.name || "").trim() !== cleanSubject) {
+          await supabaseAdmin
+            .from("chat_contacts")
+            .update({ name: cleanSubject })
+            .eq("id", contactId);
+        }
+      } else {
+        const { data: byPhone } = await supabaseAdmin
+          .from("chat_contacts")
+          .select("id, name")
+          .eq("store_id", cleanStoreId)
+          .eq("phone_number", cleanJid)
+          .limit(1)
+          .maybeSingle();
+
+        if (byPhone?.id) {
+          if (String(byPhone.name || "").trim() !== cleanSubject) {
+            await supabaseAdmin
+              .from("chat_contacts")
+              .update({ name: cleanSubject })
+              .eq("id", byPhone.id);
+          }
+        } else {
+          await supabaseAdmin.from("chat_contacts").insert([{
+            id: contactId,
+            store_id: cleanStoreId,
+            phone_number: cleanJid,
+            name: cleanSubject,
+            created_at: now,
+          }]);
+        }
+      }
+
+      const memContact = this.contacts.find(
+        (c) => c.id === contactId || (c.store_id === cleanStoreId && c.phone_number === cleanJid)
+      );
+      if (memContact) {
+        memContact.name = cleanSubject;
+      }
+      for (const conv of this.conversations) {
+        if (conv.contact && (conv.contact.id === contactId || conv.contact.phone_number === cleanJid)) {
+          conv.contact.name = cleanSubject;
+        }
+      }
+
+      return true;
+    } catch (err: any) {
+      console.warn(`[ChatStore] Aviso não-bloqueante em upsertGroupSubject (${groupJid}):`, err?.message || err);
+      return false;
+    }
+  }
+
+  /**
    * Processa evento ou payload de reação (messages.reaction ou reactionMessage)
    */
   public async processMessageReaction(
@@ -2478,11 +2652,18 @@ class ChatStore {
       return null;
     }
 
-    let phone = remoteJid.replace("@s.whatsapp.net", "").replace("@g.us", "");
-    if (phone.includes(":")) {
-      phone = phone.split(":")[0];
+    const trimmedRemoteJid = String(remoteJid || "").trim();
+    const isGroupReaction = trimmedRemoteJid.endsWith("@g.us");
+    let phone = "";
+    if (isGroupReaction) {
+      phone = trimmedRemoteJid;
+    } else {
+      phone = trimmedRemoteJid.replace("@s.whatsapp.net", "").replace("@g.us", "");
+      if (phone.includes(":")) {
+        phone = phone.split(":")[0];
+      }
+      phone = phone.replace(/\D/g, "");
     }
-    phone = phone.replace(/\D/g, "");
 
     const convId = phone ? stringToUuid(`conv_${phone}_${cleanStoreId}`) : null;
     const deterministicMsgUuid = convId ? stringToUuid(`msg_${targetMsgKeyId}_${convId}`) : null;
@@ -2715,7 +2896,9 @@ class ChatStore {
       });
       const targetInstance = resolvedInst?.instance_name || null;
       if (targetInstance && phoneToSend && remoteMsgId) {
-        const cleanJid = `${phoneToSend.replace(/\D/g, '')}@s.whatsapp.net`;
+        const cleanJid = String(phoneToSend).trim().endsWith("@g.us")
+          ? String(phoneToSend).trim()
+          : `${phoneToSend.replace(/\D/g, '')}@s.whatsapp.net`;
         evolutionApiService.sendReaction(targetInstance, {
           remoteJid: cleanJid,
           id: remoteMsgId,
@@ -3648,15 +3831,21 @@ class ChatStore {
     const candidateStoreIds = cleanStoreId ? await resolveStoreCandidateIds(cleanStoreId) : [];
 
     const rawJid = String(opts?.remoteJid || "").trim();
-    const isLidOrGroup = rawJid.includes("@lid") || rawJid.includes("@g.us");
-    let phone = rawJid
-      .replace("@s.whatsapp.net", "")
-      .replace("@g.us", "")
-      .replace("@lid", "");
-    if (phone.includes(":")) phone = phone.split(":")[0];
-    phone = phone.replace(/\D/g, "");
+    const isGroupRevoke = rawJid.endsWith("@g.us");
+    const isLid = rawJid.includes("@lid");
+    let phone = "";
+    if (isGroupRevoke) {
+      phone = rawJid;
+    } else {
+      phone = rawJid
+        .replace("@s.whatsapp.net", "")
+        .replace("@g.us", "")
+        .replace("@lid", "");
+      if (phone.includes(":")) phone = phone.split(":")[0];
+      phone = phone.replace(/\D/g, "");
+    }
 
-    const convId = !isLidOrGroup && phone && cleanStoreId ? stringToUuid(`conv_${phone}_${cleanStoreId}`) : null;
+    const convId = !isLid && phone && cleanStoreId ? stringToUuid(`conv_${phone}_${cleanStoreId}`) : null;
     const deterministicUuid = convId ? stringToUuid(`msg_${cleanKey}_${convId}`) : null;
 
     const buildMatchOrParts = (includeDetUuid: string | null): string[] => {

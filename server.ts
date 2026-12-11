@@ -21346,6 +21346,9 @@ function getSaoPauloDateString(dateInput: Date | string = new Date()): string {
 // Helper function to handle daily welcome messages for first message of the day
 async function handleDailyWelcomeMessage(storeId: string, conversation: any, instanceName?: string, incomingText?: string): Promise<boolean> {
   try {
+    if (String(conversation?.contact?.phone_number || "").trim().endsWith("@g.us")) {
+      return false;
+    }
     const rawId = String(storeId || '').trim();
     const cleanStoreId = rawId.replace(/^store_/, '').replace(/^inbox_/, '').replace(/^tenant_/, '');
     const cleanInst = instanceName ? instanceName.replace(/^store_/, '').replace(/^inbox_/, '') : '';
@@ -21777,6 +21780,9 @@ function isConversationHumanOrPaused(
   isWeblojaOrder = false
 ): boolean {
   if (!conversation) return false;
+  if (String(conversation?.contact?.phone_number || "").trim().endsWith("@g.us")) {
+    return true;
+  }
   const convStatusLower = String(conversation.status || "").toLowerCase();
   const convStageLower = String(
     conversation.kanban_stage || conversation.stage || ""
@@ -21969,6 +21975,14 @@ app.post("/api/v1/chat/webhook", requireChatEnabled, async (req, res) => {
       eventName === "send.message" ||
       eventName === "send-message";
 
+    const isGroupsUpsertEvent =
+      eventNameUpper === "GROUPS_UPSERT" ||
+      eventName === "groups.upsert" ||
+      eventName === "groups-upsert" ||
+      eventNameUpper === "GROUPS_UPDATE" ||
+      eventName === "groups.update" ||
+      eventName === "groups-update";
+
     const isReactionEvent = (
       eventName.includes("reaction") ||
       eventNameUpper.includes("REACTION") ||
@@ -22098,7 +22112,7 @@ app.post("/api/v1/chat/webhook", requireChatEnabled, async (req, res) => {
         seen.add(cleanTargetId);
 
         const jid = item?.remoteJid ? String(item.remoteJid).trim() : null;
-        if (jid && (jid.includes("@g.us") || jid === "status@broadcast")) continue;
+        if (jid && jid === "status@broadcast") continue;
 
         targetIds.push(cleanTargetId);
         const revokeRes = await chatStore.processMessageRevoke(params.storeId, cleanTargetId, {
@@ -22114,6 +22128,37 @@ app.post("/api/v1/chat/webhook", requireChatEnabled, async (req, res) => {
       );
       return { revokedCount, targetIds };
     };
+
+    if (isGroupsUpsertEvent) {
+      try {
+        const grpStoreId = await resolveWebhookStoreIdQuick();
+        const rawGroups = Array.isArray(data)
+          ? data
+          : Array.isArray(data?.groups)
+            ? data.groups
+            : [data];
+        let updatedGroupsCount = 0;
+        if (grpStoreId) {
+          for (const g of rawGroups) {
+            if (!g || typeof g !== "object") continue;
+            const grpJid = String(g.id || g.remoteJid || g.jid || "").trim();
+            const grpSubject = String(g.subject || g.name || "").trim();
+            if (grpJid.endsWith("@g.us") && grpSubject) {
+              const updated = await chatStore.upsertGroupSubject(grpStoreId, grpJid, grpSubject);
+              if (updated) updatedGroupsCount++;
+            }
+          }
+        }
+        return res.status(200).json({
+          success: true,
+          handled: "groups_upsert",
+          updatedGroupsCount,
+        });
+      } catch (grpUpsertErr: any) {
+        console.warn("[WEBHOOK][GROUPS_UPSERT] Aviso não-bloqueante ao sincronizar nome de grupo:", grpUpsertErr?.message || grpUpsertErr);
+        return res.status(200).json({ success: true, handled: "groups_upsert_fallback" });
+      }
+    }
 
     if (isMessagesDeleteEvent) {
       const delStoreId = await resolveWebhookStoreIdQuick();
@@ -22488,8 +22533,9 @@ app.post("/api/v1/chat/webhook", requireChatEnabled, async (req, res) => {
         }
 
         batchHadNonRevoke = true;
-        const remoteJid = msg.key?.remoteJid || msg.remoteJid || msg.sender || msg.participant || "";
-        if (!remoteJid || remoteJid.includes("@g.us") || remoteJid === "status@broadcast") continue; // Ignora mensagens de grupo e status
+        const remoteJid = String(msg.key?.remoteJid || msg.remoteJid || msg.sender || msg.participant || "").trim();
+        if (!remoteJid || remoteJid === "status@broadcast") continue; // Ignora status
+        const isGroup = Boolean(remoteJid && remoteJid.endsWith("@g.us"));
 
         const text = msg.message?.conversation || 
                      msg.message?.extendedTextMessage?.text || 
@@ -22548,7 +22594,7 @@ app.post("/api/v1/chat/webhook", requireChatEnabled, async (req, res) => {
         // Interceptação silenciosa de resposta de avaliação CSAT (1 a 5):
         // Se houver pesquisa CSAT 'pending' ativa para este cliente/loja e ele responder nota 1..5,
         // grava a nota, envia agradecimento e encerra o processamento SEM reabrir a conversa e SEM acionar IA.
-        if (!fromMe && !isReactionEvent) {
+        if (!fromMe && !isReactionEvent && !isGroup) {
           try {
             const csatIntercept = await interceptWebhookCsatReplyIfPending(supabaseAdmin, {
               storeId,
@@ -22603,7 +22649,7 @@ app.post("/api/v1/chat/webhook", requireChatEnabled, async (req, res) => {
               }
 
               // Se for pedido finalizado da Loja Online, emite evento de movimentação automática para "saiu_entrega" (Em Separação / Delivery)
-              if (isWeblojaOrder) {
+              if (!isGroup && isWeblojaOrder) {
                 console.log(`[WEBHOOK - WEBLOJA ORDER] 🛒 Pedido da loja online detectado na conversa ${conversation.id}. Emitindo evento de movimentação para "saiu_entrega" (Em Separação / Delivery) e desativando IA.`);
                 realtimeHub.broadcastToStore(storeId, "conversation_stage_changed", {
                   conversationId: conversation.id,
@@ -22661,6 +22707,15 @@ app.post("/api/v1/chat/webhook", requireChatEnabled, async (req, res) => {
             }
 
             if (!fromMe) {
+              // TRAVA ABSOLUTA DE GRUPOS (@g.us): Bloqueia IA, boas-vindas, CSAT, transcrição, presença e qualquer automação
+              if (isGroup) {
+                console.log(`[WEBHOOK - GUARD] 👥 Grupo WhatsApp (${remoteJid}): atendimento 100% manual. IA, boas-vindas, CSAT e automações bloqueadas.`);
+                if (!res.headersSent) {
+                  return res.status(200).json({ success: true, handled: "group_manual_only" });
+                }
+                continue;
+              }
+
               // Log de Diagnóstico
               console.log(`[Webhook Message] Recebida msg de ${remoteJid}. is_bot_active: ${conversation.is_bot_active}, is_human_controlled: ${conversation.is_human_controlled}, is_webloja_order: ${isWeblojaOrder}, aiEnabled: ${tenantAutomation.aiEnabled}, welcomeEnabled: ${tenantAutomation.welcomeEnabled}`);
 
@@ -23037,6 +23092,13 @@ app.post("/api/v1/chat/webhook", requireChatEnabled, async (req, res) => {
                 return res.status(200).json({ success: false, error: aiErr.message });
               }
             } else {
+              if (isGroup) {
+                console.log(`[WEBHOOK GROUP OUTBOUND] 👥 Mensagem enviada para grupo WhatsApp ${remoteJid} registrada em modo 100% manual.`);
+                if (!res.headersSent) {
+                  return res.status(200).json({ success: true, handled: "group_human_message_recorded" });
+                }
+                continue;
+              }
               // BLINDAGEM ANTI-ECO (mensagens com fromMe === true)
               const msgKeyId = msg.key?.id || msg.id;
               const echoText = String(effectiveText || text || "");
