@@ -3,9 +3,100 @@ import fs from "fs";
 import path from "path";
 import crypto from "crypto";
 import { inboxStore } from "./inboxStore.js";
-import { evolutionApiService, resolveStoreCandidateIds } from "./evolutionApiService.js";
+import { evolutionApiService, resolveStoreCandidateIds, type EvolutionContactInfo } from "./evolutionApiService.js";
 import { isWeblojaOrderMessage, isBotSentOrEcho, registerBotSentMessage, botSentMessageIds } from "./botHandoffManager.js";
 import { realtimeHub } from "./realtimeHub.js";
+
+function isReadableContactLabel(candidate?: string | null, rawJidOrPhone?: string | null): boolean {
+  const clean = String(candidate || "").trim();
+  if (!clean) return false;
+  const lower = clean.toLowerCase();
+  if (lower.endsWith("@lid") || lower.endsWith("@s.whatsapp.net") || lower.endsWith("@g.us")) {
+    return false;
+  }
+  if (lower === "contato whatsapp" || lower === "grupo whatsapp" || lower === "participante") {
+    return false;
+  }
+  const ref = String(rawJidOrPhone || "").trim();
+  if (ref) {
+    if (lower === ref.toLowerCase()) return false;
+    const refDigits = ref.split("@")[0].split(":")[0].replace(/\D/g, "");
+    const candDigits = clean.replace(/\D/g, "");
+    if (refDigits && candDigits === refDigits && /^\+?\d[\d\s()-]*$/.test(clean)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function resolveGroupSenderLabel(params: {
+  pushName?: string | null;
+  verifiedName?: string | null;
+  participantAlt?: string | null;
+  participant?: string | null;
+  sender?: string | null;
+  contactsMap?: Map<string, EvolutionContactInfo> | null;
+}): string {
+  const rawPush = String(params.pushName || params.verifiedName || "").trim();
+  const participantAlt = String(params.participantAlt || "").trim();
+  const participant = String(params.participant || "").trim();
+  const sender = String(params.sender || "").trim();
+
+  // 1. Prioridade: pushName
+  if (isReadableContactLabel(rawPush, participant || participantAlt)) {
+    return rawPush;
+  }
+
+  // 2. Nome no mapa findContacts
+  const map = params.contactsMap;
+  if (map && map.size > 0) {
+    const lookupKeys = [participant, participantAlt, sender]
+      .map((k) => k.trim().toLowerCase())
+      .filter(Boolean);
+    for (const key of lookupKeys) {
+      const entry = map.get(key);
+      if (entry) {
+        const mappedLabel = entry.name || entry.pushName;
+        if (isReadableContactLabel(mappedLabel, key)) {
+          return mappedLabel;
+        }
+      }
+    }
+  }
+
+  // 3. Telefone limpo de participantAlt (@s.whatsapp.net) — ou realPhoneDigits do mapa findContacts
+  if (participantAlt.toLowerCase().endsWith("@s.whatsapp.net")) {
+    const altDigits = participantAlt.replace(/@s\.whatsapp\.net$/i, "").split(":")[0].replace(/\D/g, "");
+    if (altDigits) return altDigits;
+  }
+  if (map && map.size > 0) {
+    const lookupKeys = [participant, participantAlt, sender]
+      .map((k) => k.trim().toLowerCase())
+      .filter(Boolean);
+    for (const key of lookupKeys) {
+      const entry = map.get(key);
+      if (entry?.realPhoneDigits) {
+        return entry.realPhoneDigits;
+      }
+    }
+  }
+  if (participant.toLowerCase().endsWith("@s.whatsapp.net")) {
+    const pDigits = participant.replace(/@s\.whatsapp\.net$/i, "").split(":")[0].replace(/\D/g, "");
+    if (pDigits) return pDigits;
+  }
+
+  // 4. Último recurso: participant
+  const fallbackRaw = participant || participantAlt || sender;
+  if (fallbackRaw) {
+    if (fallbackRaw.toLowerCase().endsWith("@s.whatsapp.net")) {
+      const digits = fallbackRaw.replace(/@s\.whatsapp\.net$/i, "").split(":")[0].replace(/\D/g, "");
+      if (digits) return digits;
+    }
+    return fallbackRaw;
+  }
+
+  return "Participante";
+}
 
 function normalizeDeptLabel(val?: unknown): string {
   return String(val || "")
@@ -1579,22 +1670,48 @@ class ChatStore {
     // Robust extraction for Evolution API and other providers
     let fromMe = Boolean(msg.key?.fromMe ?? msg.fromMe ?? false);
     const rawRemoteJid = String(msg.key?.remoteJid || msg.remoteJid || msg.sender || msg.participant || "").trim();
-    const remoteJid = rawRemoteJid;
-
-    if (!remoteJid || remoteJid === "status@broadcast") {
-       if (!remoteJid) console.error('[WEBHOOK EXTRACT ERROR] No remoteJid found in message:', JSON.stringify(msg, null, 2));
+    if (!rawRemoteJid || rawRemoteJid === "status@broadcast") {
+       if (!rawRemoteJid) console.error('[WEBHOOK EXTRACT ERROR] No remoteJid found in message:', JSON.stringify(msg, null, 2));
        return null;
     }
 
-    const isGroup = Boolean(remoteJid && remoteJid.endsWith("@g.us"));
+    const isGroup = Boolean(rawRemoteJid && rawRemoteJid.toLowerCase().endsWith("@g.us"));
+    const isRawLid = Boolean(!isGroup && rawRemoteJid.toLowerCase().endsWith("@lid"));
+
+    let resolvedRemoteJid = rawRemoteJid;
+    let inboundContactsMap: Map<string, EvolutionContactInfo> | null = null;
+    if (isRawLid) {
+      const altCandidate = String(
+        msg.key?.remoteJidAlt ||
+        msg.remoteJidAlt ||
+        msg.key?.participantAlt ||
+        msg.participantAlt ||
+        ""
+      ).trim();
+      if (altCandidate.toLowerCase().endsWith("@s.whatsapp.net")) {
+        resolvedRemoteJid = altCandidate;
+      } else if (instanceName) {
+        inboundContactsMap = await evolutionApiService.fetchContactsMap({
+          instanceName,
+          timeoutMs: 2500,
+        });
+        const mappedContact = inboundContactsMap.get(rawRemoteJid.toLowerCase());
+        if (mappedContact?.realPhoneJid && mappedContact.realPhoneJid.toLowerCase().endsWith("@s.whatsapp.net")) {
+          resolvedRemoteJid = mappedContact.realPhoneJid;
+        }
+      }
+    }
+
+    const remoteJid = resolvedRemoteJid;
+    const isUnresolvedLid = Boolean(!isGroup && remoteJid.toLowerCase().endsWith("@lid"));
 
     let phone = "";
-    if (isGroup) {
-      // Grupos WhatsApp: preserva integralmente o JID completo com @g.us (sem strip de dígitos nem normalização DDI/DDD)
+    if (isGroup || isUnresolvedLid) {
+      // Grupos (@g.us) e @lid sem telefone real exposto: preserva integralmente o JID completo (nunca salva 14-15 dígitos crus)
       phone = remoteJid;
     } else {
       // Evolution API multi-device format often includes a colon, e.g., 5511988887777:2@s.whatsapp.net
-      phone = remoteJid.replace("@s.whatsapp.net", "").replace("@g.us", "");
+      phone = remoteJid.replace(/@s\.whatsapp\.net$/i, "").replace(/@g\.us$/i, "");
       if (phone.includes(":")) {
         phone = phone.split(":")[0];
       }
@@ -1602,9 +1719,17 @@ class ChatStore {
       phone = phone.replace(/\D/g, "");
     }
 
+    const mappedInboundContact = inboundContactsMap?.get(rawRemoteJid.toLowerCase());
+    const mappedInboundName = mappedInboundContact?.name || mappedInboundContact?.pushName || "";
+    const rawMsgPushName = String(msg.pushName || msg.verifiedName || "").trim();
     const pushName = isGroup
       ? "Grupo WhatsApp"
-      : (msg.pushName || msg.verifiedName || phone || "Contato WhatsApp");
+      : (
+          (isReadableContactLabel(rawMsgPushName, phone) ? rawMsgPushName : "") ||
+          (isReadableContactLabel(mappedInboundName, phone) ? mappedInboundName : "") ||
+          phone ||
+          "Contato WhatsApp"
+        );
     
     // Extração estruturada de Mídia e Texto (Evolution API v2)
     const rawMsg = msg.message || msg.data?.message || msg.data || {};
@@ -1785,21 +1910,31 @@ class ChatStore {
     }
 
     // Em grupos WhatsApp, identifica visualmente o remetente no conteúdo salvo (sem alterar schema de chat_messages)
+    // Prioridade: pushName -> nome no mapa findContacts -> telefone limpo de participantAlt (@s.whatsapp.net) -> participant
     if (isGroup && !fromMe) {
       const rawSenderPushName = String(msg.pushName || msg.verifiedName || "").trim();
-      const rawParticipant = String(
-        msg.key?.participantAlt ||
-        msg.key?.participant ||
-        msg.participantAlt ||
-        msg.participant ||
-        msg.sender ||
-        ""
-      ).trim();
-      const cleanParticipantDigits = rawParticipant
-        .split("@")[0]
-        .split(":")[0]
-        .replace(/\D/g, "");
-      const groupSenderLabel = rawSenderPushName || cleanParticipantDigits || "Participante";
+      const rawParticipantAlt = String(msg.key?.participantAlt || msg.participantAlt || "").trim();
+      const rawParticipant = String(msg.key?.participant || msg.participant || "").trim();
+      const rawSender = String(msg.sender || "").trim();
+
+      let groupContactsMap: Map<string, EvolutionContactInfo> | null = inboundContactsMap;
+      if (!isReadableContactLabel(rawSenderPushName, rawParticipant || rawParticipantAlt)) {
+        const targetInstForLookup = instanceName || instanceNameFromDb;
+        if (!groupContactsMap && targetInstForLookup) {
+          groupContactsMap = await evolutionApiService.fetchContactsMap({
+            instanceName: targetInstForLookup,
+            timeoutMs: 2500,
+          });
+        }
+      }
+
+      const groupSenderLabel = resolveGroupSenderLabel({
+        pushName: rawSenderPushName,
+        participantAlt: rawParticipantAlt,
+        participant: rawParticipant,
+        sender: rawSender,
+        contactsMap: groupContactsMap,
+      });
       const safeTextStr = typeof text === "string" ? text : String(text || "");
       const expectedPrefix = `[${groupSenderLabel}]:`;
       if (!safeTextStr.startsWith(expectedPrefix)) {
@@ -1875,18 +2010,32 @@ class ChatStore {
           }]);
         }
       } else if (existingContact) {
-        // Se for uma mensagem enviada por mim ou não tiver pushName novo útil, mantenha o nome existente.
-        if (fromMe || !msg.pushName) {
-          finalContactName = existingContact.name;
-        } else {
+        // Se for uma mensagem enviada por mim ou não tiver nome legível novo, mantenha o nome existente (exceto se o existente for apenas o @lid/número).
+        const existingStoredName = String(existingContact.name || "").trim();
+        const existingNameIsPlaceholder = !isReadableContactLabel(existingStoredName, phone);
+        const hasNewReadableName = isReadableContactLabel(pushName, phone);
+        if (fromMe) {
+          if (existingNameIsPlaceholder && hasNewReadableName) {
+            finalContactName = pushName;
+            await supabaseAdmin.from("chat_contacts").update({
+              name: finalContactName,
+            }).eq("id", contactId);
+          } else {
+            finalContactName = existingStoredName || phone;
+          }
+        } else if (hasNewReadableName && (Boolean(msg.pushName) || existingNameIsPlaceholder)) {
           finalContactName = pushName;
           await supabaseAdmin.from("chat_contacts").update({
             name: finalContactName,
           }).eq("id", contactId);
+        } else {
+          finalContactName = existingStoredName || pushName;
         }
       } else {
-        if (fromMe) {
-          finalContactName = phone; // Fallback se o próprio usuário iniciou a conversa
+        if (fromMe && !isReadableContactLabel(mappedInboundName, phone)) {
+          finalContactName = phone; // Fallback se o próprio usuário iniciou a conversa sem nome mapeado
+        } else if (fromMe) {
+          finalContactName = mappedInboundName;
         }
         await supabaseAdmin.from("chat_contacts").insert([{
           id: contactId,
@@ -2653,12 +2802,21 @@ class ChatStore {
     }
 
     const trimmedRemoteJid = String(remoteJid || "").trim();
-    const isGroupReaction = trimmedRemoteJid.endsWith("@g.us");
+    let effectiveReactionJid = trimmedRemoteJid;
+    if (effectiveReactionJid.toLowerCase().endsWith("@lid")) {
+      const altReactionJid = String(targetKey.remoteJidAlt || rawPayload.key?.remoteJidAlt || rawPayload.remoteJidAlt || "").trim();
+      if (altReactionJid.toLowerCase().endsWith("@s.whatsapp.net")) {
+        effectiveReactionJid = altReactionJid;
+      }
+    }
+    const isGroupOrLidReaction =
+      effectiveReactionJid.toLowerCase().endsWith("@g.us") ||
+      effectiveReactionJid.toLowerCase().endsWith("@lid");
     let phone = "";
-    if (isGroupReaction) {
-      phone = trimmedRemoteJid;
+    if (isGroupOrLidReaction) {
+      phone = effectiveReactionJid;
     } else {
-      phone = trimmedRemoteJid.replace("@s.whatsapp.net", "").replace("@g.us", "");
+      phone = effectiveReactionJid.replace(/@s\.whatsapp\.net$/i, "").replace(/@g\.us$/i, "");
       if (phone.includes(":")) {
         phone = phone.split(":")[0];
       }
@@ -2896,9 +3054,11 @@ class ChatStore {
       });
       const targetInstance = resolvedInst?.instance_name || null;
       if (targetInstance && phoneToSend && remoteMsgId) {
-        const cleanJid = String(phoneToSend).trim().endsWith("@g.us")
-          ? String(phoneToSend).trim()
-          : `${phoneToSend.replace(/\D/g, '')}@s.whatsapp.net`;
+        const trimmedPhoneForReaction = String(phoneToSend).trim();
+        const lowerPhoneForReaction = trimmedPhoneForReaction.toLowerCase();
+        const cleanJid = (lowerPhoneForReaction.endsWith("@g.us") || lowerPhoneForReaction.endsWith("@lid"))
+          ? trimmedPhoneForReaction
+          : `${trimmedPhoneForReaction.replace(/\D/g, '')}@s.whatsapp.net`;
         evolutionApiService.sendReaction(targetInstance, {
           remoteJid: cleanJid,
           id: remoteMsgId,
@@ -4181,6 +4341,20 @@ class ChatStore {
       } catch (_) {}
     }
 
+    // PASSO A.0: Mapa auxiliar defensivo de contatos (POST /chat/findContacts/{instance}) dentro de try/catch com timeout curto
+    let contactsMap = new Map<string, EvolutionContactInfo>();
+    try {
+      contactsMap = await evolutionApiService.fetchContactsMap({
+        instanceName: cleanInstance,
+        evolutionUrl: baseUrl,
+        evolutionKey: apiKey,
+        timeoutMs: 5000,
+        forceRefresh: true,
+      });
+    } catch (_) {
+      contactsMap = new Map<string, EvolutionContactInfo>();
+    }
+
     // PASSO A: Buscar lista de conversas recentes na Evolution API v2
     const findChatsRaw = await evoPostJson(
       `/chat/findChats/${encodeURIComponent(cleanInstance)}`,
@@ -4228,17 +4402,17 @@ class ChatStore {
         continue;
       }
 
-      const isGroup = rawJidCandidate.endsWith("@g.us");
-      const isPrivate = rawJidCandidate.endsWith("@s.whatsapp.net");
-      const isLid = rawJidCandidate.endsWith("@lid");
+      const isGroup = lowerJid.endsWith("@g.us");
+      const isPrivate = lowerJid.endsWith("@s.whatsapp.net");
+      const isLid = lowerJid.endsWith("@lid");
       if (!isGroup && !isPrivate && !isLid) continue;
 
+      // Ordem (a) para @lid: chat.remoteJidAlt ou chat.lastMessage?.key?.remoteJidAlt
       let resolvedJid = rawJidCandidate;
       if (isLid) {
         const altJid = String(
           chat.remoteJidAlt ||
           chat.lastMessage?.key?.remoteJidAlt ||
-          chat.lastMessage?.key?.participantAlt ||
           ""
         ).trim();
         if (altJid.toLowerCase().endsWith("@s.whatsapp.net")) {
@@ -4246,7 +4420,7 @@ class ChatStore {
         }
       }
 
-      if (!isGroup) {
+      if (!isGroup && !resolvedJid.toLowerCase().endsWith("@lid")) {
         const digitsOnly = resolvedJid.split("@")[0].split(":")[0].replace(/\D/g, "");
         if (digitsOnly.length < 6) continue;
       }
@@ -4268,9 +4442,9 @@ class ChatStore {
 
       const dedupKey = isGroup
         ? resolvedJid
-        : (resolvedJid.endsWith("@s.whatsapp.net")
+        : (resolvedJid.toLowerCase().endsWith("@s.whatsapp.net")
             ? resolvedJid.split("@")[0].split(":")[0].replace(/\D/g, "")
-            : resolvedJid);
+            : resolvedJid.toLowerCase());
 
       const existing = normalizedChatsMap.get(dedupKey);
       if (!existing || sortTs > existing.sortTs) {
@@ -4329,24 +4503,46 @@ class ChatStore {
                   ? findMsgsRaw.data
                   : [];
 
-        // Para contatos @lid, tenta resolver o telefone real via remoteJidAlt nas mensagens quando ausente no chat
-        if (isLid && resolvedRemoteJid.endsWith("@lid")) {
+        // Resolução estrita de @lid -> @s.whatsapp.net na ordem:
+        // (a) chat.remoteJidAlt / chat.lastMessage?.key?.remoteJidAlt (já aplicado em chatItem.remoteJid)
+        // (b) mensagens retornadas em findMessages (key.remoteJidAlt, key.remoteJid, key.participantAlt terminados em @s.whatsapp.net)
+        // (c) mapa obtido em findContacts
+        if (isLid && resolvedRemoteJid.toLowerCase().endsWith("@lid")) {
           for (const m of rawMsgList) {
-            const msgAltJid = String(m?.key?.remoteJidAlt || m?.remoteJidAlt || "").trim();
-            if (msgAltJid.toLowerCase().endsWith("@s.whatsapp.net")) {
-              resolvedRemoteJid = msgAltJid;
+            const msgCandidates = [
+              m?.key?.remoteJidAlt,
+              m?.remoteJidAlt,
+              m?.key?.remoteJid,
+              m?.remoteJid,
+              m?.key?.participantAlt,
+              m?.participantAlt,
+            ]
+              .map((v) => String(v || "").trim())
+              .filter(Boolean);
+            const matchedReal = msgCandidates.find((c) => c.toLowerCase().endsWith("@s.whatsapp.net"));
+            if (matchedReal) {
+              resolvedRemoteJid = matchedReal;
               break;
             }
           }
         }
 
+        if (isLid && resolvedRemoteJid.toLowerCase().endsWith("@lid")) {
+          const contactEntry = contactsMap.get(queryJid.toLowerCase());
+          if (contactEntry?.realPhoneJid && contactEntry.realPhoneJid.toLowerCase().endsWith("@s.whatsapp.net")) {
+            resolvedRemoteJid = contactEntry.realPhoneJid;
+          }
+        }
+
         const remoteJid = resolvedRemoteJid;
-        // Preserva JID completo para @g.us; para privados e @lid segue o mesmo padrão do webhook (telefone real via remoteJidAlt ou dígitos limpos)
+        const isUnresolvedLid = !isGroup && remoteJid.toLowerCase().endsWith("@lid");
+
+        // Preserva JID completo para @g.us e para @lid sem telefone real exposto (NUNCA salva 14-15 dígitos crus como telefone)
         let phone = "";
-        if (isGroup) {
+        if (isGroup || isUnresolvedLid) {
           phone = remoteJid;
         } else {
-          phone = remoteJid.replace("@s.whatsapp.net", "").replace("@g.us", "");
+          phone = remoteJid.replace(/@s\.whatsapp\.net$/i, "").replace(/@g\.us$/i, "");
           if (phone.includes(":")) {
             phone = phone.split(":")[0];
           }
@@ -4430,15 +4626,13 @@ class ChatStore {
           const rawSenderPush = String(m.pushName || m.verifiedName || "").trim();
 
           if (isGroup && !fromMe) {
-            const rawParticipant = String(
-              m.key?.participantAlt ||
-              m.key?.participant ||
-              m.participantAlt ||
-              m.participant ||
-              ""
-            ).trim();
-            const participantDigits = rawParticipant.split("@")[0].split(":")[0].replace(/\D/g, "");
-            const senderLabel = rawSenderPush || participantDigits || "Participante";
+            const senderLabel = resolveGroupSenderLabel({
+              pushName: rawSenderPush,
+              participantAlt: String(m.key?.participantAlt || m.participantAlt || "").trim(),
+              participant: String(m.key?.participant || m.participant || "").trim(),
+              sender: String(m.sender || "").trim(),
+              contactsMap,
+            });
             const expectedPrefix = `[${senderLabel}]:`;
             if (!text.startsWith(expectedPrefix)) {
               text = `${expectedPrefix} ${text}`.trim();
@@ -4522,11 +4716,24 @@ class ChatStore {
             }]);
           }
         } else {
-          const lastInboundName = [...latestMsgs].reverse().find((x) => x.inboundPushName)?.inboundPushName || "";
-          const bestPrivateName = (nameHint && nameHint !== remoteJid ? nameHint : "") || lastInboundName || phone;
+          const lastInboundName =
+            [...latestMsgs]
+              .reverse()
+              .find((x) => isReadableContactLabel(x.inboundPushName, phone))?.inboundPushName || "";
+          const cleanNameHint = isReadableContactLabel(nameHint, phone) ? nameHint : "";
+          const mappedContact =
+            contactsMap.get(queryJid.toLowerCase()) ||
+            contactsMap.get(remoteJid.toLowerCase());
+          const mappedNameCandidate = mappedContact?.name || mappedContact?.pushName || "";
+          const cleanMappedName = isReadableContactLabel(mappedNameCandidate, phone)
+            ? mappedNameCandidate
+            : "";
+
+          const bestPrivateName = lastInboundName || cleanNameHint || cleanMappedName || phone;
           if (existingContact) {
             const currentName = String(existingContact.name || "").trim();
-            if (!currentName || currentName === phone) {
+            const currentNameIsPlaceholder = !isReadableContactLabel(currentName, phone);
+            if (!currentName || currentNameIsPlaceholder) {
               if (bestPrivateName && bestPrivateName !== currentName) {
                 finalContactName = bestPrivateName;
                 await supabaseAdmin.from("chat_contacts").update({ name: finalContactName }).eq("id", contactId);

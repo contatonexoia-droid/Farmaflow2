@@ -19157,7 +19157,7 @@ const EVOLUTION_WEBHOOK_EVENTS = [
   'MESSAGES_DELETE',
   'SEND_MESSAGE',
   'GROUPS_UPSERT',
-  'GROUPS_UPDATE',
+  'GROUP_UPDATE',
   'GROUP_PARTICIPANTS_UPDATE',
 ];
 
@@ -19452,23 +19452,11 @@ async function registerEvolutionWebhook(params: {
 
   const endpoint = `${cleanUrl}/webhook/set/${encodeURIComponent(cleanInstance)}`;
 
-  // Sequência de compatibilidade Evolution API:
-  // 1º) v2.2+  2º) v2.0/v2.1  3º) v1 (plano)
+  // Payload obrigatório no formato Evolution API v2 (sempre encapsulado em "webhook")
+  // 1º) Padrão Evolution v2 (webhookByEvents / webhookBase64)  2º) Fallback v2.2+ (byEvents / base64)
   const payloads: Array<{ format: string; body: Record<string, any> }> = [
     {
-      format: 'Evolution v2.2+',
-      body: {
-        webhook: {
-          enabled: true,
-          url: targetWebhookUrl,
-          byEvents: false,
-          base64: true,
-          events: EVOLUTION_WEBHOOK_EVENTS,
-        },
-      },
-    },
-    {
-      format: 'Evolution v2.0/v2.1',
+      format: 'Evolution v2',
       body: {
         webhook: {
           enabled: true,
@@ -19480,13 +19468,15 @@ async function registerEvolutionWebhook(params: {
       },
     },
     {
-      format: 'Evolution v1',
+      format: 'Evolution v2.2+',
       body: {
-        enabled: true,
-        url: targetWebhookUrl,
-        webhook_by_events: false,
-        webhook_base64: true,
-        events: EVOLUTION_WEBHOOK_EVENTS,
+        webhook: {
+          enabled: true,
+          url: targetWebhookUrl,
+          byEvents: false,
+          base64: true,
+          events: EVOLUTION_WEBHOOK_EVENTS,
+        },
       },
     },
   ];

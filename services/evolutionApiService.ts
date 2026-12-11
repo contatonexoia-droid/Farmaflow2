@@ -35,6 +35,14 @@ export interface SendMessageOptions {
   quoted?: any;
 }
 
+export interface EvolutionContactInfo {
+  jid: string;
+  name: string;
+  pushName: string;
+  realPhoneJid: string;
+  realPhoneDigits: string;
+}
+
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export function isValidUuid(value?: unknown): value is string {
@@ -545,12 +553,13 @@ export class EvolutionApiService {
   }
 
   /**
-   * Formata o destinatário para a Evolution API preservando JIDs de grupo (@g.us) integralmente
-   * e mantendo 100% o comportamento atual (apenas dígitos) para contatos individuais.
+   * Formata o destinatário para a Evolution API preservando JIDs de grupo (@g.us) e @lid integralmente
+   * (sem strip de dígitos nem prefixo 55) e mantendo 100% o comportamento atual para contatos individuais.
    */
   private formatRecipientNumber(phoneNumber: string): string {
     const raw = String(phoneNumber || "").trim();
-    if (raw.endsWith("@g.us")) {
+    const lower = raw.toLowerCase();
+    if (lower.endsWith("@g.us") || lower.endsWith("@lid")) {
       return raw;
     }
     return raw.replace(/\D/g, "");
@@ -1591,6 +1600,191 @@ export class EvolutionApiService {
         err?.name === "AbortError" ? `timeout (${timeoutMs}ms)` : (err?.message || err)
       );
       return { ok: false, settings: settingsPayload, error: err?.message || "Falha ao aplicar settings" };
+    }
+  }
+
+  private contactsMapCache = new Map<string, { expiresAt: number; map: Map<string, EvolutionContactInfo> }>();
+
+  /**
+   * Busca defensivamente o mapa de contatos na Evolution API v2 (POST /chat/findContacts/{instance})
+   * para resolução auxiliar de pushName/name e eventual telefone real (@s.whatsapp.net) de JIDs @lid.
+   * Nunca lança exceção; em erro ou timeout retorna Map vazio.
+   */
+  public async fetchContactsMap(params: {
+    instanceName: string;
+    evolutionUrl?: string;
+    evolutionKey?: string;
+    timeoutMs?: number;
+    forceRefresh?: boolean;
+  }): Promise<Map<string, EvolutionContactInfo>> {
+    const emptyMap = new Map<string, EvolutionContactInfo>();
+    const cleanInstance = String(params.instanceName || "").trim();
+    if (!cleanInstance || /^[0-9a-f-]{36}$/i.test(cleanInstance)) {
+      return emptyMap;
+    }
+
+    const cacheKey = cleanInstance.toLowerCase();
+    const now = Date.now();
+    if (!params.forceRefresh) {
+      const cached = this.contactsMapCache.get(cacheKey);
+      if (cached && cached.expiresAt > now) {
+        return cached.map;
+      }
+    }
+
+    let baseUrl = String(params.evolutionUrl || "").trim().replace(/\/+$/, "");
+    let apiKey = String(params.evolutionKey || "").trim();
+    if (!baseUrl || !apiKey) {
+      try {
+        const cfg = await this.getInstanceConfig(cleanInstance);
+        baseUrl = baseUrl || String(cfg.url || "").trim().replace(/\/+$/, "");
+        apiKey = apiKey || String(cfg.key || "").trim();
+      } catch (_) {}
+    }
+
+    if (!baseUrl || !apiKey) {
+      return emptyMap;
+    }
+
+    const timeoutMs = Math.min(Math.max(1500, Number(params.timeoutMs || 5000)), 8000);
+    const endpoint = `${baseUrl}/chat/findContacts/${encodeURIComponent(cleanInstance)}`;
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+
+    try {
+      const response = await fetch(endpoint, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "apikey": apiKey,
+        },
+        body: JSON.stringify({}),
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+      if (timer) clearTimeout(timer);
+
+      if (!response.ok) {
+        return emptyMap;
+      }
+
+      const parsed: any = await response.json().catch(() => null);
+      const rawList: any[] = Array.isArray(parsed)
+        ? parsed
+        : Array.isArray(parsed?.contacts)
+          ? parsed.contacts
+          : Array.isArray(parsed?.records)
+            ? parsed.records
+            : Array.isArray(parsed?.data)
+              ? parsed.data
+              : [];
+
+      const contactsMap = new Map<string, EvolutionContactInfo>();
+
+      const isReadableLabel = (val: string, rawKeys: string[]): boolean => {
+        const clean = val.trim();
+        if (!clean) return false;
+        const lower = clean.toLowerCase();
+        if (lower.endsWith("@lid") || lower.endsWith("@s.whatsapp.net") || lower.endsWith("@g.us")) {
+          return false;
+        }
+        if (lower === "contato whatsapp" || lower === "grupo whatsapp") return false;
+        for (const k of rawKeys) {
+          const keyPrefix = k.split("@")[0].split(":")[0].replace(/\D/g, "");
+          if (keyPrefix && clean.replace(/\D/g, "") === keyPrefix && /^\+?\d[\d\s()-]*$/.test(clean)) {
+            return false;
+          }
+        }
+        return true;
+      };
+
+      for (const item of rawList) {
+        if (!item || typeof item !== "object") continue;
+
+        const jidCandidates = [
+          item.remoteJid,
+          item.jid,
+          typeof item.id === "string" && item.id.includes("@") ? item.id : "",
+          item.lid,
+          item.lidJid,
+          item.remoteJidAlt,
+          item.pnJid,
+        ]
+          .map((v) => String(v || "").trim())
+          .filter((v) => v.includes("@"));
+
+        if (jidCandidates.length === 0) continue;
+
+        // Detecta telefone real (@s.whatsapp.net) quando exposto pela Evolution
+        let realPhoneJid =
+          jidCandidates.find((j) => j.toLowerCase().endsWith("@s.whatsapp.net")) || "";
+
+        if (!realPhoneJid) {
+          const rawPhoneField = String(
+            item.phoneNumber || item.phone || item.number || item.wuid || ""
+          ).trim();
+          if (rawPhoneField.toLowerCase().endsWith("@s.whatsapp.net")) {
+            realPhoneJid = rawPhoneField;
+          } else {
+            const fieldDigits = rawPhoneField.replace(/\D/g, "");
+            const lidPrefixes = new Set(
+              jidCandidates
+                .filter((j) => j.toLowerCase().endsWith("@lid"))
+                .map((j) => j.split("@")[0].split(":")[0].replace(/\D/g, ""))
+            );
+            if (fieldDigits.length >= 10 && fieldDigits.length <= 13 && !lidPrefixes.has(fieldDigits)) {
+              realPhoneJid = `${fieldDigits}@s.whatsapp.net`;
+            }
+          }
+        }
+
+        const realPhoneDigits = realPhoneJid
+          ? realPhoneJid.replace(/@s\.whatsapp\.net$/i, "").split(":")[0].replace(/\D/g, "")
+          : "";
+
+        const rawPush = String(item.pushName || item.verifiedName || item.notify || "").trim();
+        const rawName = String(item.name || item.fullName || item.shortName || "").trim();
+        const cleanPush = isReadableLabel(rawPush, jidCandidates) ? rawPush : "";
+        const cleanName = isReadableLabel(rawName, jidCandidates) ? rawName : cleanPush;
+
+        const primaryJid = jidCandidates[0];
+        const info: EvolutionContactInfo = {
+          jid: primaryJid,
+          name: cleanName,
+          pushName: cleanPush,
+          realPhoneJid,
+          realPhoneDigits,
+        };
+
+        for (const jidKey of jidCandidates) {
+          const normKey = jidKey.toLowerCase();
+          const prev = contactsMap.get(normKey);
+          if (!prev) {
+            contactsMap.set(normKey, info);
+          } else {
+            contactsMap.set(normKey, {
+              jid: prev.jid || info.jid,
+              name: prev.name || info.name,
+              pushName: prev.pushName || info.pushName,
+              realPhoneJid: prev.realPhoneJid || info.realPhoneJid,
+              realPhoneDigits: prev.realPhoneDigits || info.realPhoneDigits,
+            });
+          }
+        }
+      }
+
+      this.contactsMapCache.set(cacheKey, {
+        expiresAt: Date.now() + 120_000,
+        map: contactsMap,
+      });
+
+      return contactsMap;
+    } catch (err: any) {
+      if (timer) clearTimeout(timer);
+      console.warn(
+        `[EvolutionAPI] Aviso não-bloqueante ao buscar findContacts em "${cleanInstance}":`,
+        err?.name === "AbortError" ? `timeout (${timeoutMs}ms)` : (err?.message || err)
+      );
+      return emptyMap;
     }
   }
 }
