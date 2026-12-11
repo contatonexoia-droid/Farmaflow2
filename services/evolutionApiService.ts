@@ -2370,6 +2370,123 @@ export class EvolutionApiService {
       };
     }
   }
+
+  /**
+   * Desconecta (logout best-effort, 8s) e exclui (delete, 10s) uma instância dedicada na Evolution API v2.
+   * Preserva o instanceName exatamente como salvo (incluindo hífens, usando encodeURIComponent).
+   * Nunca lança erro não tratado e recusa instâncias principais `store_*`.
+   */
+  public async logoutAndDeleteEvolutionInstance(params: {
+    evoUrl: string;
+    apiKey: string;
+    instanceName: string;
+  }): Promise<{ deleted: boolean; alreadyMissing?: boolean; error?: string }> {
+    const baseUrl = String(params.evoUrl || "").trim().replace(/\/+$/, "");
+    const cleanApiKey = String(params.apiKey || "").trim();
+    const cleanInstance = String(params.instanceName || "").trim();
+
+    if (!baseUrl || !cleanApiKey || !cleanInstance) {
+      return {
+        deleted: false,
+        error: "Configuração da Evolution API ou nome da instância indisponível.",
+      };
+    }
+
+    // Trava defensiva adicional: jamais desconectar ou apagar instância principal store_*
+    if (cleanInstance.toLowerCase().startsWith("store_")) {
+      return {
+        deleted: false,
+        error: "Proteção ativa: a instância principal da loja (store_*) não pode ser excluída.",
+      };
+    }
+
+    const encodedInstance = encodeURIComponent(cleanInstance);
+
+    // Passo 1 (best-effort, timeout 8s): encerra o socket do Baileys na Evolution v2.3.7
+    try {
+      const logoutController = typeof AbortController !== "undefined" ? new AbortController() : null;
+      const logoutTimer = logoutController ? setTimeout(() => logoutController.abort(), 8000) : null;
+      try {
+        const logoutResp = await fetch(`${baseUrl}/instance/logout/${encodedInstance}`, {
+          method: "DELETE",
+          headers: {
+            "Content-Type": "application/json",
+            "apikey": cleanApiKey,
+          },
+          ...(logoutController ? { signal: logoutController.signal } : {}),
+        });
+        if (logoutTimer) clearTimeout(logoutTimer);
+        if (!logoutResp.ok && logoutResp.status !== 400 && logoutResp.status !== 404) {
+          console.warn(
+            `[EvolutionAPI] Aviso não-bloqueante no logout da instância "${cleanInstance}": HTTP ${logoutResp.status}`
+          );
+        }
+      } catch (logoutErr: any) {
+        if (logoutTimer) clearTimeout(logoutTimer);
+        console.warn(
+          `[EvolutionAPI] Aviso não-bloqueante no logout da instância "${cleanInstance}":`,
+          logoutErr?.name === "AbortError" ? "timeout (8000ms)" : (logoutErr?.message || logoutErr)
+        );
+      }
+    } catch (_) {}
+
+    // Passo 2 (timeout 10s): exclui definitivamente a instância dedicada na Evolution API
+    const deleteController = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const deleteTimer = deleteController ? setTimeout(() => deleteController.abort(), 10000) : null;
+
+    try {
+      const deleteResp = await fetch(`${baseUrl}/instance/delete/${encodedInstance}`, {
+        method: "DELETE",
+        headers: {
+          "Content-Type": "application/json",
+          "apikey": cleanApiKey,
+        },
+        ...(deleteController ? { signal: deleteController.signal } : {}),
+      });
+      if (deleteTimer) clearTimeout(deleteTimer);
+
+      if (deleteResp.status === 200 || deleteResp.status === 204 || deleteResp.status === 404 || deleteResp.ok) {
+        return {
+          deleted: true,
+          alreadyMissing: deleteResp.status === 404,
+        };
+      }
+
+      const errText = await deleteResp.text().catch(() => "");
+      let parsedErr: any = null;
+      try {
+        parsedErr = errText ? JSON.parse(errText) : null;
+      } catch {
+        parsedErr = null;
+      }
+      const rawDetail =
+        parsedErr?.response?.message ||
+        parsedErr?.message ||
+        parsedErr?.error ||
+        errText.slice(0, 160) ||
+        `HTTP ${deleteResp.status}`;
+      const summary = Array.isArray(rawDetail) ? rawDetail.join("; ") : String(rawDetail);
+
+      console.warn(
+        `[EvolutionAPI] Falha ao excluir instância dedicada "${cleanInstance}": HTTP ${deleteResp.status} - ${summary}`
+      );
+      return {
+        deleted: false,
+        error: `Evolution API retornou HTTP ${deleteResp.status}: ${summary}`,
+      };
+    } catch (delErr: any) {
+      if (deleteTimer) clearTimeout(deleteTimer);
+      const isTimeout = delErr?.name === "AbortError";
+      const summary = isTimeout
+        ? "Tempo limite excedido (10s) ao excluir instância na Evolution API."
+        : String(delErr?.message || "Erro de rede ao excluir instância na Evolution API.");
+      console.warn(`[EvolutionAPI] Exceção ao excluir instância dedicada "${cleanInstance}": ${summary}`);
+      return {
+        deleted: false,
+        error: summary,
+      };
+    }
+  }
 }
 
 export const evolutionApiService = new EvolutionApiService();

@@ -53,6 +53,11 @@ export const InboxManagement: React.FC<InboxManagementProps> = ({ tenantId }) =>
   const [whatsappInstances, setWhatsappInstances] = useState<any[]>([]);
   const [teams, setTeams] = useState<any[]>([]);
   const [selectedTeamIds, setSelectedTeamIds] = useState<string[]>([]);
+  const [deleteTargetInbox, setDeleteTargetInbox] = useState<{
+    inbox: any;
+    dedicatedInstanceName: string | null;
+  } | null>(null);
+  const [deletingInbox, setDeletingInbox] = useState(false);
 
   useEffect(() => {
     fetchStoreType();
@@ -514,23 +519,100 @@ export const InboxManagement: React.FC<InboxManagementProps> = ({ tenantId }) =>
     }
   };
 
-  const handleDeleteInbox = async (id: string) => {
-    if (!window.confirm("Deseja realmente excluir esta caixa de entrada?")) return;
-    try {
-      await fetch(`/api/v1/inboxes/${encodeURIComponent(id)}`, {
-        method: 'DELETE',
-        headers: tenantId ? { 'x-tenant-id': tenantId } : undefined
-      });
-      await supabase.from('department_access').delete().eq('department_id', id);
-      await supabase.from('inboxes').delete().eq('id', id);
-    } catch (e) {
-      console.warn("[InboxManagement] Delete warning:", e);
+  const getDedicatedInstanceNameForInbox = (inbox: any): string | null => {
+    if (!inbox) return null;
+    if ((inbox.channel_type || 'whatsapp') !== 'whatsapp') return null;
+    if (inbox.use_shared_whatsapp === true || inbox.channel_mode === 'shared' || inbox.is_exclusive === false) {
+      return null;
     }
-    setInboxes(prev => prev.filter(i => i.id !== id));
-    const current = JSON.parse(localStorage.getItem(`inboxes_${tenantId}`) || '[]');
-    localStorage.setItem(`inboxes_${tenantId}`, JSON.stringify(current.filter((i: any) => i.id !== id)));
-    localStorage.removeItem(`department_access_${id}`);
-    localStorage.removeItem(`inbox_members_${id}`);
+    const directInst = whatsappInstances.find(
+      i => i.id === inbox.whatsapp_instance_id || i.instance_name === inbox.whatsapp_instance_id
+    );
+    const instName = String(directInst?.instance_name || '').trim();
+    if (!directInst || !instName) return null;
+
+    const lowerName = instName.toLowerCase();
+    if (lowerName.startsWith('store_')) return null;
+    if (primaryConnectedInstance && directInst.id === primaryConnectedInstance.id) return null;
+
+    const effId = directInst.id || inbox.whatsapp_instance_id || '';
+    const sharedCount = effId
+      ? inboxes.filter(other => {
+          if ((other.channel_type || 'whatsapp') !== 'whatsapp') return false;
+          const otherDirect = whatsappInstances.find(
+            i => i.id === other.whatsapp_instance_id || i.instance_name === other.whatsapp_instance_id
+          );
+          const otherEffId = otherDirect?.id || primaryConnectedInstance?.id || other.whatsapp_instance_id || '';
+          return Boolean(otherEffId) && otherEffId === effId;
+        }).length
+      : 0;
+
+    if (sharedCount > 1) return null;
+
+    const cleanInboxSegment = String(inbox.id || '').replace(/^inbox_/i, '').replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+    const matchesThisInbox =
+      lowerName.startsWith('inbox_') && cleanInboxSegment.length >= 6 && lowerName.includes(cleanInboxSegment);
+
+    if (!isExclusiveInstanceName(instName) && !matchesThisInbox) {
+      return null;
+    }
+
+    return instName;
+  };
+
+  const handleRequestDeleteInbox = (inbox: any) => {
+    const dedicatedInstanceName = getDedicatedInstanceNameForInbox(inbox);
+    setDeleteTargetInbox({ inbox, dedicatedInstanceName });
+  };
+
+  const handleConfirmDeleteInbox = async () => {
+    if (!deleteTargetInbox?.inbox?.id || deletingInbox) return;
+    const { inbox } = deleteTargetInbox;
+    const id = inbox.id;
+
+    setDeletingInbox(true);
+    try {
+      const headers = await getAuthHeaders();
+      const query = tenantId ? `?storeId=${encodeURIComponent(tenantId)}` : '';
+      const res = await fetch(`/api/v1/chat/inboxes/${encodeURIComponent(id)}${query}`, {
+        method: 'DELETE',
+        headers,
+      });
+
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || json?.success === false) {
+        toast.error(json?.error || 'Não foi possível excluir a caixa de entrada.');
+        return;
+      }
+
+      setInboxes(prev => prev.filter(i => i.id !== id));
+      try {
+        const current = JSON.parse(localStorage.getItem(`inboxes_${tenantId}`) || '[]');
+        localStorage.setItem(`inboxes_${tenantId}`, JSON.stringify(current.filter((i: any) => i.id !== id)));
+        localStorage.removeItem(`department_access_${id}`);
+        localStorage.removeItem(`inbox_members_${id}`);
+      } catch (_) {}
+
+      setDeleteTargetInbox(null);
+      await fetchWhatsappInstances();
+
+      if (json?.evolutionWarning) {
+        toast(json.evolutionWarning, { icon: '⚠️', duration: 6500 });
+      } else if (json?.evolutionDeleted && json?.evolutionInstance) {
+        toast.success(
+          `Caixa "${inbox.name}" excluída e instância dedicada "${json.evolutionInstance}" removida na Evolution API.`
+        );
+      } else {
+        toast.success(
+          `Caixa "${inbox.name}" excluída com sucesso! O WhatsApp principal da loja continua conectado.`
+        );
+      }
+    } catch (e: any) {
+      console.warn("[InboxManagement] Delete warning:", e);
+      toast.error(e?.message || 'Erro de comunicação ao excluir a caixa de entrada.');
+    } finally {
+      setDeletingInbox(false);
+    }
   };
 
   const formatRole = (role?: string) => {
@@ -1020,7 +1102,12 @@ export const InboxManagement: React.FC<InboxManagementProps> = ({ tenantId }) =>
                   >
                     <Settings className="w-3.5 h-3.5" /> Editar
                   </button>
-                  <button onClick={() => handleDeleteInbox(inbox.id)} className="p-2 text-gray-400 hover:text-red-600 hover:bg-red-50 rounded-xl transition-colors">
+                  <button
+                    type="button"
+                    onClick={() => handleRequestDeleteInbox(inbox)}
+                    title="Excluir caixa de entrada"
+                    className="p-2 text-gray-400 hover:text-red-600 hover:bg-red-50 rounded-xl transition-colors"
+                  >
                     <Trash2 className="w-4 h-4" />
                   </button>
                 </div>
@@ -1688,6 +1775,76 @@ export const InboxManagement: React.FC<InboxManagementProps> = ({ tenantId }) =>
                   </>
                 ) : (
                   <span>SALVAR ALTERAÇÕES</span>
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal de Confirmação de Exclusão de Caixa de Entrada */}
+      {deleteTargetInbox && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-xs p-4 animate-in fade-in duration-150">
+          <div className="bg-white rounded-3xl shadow-2xl max-w-md w-full overflow-hidden border border-gray-100">
+            <div className="p-6">
+              <div className="flex items-start gap-3.5">
+                <div className="w-11 h-11 rounded-2xl bg-red-50 text-red-600 flex items-center justify-center shrink-0">
+                  <Trash2 className="w-5 h-5" />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <h4 className="text-base font-black text-gray-900">
+                    Excluir caixa "{deleteTargetInbox.inbox?.name}"?
+                  </h4>
+                  <p className="text-xs text-gray-600 mt-1.5 leading-relaxed">
+                    Esta caixa de entrada e seus vínculos de acesso serão removidos do FarmaFlow.
+                  </p>
+                </div>
+              </div>
+
+              {deleteTargetInbox.dedicatedInstanceName ? (
+                <div className="mt-4 p-3.5 rounded-2xl bg-red-50/80 border border-red-200/80 text-xs text-red-900 leading-relaxed flex items-start gap-2.5">
+                  <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                  <p>
+                    Esta ação também desconectará e excluirá a instância dedicada{' '}
+                    <span className="font-mono font-bold bg-red-100 px-1.5 py-0.5 rounded">
+                      {deleteTargetInbox.dedicatedInstanceName}
+                    </span>{' '}
+                    na Evolution API.
+                  </p>
+                </div>
+              ) : (
+                <div className="mt-4 p-3.5 rounded-2xl bg-emerald-50/80 border border-emerald-200/80 text-xs text-emerald-900 leading-relaxed flex items-start gap-2.5">
+                  <Smartphone className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                  <p>O WhatsApp principal da loja continuará conectado normalmente.</p>
+                </div>
+              )}
+            </div>
+
+            <div className="px-6 py-4 bg-gray-50 border-t border-gray-100 flex items-center justify-end gap-2.5">
+              <button
+                type="button"
+                disabled={deletingInbox}
+                onClick={() => setDeleteTargetInbox(null)}
+                className="px-4 py-2.5 rounded-xl bg-white hover:bg-gray-100 text-gray-700 font-bold text-xs border border-gray-200 transition-colors disabled:opacity-50"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={deletingInbox}
+                onClick={handleConfirmDeleteInbox}
+                className="px-4 py-2.5 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold text-xs flex items-center gap-2 transition-colors shadow-sm disabled:opacity-60"
+              >
+                {deletingInbox ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <span>Excluindo...</span>
+                  </>
+                ) : (
+                  <>
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Confirmar exclusão</span>
+                  </>
                 )}
               </button>
             </div>

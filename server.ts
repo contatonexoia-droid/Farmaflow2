@@ -5952,15 +5952,278 @@ app.patch("/api/v1/inboxes/:id/routing", requireNonRestrictedChatAdmin, async (r
   }
 });
 
-app.delete("/api/v1/inboxes/:id", requireNonRestrictedChatAdmin, async (req, res) => {
+const handleDeleteInboxRoute = async (req: any, res: any) => {
   try {
-    const { id } = req.params;
+    const id = String(req.params?.id || "").trim();
+    if (!id) {
+      return res.status(400).json({ error: "ID da caixa de entrada é obrigatório." });
+    }
+
+    const requestedStoreId = String(
+      req.headers["x-tenant-id"] ||
+      req.query?.storeId ||
+      req.query?.tenantId ||
+      req.body?.store_id ||
+      req.body?.storeId ||
+      ""
+    ).trim();
+
+    let inboxRow: any = null;
+    if (isValidUuid(id)) {
+      const { data, error: inboxLookupErr } = await supabaseAdmin
+        .from("inboxes")
+        .select("*")
+        .eq("id", id)
+        .maybeSingle();
+
+      if (inboxLookupErr) {
+        console.warn(`[DeleteInbox] Aviso ao consultar caixa ${id}:`, inboxLookupErr.message);
+      } else {
+        inboxRow = data;
+      }
+    }
+
+    // Validação de isolamento multi-tenant por store_id
+    if (inboxRow?.store_id && requestedStoreId) {
+      const requestedCandidates = await resolveStoreCandidateIds(requestedStoreId).catch(() => [requestedStoreId]);
+      const inboxStoreCandidates = await resolveStoreCandidateIds(String(inboxRow.store_id)).catch(() => [String(inboxRow.store_id)]);
+      const belongsToTenant = requestedCandidates.some((cid) => inboxStoreCandidates.includes(cid));
+      if (!belongsToTenant) {
+        return res.status(403).json({ error: "Acesso negado: esta caixa de entrada pertence a outra loja." });
+      }
+    }
+
+    if (!inboxRow) {
+      await inboxStore.deleteInbox(id);
+      return res.json({
+        success: true,
+        evolutionInstance: null,
+        evolutionDeleted: false,
+      });
+    }
+
+    const effectiveStoreId = String(inboxRow.store_id || requestedStoreId || "").trim();
+    const candidateStoreIds = effectiveStoreId
+      ? await resolveStoreCandidateIds(effectiveStoreId).catch(() => [effectiveStoreId])
+      : [];
+
+    let evolutionInstance: string | null = null;
+    let evolutionDeleted = false;
+    let evolutionWarning: string | undefined = undefined;
+    let exclusiveInstanceRowIdToCleanup: string | null = null;
+
+    // Verificação rigorosa das 3 travas da Regra 3 antes de qualquer ação na Evolution API:
+    // (a) Não atuar em caixas compartilhadas ou canais não-WhatsApp
+    const isSharedMode =
+      inboxRow.use_shared_whatsapp === true ||
+      String(inboxRow.channel_mode || "").trim().toLowerCase() === "shared" ||
+      inboxRow.is_exclusive === false;
+    const isWhatsappChannel =
+      !inboxRow.channel_type || String(inboxRow.channel_type).trim().toLowerCase() === "whatsapp";
+    const linkedRef = String(inboxRow.whatsapp_instance_id || "").trim();
+
+    if (!isSharedMode && isWhatsappChannel && linkedRef) {
+      let instRow: any = null;
+      try {
+        if (isValidUuid(linkedRef)) {
+          const { data } = await supabaseAdmin
+            .from("whatsapp_instances")
+            .select("*")
+            .eq("id", linkedRef)
+            .maybeSingle();
+          instRow = data;
+        }
+        if (!instRow) {
+          const { data } = await supabaseAdmin
+            .from("whatsapp_instances")
+            .select("*")
+            .eq("instance_name", linkedRef)
+            .maybeSingle();
+          instRow = data;
+        }
+      } catch (instErr: any) {
+        console.warn(`[DeleteInbox] Aviso ao consultar whatsapp_instances para caixa ${id}:`, instErr?.message || instErr);
+      }
+
+      const targetInstanceName = String(instRow?.instance_name || "").trim();
+      const targetLower = targetInstanceName.toLowerCase();
+
+      if (instRow && targetInstanceName) {
+        let isProtectedInstance = false;
+
+        // Trava (b.1): Jamais apagar instância principal `store_*`
+        if (targetLower.startsWith("store_")) {
+          isProtectedInstance = true;
+        }
+
+        // Trava (b.2): Somente instâncias claramente dedicadas à caixa (inbox_ex_*, *_excl ou inbox_<id_desta_caixa>)
+        const cleanInboxSegment = id.replace(/^inbox_/i, "").replace(/[^a-zA-Z0-9]/g, "").toLowerCase();
+        const matchesThisExactInboxName =
+          targetLower.startsWith("inbox_") &&
+          cleanInboxSegment.length >= 6 &&
+          targetLower.includes(cleanInboxSegment);
+
+        if (!isProtectedInstance && !isExclusiveInstanceName(targetInstanceName) && !matchesThisExactInboxName) {
+          isProtectedInstance = true;
+        }
+
+        // Trava (b.3): Verificar se não é igual à instância principal salva na configuração do tenant
+        if (!isProtectedInstance && candidateStoreIds.length > 0) {
+          try {
+            const { data: tenantRows } = await supabaseAdmin
+              .from("tenants")
+              .select("*")
+              .or(`id.in.(${candidateStoreIds.join(",")}),slug.in.(${candidateStoreIds.join(",")})`)
+              .limit(3);
+
+            for (const t of tenantRows || []) {
+              const mainCandidates = [
+                t?.evolution_instance,
+                t?.evolution_instance_name,
+                t?.whatsapp_instance,
+                t?.whatsapp_instance_name,
+                t?.instance_name,
+              ]
+                .map((v) => String(v || "").trim().toLowerCase())
+                .filter(Boolean);
+              if (mainCandidates.includes(targetLower)) {
+                isProtectedInstance = true;
+                break;
+              }
+            }
+          } catch (_) {}
+        }
+
+        // Trava (c.1): Instância deve pertencer à loja atual e não existir em nenhuma outra loja
+        if (!isProtectedInstance && candidateStoreIds.length > 0) {
+          const instStoreId = String(instRow.store_id || "").trim();
+          if (instStoreId && !candidateStoreIds.includes(instStoreId)) {
+            isProtectedInstance = true;
+          } else {
+            try {
+              const { data: sameNameRows } = await supabaseAdmin
+                .from("whatsapp_instances")
+                .select("id, store_id")
+                .eq("instance_name", targetInstanceName);
+              const belongsToAnotherStore = (sameNameRows || []).some((row: any) => {
+                const rowStore = String(row?.store_id || "").trim();
+                return Boolean(rowStore) && !candidateStoreIds.includes(rowStore);
+              });
+              if (belongsToAnotherStore) {
+                isProtectedInstance = true;
+              }
+            } catch (_) {
+              isProtectedInstance = true;
+            }
+          }
+        }
+
+        // Trava (c.2): Não pode estar vinculada a nenhuma outra caixa de entrada no banco (em qualquer loja)
+        if (!isProtectedInstance) {
+          try {
+            const refCandidates = Array.from(
+              new Set([String(instRow.id || "").trim(), targetInstanceName].filter(Boolean))
+            );
+            const { data: linkedInboxes, error: linkedErr } = await supabaseAdmin
+              .from("inboxes")
+              .select("id")
+              .in("whatsapp_instance_id", refCandidates);
+
+            if (linkedErr) {
+              // Fail-safe: na dúvida sobre vínculos de outras caixas, não apaga na Evolution
+              isProtectedInstance = true;
+            } else {
+              const otherInboxes = (linkedInboxes || []).filter(
+                (ib: any) => ib?.id && String(ib.id).trim() !== id
+              );
+              if (otherInboxes.length > 0) {
+                isProtectedInstance = true;
+              }
+            }
+          } catch (_) {
+            isProtectedInstance = true;
+          }
+        }
+
+        // Trava extra: executa também a validação central assertSafeExclusiveInstanceTarget
+        if (!isProtectedInstance) {
+          const safeCheck = await assertSafeExclusiveInstanceTarget(effectiveStoreId, targetInstanceName, id);
+          if (!safeCheck.ok) {
+            isProtectedInstance = true;
+          }
+        }
+
+        if (!isProtectedInstance) {
+          evolutionInstance = targetInstanceName;
+
+          // Resolve evoUrl e apiKey da loja preservando exatamente o instance_name (incluindo hífens)
+          let evoUrl = "";
+          let apiKey = "";
+          try {
+            const resolvedCfg = await resolveEvolutionConfig(effectiveStoreId || "default", {
+              instanceName: targetInstanceName,
+              exclusive: true,
+            });
+            evoUrl = resolvedCfg.evolutionUrl;
+            apiKey = resolvedCfg.evolutionKey;
+          } catch (_) {}
+
+          if (!evoUrl || !apiKey) {
+            try {
+              const instCfg = await evolutionApiService.getInstanceConfig(targetInstanceName);
+              evoUrl = evoUrl || instCfg.url;
+              apiKey = apiKey || instCfg.key;
+            } catch (_) {}
+          }
+
+          const evoResult = await evolutionApiService.logoutAndDeleteEvolutionInstance({
+            evoUrl,
+            apiKey,
+            instanceName: targetInstanceName,
+          });
+
+          evolutionDeleted = evoResult.deleted;
+          if (evoResult.deleted) {
+            exclusiveInstanceRowIdToCleanup = isValidUuid(instRow.id) ? instRow.id : null;
+          } else {
+            evolutionWarning =
+              `Caixa removida no FarmaFlow, mas não foi possível excluir a instância "${targetInstanceName}" na Evolution API: ${evoResult.error || "serviço indisponível"}.`;
+          }
+        }
+      }
+    }
+
+    // Conclui a exclusão da caixa no banco
     await inboxStore.deleteInbox(id);
-    return res.json({ success: true });
+
+    // Se a instância dedicada foi removida na Evolution, limpa também o registro exclusivo órfão em whatsapp_instances
+    if (evolutionDeleted && exclusiveInstanceRowIdToCleanup) {
+      try {
+        await supabaseAdmin
+          .from("whatsapp_instances")
+          .delete()
+          .eq("id", exclusiveInstanceRowIdToCleanup);
+      } catch (cleanupErr: any) {
+        console.warn(
+          `[DeleteInbox] Aviso ao limpar registro exclusivo ${exclusiveInstanceRowIdToCleanup} em whatsapp_instances:`,
+          cleanupErr?.message || cleanupErr
+        );
+      }
+    }
+
+    return res.json({
+      success: true,
+      evolutionInstance,
+      evolutionDeleted,
+      ...(evolutionWarning ? { evolutionWarning } : {}),
+    });
   } catch (err: any) {
     return res.status(500).json({ error: err.message });
   }
-});
+};
+
+app.delete("/api/v1/inboxes/:id", requireNonRestrictedChatAdmin, handleDeleteInboxRoute);
+app.delete("/api/v1/chat/inboxes/:id", requireNonRestrictedChatAdmin, handleDeleteInboxRoute);
 
 app.get("/api/v1/inboxes/:id/members", async (req, res) => {
   try {
