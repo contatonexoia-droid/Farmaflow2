@@ -433,7 +433,7 @@ export const ChatKanban: React.FC<ChatKanbanProps> = ({
 }) => {
   const [internalSearchQuery, setInternalSearchQuery] = useState('');
   const isOperador = isOperatorRole(userRole);
-  const [internalSelectedInboxId, setInternalSelectedInboxId] = useState(() => (inboxes.length === 1 ? inboxes[0].id : 'all'));
+  const [internalSelectedInboxId, setInternalSelectedInboxId] = useState('all');
   const [internalSelectedTeamId, setInternalSelectedTeamId] = useState('all');
   const [internalSelectedTagId, setInternalSelectedTagId] = useState('all');
 
@@ -517,14 +517,10 @@ export const ChatKanban: React.FC<ChatKanbanProps> = ({
   }, [allowedInboxIds, directDeptAccessIds, inboxes]);
 
   useEffect(() => {
-    if (inboxes.length === 1) {
-      if (selectedInboxId !== inboxes[0].id) {
-        setSelectedInboxId(inboxes[0].id);
-      }
-    } else if (isOperador && inboxes.length > 1 && (selectedInboxId === 'all' || selectedInboxId === 'none' || !inboxes.some(i => i.id === selectedInboxId))) {
-      setSelectedInboxId(inboxes[0].id);
+    if (selectedInboxId !== 'all' && inboxes.length > 0 && !inboxes.some(i => i.id === selectedInboxId)) {
+      setSelectedInboxId('all');
     }
-  }, [inboxes, isOperador, selectedInboxId]);
+  }, [inboxes, selectedInboxId]);
 
   // Configuração avançada dos sensores para DnD-Kit (Suporte perfeito para Desktop Mouse e Mobile Touch)
   const mouseSensor = useSensor(MouseSensor, {
@@ -1035,7 +1031,7 @@ export const ChatKanban: React.FC<ChatKanbanProps> = ({
               onChange={(e) => setSelectedInboxId(e.target.value)}
               className="py-1.5 px-3 bg-gray-50 border border-gray-200 rounded-xl text-xs font-bold text-gray-700 outline-none focus:border-purple-500 cursor-pointer"
             >
-              {!isOperador && <option value="all">Todas as Caixas</option>}
+              <option value="all">Todas as Caixas</option>
               {inboxes.map((inbox) => (
                 <option key={inbox.id} value={inbox.id}>
                   {inbox.name}

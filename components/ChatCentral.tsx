@@ -579,6 +579,11 @@ export const ChatCentral = ({
     lastLoadedMessageAtRef.current = null;
     lastLoadedMessageContentRef.current = '';
     pendingMessageSyncRef.current = false;
+    setSelectedInboxId('all');
+    setSelectedTeamId('all');
+    setSelectedTagId('all');
+    setUrgencyFilter('none');
+    setSearchQuery('');
   }, [tenantId]);
 
   useEffect(() => {
@@ -2276,12 +2281,10 @@ export const ChatCentral = ({
   }, [messages.length, selectedConversation?.id, isLoadingMessages]);
 
   useEffect(() => {
-    if (isOperador && inboxes.length > 0) {
-      if (selectedInboxId === 'all' || !inboxes.some(i => i.id === selectedInboxId)) {
-        setSelectedInboxId(inboxes[0].id);
-      }
+    if (selectedInboxId !== 'all' && inboxes.length > 0 && !inboxes.some(i => i.id === selectedInboxId)) {
+      setSelectedInboxId('all');
     }
-  }, [inboxes, isOperador, selectedInboxId]);
+  }, [inboxes, selectedInboxId]);
 
   useEffect(() => {
     if (selectedConversation && isOperador && selectedConversation.inbox_id && allowedInboxIds.length > 0) {
@@ -2325,14 +2328,8 @@ export const ChatCentral = ({
           const serverAllowedIds = serverInboxes.map((i: any) => i.id);
           setAllowedInboxIds(serverAllowedIds);
 
-          if (serverInboxes.length === 1) {
-            setSelectedInboxId(serverInboxes[0].id);
-          } else if (serverInboxes.length > 1) {
-            if (selectedInboxId === 'all' || !serverInboxes.some((i: any) => i.id === selectedInboxId)) {
-              setSelectedInboxId(serverInboxes[0].id);
-            }
-          } else {
-            setSelectedInboxId('none');
+          if (selectedInboxId !== 'all' && !serverInboxes.some((i: any) => i.id === selectedInboxId)) {
+            setSelectedInboxId('all');
           }
           return;
         }
@@ -2347,7 +2344,7 @@ export const ChatCentral = ({
       if (isOperador) {
         setInboxes([]);
         setAllowedInboxIds([]);
-        setSelectedInboxId('none');
+        setSelectedInboxId('all');
         return;
       }
 
@@ -2428,7 +2425,7 @@ export const ChatCentral = ({
         }
       } catch (_) {}
 
-      const targetInboxParam = (isOperador && inboxes.length === 1) ? inboxes[0].id : (selectedInboxId !== 'all' ? selectedInboxId : 'all');
+      const targetInboxParam = selectedInboxId !== 'all' && selectedInboxId !== 'none' ? selectedInboxId : 'all';
       const queryParams = userId ? `&userId=${encodeURIComponent(userId)}&role=${encodeURIComponent(cleanRole)}` : '';
 
       const res = await fetch(
@@ -4684,7 +4681,7 @@ export const ChatCentral = ({
   );
 
   const activeFilterCount =
-    ((!isOperador && selectedInboxId !== 'all') || (isOperador && inboxes.length > 1 && selectedInboxId !== inboxes[0]?.id) ? 1 : 0) +
+    (selectedInboxId !== 'all' && selectedInboxId !== 'none' ? 1 : 0) +
     (selectedTeamId !== 'all' ? 1 : 0) +
     (selectedTagId !== 'all' ? 1 : 0);
 
@@ -4922,7 +4919,7 @@ export const ChatCentral = ({
                               <button
                                 type="button"
                                 onClick={() => {
-                                  if (!isOperador) setSelectedInboxId('all');
+                                  setSelectedInboxId('all');
                                   setSelectedTeamId('all');
                                   setSelectedTagId('all');
                                 }}
@@ -4950,9 +4947,7 @@ export const ChatCentral = ({
                                       : 'bg-gray-50 border-gray-200 text-gray-700'
                                   }`}
                                 >
-                                  {!isOperador && (
-                                    <option value="all">Todas as Caixas (Inboxes)</option>
-                                  )}
+                                  <option value="all">Todas as Caixas (Inboxes)</option>
                                   {inboxes.map((inbox) => (
                                     <option key={inbox.id} value={inbox.id}>
                                       {inbox.name}
@@ -5199,12 +5194,13 @@ export const ChatCentral = ({
                                   ? 'Nenhum atendimento finalizado neste filtro.'
                                   : 'Nenhuma conversa ativa no momento.'}
                   </p>
-                  {(urgencyFilter !== 'none' || searchQuery || selectedTagId !== 'all' || selectedTeamId !== 'all') && (
+                  {(urgencyFilter !== 'none' || searchQuery || selectedInboxId !== 'all' || selectedTagId !== 'all' || selectedTeamId !== 'all') && (
                     <button
                       type="button"
                       onClick={() => {
                         setUrgencyFilter('none');
                         setSearchQuery('');
+                        setSelectedInboxId('all');
                         setSelectedTagId('all');
                         setSelectedTeamId('all');
                       }}
