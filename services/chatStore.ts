@@ -4467,9 +4467,22 @@ class ChatStore {
       .sort((a, b) => b.sortTs - a.sortTs)
       .slice(0, MAX_CHATS);
 
+    // REGRA 1: Processa conversas reais (@s.whatsapp.net e @g.us) PRIMEIRO, deixando @lid para o FINAL do lote
+    const realChats = selectedChats.filter((c) => !c.remoteJid.toLowerCase().endsWith("@lid"));
+    const lidChats = selectedChats.filter((c) => c.remoteJid.toLowerCase().endsWith("@lid"));
+
+    const resolvedStoreIds = await resolveStoreCandidateIds(cleanStoreId).catch(() => [] as string[]);
+    const candidateStoreIds = Array.from(
+      new Set([storeId, cleanStoreId, ...resolvedStoreIds].filter(Boolean))
+    );
+
+    // Mapa em memória (remote_id -> conversation_id) populado pela Fase 1 para match instantâneo na Fase 2 (@lid)
+    const syncedRemoteIdToConvId = new Map<string, string>();
+
     let syncedChats = 0;
     let syncedMessages = 0;
     let skippedDuplicates = 0;
+    let ignoredUnresolvedLidChats = 0;
 
     // PASSO B & C: Processa em pequenos lotes com try/catch individual por conversa
     const processSingleChat = async (chatItem: {
@@ -4541,7 +4554,7 @@ class ChatStore {
         const remoteJid = resolvedRemoteJid;
         const isUnresolvedLid = !isGroup && remoteJid.toLowerCase().endsWith("@lid");
 
-        // Preserva JID completo para @g.us e para @lid sem telefone real exposto (NUNCA salva 14-15 dígitos crus como telefone)
+        // Preserva JID completo para @g.us e extrai dígitos reais para @s.whatsapp.net
         let phone = "";
         if (isGroup || isUnresolvedLid) {
           phone = remoteJid;
@@ -4687,128 +4700,238 @@ class ChatStore {
 
         const newestMsg = latestMsgs[latestMsgs.length - 1];
         const oldestMsg = latestMsgs[0];
-        const contactId = stringToUuid(`contact_${phone}_${cleanStoreId}`);
-        const convId = stringToUuid(`conv_${phone}_${cleanStoreId}`);
         const nowIso = new Date().toISOString();
 
-        // 1. Upsert seguro em chat_contacts (respeitando store_id e sem sobrescrever nome real de grupo com pushName)
-        let finalContactName = "";
-        const { data: existingContact } = await supabaseAdmin
-          .from("chat_contacts")
-          .select("id, name")
-          .eq("id", contactId)
-          .maybeSingle();
+        let convId = "";
+        let existingConv: {
+          id: string;
+          status?: string | null;
+          kanban_stage?: string | null;
+          stage?: string | null;
+          last_message_at?: string | null;
+          last_message_content?: string | null;
+          unread_count?: number | null;
+        } | null = null;
 
-        if (isGroup) {
-          const currentName = String(existingContact?.name || "").trim();
-          const needsLookup =
-            !currentName ||
-            currentName === remoteJid ||
-            currentName === "Grupo WhatsApp";
+        if (isUnresolvedLid) {
+          // REGRA 2: Deduplicação por key.id (remote_id) em chat_messages da MESMA loja ANTES de criar qualquer contato @lid
+          const candidateRemoteIds = Array.from(
+            new Set([
+              ...latestMsgs.map((m) => m.externalId),
+              ...rawMsgList
+                .map((m) => String(m?.key?.id || m?.id || "").trim())
+                .filter(Boolean),
+            ])
+          ).slice(0, 40);
 
-          let resolvedSubject = nameHint && nameHint !== remoteJid && nameHint !== "Grupo WhatsApp" ? nameHint : "";
-          if (!resolvedSubject && needsLookup) {
-            try {
-              const groupInfo = await evolutionApiService.fetchGroupInfo(cleanInstance, remoteJid, 3000);
-              if (groupInfo?.subject && groupInfo.subject.trim()) {
-                resolvedSubject = groupInfo.subject.trim();
-              }
-            } catch (_) {}
-          }
-
-          if (existingContact) {
-            if (needsLookup && resolvedSubject) {
-              finalContactName = resolvedSubject;
-              await supabaseAdmin.from("chat_contacts").update({ name: finalContactName }).eq("id", contactId);
-            } else {
-              finalContactName = currentName || "Grupo WhatsApp";
+          let matchedConvIdFromMemory: string | null = null;
+          for (const rid of candidateRemoteIds) {
+            const hitConvId = syncedRemoteIdToConvId.get(rid);
+            if (hitConvId) {
+              matchedConvIdFromMemory = hitConvId;
+              break;
             }
-          } else {
-            finalContactName = resolvedSubject || "Grupo WhatsApp";
-            await supabaseAdmin.from("chat_contacts").insert([{
-              id: contactId,
-              store_id: cleanStoreId,
-              phone_number: phone,
-              name: finalContactName,
-              created_at: oldestMsg.createdAtIso || nowIso,
-            }]);
           }
-        } else {
-          const lastInboundName =
-            [...latestMsgs]
-              .reverse()
-              .find((x) => isReadableContactLabel(x.inboundPushName, phone))?.inboundPushName || "";
-          const cleanNameHint = isReadableContactLabel(nameHint, phone) ? nameHint : "";
-          const mappedContact =
-            contactsMap.get(queryJid.toLowerCase()) ||
-            contactsMap.get(remoteJid.toLowerCase());
-          const mappedNameCandidate = mappedContact?.name || mappedContact?.pushName || "";
-          const cleanMappedName = isReadableContactLabel(mappedNameCandidate, phone)
-            ? mappedNameCandidate
-            : "";
 
-          const bestPrivateName = lastInboundName || cleanNameHint || cleanMappedName || phone;
-          if (existingContact) {
-            const currentName = String(existingContact.name || "").trim();
-            const currentNameIsPlaceholder = !isReadableContactLabel(currentName, phone);
-            if (!currentName || currentNameIsPlaceholder) {
-              if (bestPrivateName && bestPrivateName !== currentName) {
-                finalContactName = bestPrivateName;
-                await supabaseAdmin.from("chat_contacts").update({ name: finalContactName }).eq("id", contactId);
-              } else {
-                finalContactName = currentName || phone;
-              }
-            } else {
-              finalContactName = currentName;
+          if (matchedConvIdFromMemory) {
+            const { data: memConv } = await supabaseAdmin
+              .from("chat_conversations")
+              .select("id, status, kanban_stage, stage, last_message_at, last_message_content, unread_count")
+              .eq("id", matchedConvIdFromMemory)
+              .in("store_id", candidateStoreIds)
+              .maybeSingle();
+            if (memConv?.id) {
+              existingConv = memConv;
+              convId = memConv.id;
             }
-          } else {
-            finalContactName = bestPrivateName;
-            await supabaseAdmin.from("chat_contacts").insert([{
-              id: contactId,
-              store_id: cleanStoreId,
-              phone_number: phone,
-              name: finalContactName,
-              created_at: oldestMsg.createdAtIso || nowIso,
-            }]);
           }
-        }
 
-        // 2. Upsert seguro em chat_conversations (sem reabrir conversas finalizadas e sem ativar bot/IA)
-        const { data: existingConv } = await supabaseAdmin
-          .from("chat_conversations")
-          .select("id, status, kanban_stage, stage, last_message_at, last_message_content, unread_count")
-          .eq("id", convId)
-          .maybeSingle();
+          if (!existingConv && candidateRemoteIds.length > 0) {
+            const { data: matchedMsgs } = await supabaseAdmin
+              .from("chat_messages")
+              .select("conversation_id, remote_id")
+              .in("remote_id", candidateRemoteIds)
+              .limit(30);
 
-        if (!existingConv) {
-          const newConvPayload = sanitizeChatConversationPayload({
-            id: convId,
-            store_id: storeId,
-            contact_id: contactId,
-            inbox_id: defaultInboxId,
-            last_message_at: newestMsg.createdAtIso,
-            last_message_content: newestMsg.content.slice(0, 500),
-            unread_count: 0,
-            is_bot_active: false,
-            is_human_controlled: true,
-            status: "human",
-            kanban_stage: "em_atendimento",
-            stage: "em_atendimento",
-            bot_interaction_count: 0,
-            bot_handoff_reason: isGroup ? "GROUP_MANUAL_ONLY" : "HISTORY_SYNC_IMPORT",
-            created_at: oldestMsg.createdAtIso || newestMsg.createdAtIso,
-            updated_at: newestMsg.createdAtIso,
-          });
+            const matchedConvIds = Array.from(
+              new Set(
+                (matchedMsgs || [])
+                  .map((r: any) => String(r?.conversation_id || "").trim())
+                  .filter(Boolean)
+              )
+            );
 
-          const { error: convInsErr } = await supabaseAdmin
-            .from("chat_conversations")
-            .insert([newConvPayload]);
+            if (matchedConvIds.length > 0) {
+              const { data: storeConvs } = await supabaseAdmin
+                .from("chat_conversations")
+                .select("id, contact_id, status, kanban_stage, stage, last_message_at, last_message_content, unread_count")
+                .in("id", matchedConvIds)
+                .in("store_id", candidateStoreIds)
+                .limit(10);
 
-          if (convInsErr && convInsErr.code !== "23505") {
-            console.warn(`[HistorySync] Aviso ao criar conversa ${convId}:`, convInsErr.message);
+              if (Array.isArray(storeConvs) && storeConvs.length > 0) {
+                let chosenConv: any = storeConvs[0];
+                if (storeConvs.length > 1) {
+                  const contactIds = storeConvs
+                    .map((c: any) => String(c?.contact_id || "").trim())
+                    .filter(Boolean);
+                  if (contactIds.length > 0) {
+                    const { data: contactRows } = await supabaseAdmin
+                      .from("chat_contacts")
+                      .select("id, phone_number")
+                      .in("id", contactIds);
+                    const nonLidContactIds = new Set(
+                      (contactRows || [])
+                        .filter((ct: any) => {
+                          const p = String(ct?.phone_number || "").trim().toLowerCase();
+                          return p && !p.endsWith("@lid");
+                        })
+                        .map((ct: any) => String(ct.id))
+                    );
+                    const realPhoneConv = storeConvs.find((c: any) => nonLidContactIds.has(String(c?.contact_id || "")));
+                    if (realPhoneConv) chosenConv = realPhoneConv;
+                  }
+                }
+                existingConv = chosenConv;
+                convId = chosenConv.id;
+              }
+            }
+          }
+
+          // REGRA 3: Se ainda continuar como @lid sem telefone @s.whatsapp.net e sem conversa existente na loja,
+          // ignora este chat na sincronização de histórico para não criar contato fantasma (14-15 dígitos ou @lid).
+          if (!existingConv || !convId) {
+            ignoredUnresolvedLidChats++;
+            skippedDuplicates++;
             return;
           }
         } else {
+          const contactId = stringToUuid(`contact_${phone}_${cleanStoreId}`);
+          convId = stringToUuid(`conv_${phone}_${cleanStoreId}`);
+
+          // 1. Upsert seguro em chat_contacts (respeitando store_id e sem sobrescrever nome real de grupo com pushName)
+          let finalContactName = "";
+          const { data: existingContact } = await supabaseAdmin
+            .from("chat_contacts")
+            .select("id, name")
+            .eq("id", contactId)
+            .maybeSingle();
+
+          if (isGroup) {
+            const currentName = String(existingContact?.name || "").trim();
+            const needsLookup =
+              !currentName ||
+              currentName === remoteJid ||
+              currentName === "Grupo WhatsApp";
+
+            let resolvedSubject = nameHint && nameHint !== remoteJid && nameHint !== "Grupo WhatsApp" ? nameHint : "";
+            if (!resolvedSubject && needsLookup) {
+              try {
+                const groupInfo = await evolutionApiService.fetchGroupInfo(cleanInstance, remoteJid, 3000);
+                if (groupInfo?.subject && groupInfo.subject.trim()) {
+                  resolvedSubject = groupInfo.subject.trim();
+                }
+              } catch (_) {}
+            }
+
+            if (existingContact) {
+              if (needsLookup && resolvedSubject) {
+                finalContactName = resolvedSubject;
+                await supabaseAdmin.from("chat_contacts").update({ name: finalContactName }).eq("id", contactId);
+              } else {
+                finalContactName = currentName || "Grupo WhatsApp";
+              }
+            } else {
+              finalContactName = resolvedSubject || "Grupo WhatsApp";
+              await supabaseAdmin.from("chat_contacts").insert([{
+                id: contactId,
+                store_id: cleanStoreId,
+                phone_number: phone,
+                name: finalContactName,
+                created_at: oldestMsg.createdAtIso || nowIso,
+              }]);
+            }
+          } else {
+            const lastInboundName =
+              [...latestMsgs]
+                .reverse()
+                .find((x) => isReadableContactLabel(x.inboundPushName, phone))?.inboundPushName || "";
+            const cleanNameHint = isReadableContactLabel(nameHint, phone) ? nameHint : "";
+            const mappedContact =
+              contactsMap.get(queryJid.toLowerCase()) ||
+              contactsMap.get(remoteJid.toLowerCase());
+            const mappedNameCandidate = mappedContact?.name || mappedContact?.pushName || "";
+            const cleanMappedName = isReadableContactLabel(mappedNameCandidate, phone)
+              ? mappedNameCandidate
+              : "";
+
+            const bestPrivateName = lastInboundName || cleanNameHint || cleanMappedName || phone;
+            if (existingContact) {
+              const currentName = String(existingContact.name || "").trim();
+              const currentNameIsPlaceholder = !isReadableContactLabel(currentName, phone);
+              if (!currentName || currentNameIsPlaceholder) {
+                if (bestPrivateName && bestPrivateName !== currentName) {
+                  finalContactName = bestPrivateName;
+                  await supabaseAdmin.from("chat_contacts").update({ name: finalContactName }).eq("id", contactId);
+                } else {
+                  finalContactName = currentName || phone;
+                }
+              } else {
+                finalContactName = currentName;
+              }
+            } else {
+              finalContactName = bestPrivateName;
+              await supabaseAdmin.from("chat_contacts").insert([{
+                id: contactId,
+                store_id: cleanStoreId,
+                phone_number: phone,
+                name: finalContactName,
+                created_at: oldestMsg.createdAtIso || nowIso,
+              }]);
+            }
+          }
+
+          // 2. Upsert seguro em chat_conversations (sem reabrir conversas finalizadas e sem ativar bot/IA)
+          const { data: fetchedExistingConv } = await supabaseAdmin
+            .from("chat_conversations")
+            .select("id, status, kanban_stage, stage, last_message_at, last_message_content, unread_count")
+            .eq("id", convId)
+            .maybeSingle();
+
+          existingConv = fetchedExistingConv || null;
+
+          if (!existingConv) {
+            const newConvPayload = sanitizeChatConversationPayload({
+              id: convId,
+              store_id: storeId,
+              contact_id: contactId,
+              inbox_id: defaultInboxId,
+              last_message_at: newestMsg.createdAtIso,
+              last_message_content: newestMsg.content.slice(0, 500),
+              unread_count: 0,
+              is_bot_active: false,
+              is_human_controlled: true,
+              status: "human",
+              kanban_stage: "em_atendimento",
+              stage: "em_atendimento",
+              bot_interaction_count: 0,
+              bot_handoff_reason: isGroup ? "GROUP_MANUAL_ONLY" : "HISTORY_SYNC_IMPORT",
+              created_at: oldestMsg.createdAtIso || newestMsg.createdAtIso,
+              updated_at: newestMsg.createdAtIso,
+            });
+
+            const { error: convInsErr } = await supabaseAdmin
+              .from("chat_conversations")
+              .insert([newConvPayload]);
+
+            if (convInsErr && convInsErr.code !== "23505") {
+              console.warn(`[HistorySync] Aviso ao criar conversa ${convId}:`, convInsErr.message);
+              return;
+            }
+          }
+        }
+
+        if (existingConv) {
           // Conversa já existe: NÃO reabre finalizadas e NÃO altera status/bot; atualiza preview apenas se a mensagem importada for mais recente
           const existingLastMs = parseTimestampMs(existingConv.last_message_at);
           if (!existingLastMs || newestMsg.tsMs > existingLastMs) {
@@ -4827,6 +4950,10 @@ class ChatStore {
         // 3. Inserção deduplicada de cada mensagem preservando created_at original (sem disparar IA nem notificações)
         let chatHadAnyActivity = false;
         for (const msgItem of latestMsgs) {
+          if (!isUnresolvedLid) {
+            syncedRemoteIdToConvId.set(msgItem.externalId, convId);
+          }
+
           const deterministicMsgId = /^[0-9a-f-]{36}$/i.test(msgItem.externalId)
             ? msgItem.externalId
             : stringToUuid(`msg_${msgItem.externalId}_${convId}`);
@@ -4864,6 +4991,15 @@ class ChatStore {
           }
         }
 
+        if (!isUnresolvedLid) {
+          for (const rawM of rawMsgList) {
+            const rawExtId = String(rawM?.key?.id || rawM?.id || "").trim();
+            if (rawExtId && !syncedRemoteIdToConvId.has(rawExtId)) {
+              syncedRemoteIdToConvId.set(rawExtId, convId);
+            }
+          }
+        }
+
         if (chatHadAnyActivity || !existingConv) {
           syncedChats++;
         }
@@ -4872,14 +5008,21 @@ class ChatStore {
       }
     };
 
-    for (let i = 0; i < selectedChats.length; i += BATCH_SIZE) {
-      const batch = selectedChats.slice(i, i + BATCH_SIZE);
+    // Fase 1: Conversas reais (@s.whatsapp.net e @g.us) primeiro
+    for (let i = 0; i < realChats.length; i += BATCH_SIZE) {
+      const batch = realChats.slice(i, i + BATCH_SIZE);
+      await Promise.all(batch.map((c) => processSingleChat(c)));
+    }
+
+    // Fase 2: Conversas @lid somente ao final, após todas as conversas reais e seus remote_id já estarem no banco/mapa
+    for (let i = 0; i < lidChats.length; i += BATCH_SIZE) {
+      const batch = lidChats.slice(i, i + BATCH_SIZE);
       await Promise.all(batch.map((c) => processSingleChat(c)));
     }
 
     console.log(
       `[HistorySync] ✅ Sincronização sob demanda concluída para loja "${storeId}" (instância "${cleanInstance}"): ` +
-      `syncedChats=${syncedChats}, syncedMessages=${syncedMessages}, skippedDuplicates=${skippedDuplicates}`
+      `syncedChats=${syncedChats}, syncedMessages=${syncedMessages}, skippedDuplicates=${skippedDuplicates}, ignoredUnresolvedLidChats=${ignoredUnresolvedLidChats}`
     );
 
     return {
