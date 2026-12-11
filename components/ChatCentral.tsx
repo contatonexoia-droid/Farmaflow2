@@ -504,6 +504,89 @@ export const ChatCentral = ({
   const isNearBottomRef = useRef<boolean>(true);
   const [showNewMessageJumpBtn, setShowNewMessageJumpBtn] = useState(false);
 
+  // Carregamento sob demanda de mídias do histórico sem media_url (via GET /api/v1/chat/messages/:messageId/media)
+  const [onDemandMediaUrls, setOnDemandMediaUrls] = useState<Record<string, string>>({});
+  const [loadingMediaIds, setLoadingMediaIds] = useState<Record<string, boolean>>({});
+  const [mediaLoadErrors, setMediaLoadErrors] = useState<Record<string, string>>({});
+  const [failedMediaIds, setFailedMediaIds] = useState<Record<string, boolean>>({});
+  const onDemandBlobUrlsRef = useRef<string[]>([]);
+
+  useEffect(() => {
+    return () => {
+      onDemandBlobUrlsRef.current.forEach((blobUrl) => {
+        try {
+          URL.revokeObjectURL(blobUrl);
+        } catch (_) {}
+      });
+      onDemandBlobUrlsRef.current = [];
+    };
+  }, []);
+
+  const handleLoadOnDemandMedia = async (msg: any) => {
+    const msgId = String(msg?.id || '').trim();
+    if (!msgId || loadingMediaIds[msgId]) return;
+
+    setLoadingMediaIds((prev) => ({ ...prev, [msgId]: true }));
+    setMediaLoadErrors((prev) => {
+      const next = { ...prev };
+      delete next[msgId];
+      return next;
+    });
+
+    try {
+      const currentTenantId =
+        tenantId ||
+        localUser?.tenant_id ||
+        currentUser?.tenant_id ||
+        localStorage.getItem('ff_tenant_id') ||
+        localStorage.getItem('farmaflow_current_tenant_id') ||
+        'default';
+      const headers = await getAssignmentAuthHeaders(currentTenantId);
+      const query = new URLSearchParams();
+      if (currentTenantId) query.set('tenantId', currentTenantId);
+      if (userId) query.set('userId', userId);
+      if (cleanRole) query.set('role', cleanRole);
+
+      const res = await fetch(
+        `/api/v1/chat/messages/${encodeURIComponent(msgId)}/media?${query.toString()}`,
+        { headers }
+      );
+
+      if (!res.ok) {
+        const errJson = await res.json().catch(() => null);
+        throw new Error(
+          errJson?.error || 'Mídia indisponível ou expirada no WhatsApp.'
+        );
+      }
+
+      const blob = await res.blob();
+      if (!blob || blob.size === 0) {
+        throw new Error('Arquivo de mídia vazio ou indisponível.');
+      }
+
+      const objectUrl = URL.createObjectURL(blob);
+      onDemandBlobUrlsRef.current.push(objectUrl);
+
+      setFailedMediaIds((prev) => {
+        const next = { ...prev };
+        delete next[msgId];
+        return next;
+      });
+      setOnDemandMediaUrls((prev) => ({ ...prev, [msgId]: objectUrl }));
+    } catch (err: any) {
+      setMediaLoadErrors((prev) => ({
+        ...prev,
+        [msgId]: err?.message || 'Não foi possível carregar a mídia.',
+      }));
+    } finally {
+      setLoadingMediaIds((prev) => {
+        const next = { ...prev };
+        delete next[msgId];
+        return next;
+      });
+    }
+  };
+
   const parseTimestampMs = (ts: any): number => {
     if (!ts) return 0;
     const ms = new Date(ts).getTime();
@@ -6031,9 +6114,18 @@ export const ChatCentral = ({
 
                     const deleted = isMsgDeleted(msg);
                     const allowDelete = canDeleteMessage(msg);
+                    const msgIdStr = String(msg.id || '').trim();
+                    const loadedOnDemandUrl = msgIdStr ? onDemandMediaUrls[msgIdStr] : undefined;
+                    const isMediaLoadFailed = Boolean(msgIdStr && failedMediaIds[msgIdStr]);
+                    const isMediaLoading = Boolean(msgIdStr && loadingMediaIds[msgIdStr]);
+                    const mediaLoadError = msgIdStr ? mediaLoadErrors[msgIdStr] : undefined;
+
                     const rawUrl = deleted
                       ? undefined
-                      : msg.mediaUrl || msg.media_url || msg.url || msg.file_url;
+                      : loadedOnDemandUrl ||
+                        (isMediaLoadFailed
+                          ? undefined
+                          : msg.mediaUrl || msg.media_url || msg.url || msg.file_url);
                     const isInternalWhatsApp =
                       typeof rawUrl === 'string' &&
                       (rawUrl.includes('whatsapp.net') || rawUrl.includes('whatsapp.com'));
@@ -6048,6 +6140,7 @@ export const ChatCentral = ({
                     const isImage =
                       !deleted &&
                       (msgType === 'image' ||
+                        msgType === 'sticker' ||
                         (rawUrl &&
                           (rawUrl.startsWith('data:image') ||
                             /\.(jpg|jpeg|png|webp|gif|bmp|svg)($|\?)/i.test(rawUrl))) ||
@@ -6066,12 +6159,62 @@ export const ChatCentral = ({
                       (msgType === 'video' ||
                         (rawUrl &&
                           (rawUrl.startsWith('data:video') ||
-                            /\.(mp4|webm|mov)($|\?)/i.test(rawUrl))));
+                            /\.(mp4|webm|mov)($|\?)/i.test(rawUrl))) ||
+                        (!msgType && (msg.content === '[Vídeo]' || msg.content === '[Video]')));
                     const isDocument =
                       !deleted &&
                       (msgType === 'document' ||
                         (rawUrl &&
-                          /\.(pdf|doc|docx|xls|xlsx|txt)($|\?)/i.test(rawUrl)));
+                          /\.(pdf|doc|docx|xls|xlsx|txt)($|\?)/i.test(rawUrl)) ||
+                        (!msgType && msg.content === '[Documento]'));
+
+                    const renderLoadMediaCard = (fallbackLabel: string, kindIcon: React.ReactNode) => (
+                      <div className="my-1 space-y-1.5">
+                        <div
+                          className={`flex items-center justify-between gap-2 p-2 rounded-lg border text-xs ${
+                            isDarkTheme
+                              ? 'bg-black/20 border-white/10 text-[#e9edef]'
+                              : 'bg-black/5 border-black/10 text-gray-700'
+                          }`}
+                        >
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            {kindIcon}
+                            <span className="truncate font-medium">
+                              {msg.content || fallbackLabel}
+                            </span>
+                          </div>
+                          {msgIdStr && !isTempClientMessage(msg) && (
+                            <button
+                              type="button"
+                              disabled={isMediaLoading}
+                              onClick={() => handleLoadOnDemandMedia(msg)}
+                              className={`shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-bold transition-colors cursor-pointer disabled:opacity-60 ${
+                                isDarkTheme
+                                  ? 'bg-[#00a884] text-[#111b21] hover:bg-[#06cf9c]'
+                                  : 'bg-emerald-600 text-white hover:bg-emerald-700'
+                              }`}
+                            >
+                              {isMediaLoading ? (
+                                <>
+                                  <RefreshCw className="w-3 h-3 animate-spin" />
+                                  <span>Carregando...</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Download className="w-3 h-3" />
+                                  <span>Carregar mídia</span>
+                                </>
+                              )}
+                            </button>
+                          )}
+                        </div>
+                        {mediaLoadError && (
+                          <p className="text-[11px] text-red-500 font-medium px-1">
+                            {mediaLoadError}
+                          </p>
+                        )}
+                      </div>
+                    );
 
                     const isCustomer = msg.sender_type === 'CUSTOMER';
 
@@ -6141,31 +6284,23 @@ export const ChatCentral = ({
                                   alt="Imagem da Conversa"
                                   className="max-w-full sm:max-w-xs max-h-72 rounded-md cursor-pointer object-cover hover:opacity-95 transition-opacity border border-black/10 shadow-xs"
                                   onClick={() => setSelectedImagePreview(mediaUrl)}
-                                  onError={(e) => {
-                                    e.currentTarget.style.display = 'none';
-                                    const fallback = e.currentTarget
-                                      .nextElementSibling as HTMLElement;
-                                    if (fallback) fallback.style.display = 'flex';
+                                  onError={() => {
+                                    if (msgIdStr && !loadedOnDemandUrl) {
+                                      setFailedMediaIds((prev) => ({ ...prev, [msgIdStr]: true }));
+                                    }
                                   }}
                                 />
-                                <div
-                                  style={{ display: 'none' }}
-                                  className="items-center gap-1.5 text-sm italic text-gray-600 my-1 bg-black/5 p-2 rounded-lg"
-                                >
-                                  <ImageIcon className="w-4 h-4 text-emerald-600 shrink-0" />
-                                  <span>{msg.content || '[Imagem]'}</span>
-                                </div>
-                                {msg.content && msg.content !== '[Imagem]' && (
+                                {msg.content && msg.content !== '[Imagem]' && msg.content !== '[Figurinha]' && (
                                   <p className="text-[13.5px] leading-snug mt-1.5 whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
                                     {renderWhatsAppFormattedText(msg.content)}
                                   </p>
                                 )}
                               </div>
                             ) : (
-                              <div className="flex items-center gap-1.5 text-sm italic opacity-80 my-1 bg-black/5 p-2 rounded-lg">
+                              renderLoadMediaCard(
+                                '[Imagem Recebida]',
                                 <ImageIcon className="w-4 h-4 text-[#00a884] shrink-0" />
-                                <span>{msg.content || '[Imagem Recebida]'}</span>
-                              </div>
+                              )
                             )
                           ) : isAudio ? (
                             mediaUrl ? (
@@ -6175,6 +6310,11 @@ export const ChatCentral = ({
                                   src={mediaUrl}
                                   className="my-1 max-w-full rounded-lg"
                                   preload="metadata"
+                                  onError={() => {
+                                    if (msgIdStr && !loadedOnDemandUrl) {
+                                      setFailedMediaIds((prev) => ({ ...prev, [msgIdStr]: true }));
+                                    }
+                                  }}
                                 />
                                 {msg.content && msg.content !== '[Áudio]' && (
                                   <p className="text-xs opacity-75 mt-1 italic break-words">
@@ -6183,10 +6323,10 @@ export const ChatCentral = ({
                                 )}
                               </div>
                             ) : (
-                              <div className="flex items-center gap-1.5 text-sm italic opacity-80 my-1 bg-black/5 p-2 rounded-lg">
+                              renderLoadMediaCard(
+                                '[Áudio Recebido]',
                                 <Smartphone className="w-4 h-4 text-[#00a884] shrink-0" />
-                                <span>{msg.content || '[Áudio Recebido]'}</span>
-                              </div>
+                              )
                             )
                           ) : isVideo ? (
                             mediaUrl ? (
@@ -6196,20 +6336,12 @@ export const ChatCentral = ({
                                   preload="metadata"
                                   src={mediaUrl}
                                   className="max-w-full sm:max-w-xs max-h-72 rounded-lg my-1 shadow-sm"
-                                  onError={(e) => {
-                                    e.currentTarget.style.display = 'none';
-                                    const fallback = e.currentTarget
-                                      .nextElementSibling as HTMLElement;
-                                    if (fallback) fallback.style.display = 'flex';
+                                  onError={() => {
+                                    if (msgIdStr && !loadedOnDemandUrl) {
+                                      setFailedMediaIds((prev) => ({ ...prev, [msgIdStr]: true }));
+                                    }
                                   }}
                                 />
-                                <div
-                                  style={{ display: 'none' }}
-                                  className="items-center gap-1.5 text-sm italic opacity-80 my-1 bg-black/5 p-2 rounded-lg"
-                                >
-                                  <span>🎬</span>
-                                  <span>{msg.content || '[Vídeo]'}</span>
-                                </div>
                                 {msg.content && msg.content !== '[Vídeo]' && msg.content !== '[Video]' && (
                                   <p className="text-[13.5px] leading-snug mt-1.5 whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
                                     {renderWhatsAppFormattedText(msg.content)}
@@ -6217,9 +6349,10 @@ export const ChatCentral = ({
                                 )}
                               </div>
                             ) : (
-                              <p className="text-[13.5px] leading-snug whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
-                                {renderWhatsAppFormattedText(msg.content)}
-                              </p>
+                              renderLoadMediaCard(
+                                '[Vídeo]',
+                                <span className="shrink-0">🎬</span>
+                              )
                             )
                           ) : isDocument ? (
                             mediaUrl ? (
@@ -6228,6 +6361,11 @@ export const ChatCentral = ({
                                   href={mediaUrl}
                                   target="_blank"
                                   rel="noreferrer"
+                                  download={
+                                    msg.content && msg.content !== '[Documento]'
+                                      ? msg.content
+                                      : undefined
+                                  }
                                   className="flex items-center gap-2 p-2 bg-emerald-50 text-emerald-800 rounded-lg hover:bg-emerald-100 transition-colors text-xs font-bold border border-emerald-200"
                                 >
                                   <FileText className="w-4 h-4 text-emerald-600 shrink-0" />
@@ -6240,9 +6378,10 @@ export const ChatCentral = ({
                                 </a>
                               </div>
                             ) : (
-                              <p className="text-[13.5px] leading-snug whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
-                                {renderWhatsAppFormattedText(msg.content)}
-                              </p>
+                              renderLoadMediaCard(
+                                '[Documento]',
+                                <FileText className="w-4 h-4 text-[#00a884] shrink-0" />
+                              )
                             )
                           ) : (
                             <p className="text-[13.5px] leading-snug whitespace-pre-wrap break-words [overflow-wrap:anywhere]">

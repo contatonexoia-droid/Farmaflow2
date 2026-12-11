@@ -1787,6 +1787,158 @@ export class EvolutionApiService {
       return emptyMap;
     }
   }
+
+  /**
+   * Busca defensivamente o Base64 de uma mídia de mensagem sob demanda na Evolution API v2
+   * (POST /chat/getBase64FromMediaMessage/{instance}) com try/catch e timeout curto (AbortController).
+   * Nunca lança exceção e nunca faz upload para o Supabase Storage.
+   */
+  public async fetchMediaBase64FromEvolution(params: {
+    evoUrl?: string;
+    apiKey?: string;
+    instanceName: string;
+    messageId: string;
+    remoteJid?: string;
+    fromMe?: boolean;
+    timeoutMs?: number;
+  }): Promise<{
+    ok: boolean;
+    base64?: string;
+    mimetype?: string;
+    fileName?: string;
+    status?: number;
+    error?: string;
+  }> {
+    const cleanInstance = String(params.instanceName || "").trim();
+    const cleanMessageId = String(params.messageId || "").trim();
+    const cleanRemoteJid = String(params.remoteJid || "").trim();
+    const fromMe = Boolean(params.fromMe);
+
+    if (!cleanInstance || !cleanMessageId || /^[0-9a-f-]{36}$/i.test(cleanInstance)) {
+      return { ok: false, error: "Parâmetros inválidos para download sob demanda de mídia." };
+    }
+
+    let baseUrl = String(params.evoUrl || "").trim().replace(/\/+$/, "");
+    let cleanApiKey = String(params.apiKey || "").trim();
+    if (!baseUrl || !cleanApiKey) {
+      try {
+        const cfg = await this.getInstanceConfig(cleanInstance);
+        baseUrl = baseUrl || String(cfg.url || "").trim().replace(/\/+$/, "");
+        cleanApiKey = cleanApiKey || String(cfg.key || "").trim();
+      } catch (_) {}
+    }
+
+    if (!baseUrl || !cleanApiKey) {
+      return { ok: false, error: "Configuração da Evolution API indisponível para a instância." };
+    }
+
+    const timeoutMs = Math.min(Math.max(3000, Number(params.timeoutMs || 20000)), 25000);
+    const endpoint = `${baseUrl}/chat/getBase64FromMediaMessage/${encodeURIComponent(cleanInstance)}`;
+    const bodyPayload = {
+      message: {
+        key: {
+          id: cleanMessageId,
+          ...(cleanRemoteJid ? { remoteJid: cleanRemoteJid } : {}),
+          fromMe,
+        },
+      },
+      convertToMp4: false,
+    };
+
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+
+    try {
+      const response = await fetch(endpoint, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "apikey": cleanApiKey,
+        },
+        body: JSON.stringify(bodyPayload),
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+      if (timer) clearTimeout(timer);
+
+      const rawText = await response.text().catch(() => "");
+      let parsed: any = null;
+      try {
+        parsed = rawText ? JSON.parse(rawText) : null;
+      } catch {
+        parsed = null;
+      }
+
+      if (!response.ok) {
+        const errDetail =
+          parsed?.response?.message ||
+          parsed?.message ||
+          parsed?.error ||
+          rawText.slice(0, 180) ||
+          `HTTP ${response.status}`;
+        return {
+          ok: false,
+          status: response.status,
+          error: Array.isArray(errDetail) ? errDetail.join("; ") : String(errDetail),
+        };
+      }
+
+      let rawBase64 =
+        parsed?.base64 ||
+        parsed?.data?.base64 ||
+        (typeof parsed?.data === "string" && parsed.data.length > 50 ? parsed.data : "") ||
+        "";
+      let mimetype = String(parsed?.mimetype || parsed?.data?.mimetype || "").trim();
+      const fileName = String(parsed?.fileName || parsed?.data?.fileName || "").trim() || undefined;
+
+      if (typeof rawBase64 !== "string" || rawBase64.trim().length < 20) {
+        return {
+          ok: false,
+          status: 404,
+          error: "A Evolution API não retornou conteúdo Base64 para esta mídia.",
+        };
+      }
+
+      rawBase64 = rawBase64.trim();
+      if (rawBase64.startsWith("data:")) {
+        const commaIdx = rawBase64.indexOf(",");
+        if (commaIdx > 0) {
+          const header = rawBase64.slice(5, commaIdx);
+          const extractedMime = header.split(";")[0]?.trim();
+          if (extractedMime && !mimetype) {
+            mimetype = extractedMime;
+          }
+          rawBase64 = rawBase64.slice(commaIdx + 1);
+        }
+      }
+
+      const cleanBase64 = rawBase64.replace(/\s/g, "");
+      if (!cleanBase64) {
+        return { ok: false, status: 404, error: "Conteúdo de mídia vazio." };
+      }
+
+      return {
+        ok: true,
+        status: response.status,
+        base64: cleanBase64,
+        mimetype: mimetype || undefined,
+        fileName,
+      };
+    } catch (err: any) {
+      if (timer) clearTimeout(timer);
+      const isTimeout = err?.name === "AbortError";
+      console.warn(
+        `[EvolutionAPI] Falha defensiva em fetchMediaBase64FromEvolution (instance="${cleanInstance}", msgId="${cleanMessageId}"):`,
+        isTimeout ? `timeout (${timeoutMs}ms)` : (err?.message || err)
+      );
+      return {
+        ok: false,
+        status: isTimeout ? 504 : 502,
+        error: isTimeout
+          ? "Tempo limite excedido ao baixar a mídia do WhatsApp."
+          : (err?.message || "Erro ao consultar mídia na Evolution API."),
+      };
+    }
+  }
 }
 
 export const evolutionApiService = new EvolutionApiService();

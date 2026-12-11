@@ -27299,11 +27299,13 @@ app.get("/api/v1/chat/messages", handleGetChatMessages);
 app.get("/api/v1/chat/conversations/:id/messages", handleGetChatMessages);
 
 // Endpoint autenticado para servir mídia de mensagem sob demanda (streaming binário com suporte a Range 206 ou JSON)
+// Para mídias do histórico sem media_url no banco, baixa sob demanda via Evolution API (getBase64FromMediaMessage)
+// e entrega o binário diretamente pelo Express sem fazer upload para o Supabase Storage.
 app.get("/api/v1/chat/messages/:messageId/media", async (req, res) => {
   try {
     const messageId = String(req.params.messageId || "").trim();
-    if (!messageId) {
-      return res.status(400).json({ error: "messageId é obrigatório." });
+    if (!messageId || messageId.length > 128) {
+      return res.status(400).json({ error: "messageId inválido ou ausente." });
     }
 
     const storeId = (req.query.tenantId as string) || (req.query.storeId as string) || (req.headers["x-tenant-id"] as string) || "default";
@@ -27312,12 +27314,54 @@ app.get("/api/v1/chat/messages/:messageId/media", async (req, res) => {
     const authHeader = req.headers["authorization"] as string | undefined;
     const wantJson = req.query.format === "json";
 
-    let entry = messageMediaBinaryCache.get(messageId);
-    if (!entry || Date.now() - entry.ts > MESSAGE_MEDIA_CACHE_TTL_MS) {
+    const sanitizeSafeMediaMime = (rawMime: string | undefined, mediaType: string): string => {
+      const cleaned = String(rawMime || "").trim();
+      const baseMime = cleaned.split(";")[0].trim().toLowerCase();
+      const blockedMimes = new Set([
+        "text/html",
+        "application/xhtml+xml",
+        "image/svg+xml",
+        "text/javascript",
+        "application/javascript",
+      ]);
+      if (baseMime && !blockedMimes.has(baseMime)) {
+        if (
+          baseMime.startsWith("image/") ||
+          baseMime.startsWith("video/") ||
+          baseMime.startsWith("audio/") ||
+          baseMime === "application/pdf" ||
+          baseMime === "text/plain" ||
+          baseMime === "application/msword" ||
+          baseMime === "application/vnd.ms-excel" ||
+          baseMime.startsWith("application/vnd.openxmlformats-officedocument.") ||
+          baseMime === "application/octet-stream"
+        ) {
+          return cleaned;
+        }
+      }
+      if (mediaType === "video") return "video/mp4";
+      if (mediaType === "audio") return "audio/ogg";
+      if (mediaType === "document") return "application/pdf";
+      if (mediaType === "sticker") return "image/webp";
+      if (mediaType === "image") return "image/jpeg";
+      return "application/octet-stream";
+    };
+
+    const cached = messageMediaBinaryCache.get(messageId);
+    const hasFreshCache = Boolean(
+      cached &&
+      Date.now() - cached.ts <= MESSAGE_MEDIA_CACHE_TTL_MS &&
+      (cached.hasMedia || cached.isDeleted)
+    );
+
+    let entry = hasFreshCache ? cached : undefined;
+    let accessAlreadyVerified = false;
+
+    if (!entry) {
       let row: any = null;
       const { data, error } = await supabaseAdmin
         .from("chat_messages")
-        .select("id, conversation_id, media_url, media_type, is_deleted")
+        .select("id, conversation_id, media_url, media_type, remote_id, sender_type, is_deleted")
         .eq("id", messageId)
         .maybeSingle();
 
@@ -27326,14 +27370,41 @@ app.get("/api/v1/chat/messages/:messageId/media", async (req, res) => {
       } else {
         const { data: fallbackData } = await supabaseAdmin
           .from("chat_messages")
-          .select("id, conversation_id, media_url, media_type")
+          .select("id, conversation_id, media_url, media_type, remote_id, sender_type")
           .eq("id", messageId)
           .maybeSingle();
-        row = fallbackData || null;
+        if (fallbackData) {
+          row = fallbackData;
+        } else {
+          const { data: legacyData } = await supabaseAdmin
+            .from("chat_messages")
+            .select("id, conversation_id, media_url, media_type")
+            .eq("id", messageId)
+            .maybeSingle();
+          row = legacyData || null;
+        }
       }
 
       if (!row) {
         return res.status(404).json({ error: "Mídia não encontrada." });
+      }
+
+      const conversationId = String(row.conversation_id || "").trim();
+      if (conversationId) {
+        const accessCheck = await verifyOperatorConversationAccess({
+          storeId,
+          conversationId,
+          userId,
+          userRole,
+          authHeader,
+          headerUserId: req.headers["x-user-id"] as string,
+          headerUserRole: req.headers["x-user-role"] as string,
+          deniedErrorMessage: "Permissão negada para acessar mídia desta conversa.",
+        });
+        if (!accessCheck.allowed) {
+          return res.status(accessCheck.status || 403).json({ error: accessCheck.error });
+        }
+        accessAlreadyVerified = true;
       }
 
       const isDeleted = row.is_deleted === true;
@@ -27350,7 +27421,7 @@ app.get("/api/v1/chat/messages/:messageId/media", async (req, res) => {
         if (commaIdx > 0) {
           const header = rawMediaUrl.slice(5, commaIdx);
           const payload = rawMediaUrl.slice(commaIdx + 1);
-          mimeType = header.split(";")[0] || (mediaType === "video" ? "video/mp4" : mediaType === "audio" ? "audio/ogg" : "image/jpeg");
+          mimeType = sanitizeSafeMediaMime(header.split(";")[0], mediaType);
           buffer = Buffer.from(payload, "base64");
           hasMedia = buffer.length > 0;
         }
@@ -27363,9 +27434,96 @@ app.get("/api/v1/chat/messages/:messageId/media", async (req, res) => {
         hasMedia = true;
       }
 
+      // Fallback sob demanda na Evolution API v2 para mídias do histórico sem media_url salvo no banco
+      // (ZERO upload para Supabase Storage; entrega o binário decodificado diretamente da Evolution pelo Express)
+      const remoteKeyId = String(row.remote_id || "").trim();
+      if (!hasMedia && !isDeleted && remoteKeyId && mediaType !== "text" && conversationId) {
+        try {
+          const { data: convRow } = await supabaseAdmin
+            .from("chat_conversations")
+            .select("id, store_id, contact_id, inbox_id")
+            .eq("id", conversationId)
+            .maybeSingle();
+
+          let remoteJid = "";
+          if (convRow?.contact_id) {
+            const { data: contactRow } = await supabaseAdmin
+              .from("chat_contacts")
+              .select("phone_number")
+              .eq("id", convRow.contact_id)
+              .maybeSingle();
+            const rawPhone = String(contactRow?.phone_number || "").trim();
+            if (rawPhone) {
+              if (rawPhone.includes("@")) {
+                remoteJid = rawPhone;
+              } else {
+                const digits = rawPhone.replace(/\D/g, "");
+                if (digits) remoteJid = `${digits}@s.whatsapp.net`;
+              }
+            }
+          }
+
+          const convStoreId = String(convRow?.store_id || storeId || "").trim();
+          let targetInstanceName = "";
+          let targetEvoUrl = "";
+          let targetApiKey = "";
+
+          const resolvedInst = await evolutionApiService.resolveConnectedInstanceForSending({
+            storeId: convStoreId,
+            conversationId,
+            inboxId: convRow?.inbox_id || null,
+          });
+          if (resolvedInst?.instance_name) {
+            targetInstanceName = String(resolvedInst.instance_name).trim();
+            const instCfg = await evolutionApiService.getInstanceConfig(targetInstanceName);
+            targetEvoUrl = String(instCfg.url || "").trim();
+            targetApiKey = String(instCfg.key || "").trim();
+          }
+
+          if (!targetInstanceName || !targetEvoUrl || !targetApiKey) {
+            const evoConfig = await resolveEvolutionConfig(
+              convStoreId,
+              convRow?.inbox_id ? String(convRow.inbox_id) : undefined
+            );
+            targetInstanceName = targetInstanceName || String(evoConfig.instanceName || "").trim();
+            targetEvoUrl = targetEvoUrl || String(evoConfig.evolutionUrl || "").trim();
+            targetApiKey = targetApiKey || String(evoConfig.evolutionKey || "").trim();
+          }
+
+          if (targetInstanceName && targetEvoUrl && targetApiKey) {
+            const senderTypeUpper = String(row.sender_type || "").trim().toUpperCase();
+            const fromMe = senderTypeUpper === "USER" || senderTypeUpper === "BOT";
+            const evoMedia = await evolutionApiService.fetchMediaBase64FromEvolution({
+              evoUrl: targetEvoUrl,
+              apiKey: targetApiKey,
+              instanceName: targetInstanceName,
+              messageId: remoteKeyId,
+              remoteJid,
+              fromMe,
+              timeoutMs: 20000,
+            });
+
+            if (evoMedia.ok && evoMedia.base64) {
+              const decoded = Buffer.from(evoMedia.base64, "base64");
+              const MAX_ON_DEMAND_BYTES = 25 * 1024 * 1024; // 25 MB RAM safety cap
+              if (decoded.length > 0 && decoded.length <= MAX_ON_DEMAND_BYTES) {
+                buffer = decoded;
+                mimeType = sanitizeSafeMediaMime(evoMedia.mimetype, mediaType);
+                hasMedia = true;
+              }
+            }
+          }
+        } catch (evoErr: any) {
+          console.warn(
+            `[Chat API][/messages/:id/media] Falha defensiva ao baixar mídia sob demanda (${messageId}):`,
+            evoErr?.message || evoErr
+          );
+        }
+      }
+
       entry = {
         ts: Date.now(),
-        conversationId: String(row.conversation_id || ""),
+        conversationId,
         isDeleted,
         mediaType,
         mimeType,
@@ -27375,15 +27533,17 @@ app.get("/api/v1/chat/messages/:messageId/media", async (req, res) => {
         hasMedia,
       };
 
-      // Mantém no máximo 25 mídias recentes em cache para não pressionar memória RAM do container
-      if (messageMediaBinaryCache.size >= 25) {
-        const oldestKey = messageMediaBinaryCache.keys().next().value;
-        if (oldestKey) messageMediaBinaryCache.delete(oldestKey);
+      // Só guarda em cache em memória RAM quando há mídia válida ou mensagem apagada (evita cachear timeout transitório)
+      if (hasMedia || isDeleted) {
+        if (messageMediaBinaryCache.size >= 25) {
+          const oldestKey = messageMediaBinaryCache.keys().next().value;
+          if (oldestKey) messageMediaBinaryCache.delete(oldestKey);
+        }
+        messageMediaBinaryCache.set(messageId, entry);
       }
-      messageMediaBinaryCache.set(messageId, entry);
     }
 
-    if (entry.conversationId) {
+    if (!accessAlreadyVerified && entry.conversationId) {
       const accessCheck = await verifyOperatorConversationAccess({
         storeId,
         conversationId: entry.conversationId,
@@ -27403,7 +27563,7 @@ app.get("/api/v1/chat/messages/:messageId/media", async (req, res) => {
       if (wantJson) {
         return res.json({ data: { id: messageId, has_media: false, media_url: null } });
       }
-      return res.status(404).end();
+      return res.status(404).json({ error: "Mídia indisponível ou expirada no WhatsApp." });
     }
 
     if (wantJson) {
@@ -27428,8 +27588,12 @@ app.get("/api/v1/chat/messages/:messageId/media", async (req, res) => {
 
     if (entry.buffer) {
       const totalLength = entry.buffer.length;
-      const contentType = entry.mimeType || "application/octet-stream";
+      const contentType = sanitizeSafeMediaMime(entry.mimeType, entry.mediaType);
       res.setHeader("Content-Type", contentType);
+      res.setHeader("X-Content-Type-Options", "nosniff");
+      if (contentType === "application/octet-stream") {
+        res.setHeader("Content-Disposition", "attachment");
+      }
       res.setHeader("Accept-Ranges", "bytes");
       res.setHeader("Cache-Control", "private, max-age=3600");
 

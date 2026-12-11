@@ -4272,15 +4272,19 @@ class ChatStore {
 
     const unwrapInnerMessage = (msgNode: any): any => {
       let cur = msgNode;
-      for (let depth = 0; depth < 5 && cur && typeof cur === "object"; depth++) {
+      for (let depth = 0; depth < 6 && cur && typeof cur === "object"; depth++) {
         if (cur.ephemeralMessage?.message) {
           cur = cur.ephemeralMessage.message;
         } else if (cur.viewOnceMessage?.message) {
           cur = cur.viewOnceMessage.message;
         } else if (cur.viewOnceMessageV2?.message) {
           cur = cur.viewOnceMessageV2.message;
+        } else if (cur.viewOnceMessageV2Extension?.message) {
+          cur = cur.viewOnceMessageV2Extension.message;
         } else if (cur.documentWithCaptionMessage?.message) {
           cur = cur.documentWithCaptionMessage.message;
+        } else if (cur.editedMessage?.message) {
+          cur = cur.editedMessage.message;
         } else {
           break;
         }
@@ -4583,28 +4587,42 @@ class ChatStore {
           let mediaType = "text";
           let mediaUrl: string | null = null;
           let text = "";
+          const rawMsgType = String(m.messageType || m.type || "").trim();
 
-          if (inner.imageMessage || m.messageType === "imageMessage") {
+          if (inner.imageMessage || rawMsgType === "imageMessage") {
             mediaType = "image";
             const img = inner.imageMessage || {};
             text = String(img.caption || m.caption || "[Imagem]").trim() || "[Imagem]";
             if (isDirectPublicMediaUrl(img.url)) mediaUrl = img.url;
-          } else if (inner.audioMessage || m.messageType === "audioMessage") {
+          } else if (inner.audioMessage || rawMsgType === "audioMessage" || rawMsgType === "pttMessage") {
             mediaType = "audio";
             const aud = inner.audioMessage || {};
             text = "[Áudio]";
             if (isDirectPublicMediaUrl(aud.url)) mediaUrl = aud.url;
-          } else if (inner.videoMessage || m.messageType === "videoMessage") {
+          } else if (
+            inner.videoMessage ||
+            inner.ptvMessage ||
+            rawMsgType === "videoMessage" ||
+            rawMsgType === "ptvMessage"
+          ) {
             mediaType = "video";
-            const vid = inner.videoMessage || {};
-            text = String(vid.caption || "[Vídeo]").trim() || "[Vídeo]";
+            const vid = inner.videoMessage || inner.ptvMessage || {};
+            text = String(vid.caption || m.caption || "[Vídeo]").trim() || "[Vídeo]";
             if (isDirectPublicMediaUrl(vid.url)) mediaUrl = vid.url;
-          } else if (inner.documentMessage || m.messageType === "documentMessage") {
+          } else if (
+            inner.documentMessage ||
+            rawMsgType === "documentMessage" ||
+            rawMsgType === "documentWithCaptionMessage"
+          ) {
             mediaType = "document";
             const doc = inner.documentMessage || {};
-            text = String(doc.fileName || doc.title || "[Documento]").trim() || "[Documento]";
+            const docName = String(doc.fileName || doc.title || "").trim();
+            const docCaption = String(doc.caption || m.caption || "").trim();
+            text = docName
+              ? (docCaption && docCaption !== docName ? `${docName} — ${docCaption}` : docName)
+              : (docCaption || "[Documento]");
             if (isDirectPublicMediaUrl(doc.url)) mediaUrl = doc.url;
-          } else if (inner.stickerMessage || m.messageType === "stickerMessage") {
+          } else if (inner.stickerMessage || rawMsgType === "stickerMessage") {
             mediaType = "sticker";
             text = "[Figurinha]";
           } else {
