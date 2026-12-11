@@ -1522,6 +1522,77 @@ export class EvolutionApiService {
 
     return { success: false, status: lastStatus, error: lastError };
   }
+
+  /**
+   * Aplica configurações padrão seguras na instância da Evolution API v2 (POST /settings/set/{instance}).
+   * Execução 100% defensiva (try/catch + timeout curto): nunca bloqueia geração de QR Code nem quebra instâncias conectadas.
+   */
+  public async applyDefaultInstanceSettings(params: {
+    instanceName: string;
+    evolutionUrl?: string;
+    evolutionKey?: string;
+    timeoutMs?: number;
+  }): Promise<{ ok: boolean; status?: number; settings?: Record<string, any>; error?: string }> {
+    const cleanInstance = String(params.instanceName || "").trim();
+    if (!cleanInstance) {
+      return { ok: false, error: "instanceName não informado" };
+    }
+
+    const fallbackCfg = getEvolutionConfig();
+    const baseUrl = String(params.evolutionUrl || fallbackCfg.url || "").trim().replace(/\/+$/, "");
+    const apiKey = String(params.evolutionKey || fallbackCfg.key || "").trim();
+    const timeoutMs = Math.min(Math.max(1500, Number(params.timeoutMs || 4500)), 8000);
+
+    if (!baseUrl || !apiKey) {
+      return { ok: false, error: "URL ou API Key da Evolution não configurada" };
+    }
+
+    const settingsPayload = {
+      rejectCall: false,
+      groupsIgnore: false,
+      alwaysOnline: false,
+      readMessages: false,
+      readStatus: false,
+      syncFullHistory: true,
+    };
+
+    const endpoint = `${baseUrl}/settings/set/${encodeURIComponent(cleanInstance)}`;
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+
+    try {
+      const response = await fetch(endpoint, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "apikey": apiKey,
+        },
+        body: JSON.stringify(settingsPayload),
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+      if (timer) clearTimeout(timer);
+
+      if (response.ok) {
+        console.log(
+          `[EvolutionAPI] ⚙️ Settings padrão aplicados em "${cleanInstance}" (groupsIgnore=false, syncFullHistory=true · HTTP ${response.status})`
+        );
+        return { ok: true, status: response.status, settings: settingsPayload };
+      }
+
+      const errText = await response.text().catch(() => "");
+      console.warn(
+        `[EvolutionAPI] Aviso não-bloqueante ao aplicar settings em "${cleanInstance}" (HTTP ${response.status}): ${errText.slice(0, 200)}`
+      );
+      return { ok: false, status: response.status, settings: settingsPayload, error: errText.slice(0, 200) || `HTTP ${response.status}` };
+    } catch (err: any) {
+      if (timer) clearTimeout(timer);
+      console.warn(
+        `[EvolutionAPI] Exceção não-bloqueante ao aplicar settings em "${cleanInstance}":`,
+        err?.name === "AbortError" ? `timeout (${timeoutMs}ms)` : (err?.message || err)
+      );
+      return { ok: false, settings: settingsPayload, error: err?.message || "Falha ao aplicar settings" };
+    }
+  }
 }
 
 export const evolutionApiService = new EvolutionApiService();

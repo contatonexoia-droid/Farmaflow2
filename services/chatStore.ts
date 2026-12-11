@@ -4030,7 +4030,7 @@ class ChatStore {
 
   /**
    * Sincronização sob demanda do histórico recente via Evolution API v2.
-   * Limites rígidos: máximo 30 conversas recentes x 20 mensagens por conversa.
+   * Limites rígidos: máximo 100 conversas recentes x 20 mensagens por conversa.
    * Deduplicação obrigatória por key.id (remote_id / UUID determinístico).
    * ZERO disparo de IA, bot, boas-vindas, CSAT, áudio ou notificações.
    */
@@ -4054,9 +4054,9 @@ class ChatStore {
     }
 
     // Limites rígidos server-side para proteção de memória e Supabase
-    const MAX_CHATS = Math.min(Math.max(1, Number(params.maxChats || 30)), 30);
+    const MAX_CHATS = Math.min(Math.max(1, Number(params.maxChats || 100)), 100);
     const MAX_MESSAGES_PER_CHAT = Math.min(Math.max(1, Number(params.maxMessagesPerChat || 20)), 20);
-    const BATCH_SIZE = 3;
+    const BATCH_SIZE = 4;
 
     const parseTimestampMs = (raw: any): number => {
       if (raw === null || raw === undefined) return 0;
@@ -4198,7 +4198,14 @@ class ChatStore {
             ? findChatsRaw.data
             : [];
 
-    const normalizedChatsMap = new Map<string, { remoteJid: string; isGroup: boolean; nameHint: string; sortTs: number }>();
+    const normalizedChatsMap = new Map<string, {
+      queryJid: string;
+      remoteJid: string;
+      isGroup: boolean;
+      isLid: boolean;
+      nameHint: string;
+      sortTs: number;
+    }>();
 
     for (const chat of rawChatList) {
       if (!chat || typeof chat !== "object") continue;
@@ -4221,43 +4228,57 @@ class ChatStore {
         continue;
       }
 
+      const isGroup = rawJidCandidate.endsWith("@g.us");
+      const isPrivate = rawJidCandidate.endsWith("@s.whatsapp.net");
+      const isLid = rawJidCandidate.endsWith("@lid");
+      if (!isGroup && !isPrivate && !isLid) continue;
+
       let resolvedJid = rawJidCandidate;
-      if (lowerJid.endsWith("@lid")) {
-        const altJid = String(chat.lastMessage?.key?.remoteJidAlt || chat.remoteJidAlt || "").trim();
+      if (isLid) {
+        const altJid = String(
+          chat.remoteJidAlt ||
+          chat.lastMessage?.key?.remoteJidAlt ||
+          chat.lastMessage?.key?.participantAlt ||
+          ""
+        ).trim();
         if (altJid.toLowerCase().endsWith("@s.whatsapp.net")) {
           resolvedJid = altJid;
-        } else {
-          continue; // Ignora @lid sem número resolvido para não poluir chat_contacts
         }
       }
 
-      const isGroup = resolvedJid.endsWith("@g.us");
-      const isPrivate = resolvedJid.endsWith("@s.whatsapp.net");
-      if (!isGroup && !isPrivate) continue;
-
-      if (isPrivate) {
+      if (!isGroup) {
         const digitsOnly = resolvedJid.split("@")[0].split(":")[0].replace(/\D/g, "");
-        if (digitsOnly.length < 8) continue;
+        if (digitsOnly.length < 6) continue;
       }
 
+      // Ordenação pelo timestamp real mais recente (normalizando segundos vs milissegundos)
       const sortTs = Math.max(
-        parseTimestampMs(chat.updatedAt),
-        parseTimestampMs(chat.lastMsgTimestamp),
-        parseTimestampMs(chat.conversationTimestamp),
-        parseTimestampMs(chat.t),
         parseTimestampMs(chat.lastMessage?.messageTimestamp),
-        parseTimestampMs(chat.lastMessage?.timestamp)
+        parseTimestampMs(chat.lastMessage?.timestamp),
+        parseTimestampMs(chat.conversationTimestamp),
+        parseTimestampMs(chat.lastMsgTimestamp),
+        parseTimestampMs(chat.updatedAt),
+        parseTimestampMs(chat.timestamp),
+        parseTimestampMs(chat.t)
       );
 
       const rawNameHint = isGroup
         ? String(chat.subject || chat.name || "").trim()
         : String(chat.name || chat.pushName || chat.verifiedName || "").trim();
 
-      const existing = normalizedChatsMap.get(resolvedJid);
+      const dedupKey = isGroup
+        ? resolvedJid
+        : (resolvedJid.endsWith("@s.whatsapp.net")
+            ? resolvedJid.split("@")[0].split(":")[0].replace(/\D/g, "")
+            : resolvedJid);
+
+      const existing = normalizedChatsMap.get(dedupKey);
       if (!existing || sortTs > existing.sortTs) {
-        normalizedChatsMap.set(resolvedJid, {
+        normalizedChatsMap.set(dedupKey, {
+          queryJid: rawJidCandidate,
           remoteJid: resolvedJid,
           isGroup,
+          isLid,
           nameHint: rawNameHint || existing?.nameHint || "",
           sortTs,
         });
@@ -4272,19 +4293,23 @@ class ChatStore {
     let syncedMessages = 0;
     let skippedDuplicates = 0;
 
-    // PASSO B & C: Processa em pequenos lotes de 3 com try/catch individual por conversa
-    const processSingleChat = async (chatItem: { remoteJid: string; isGroup: boolean; nameHint: string; sortTs: number }) => {
+    // PASSO B & C: Processa em pequenos lotes com try/catch individual por conversa
+    const processSingleChat = async (chatItem: {
+      queryJid: string;
+      remoteJid: string;
+      isGroup: boolean;
+      isLid: boolean;
+      nameHint: string;
+      sortTs: number;
+    }) => {
       try {
-        const { remoteJid, isGroup, nameHint } = chatItem;
-        const phone = isGroup
-          ? remoteJid
-          : remoteJid.split("@")[0].split(":")[0].replace(/\D/g, "");
-        if (!phone) return;
+        const { queryJid, isGroup, isLid, nameHint } = chatItem;
+        let resolvedRemoteJid = chatItem.remoteJid;
 
         const findMsgsRaw = await evoPostJson(
           `/chat/findMessages/${encodeURIComponent(cleanInstance)}`,
           {
-            where: { key: { remoteJid } },
+            where: { key: { remoteJid: queryJid } },
             limit: MAX_MESSAGES_PER_CHAT,
             offset: MAX_MESSAGES_PER_CHAT,
             page: 1,
@@ -4303,6 +4328,31 @@ class ChatStore {
                 : Array.isArray(findMsgsRaw?.data)
                   ? findMsgsRaw.data
                   : [];
+
+        // Para contatos @lid, tenta resolver o telefone real via remoteJidAlt nas mensagens quando ausente no chat
+        if (isLid && resolvedRemoteJid.endsWith("@lid")) {
+          for (const m of rawMsgList) {
+            const msgAltJid = String(m?.key?.remoteJidAlt || m?.remoteJidAlt || "").trim();
+            if (msgAltJid.toLowerCase().endsWith("@s.whatsapp.net")) {
+              resolvedRemoteJid = msgAltJid;
+              break;
+            }
+          }
+        }
+
+        const remoteJid = resolvedRemoteJid;
+        // Preserva JID completo para @g.us; para privados e @lid segue o mesmo padrão do webhook (telefone real via remoteJidAlt ou dígitos limpos)
+        let phone = "";
+        if (isGroup) {
+          phone = remoteJid;
+        } else {
+          phone = remoteJid.replace("@s.whatsapp.net", "").replace("@g.us", "");
+          if (phone.includes(":")) {
+            phone = phone.split(":")[0];
+          }
+          phone = phone.replace(/\D/g, "");
+        }
+        if (!phone) return;
 
         interface ParsedHistMsg {
           externalId: string;

@@ -19156,6 +19156,9 @@ const EVOLUTION_WEBHOOK_EVENTS = [
   'MESSAGES_UPDATE',
   'MESSAGES_DELETE',
   'SEND_MESSAGE',
+  'GROUPS_UPSERT',
+  'GROUPS_UPDATE',
+  'GROUP_PARTICIPANTS_UPDATE',
 ];
 
 function normalizeEvolutionUrl(url?: string): string {
@@ -20601,7 +20604,14 @@ app.post("/api/v1/chat/instance/create", requireChatEnabled, requireNonRestricte
         });
       }
 
-      // 5. Etapa 2: Registra o Webhook SOMENTE DEPOIS de confirmar que a instância existe na Evolution
+      // 5. Etapa 2: Aplica settings padrão (groupsIgnore=false, syncFullHistory=true) de forma defensiva e registra o Webhook
+      await evolutionApiService.applyDefaultInstanceSettings({
+        instanceName,
+        evolutionUrl: evoConfig.evolutionUrl,
+        evolutionKey: evoConfig.evolutionKey,
+        timeoutMs: 4500,
+      }).catch(() => {});
+
       webhookResult = await registerEvolutionWebhook({
         evolutionUrl: evoConfig.evolutionUrl,
         evolutionKey: evoConfig.evolutionKey,
@@ -21128,7 +21138,14 @@ app.post(["/api/v1/chat/instance/recreate", "/api/v1/chat/instance/restart"], re
       });
     }
 
-    // 4. Etapa 2: Registra o Webhook SOMENTE DEPOIS de confirmar a existência da instância
+    // 4. Etapa 2: Aplica settings padrão (groupsIgnore=false, syncFullHistory=true) de forma defensiva e registra o Webhook
+    await evolutionApiService.applyDefaultInstanceSettings({
+      instanceName,
+      evolutionUrl: evoConfig.evolutionUrl,
+      evolutionKey: evoConfig.evolutionKey,
+      timeoutMs: 4500,
+    }).catch(() => {});
+
     const webhookResult = await registerEvolutionWebhook({
       evolutionUrl: evoConfig.evolutionUrl,
       evolutionKey: evoConfig.evolutionKey,
@@ -21217,6 +21234,13 @@ app.post("/api/v1/chat/instance/configure-webhook", requireChatEnabled, requireN
     }
 
     const webhookUrl = resolveChatWebhookUrl(req);
+    await evolutionApiService.applyDefaultInstanceSettings({
+      instanceName: evoConfig.instanceName,
+      evolutionUrl: evoConfig.evolutionUrl,
+      evolutionKey: evoConfig.evolutionKey,
+      timeoutMs: 4500,
+    }).catch(() => {});
+
     const webhookResult = await registerEvolutionWebhook({
       evolutionUrl: evoConfig.evolutionUrl,
       evolutionKey: evoConfig.evolutionKey,
@@ -21334,7 +21358,7 @@ app.post("/api/v1/chat/sync-history", checkTenantAccess, requireChatEnabled, req
       evolutionKey: evoConfig.evolutionKey,
       instanceName: evoConfig.instanceName,
       inboxId: safeConfigInput.inboxId || null,
-      maxChats: 30,
+      maxChats: 100,
       maxMessagesPerChat: 20,
     });
 

@@ -1010,7 +1010,7 @@ export const WhatsAppConnectModal: React.FC<WhatsAppConnectModalProps> = ({
                       className="w-full py-2.5 px-4 bg-gray-50 hover:bg-gray-100 text-gray-700 border border-gray-200 font-bold rounded-2xl transition-colors flex items-center justify-center gap-2 text-xs disabled:opacity-60"
                     >
                       <RefreshCw className={`w-3.5 h-3.5 ${isSyncingHistory ? 'animate-spin text-emerald-600' : 'text-emerald-600'}`} />
-                      <span>{isSyncingHistory ? 'Sincronizando...' : 'Sincronizar Histórico (Últimas 30 conversas)'}</span>
+                      <span>{isSyncingHistory ? 'Sincronizando...' : 'Sincronizar Histórico (Últimas 100 conversas)'}</span>
                     </button>
 
                     {historySyncStatus && (
@@ -1251,10 +1251,10 @@ export const WhatsAppConnectModal: React.FC<WhatsAppConnectModalProps> = ({
                         onClick={handleSyncRecentHistory}
                         disabled={isSyncingHistory}
                         className="px-2.5 py-1 bg-white hover:bg-gray-100 text-gray-700 border border-gray-200 rounded-lg text-[11px] font-bold flex items-center gap-1.5 transition-colors disabled:opacity-60 whitespace-nowrap"
-                        title="Importa até 30 conversas recentes e 20 mensagens por conversa sem acionar IA ou alertas"
+                        title="Importa até 100 conversas recentes e 20 mensagens por conversa sem acionar IA ou alertas"
                       >
                         <RefreshCw className={`w-3 h-3 text-emerald-600 ${isSyncingHistory ? 'animate-spin' : ''}`} />
-                        {isSyncingHistory ? 'Sincronizando...' : 'Sincronizar Histórico (Últimas 30 conversas)'}
+                        {isSyncingHistory ? 'Sincronizando...' : 'Sincronizar Histórico (Últimas 100 conversas)'}
                       </button>
                     </div>
 
