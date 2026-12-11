@@ -5596,7 +5596,12 @@ export const ChatCentral = ({
                             isDarkTheme ? 'text-[#8696a0]' : 'text-[#667781]'
                           }`}
                         >
-                          {selectedConversation.contact?.phone_number}
+                          {String(selectedConversation.contact?.phone_number || '')
+                            .trim()
+                            .toLowerCase()
+                            .endsWith('@lid')
+                            ? 'Contato WhatsApp'
+                            : selectedConversation.contact?.phone_number}
                         </span>
                         <span className="text-[10px] opacity-40">•</span>
                         <span
@@ -7179,7 +7184,14 @@ export const ChatCentral = ({
                       <User className="w-8 h-8 text-emerald-600" />
                     </div>
                     <h2 className="text-base font-bold text-gray-800">{selectedConversation.contact.name}</h2>
-                    <p className="text-xs text-gray-500">{selectedConversation.contact?.phone_number}</p>
+                    <p className="text-xs text-gray-500">
+                      {String(selectedConversation.contact?.phone_number || '')
+                        .trim()
+                        .toLowerCase()
+                        .endsWith('@lid')
+                        ? 'Contato WhatsApp'
+                        : selectedConversation.contact?.phone_number}
+                    </p>
                     {customerOrders.length > 0 && (
                       <div className="mt-2 inline-block px-2 py-0.5 bg-emerald-50 text-emerald-600 text-[11px] font-bold rounded-lg border border-emerald-100">
                         Já comprou na loja
