@@ -135,13 +135,13 @@ export const WhatsAppConnectModal: React.FC<WhatsAppConnectModalProps> = ({
   const cleanStoreName = (tenantId || "principal")
     .replace(/^store_/, '')
     .replace(/^tenant_/, '')
-    .replace(/[^a-zA-Z0-9]/g, "")
+    .replace(/[^a-zA-Z0-9_-]/g, "")
     .toLowerCase();
 
   const defaultInstanceName = initialInstanceName && initialInstanceName.trim()
     ? initialInstanceName.trim()
     : (exclusive && inboxId && inboxId !== 'default' && !inboxId.includes('default'))
-      ? `inbox_ex_${inboxId.replace(/^inbox_/i, '').replace(/[^a-zA-Z0-9]/g, "").toLowerCase().slice(0, 20)}`
+      ? `inbox_ex_${inboxId.replace(/^inbox_/i, '').replace(/[^a-zA-Z0-9_-]/g, "").toLowerCase().slice(0, 20)}`
       : (cleanStoreName ? `store_${cleanStoreName}` : 'store_principal');
 
   const currentWebhookUrl = (() => {
@@ -175,8 +175,9 @@ export const WhatsAppConnectModal: React.FC<WhatsAppConnectModalProps> = ({
       setWebhookStatus(null);
       setHistorySyncStatus(null);
       setEvolutionKey('');
-      setInstanceName(defaultInstanceName);
-      fetchInstanceStatus(true, defaultInstanceName);
+      const explicitInitialInstance = initialInstanceName && initialInstanceName.trim() ? initialInstanceName.trim() : '';
+      setInstanceName(explicitInitialInstance);
+      fetchInstanceStatus(true, explicitInitialInstance || undefined);
     } else {
       setIsPolling(false);
       setQrCodeBase64(null);
@@ -197,10 +198,10 @@ export const WhatsAppConnectModal: React.FC<WhatsAppConnectModalProps> = ({
   const fetchInstanceStatus = async (isInitial: boolean | React.MouseEvent = false, overrideInstanceName?: string) => {
     if (!tenantId) return;
     const isInit = isInitial === true;
+    // Na carga inicial, NÃO envia fallback gerado automaticamente para priorizar o instance_name salvo em whatsapp_instances
     const effectiveInstanceName = (
       overrideInstanceName ||
-      (isInit ? defaultInstanceName : instanceName) ||
-      defaultInstanceName
+      (isInit ? '' : instanceName)
     ).trim();
 
     try {
@@ -277,6 +278,8 @@ export const WhatsAppConnectModal: React.FC<WhatsAppConnectModalProps> = ({
           }
           if (returnedName && (!exclusive || !initialInstanceName) && (isInit || !instanceName)) {
             setInstanceName(returnedName);
+          } else if (isInit && !returnedName && !instanceName) {
+            setInstanceName(defaultInstanceName);
           }
         }
       }
@@ -292,7 +295,9 @@ export const WhatsAppConnectModal: React.FC<WhatsAppConnectModalProps> = ({
       setEvolutionUrl(cleanedUrl);
     }
     const cleanedKey = sanitizeEvolutionApiKey(evolutionKey);
-    const cleanedInstance = (instanceName || defaultInstanceName).trim();
+    const cleanedInstance = (instanceName || defaultInstanceName)
+      .trim()
+      .replace(/[^a-zA-Z0-9_-]/g, '');
 
     const payload: Record<string, any> = {
       tenantId,
@@ -364,7 +369,7 @@ export const WhatsAppConnectModal: React.FC<WhatsAppConnectModalProps> = ({
     setErrorMessage(null);
     setSuccessMessage(null);
     try {
-      const { payload, cleanedUrl, cleanedKey } = buildEvolutionPayload();
+      const { payload, cleanedUrl, cleanedKey, cleanedInstance } = buildEvolutionPayload();
 
       const { ok, data, error } = await safeFetchJson('/api/v1/chat/instance/save-config', {
         method: 'POST',
@@ -380,6 +385,10 @@ export const WhatsAppConnectModal: React.FC<WhatsAppConnectModalProps> = ({
         const savedUrl = sanitizeEvolutionUrl(data.evolutionUrl || cleanedUrl || '');
         if (savedUrl) {
           setEvolutionUrl(savedUrl);
+        }
+        const savedInstance = String(data.instanceName || cleanedInstance || '').trim();
+        if (savedInstance) {
+          setInstanceName(savedInstance);
         }
         if (typeof data.hasKey === 'boolean') {
           setHasSavedKey(data.hasKey);

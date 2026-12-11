@@ -19736,7 +19736,7 @@ function extractOverrideApiKey(override?: any): string {
 function buildFallbackExclusiveInstanceName(inboxId?: string | null): string {
   const cleanInbox = String(inboxId || "")
     .replace(/^inbox_/i, "")
-    .replace(/[^a-zA-Z0-9]/g, "")
+    .replace(/[^a-zA-Z0-9_-]/g, "")
     .toLowerCase();
   const segment = (cleanInbox || "default").slice(0, 20);
   return `inbox_ex_${segment}`;
@@ -19838,15 +19838,17 @@ async function resolveEvolutionConfig(
   let evolutionKey = rawOverrideKey;
   let keySource: EvolutionKeySource = evolutionKey ? 'body' : 'none';
   let dbKeyFound = '';
-  let instanceName =
+  let instanceName = (
     typeof override?.instanceName === 'string'
       ? override.instanceName.trim()
       : typeof override?.instance_name === 'string'
         ? override.instance_name.trim()
-        : '';
+        : ''
+  ).replace(/[^a-zA-Z0-9_-]/g, '');
 
   const rawTenant = (tenantId || "principal").replace(/^store_/, '').replace(/^tenant_/, '');
-  const cleanStore = rawTenant.replace(/[^a-zA-Z0-9]/g, "").toLowerCase();
+  const cleanStore = rawTenant.replace(/[^a-zA-Z0-9_-]/g, "").toLowerCase();
+  const cleanStoreAlphaNum = rawTenant.replace(/[^a-zA-Z0-9]/g, "").toLowerCase();
 
   // 1. Identificar ou resolver o nome da instância
   const isExclusiveRequest = Boolean(override?.exclusive === true || override?.exclusive === "true");
@@ -19908,21 +19910,22 @@ async function resolveEvolutionConfig(
         if (isExclusiveRequest) {
           instanceName = buildFallbackExclusiveInstanceName(inboxId);
         } else {
-          // Modo compartilhado: busca instância CONNECTED compartilhada da loja antes de cair no padrão store_<loja>
+          // Modo compartilhado: prioriza o instance_name salvo em whatsapp_instances (CONNECTED primeiro, depois mais recente)
           try {
             const candidateStoreIds = await resolveStoreCandidateIds(tenantId);
             if (candidateStoreIds.length > 0) {
               const { data: storeInsts } = await supabaseAdmin
                 .from('whatsapp_instances')
-                .select('instance_name, updated_at')
+                .select('instance_name, status, updated_at')
                 .in('store_id', candidateStoreIds)
-                .eq('status', 'CONNECTED')
                 .order('updated_at', { ascending: false });
 
-              const validConnected = (storeInsts || []).filter((i: any) => i?.instance_name);
-              const sharedInst = validConnected.find((i: any) => !isExclusiveInstanceName(i.instance_name)) || validConnected[0];
-              if (sharedInst?.instance_name) {
-                instanceName = sharedInst.instance_name;
+              const validRows = (storeInsts || []).filter((i: any) => i?.instance_name && String(i.instance_name).trim());
+              const connectedNonExcl = validRows.find((i: any) => i.status === 'CONNECTED' && !isExclusiveInstanceName(i.instance_name));
+              const anyNonExcl = validRows.find((i: any) => !isExclusiveInstanceName(i.instance_name));
+              const chosen = connectedNonExcl || anyNonExcl || validRows[0];
+              if (chosen?.instance_name) {
+                instanceName = String(chosen.instance_name).trim();
               }
             }
           } catch (_) {}
@@ -19933,7 +19936,29 @@ async function resolveEvolutionConfig(
         }
       }
     } else {
-      instanceName = cleanStore ? `store_${cleanStore}` : 'store_principal';
+      // Sem inboxId específico: prioriza SEMPRE o instance_name já salvo em public.whatsapp_instances para este store_id
+      try {
+        const candidateStoreIds = await resolveStoreCandidateIds(tenantId);
+        if (candidateStoreIds.length > 0) {
+          const { data: storeInsts } = await supabaseAdmin
+            .from('whatsapp_instances')
+            .select('instance_name, status, updated_at')
+            .in('store_id', candidateStoreIds)
+            .order('updated_at', { ascending: false });
+
+          const validRows = (storeInsts || []).filter((i: any) => i?.instance_name && String(i.instance_name).trim());
+          const connectedNonExcl = validRows.find((i: any) => i.status === 'CONNECTED' && !isExclusiveInstanceName(i.instance_name));
+          const anyNonExcl = validRows.find((i: any) => !isExclusiveInstanceName(i.instance_name));
+          const chosen = connectedNonExcl || anyNonExcl || validRows[0];
+          if (chosen?.instance_name) {
+            instanceName = String(chosen.instance_name).trim();
+          }
+        }
+      } catch (_) {}
+
+      if (!instanceName) {
+        instanceName = cleanStore ? `store_${cleanStore}` : 'store_principal';
+      }
     }
   }
 
@@ -19966,7 +19991,7 @@ async function resolveEvolutionConfig(
     }
 
     if (!evolutionUrl || !evolutionKey) {
-      const targetStoreIds = Array.from(new Set([tenantId, cleanStore, `store_${cleanStore}`].filter(Boolean)));
+      const targetStoreIds = Array.from(new Set([tenantId, cleanStore, cleanStoreAlphaNum, `store_${cleanStore}`, cleanStoreAlphaNum ? `store_${cleanStoreAlphaNum}` : ''].filter(Boolean)));
       const { data: instList } = await supabaseAdmin
         .from('whatsapp_instances')
         .select('*')
@@ -20000,7 +20025,7 @@ async function resolveEvolutionConfig(
 
     if (!evolutionUrl || !evolutionKey) {
       try {
-        const targetIdentifiers = Array.from(new Set([tenantId, cleanStore, `store_${cleanStore}`].filter(Boolean)));
+        const targetIdentifiers = Array.from(new Set([tenantId, cleanStore, cleanStoreAlphaNum, `store_${cleanStore}`].filter(Boolean)));
         const { data: tenantRows } = await supabaseAdmin
           .from('tenants')
           .select('*')
@@ -20185,7 +20210,14 @@ app.post("/api/v1/chat/instance/save-config", requireChatEnabled, requireNonRest
     const resolved = await resolveEvolutionConfig(tenantId, req.body);
     const isExclusiveSave = Boolean(req.body.exclusive === true || req.body.exclusive === "true");
     const explicitKey = extractOverrideApiKey(req.body);
-    const targetInstanceName = resolved.instanceName;
+    const explicitInstanceRaw =
+      typeof req.body?.instanceName === 'string'
+        ? req.body.instanceName.trim()
+        : typeof req.body?.instance_name === 'string'
+          ? req.body.instance_name.trim()
+          : '';
+    const sanitizedExplicitInstance = explicitInstanceRaw.replace(/[^a-zA-Z0-9_-]/g, '');
+    const targetInstanceName = sanitizedExplicitInstance || resolved.instanceName;
     const normalizedUrl = resolved.evolutionUrl;
     const cleanKeyToSave = explicitKey || (resolved.keySource === 'env' ? resolved.evolutionKey : '');
 
@@ -20201,19 +20233,21 @@ app.post("/api/v1/chat/instance/save-config", requireChatEnabled, requireNonRest
     try {
       const { data } = await supabaseAdmin
         .from('whatsapp_instances')
-        .select('id')
+        .select('id, store_id, instance_name')
         .eq('instance_name', targetInstanceName)
         .maybeSingle();
       existing = data;
     } catch (e) {}
 
-    // 2. Se não encontrou por instance_name (APENAS no modo compartilhado/store_*), tenta buscar pelo primeiro registro da loja
+    // 2. Se não encontrou por instance_name (APENAS no modo compartilhado/store_*), busca pelo registro da loja (incluindo variantes de store_id)
     if (!existing && !isExclusiveSave && !targetInstanceName.startsWith('inbox_')) {
       try {
+        const candidateStoreIds = await resolveStoreCandidateIds(tenantId);
+        const lookupStoreIds = candidateStoreIds.length > 0 ? candidateStoreIds : [tenantId];
         const { data: storeInstances } = await supabaseAdmin
           .from('whatsapp_instances')
-          .select('id, instance_name')
-          .eq('store_id', tenantId)
+          .select('id, store_id, instance_name')
+          .in('store_id', lookupStoreIds)
           .order('updated_at', { ascending: false })
           .limit(5);
 
@@ -20225,7 +20259,7 @@ app.post("/api/v1/chat/instance/save-config", requireChatEnabled, requireNonRest
     }
 
     const updatePayload: any = {
-      store_id: tenantId,
+      store_id: existing?.store_id || tenantId,
       instance_name: targetInstanceName,
       evolution_url: normalizedUrl,
       updated_at: new Date().toISOString()
@@ -20683,13 +20717,38 @@ app.get("/api/v1/chat/instance/status", requireChatEnabled, requireNonRestricted
         const tenantId = (req as any).tenantId || req.query.tenantId;
         const inboxId = req.query.inboxId as string;
         const isExclusiveStatus = req.query.exclusive === "true";
-        const requestedInstanceName = typeof req.query.instanceName === "string" ? req.query.instanceName.trim() : undefined;
+        const requestedInstanceName = typeof req.query.instanceName === "string"
+          ? req.query.instanceName.trim().replace(/[^a-zA-Z0-9_-]/g, "")
+          : undefined;
         if (!tenantId) return res.status(400).json({ error: "Tenant ID is required." });
-        
+
+        // Prioriza sempre o instance_name salvo em public.whatsapp_instances para o store_id atual
+        // (evita que um fallback sem hífens enviado por query sobrescreva o valor real do banco)
+        let effectiveRequestedInstance = requestedInstanceName;
+        if (!isExclusiveStatus && effectiveRequestedInstance) {
+          try {
+            const candidateStoreIds = await resolveStoreCandidateIds(String(tenantId));
+            if (candidateStoreIds.length > 0) {
+              const { data: savedRows } = await supabaseAdmin
+                .from('whatsapp_instances')
+                .select('instance_name, status, updated_at')
+                .in('store_id', candidateStoreIds)
+                .order('updated_at', { ascending: false });
+
+              const validSaved = (savedRows || []).filter((r: any) => r?.instance_name && !isExclusiveInstanceName(r.instance_name));
+              const exactMatch = validSaved.find((r: any) => String(r.instance_name).trim() === effectiveRequestedInstance);
+              if (!exactMatch && validSaved.length > 0) {
+                const connectedSaved = validSaved.find((r: any) => r.status === 'CONNECTED') || validSaved[0];
+                effectiveRequestedInstance = String(connectedSaved.instance_name).trim();
+              }
+            }
+          } catch (_) {}
+        }
+
         const evoConfig = await resolveEvolutionConfig(String(tenantId), {
           inboxId,
           exclusive: isExclusiveStatus,
-          ...(requestedInstanceName ? { instanceName: requestedInstanceName } : {}),
+          ...(effectiveRequestedInstance ? { instanceName: effectiveRequestedInstance } : {}),
         });
         const { evolutionUrl, instanceName } = evoConfig;
 
@@ -21417,7 +21476,7 @@ app.get("/api/v1/whatsapp/instances", requireNonRestrictedChatAdmin, async (req,
       return res.json({ data });
     }
 
-    const instanceName = `store_${cleanTenantId.replace(/[^a-zA-Z0-9]/g,"").toLowerCase()}`;
+    const instanceName = `store_${cleanTenantId.replace(/[^a-zA-Z0-9_-]/g, "").toLowerCase()}`;
     return res.json({
       data: [
         {
