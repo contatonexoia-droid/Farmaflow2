@@ -261,6 +261,74 @@ const formatAssignedTime = (iso?: string | null): string => {
   }
 };
 
+const parseLocalDate = (dateInput?: string | number | Date | null): Date | null => {
+  if (dateInput === null || dateInput === undefined || dateInput === '') return null;
+  const d = dateInput instanceof Date ? new Date(dateInput.getTime()) : new Date(dateInput);
+  return isNaN(d.getTime()) ? null : d;
+};
+
+const getLocalDayKey = (dateInput?: string | number | Date | null): string | null => {
+  const d = parseLocalDate(dateInput);
+  if (!d) return null;
+  const yyyy = d.getFullYear();
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}`;
+};
+
+const formatLocalHHmm = (d: Date): string => {
+  const hh = String(d.getHours()).padStart(2, '0');
+  const min = String(d.getMinutes()).padStart(2, '0');
+  return `${hh}:${min}`;
+};
+
+const formatMessageBubbleTime = (dateInput?: string | number | Date | null): string => {
+  const d = parseLocalDate(dateInput);
+  if (!d) return '';
+  return formatLocalHHmm(d);
+};
+
+const formatDateDividerLabel = (dateInput?: string | number | Date | null): string => {
+  const d = parseLocalDate(dateInput);
+  if (!d) return '';
+  const now = new Date();
+  const targetKey = getLocalDayKey(d);
+  const todayKey = getLocalDayKey(now);
+  if (targetKey === todayKey) return 'Hoje';
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  if (targetKey === getLocalDayKey(yesterday)) return 'Ontem';
+  const dd = String(d.getDate()).padStart(2, '0');
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const yyyy = d.getFullYear();
+  return `${dd}/${mm}/${yyyy}`;
+};
+
+const formatConversationListTimestamp = (dateInput?: string | number | Date | null): string => {
+  const d = parseLocalDate(dateInput);
+  if (!d) return '';
+  const now = new Date();
+  const targetKey = getLocalDayKey(d);
+  const todayKey = getLocalDayKey(now);
+  const hhmm = formatLocalHHmm(d);
+  if (targetKey === todayKey) return hhmm;
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  if (targetKey === getLocalDayKey(yesterday)) return `Ontem ${hhmm}`;
+  const dd = String(d.getDate()).padStart(2, '0');
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  if (d.getFullYear() === now.getFullYear()) return `${dd}/${mm} ${hhmm}`;
+  const yy = String(d.getFullYear()).slice(-2);
+  return `${dd}/${mm}/${yy}`;
+};
+
+const formatFullDateTimeTooltip = (dateInput?: string | number | Date | null): string => {
+  const d = parseLocalDate(dateInput);
+  if (!d) return '';
+  const dd = String(d.getDate()).padStart(2, '0');
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const yyyy = d.getFullYear();
+  return `${dd}/${mm}/${yyyy} às ${formatLocalHHmm(d)}`;
+};
+
 const isInternalTimelineMessage = (msg: any): boolean =>
   Boolean(msg?.sender_type === 'SYSTEM' || msg?.is_internal === true);
 
@@ -5364,7 +5432,8 @@ export const ChatCentral = ({
                           )}
                         </div>
                         <span
-                          className={`text-[11px] shrink-0 ${
+                          title={formatFullDateTimeTooltip(conv.last_message_at)}
+                          className={`text-[11px] whitespace-nowrap shrink-0 ${
                             conv.unread_count > 0
                               ? 'text-[#00a884] font-bold'
                               : isDarkTheme
@@ -5372,13 +5441,7 @@ export const ChatCentral = ({
                                 : 'text-[#667781]'
                           }`}
                         >
-                          {conv.last_message_at
-                            ? new Date(conv.last_message_at).toLocaleTimeString('pt-BR', {
-                                hour: '2-digit',
-                                minute: '2-digit',
-                                timeZone: 'America/Sao_Paulo',
-                              })
-                            : ''}
+                          {formatConversationListTimestamp(conv.last_message_at)}
                         </span>
                       </div>
 
@@ -6090,30 +6153,51 @@ export const ChatCentral = ({
                   ) : null}
 
                   {messages.map((msg, index) => {
+                    const currentDayKey = getLocalDayKey(msg.created_at);
+                    const prevDayKey =
+                      index > 0 ? getLocalDayKey(messages[index - 1]?.created_at) : null;
+                    const showDateDivider = Boolean(
+                      currentDayKey && (index === 0 || currentDayKey !== prevDayKey)
+                    );
+                    const dateDividerNode = showDateDivider ? (
+                      <div className="flex justify-center my-3 select-none">
+                        <span
+                          className={`text-[11px] font-medium px-3 py-1 rounded-full shadow-sm border ${
+                            isDarkTheme
+                              ? 'bg-[#182229]/95 text-[#aebac1] border-[#2a3942]'
+                              : 'bg-white/90 text-slate-600 border-slate-200/70'
+                          }`}
+                        >
+                          {formatDateDividerLabel(msg.created_at)}
+                        </span>
+                      </div>
+                    ) : null;
+
                     // Eventos internos discretos de atendimento (claim / takeover / transfer / fila)
                     // Nunca enviados ao WhatsApp e diferenciados visualmente dos balões de conversa
                     if (isInternalTimelineMessage(msg)) {
-                      const evtTime = formatAssignedTime(msg.created_at);
+                      const evtTime = formatMessageBubbleTime(msg.created_at);
                       return (
-                        <div
-                          key={`${msg.id || 'sys'}_${index}`}
-                          className="flex justify-center my-2 px-4 select-none"
-                        >
-                          <div
-                            className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-medium border shadow-2xs ${
-                              isDarkTheme
-                                ? 'bg-[#182229]/90 border-[#2a3942] text-[#aebac1]'
-                                : 'bg-gray-100/95 border-gray-200/90 text-gray-600'
-                            }`}
-                          >
-                            <span>{msg.content}</span>
-                            {evtTime && (
-                              <span className="opacity-65 font-mono text-[10px]">
-                                • {evtTime}
-                              </span>
-                            )}
+                        <React.Fragment key={`${msg.id || 'sys'}_${index}`}>
+                          {dateDividerNode}
+                          <div className="flex justify-center my-2 px-4 select-none">
+                            <div
+                              title={formatFullDateTimeTooltip(msg.created_at)}
+                              className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-medium border shadow-2xs ${
+                                isDarkTheme
+                                  ? 'bg-[#182229]/90 border-[#2a3942] text-[#aebac1]'
+                                  : 'bg-gray-100/95 border-gray-200/90 text-gray-600'
+                              }`}
+                            >
+                              <span>{msg.content}</span>
+                              {evtTime && (
+                                <span className="opacity-65 font-mono text-[10px]">
+                                  • {evtTime}
+                                </span>
+                              )}
+                            </div>
                           </div>
-                        </div>
+                        </React.Fragment>
                       );
                     }
 
@@ -6224,12 +6308,13 @@ export const ChatCentral = ({
                     const isCustomer = msg.sender_type === 'CUSTOMER';
 
                     return (
-                      <div
-                        key={`${msg.id || 'msg'}_${index}`}
-                        className={`flex ${
-                          isCustomer ? 'justify-start' : 'justify-end'
-                        } group relative`}
-                      >
+                      <React.Fragment key={`${msg.id || 'msg'}_${index}`}>
+                        {dateDividerNode}
+                        <div
+                          className={`flex ${
+                            isCustomer ? 'justify-start' : 'justify-end'
+                          } group relative`}
+                        >
                         <div
                           className={`max-w-[85%] md:max-w-[72%] px-3 py-1.5 rounded-lg shadow-xs relative break-words [overflow-wrap:anywhere] ${
                             msg.localStatus === 'failed'
@@ -6406,17 +6491,12 @@ export const ChatCentral = ({
                               </span>
                             )}
                             <span
+                              title={formatFullDateTimeTooltip(msg.created_at)}
                               className={`text-[10px] leading-none ${
                                 isDarkTheme ? 'text-[#8696a0]' : 'text-[#667781]'
                               }`}
                             >
-                              {msg.created_at
-                                ? new Date(msg.created_at).toLocaleTimeString('pt-BR', {
-                                    hour: '2-digit',
-                                    minute: '2-digit',
-                                    timeZone: 'America/Sao_Paulo',
-                                  })
-                                : ''}
+                              {formatMessageBubbleTime(msg.created_at)}
                             </span>
                             {!isCustomer && !deleted && msg.localStatus !== 'failed' && (
                               <CheckCheck
@@ -6586,7 +6666,8 @@ export const ChatCentral = ({
                             )}
                           </div>
                         )}
-                      </div>
+                        </div>
+                      </React.Fragment>
                     );
                   })}
                 </div>

@@ -71,20 +71,42 @@ export const KanbanCard: React.FC<KanbanCardProps> = ({
   const isBotActive = !isHumanControlled && conversation.is_bot_active !== false;
   const botCount = conversation.bot_interaction_count ?? (conversation as any).bot_turns ?? (conversation as any).ai_interactions ?? (conversation as any).turn_count ?? 0;
 
-  // Format relative time
+  const getLocalDayKey = (d: Date) =>
+    `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+
+  // Format local date + time (Hoje -> HH:mm, Ontem -> Ontem HH:mm, mesmo ano -> dd/MM HH:mm, anos anteriores -> dd/MM/yy)
   const formatTime = (isoString?: string) => {
     if (!isoString) return '';
     try {
       const date = new Date(isoString);
+      if (isNaN(date.getTime())) return '';
       const now = new Date();
-      const diffMs = now.getTime() - date.getTime();
-      const diffMin = Math.floor(diffMs / 60000);
-      const diffHours = Math.floor(diffMin / 60);
+      const targetKey = getLocalDayKey(date);
+      const todayKey = getLocalDayKey(now);
+      const hhmm = `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
 
-      if (diffMin < 1) return 'Agora';
-      if (diffMin < 60) return `${diffMin}m`;
-      if (diffHours < 24) return `${diffHours}h`;
-      return date.toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit' });
+      if (targetKey === todayKey) return hhmm;
+      const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+      if (targetKey === getLocalDayKey(yesterday)) return `Ontem ${hhmm}`;
+      const dd = String(date.getDate()).padStart(2, '0');
+      const mm = String(date.getMonth() + 1).padStart(2, '0');
+      if (date.getFullYear() === now.getFullYear()) return `${dd}/${mm} ${hhmm}`;
+      return `${dd}/${mm}/${String(date.getFullYear()).slice(-2)}`;
+    } catch {
+      return '';
+    }
+  };
+
+  const formatFullTooltip = (isoString?: string) => {
+    if (!isoString) return '';
+    try {
+      const date = new Date(isoString);
+      if (isNaN(date.getTime())) return '';
+      const dd = String(date.getDate()).padStart(2, '0');
+      const mm = String(date.getMonth() + 1).padStart(2, '0');
+      const yyyy = date.getFullYear();
+      const hhmm = `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
+      return `${dd}/${mm}/${yyyy} às ${hhmm}`;
     } catch {
       return '';
     }
@@ -162,8 +184,11 @@ export const KanbanCard: React.FC<KanbanCardProps> = ({
         </div>
 
         <div className="flex flex-col items-end gap-1 flex-shrink-0">
-          <span className="text-[10px] font-semibold text-gray-400 flex items-center gap-0.5">
-            <Clock size={10} />
+          <span
+            title={formatFullTooltip(conversation.last_message_at)}
+            className="text-[10px] font-semibold text-gray-400 flex items-center gap-0.5 whitespace-nowrap shrink-0"
+          >
+            <Clock size={10} className="shrink-0" />
             {formatTime(conversation.last_message_at)}
           </span>
           {unreadCount > 0 && (
