@@ -19448,15 +19448,11 @@ const requireChatEnabled = async (req: any, res: any, next: any) => {
 const DEFAULT_EVOLUTION_URL = 'https://evolution.nexoia.online';
 const DEFAULT_CHAT_WEBHOOK_URL = 'https://farmaflow.online/api/v1/chat/webhook';
 const EVOLUTION_WEBHOOK_EVENTS = [
-  'QRCODE_UPDATED',
-  'CONNECTION_UPDATE',
   'MESSAGES_UPSERT',
-  'MESSAGES_UPDATE',
-  'MESSAGES_DELETE',
   'SEND_MESSAGE',
   'GROUPS_UPSERT',
   'GROUP_UPDATE',
-  'GROUP_PARTICIPANTS_UPDATE',
+  'CONNECTION_UPDATE',
 ];
 
 function normalizeEvolutionUrl(url?: string): string {
@@ -19760,7 +19756,7 @@ async function registerEvolutionWebhook(params: {
           enabled: true,
           url: targetWebhookUrl,
           webhookByEvents: false,
-          webhookBase64: true,
+          webhookBase64: false,
           events: EVOLUTION_WEBHOOK_EVENTS,
         },
       },
@@ -19772,7 +19768,7 @@ async function registerEvolutionWebhook(params: {
           enabled: true,
           url: targetWebhookUrl,
           byEvents: false,
-          base64: true,
+          base64: false,
           events: EVOLUTION_WEBHOOK_EVENTS,
         },
       },
@@ -19937,6 +19933,9 @@ async function createEvolutionInstanceClean(params: {
     instanceName,
     qrcode: true,
     integration: 'WHATSAPP-BAILEYS',
+    groupsIgnore: false,
+    readMessages: false,
+    syncFullHistory: false,
   };
 
   console.log(
@@ -20892,7 +20891,7 @@ app.post("/api/v1/chat/instance/create", requireChatEnabled, requireNonRestricte
         });
       }
 
-      // 5. Etapa 2: Aplica settings padrão (groupsIgnore=false, syncFullHistory=true) de forma defensiva e registra o Webhook
+      // 5. Etapa 2: Aplica settings padrão (groupsIgnore=false, readMessages=false, syncFullHistory=false) de forma defensiva e registra o Webhook
       await evolutionApiService.applyDefaultInstanceSettings({
         instanceName,
         evolutionUrl: evoConfig.evolutionUrl,
@@ -21426,7 +21425,7 @@ app.post(["/api/v1/chat/instance/recreate", "/api/v1/chat/instance/restart"], re
       });
     }
 
-    // 4. Etapa 2: Aplica settings padrão (groupsIgnore=false, syncFullHistory=true) de forma defensiva e registra o Webhook
+    // 4. Etapa 2: Aplica settings padrão (groupsIgnore=false, readMessages=false, syncFullHistory=false) de forma defensiva e registra o Webhook
     await evolutionApiService.applyDefaultInstanceSettings({
       instanceName,
       evolutionUrl: evoConfig.evolutionUrl,

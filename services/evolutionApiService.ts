@@ -1564,7 +1564,7 @@ export class EvolutionApiService {
       alwaysOnline: false,
       readMessages: false,
       readStatus: false,
-      syncFullHistory: true,
+      syncFullHistory: false,
     };
 
     const endpoint = `${baseUrl}/settings/set/${encodeURIComponent(cleanInstance)}`;
@@ -1585,7 +1585,7 @@ export class EvolutionApiService {
 
       if (response.ok) {
         console.log(
-          `[EvolutionAPI] ⚙️ Settings padrão aplicados em "${cleanInstance}" (groupsIgnore=false, syncFullHistory=true · HTTP ${response.status})`
+          `[EvolutionAPI] ⚙️ Settings padrão aplicados em "${cleanInstance}" (groupsIgnore=false, readMessages=false, syncFullHistory=false · HTTP ${response.status})`
         );
         return { ok: true, status: response.status, settings: settingsPayload };
       }
