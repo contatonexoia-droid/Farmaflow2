@@ -635,6 +635,36 @@ class ChatStore {
   private labels: ChatLabel[] = [];
   private conversation_labels: ChatConversationLabel[] = [];
   private canned_responses: CannedResponse[] = [];
+  private webhookContactsCache = new Map<
+    string,
+    { expiresAt: number; map: Map<string, EvolutionContactInfo> }
+  >();
+  private static readonly WEBHOOK_CONTACTS_CACHE_TTL_MS = 5 * 60 * 1000;
+
+  private async getCachedWebhookContactsMap(
+    instanceName?: string | null,
+    timeoutMs = 2500
+  ): Promise<Map<string, EvolutionContactInfo>> {
+    const cleanInst = String(instanceName || "").trim();
+    if (!cleanInst) return new Map();
+    const cacheKey = cleanInst.toLowerCase();
+    const now = Date.now();
+    const cached = this.webhookContactsCache.get(cacheKey);
+    if (cached && cached.expiresAt > now) {
+      return cached.map;
+    }
+    const freshMap = await evolutionApiService.fetchContactsMap({
+      instanceName: cleanInst,
+      timeoutMs,
+    });
+    if (freshMap.size > 0) {
+      this.webhookContactsCache.set(cacheKey, {
+        expiresAt: now + ChatStore.WEBHOOK_CONTACTS_CACHE_TTL_MS,
+        map: freshMap,
+      });
+    }
+    return freshMap;
+  }
 
   constructor() {
     this.loadFromFile();
@@ -1783,10 +1813,7 @@ class ChatStore {
       }
 
       if (resolvedRemoteJid.toLowerCase().endsWith("@lid") && instanceName) {
-        inboundContactsMap = await evolutionApiService.fetchContactsMap({
-          instanceName,
-          timeoutMs: 2500,
-        });
+        inboundContactsMap = await this.getCachedWebhookContactsMap(instanceName, 2500);
         const mappedContact = lookupContactInMap(inboundContactsMap, [rawRemoteJid]);
         if (mappedContact?.realPhoneJid && mappedContact.realPhoneJid.toLowerCase().endsWith("@s.whatsapp.net")) {
           resolvedRemoteJid = mappedContact.realPhoneJid;
@@ -1806,10 +1833,7 @@ class ChatStore {
 
     // Se ainda precisarmos de mapa de contatos para resolver nome legível (ex: fromMe, @lid ou sem pushName legível)
     if (!isGroup && !inboundContactsMap && instanceName && (isRawLid || fromMe || !isReadableContactLabel(rawMsgPushName, resolvedRemoteJid))) {
-      inboundContactsMap = await evolutionApiService.fetchContactsMap({
-        instanceName,
-        timeoutMs: 2500,
-      });
+      inboundContactsMap = await this.getCachedWebhookContactsMap(instanceName, 2500);
     }
 
     // Último recurso para @lid ainda sem telefone ou sem nome legível: fetchProfileName (defensivo, cache em memória)
@@ -2065,10 +2089,7 @@ class ChatStore {
         const targetInstForLookup = instanceName || instanceNameFromDb;
         if (targetInstForLookup) {
           if (!groupContactsMap) {
-            groupContactsMap = await evolutionApiService.fetchContactsMap({
-              instanceName: targetInstForLookup,
-              timeoutMs: 2500,
-            });
+            groupContactsMap = await this.getCachedWebhookContactsMap(targetInstForLookup, 2500);
           }
           groupLidPhoneMap = await evolutionApiService.fetchGroupParticipantsMap({
             instanceName: targetInstForLookup,
@@ -2166,18 +2187,59 @@ class ChatStore {
         // Atualização obrigatória de nomes provisórios em chat_contacts (vazio, numérico ou @lid) quando há nome legível real
         const existingStoredName = String(existingContact.name || "").trim();
         const existingNameIsPlaceholder = !isReadableContactLabel(existingStoredName, phone);
-        const hasNewReadableName = Boolean(resolvedReadablePrivateName);
+
+        // Para contatos @s.whatsapp.net salvos com nome vazio/numérico/@lid (inclusive fromMe), consulta cache da agenda (TTL 5 min)
+        let effectiveReadableName = resolvedReadablePrivateName;
+        if (!isUnresolvedLid && (existingNameIsPlaceholder || !effectiveReadableName)) {
+          const targetInstForAgenda = instanceName || instanceNameFromDb;
+          if (!inboundContactsMap && targetInstForAgenda) {
+            inboundContactsMap = await this.getCachedWebhookContactsMap(targetInstForAgenda, 2500);
+          }
+          if (inboundContactsMap && inboundContactsMap.size > 0) {
+            const agendaContact = lookupContactInMap(inboundContactsMap, [
+              rawRemoteJid,
+              remoteJid,
+              `${phone}@s.whatsapp.net`,
+              phone,
+            ]);
+            const agendaCandidate = String(agendaContact?.name || agendaContact?.pushName || "").trim();
+            if (isReadableContactLabel(agendaCandidate, phone)) {
+              effectiveReadableName = agendaCandidate;
+            }
+          }
+        }
+
+        const hasNewReadableName = Boolean(effectiveReadableName);
 
         if (hasNewReadableName && (existingNameIsPlaceholder || (!fromMe && Boolean(cleanMsgPushName)))) {
-          finalContactName = resolvedReadablePrivateName;
+          finalContactName = effectiveReadableName;
           await supabaseAdmin.from("chat_contacts").update({
             name: finalContactName,
           }).eq("id", contactId);
         } else {
-          finalContactName = existingStoredName || resolvedReadablePrivateName || phone;
+          finalContactName = existingStoredName || effectiveReadableName || phone;
         }
       } else {
-        finalContactName = resolvedReadablePrivateName || phone;
+        let effectiveNewContactName = resolvedReadablePrivateName;
+        if (!isUnresolvedLid && !effectiveNewContactName) {
+          const targetInstForAgenda = instanceName || instanceNameFromDb;
+          if (!inboundContactsMap && targetInstForAgenda) {
+            inboundContactsMap = await this.getCachedWebhookContactsMap(targetInstForAgenda, 2500);
+          }
+          if (inboundContactsMap && inboundContactsMap.size > 0) {
+            const agendaContact = lookupContactInMap(inboundContactsMap, [
+              rawRemoteJid,
+              remoteJid,
+              `${phone}@s.whatsapp.net`,
+              phone,
+            ]);
+            const agendaCandidate = String(agendaContact?.name || agendaContact?.pushName || "").trim();
+            if (isReadableContactLabel(agendaCandidate, phone)) {
+              effectiveNewContactName = agendaCandidate;
+            }
+          }
+        }
+        finalContactName = effectiveNewContactName || phone;
         await supabaseAdmin.from("chat_contacts").insert([{
           id: contactId,
           store_id: cleanStoreId,
@@ -5491,6 +5553,329 @@ class ChatStore {
     } catch (_) {
       // Operação defensiva — nunca interrompe o fluxo principal
     }
+  }
+
+  /**
+   * Sincroniza contatos salvos na agenda da Evolution API (POST /chat/findContacts/{instance})
+   * exclusivamente na tabela `chat_contacts` da loja atual (`store_id`).
+   * - Nunca cria registros em `chat_conversations` nem dispara mensagens/notificações/IA.
+   * - Filtra apenas contatos reais `@s.whatsapp.net` com número válido e nome legível
+   *   (ignora `@g.us`, `@lid`, `status@broadcast` e entradas sem nome legível).
+   * - Nunca sobrescreve nomes já legíveis/editados em `chat_contacts`.
+   */
+  public async syncContactsFromEvolution(params: {
+    storeId: string;
+    evolutionUrl: string;
+    evolutionKey: string;
+    instanceName: string;
+  }): Promise<{ success: true; totalFound: number; created: number; updated: number }> {
+    const cleanStoreId = String(params.storeId || "").trim().replace(/^store_/, "") || "default";
+    const cleanInstance = String(params.instanceName || "").trim();
+
+    if (!cleanInstance) {
+      return { success: true, totalFound: 0, created: 0, updated: 0 };
+    }
+
+    // 1. Leitura fresca da agenda na Evolution API
+    const contactsMap = await evolutionApiService.fetchContactsMap({
+      instanceName: cleanInstance,
+      evolutionUrl: params.evolutionUrl,
+      evolutionKey: params.evolutionKey,
+      timeoutMs: 8000,
+      forceRefresh: true,
+    });
+
+    if (contactsMap.size > 0) {
+      this.webhookContactsCache.set(cleanInstance.toLowerCase(), {
+        expiresAt: Date.now() + ChatStore.WEBHOOK_CONTACTS_CACHE_TTL_MS,
+        map: contactsMap,
+      });
+    }
+
+    // 2. Filtra APENAS contatos reais @s.whatsapp.net com número válido e nome legível
+    const validContactsByPhone = new Map<
+      string,
+      { phone: string; name: string; avatarUrl: string }
+    >();
+
+    for (const info of contactsMap.values()) {
+      if (!info) continue;
+      const rawJid = String(info.jid || "").trim().toLowerCase();
+      if (
+        !rawJid ||
+        !rawJid.endsWith("@s.whatsapp.net") ||
+        rawJid === "status@broadcast" ||
+        rawJid.endsWith("@g.us") ||
+        rawJid.endsWith("@lid") ||
+        rawJid.endsWith("@broadcast") ||
+        rawJid.endsWith("@newsletter")
+      ) {
+        continue;
+      }
+
+      const phoneDigits = rawJid
+        .replace(/@s\.whatsapp\.net$/i, "")
+        .split(":")[0]
+        .replace(/\D/g, "");
+
+      if (phoneDigits.length < 10 || phoneDigits.length > 15) {
+        continue;
+      }
+
+      const candidateName = String(info.name || info.pushName || "").trim();
+      if (
+        !isReadableContactLabel(candidateName, rawJid) ||
+        !isReadableContactLabel(candidateName, phoneDigits)
+      ) {
+        continue;
+      }
+
+      const rawPic = String(info.profilePicUrl || "").trim();
+      const avatarUrl =
+        rawPic.startsWith("http://") || rawPic.startsWith("https://") ? rawPic : "";
+
+      const prev = validContactsByPhone.get(phoneDigits);
+      if (!prev) {
+        validContactsByPhone.set(phoneDigits, {
+          phone: phoneDigits,
+          name: candidateName,
+          avatarUrl,
+        });
+      } else {
+        const chosenName =
+          candidateName.length > prev.name.length ? candidateName : prev.name;
+        const chosenAvatar = prev.avatarUrl || avatarUrl;
+        validContactsByPhone.set(phoneDigits, {
+          phone: phoneDigits,
+          name: chosenName,
+          avatarUrl: chosenAvatar,
+        });
+      }
+    }
+
+    const totalFound = validContactsByPhone.size;
+    if (totalFound === 0) {
+      return { success: true, totalFound: 0, created: 0, updated: 0 };
+    }
+
+    // 3. Carrega contatos existentes em chat_contacts para a loja atual (detectando coluna avatar_url defensivamente)
+    type ExistingContactRow = {
+      id: string;
+      phone_number: string;
+      name?: string | null;
+      avatar_url?: string | null;
+    };
+
+    let hasAvatarUrlColumn = true;
+    const existingRows: ExistingContactRow[] = [];
+    const PAGE_SIZE = 1000;
+
+    for (let offset = 0; offset < 50_000; offset += PAGE_SIZE) {
+      let queryRes: { data: any[] | null; error: any };
+      if (hasAvatarUrlColumn) {
+        queryRes = await supabaseAdmin
+          .from("chat_contacts")
+          .select("id, phone_number, name, avatar_url")
+          .eq("store_id", cleanStoreId)
+          .range(offset, offset + PAGE_SIZE - 1);
+
+        if (
+          queryRes.error &&
+          /avatar_url/i.test(String(queryRes.error.message || queryRes.error.details || ""))
+        ) {
+          hasAvatarUrlColumn = false;
+          queryRes = await supabaseAdmin
+            .from("chat_contacts")
+            .select("id, phone_number, name")
+            .eq("store_id", cleanStoreId)
+            .range(offset, offset + PAGE_SIZE - 1);
+        }
+      } else {
+        queryRes = await supabaseAdmin
+          .from("chat_contacts")
+          .select("id, phone_number, name")
+          .eq("store_id", cleanStoreId)
+          .range(offset, offset + PAGE_SIZE - 1);
+      }
+
+      if (queryRes.error) {
+        console.warn(
+          "[ChatStore][syncContactsFromEvolution] Aviso ao listar contatos existentes:",
+          queryRes.error.message || queryRes.error
+        );
+        break;
+      }
+
+      const batch = Array.isArray(queryRes.data) ? queryRes.data : [];
+      existingRows.push(...batch);
+      if (batch.length < PAGE_SIZE) break;
+    }
+
+    const existingById = new Map<string, ExistingContactRow>();
+    const existingByPhone = new Map<string, ExistingContactRow>();
+
+    for (const row of existingRows) {
+      if (!row?.id) continue;
+      existingById.set(String(row.id), row);
+      const rawPhone = String(row.phone_number || "").trim();
+      if (!rawPhone) continue;
+      const lowerPhone = rawPhone.toLowerCase();
+      if (lowerPhone.endsWith("@g.us") || lowerPhone.endsWith("@lid")) continue;
+      existingByPhone.set(rawPhone, row);
+      const digitsOnly = rawPhone.replace(/@s\.whatsapp\.net$/i, "").split(":")[0].replace(/\D/g, "");
+      if (digitsOnly.length >= 10 && digitsOnly.length <= 15 && !existingByPhone.has(digitsOnly)) {
+        existingByPhone.set(digitsOnly, row);
+      }
+    }
+
+    const isProvisionalName = (currentName: string | null | undefined, phone: string): boolean => {
+      const trimmed = String(currentName || "").trim();
+      if (!trimmed) return true;
+      const lower = trimmed.toLowerCase();
+      if (lower.endsWith("@lid") || lower.endsWith("@s.whatsapp.net")) return true;
+      if (trimmed === phone) return true;
+      if (/^\+?[\d\s().-]+$/.test(trimmed)) return true;
+      if (lower === "contato whatsapp") return true;
+      return false;
+    };
+
+    const nowIso = new Date().toISOString();
+    const toUpdate: Array<{ id: string; name: string; avatarUrl?: string }> = [];
+    const toInsert: Array<Record<string, any>> = [];
+
+    for (const item of validContactsByPhone.values()) {
+      const deterministicId = stringToUuid(`contact_${item.phone}_${cleanStoreId}`);
+      const existing =
+        existingByPhone.get(item.phone) ||
+        existingById.get(deterministicId) ||
+        null;
+
+      if (existing) {
+        if (isProvisionalName(existing.name, item.phone)) {
+          const shouldSetAvatar =
+            hasAvatarUrlColumn &&
+            !String(existing.avatar_url || "").trim() &&
+            Boolean(item.avatarUrl);
+          toUpdate.push({
+            id: existing.id,
+            name: item.name,
+            ...(shouldSetAvatar ? { avatarUrl: item.avatarUrl } : {}),
+          });
+        }
+      } else {
+        const newRow: Record<string, any> = {
+          id: deterministicId,
+          store_id: cleanStoreId,
+          phone_number: item.phone,
+          name: item.name,
+          created_at: nowIso,
+        };
+        if (hasAvatarUrlColumn && item.avatarUrl) {
+          newRow.avatar_url = item.avatarUrl;
+        }
+        toInsert.push(newRow);
+      }
+    }
+
+    // 4. Atualiza nomes provisórios existentes (em lotes controlados de concorrência)
+    let updated = 0;
+    const UPDATE_CONCURRENCY = 15;
+    for (let i = 0; i < toUpdate.length; i += UPDATE_CONCURRENCY) {
+      const slice = toUpdate.slice(i, i + UPDATE_CONCURRENCY);
+      await Promise.all(
+        slice.map(async (entry) => {
+          const patch: Record<string, any> = { name: entry.name };
+          if (hasAvatarUrlColumn && entry.avatarUrl) {
+            patch.avatar_url = entry.avatarUrl;
+          }
+          let { error } = await supabaseAdmin
+            .from("chat_contacts")
+            .update(patch)
+            .eq("id", entry.id)
+            .eq("store_id", cleanStoreId);
+
+          if (
+            error &&
+            patch.avatar_url &&
+            /avatar_url/i.test(String(error.message || error.details || ""))
+          ) {
+            hasAvatarUrlColumn = false;
+            const retryRes = await supabaseAdmin
+              .from("chat_contacts")
+              .update({ name: entry.name })
+              .eq("id", entry.id)
+              .eq("store_id", cleanStoreId);
+            error = retryRes.error;
+          }
+
+          if (!error) {
+            updated++;
+          }
+        })
+      );
+    }
+
+    // 5. Insere novos contatos em lotes seguros (batch upsert) APENAS em chat_contacts
+    let created = 0;
+    const INSERT_BATCH_SIZE = 100;
+    for (let i = 0; i < toInsert.length; i += INSERT_BATCH_SIZE) {
+      let chunk = toInsert.slice(i, i + INSERT_BATCH_SIZE);
+      if (!hasAvatarUrlColumn) {
+        chunk = chunk.map(({ avatar_url: _drop, ...rest }) => rest);
+      }
+
+      let { error } = await supabaseAdmin
+        .from("chat_contacts")
+        .upsert(chunk, { onConflict: "id", ignoreDuplicates: true });
+
+      if (
+        error &&
+        /avatar_url/i.test(String(error.message || error.details || ""))
+      ) {
+        hasAvatarUrlColumn = false;
+        chunk = chunk.map(({ avatar_url: _drop, ...rest }) => rest);
+        const retryNoAvatar = await supabaseAdmin
+          .from("chat_contacts")
+          .upsert(chunk, { onConflict: "id", ignoreDuplicates: true });
+        error = retryNoAvatar.error;
+      }
+
+      if (!error) {
+        created += chunk.length;
+        continue;
+      }
+
+      // Fallback se houver conflito na constraint (phone_number, store_id)
+      const conflictFallback = await supabaseAdmin
+        .from("chat_contacts")
+        .upsert(chunk, { onConflict: "phone_number,store_id", ignoreDuplicates: true });
+
+      if (!conflictFallback.error) {
+        created += chunk.length;
+        continue;
+      }
+
+      // Último fallback por item para evitar que um único registro bloqueie o lote
+      for (const singleRow of chunk) {
+        const singleRes = await supabaseAdmin
+          .from("chat_contacts")
+          .upsert([singleRow], { onConflict: "id", ignoreDuplicates: true });
+        if (!singleRes.error) {
+          created++;
+        }
+      }
+    }
+
+    console.log(
+      `[ChatStore][syncContactsFromEvolution] Loja=${cleanStoreId} | Instância="${cleanInstance}" | Encontrados=${totalFound} | Criados=${created} | Atualizados=${updated}`
+    );
+
+    return {
+      success: true,
+      totalFound,
+      created,
+      updated,
+    };
   }
 }
 
