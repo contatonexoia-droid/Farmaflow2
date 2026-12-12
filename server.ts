@@ -237,8 +237,43 @@ app.use(
   })
 );
 app.use(cors());
-app.use(express.json({ limit: "50mb" }));
-app.use(express.urlencoded({ limit: "50mb", extended: true }));
+
+// Parser dedicado com limite de 50mb para o webhook da Evolution API (mídias com webhookBase64: true)
+const CHAT_WEBHOOK_PATH = "/api/v1/chat/webhook";
+const isChatWebhookPath = (p: string): boolean =>
+  p === CHAT_WEBHOOK_PATH || p.startsWith(`${CHAT_WEBHOOK_PATH}/`);
+
+app.use(CHAT_WEBHOOK_PATH, express.json({ limit: "50mb" }));
+app.use(CHAT_WEBHOOK_PATH, express.urlencoded({ limit: "50mb", extended: true }));
+
+// Parsers globais preservando integralmente o limite atual ("50mb") nas demais rotas da API
+const globalJsonParser = express.json({ limit: "50mb" });
+const globalUrlencodedParser = express.urlencoded({ limit: "50mb", extended: true });
+
+app.use((req, res, next) => {
+  if (isChatWebhookPath(req.path)) return next();
+  return globalJsonParser(req, res, next);
+});
+app.use((req, res, next) => {
+  if (isChatWebhookPath(req.path)) return next();
+  return globalUrlencodedParser(req, res, next);
+});
+
+// Tratamento enxuto para HTTP 413 (Payload Too Large) sem imprimir o corpo/base64 nos logs
+app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
+  if (err?.type === "entity.too.large" || err?.status === 413 || err?.statusCode === 413) {
+    const rawContentLength = Number(req.headers["content-length"] || err?.length || 0);
+    const sizeLabel =
+      Number.isFinite(rawContentLength) && rawContentLength > 0
+        ? `${(rawContentLength / (1024 * 1024)).toFixed(2)} MB`
+        : "desconhecido";
+    console.warn(
+      `[HTTP 413] Payload muito grande em ${req.method} ${req.originalUrl || req.path} (Content-Length: ${sizeLabel})`
+    );
+    return res.status(413).json({ error: "Payload muito grande" });
+  }
+  return next(err);
+});
 
 // ============================================================================
 // INTERCEPTAÇÃO DO CRAWLER DE OPEN GRAPH (WhatsApp, Facebook, Twitter, LinkedIn)
@@ -22386,8 +22421,44 @@ app.post("/api/v1/chat/webhook", requireChatEnabled, async (req, res) => {
   try {
     const { event, data, instance: bodyInstance } = req.body;
     
-    // Log para diagnóstico de payload bruto (solicitado)
-    console.log(`[Webhook RAW Payload] Evento: ${event}`, JSON.stringify(req.body, null, 2));
+    // Log enxuto para diagnóstico de payload sem imprimir campos base64 nos logs do container
+    const sanitizeWebhookBodyForLog = (payload: any): string => {
+      try {
+        return JSON.stringify(
+          payload,
+          (key, value) => {
+            const lowerKey = String(key || "").toLowerCase();
+            if (
+              lowerKey === "base64" ||
+              lowerKey.includes("base64") ||
+              lowerKey === "jpegthumbnail" ||
+              lowerKey === "fileencsha256" ||
+              lowerKey === "filesha256" ||
+              lowerKey === "mediakey"
+            ) {
+              return typeof value === "string"
+                ? `[omitted:${value.length} chars]`
+                : "[omitted]";
+            }
+            if (typeof value === "string" && value.length > 500) {
+              const trimmed = value.trim();
+              if (
+                trimmed.startsWith("data:") ||
+                /^[A-Za-z0-9+/=\r\n]+$/.test(trimmed.slice(0, 200))
+              ) {
+                return `[base64/encoded omitted:${value.length} chars]`;
+              }
+              return `${value.slice(0, 300)}... [truncated:${value.length} chars]`;
+            }
+            return value;
+          },
+          2
+        );
+      } catch {
+        return "[unserializable webhook payload]";
+      }
+    };
+    console.log(`[Webhook RAW Payload] Evento: ${event}`, sanitizeWebhookBodyForLog(req.body));
     
     // Captura prioritária e abrangente do instanceName (fonte única e canônica da conexão WhatsApp)
     const instanceName = bodyInstance || 
