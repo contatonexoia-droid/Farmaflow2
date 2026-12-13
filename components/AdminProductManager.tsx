@@ -867,6 +867,7 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
     cached: number;
     invalidEan: number;
     rejectedLowConfidence: number;
+    aiErrors: number;
     failed: number;
     rejectedDetails: Array<{
       productId: string;
@@ -876,8 +877,24 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
       reason: string;
       confidence?: number;
     }>;
+    reviewSuggestions: Array<{
+      productId: string;
+      name: string;
+      ean: string;
+      candidateUrl: string;
+      source: string;
+      confidence: number;
+      reason: string;
+    }>;
     isDone: boolean;
     error?: string;
+  } | null>(null);
+  const [isReviewSuggestionsOpen, setIsReviewSuggestionsOpen] = useState(false);
+  const [selectedReviewIds, setSelectedReviewIds] = useState<Set<string>>(new Set());
+  const [isApprovingReviewBatch, setIsApprovingReviewBatch] = useState(false);
+  const [reviewApprovalFeedback, setReviewApprovalFeedback] = useState<{
+    type: 'success' | 'error';
+    message: string;
   } | null>(null);
   const stopBatchSyncRef = useRef(false);
   
@@ -2006,16 +2023,29 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
 
     setIsBatchSyncModalOpen(true);
     setIsBatchSyncingEan(true);
+    setIsReviewSuggestionsOpen(false);
+    setSelectedReviewIds(new Set());
+    setReviewApprovalFeedback(null);
 
-    const CHUNK_SIZE = 6;
+    const CHUNK_SIZE = 15;
     const totalToAnalyze = eligibleProducts.length + invalidEanDetails.length;
     let totalProcessed = invalidEanDetails.length;
     let totalUpdatedHighConfidence = 0;
     let totalReusedVerifiedCache = 0;
     let totalInvalidEan = invalidEanDetails.length;
     let totalRejectedLowConfidence = 0;
+    let totalAiErrors = 0;
     let totalFailed = 0;
     const allRejectedDetails = [...invalidEanDetails];
+    const reviewSuggestionsMap = new Map<string, {
+      productId: string;
+      name: string;
+      ean: string;
+      candidateUrl: string;
+      source: string;
+      confidence: number;
+      reason: string;
+    }>();
 
     const safeParseJson = async (response: Response) => {
       const contentType = response.headers.get('content-type') || '';
@@ -2036,8 +2066,10 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
         cached: 0,
         invalidEan: totalInvalidEan,
         rejectedLowConfidence: 0,
+        aiErrors: 0,
         failed: 0,
         rejectedDetails: allRejectedDetails,
+        reviewSuggestions: [],
         isDone: eligibleProducts.length === 0
       });
 
@@ -2076,7 +2108,7 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
                   tenantId: tenant.id,
                   items: chunkItems,
                   limit: CHUNK_SIZE,
-                  concurrency: 2
+                  concurrency: 5
                 })
               });
 
@@ -2092,15 +2124,30 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
 
           if (successResponse && successResponse.success && Array.isArray(successResponse.results)) {
             const data = successResponse;
+            const chunkAiErrors = typeof data.aiErrors === 'number'
+              ? data.aiErrors
+              : (Array.isArray(data.rejectedDetails)
+                ? data.rejectedDetails.filter((d: any) => d.status === 'error').length
+                : 0);
+
             totalProcessed += currentChunk.length;
             totalUpdatedHighConfidence += (data.updatedHighConfidence || 0);
             totalReusedVerifiedCache += (data.reusedVerifiedCache ?? data.cached ?? 0);
             totalInvalidEan += (data.invalidEan || 0);
             totalRejectedLowConfidence += (data.rejectedLowConfidence || 0);
+            totalAiErrors += chunkAiErrors;
             totalFailed += (data.failed || 0);
 
             if (Array.isArray(data.rejectedDetails) && data.rejectedDetails.length > 0) {
               allRejectedDetails.push(...data.rejectedDetails);
+            }
+
+            if (Array.isArray(data.reviewSuggestions) && data.reviewSuggestions.length > 0) {
+              for (const suggestion of data.reviewSuggestions) {
+                if (suggestion?.productId && suggestion?.candidateUrl) {
+                  reviewSuggestionsMap.set(suggestion.productId, suggestion);
+                }
+              }
             }
 
             const updatedItems: Product[] = [];
@@ -2177,12 +2224,15 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
               cached: totalReusedVerifiedCache,
               invalidEan: totalInvalidEan,
               rejectedLowConfidence: totalRejectedLowConfidence,
+              aiErrors: totalAiErrors,
               failed: totalFailed,
               rejectedDetails: [...allRejectedDetails],
+              reviewSuggestions: Array.from(reviewSuggestionsMap.values()),
               isDone: totalProcessed >= totalToAnalyze
             });
           } else {
             totalProcessed += currentChunk.length;
+            totalAiErrors += currentChunk.length;
             totalFailed += currentChunk.length;
             setBatchSyncProgress({
               total: totalToAnalyze,
@@ -2193,8 +2243,10 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
               cached: totalReusedVerifiedCache,
               invalidEan: totalInvalidEan,
               rejectedLowConfidence: totalRejectedLowConfidence,
+              aiErrors: totalAiErrors,
               failed: totalFailed,
               rejectedDetails: [...allRejectedDetails],
+              reviewSuggestions: Array.from(reviewSuggestionsMap.values()),
               isDone: totalProcessed >= totalToAnalyze
             });
           }
@@ -2216,8 +2268,10 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
         cached: 0,
         invalidEan: 0,
         rejectedLowConfidence: 0,
+        aiErrors: 0,
         failed: 0,
         rejectedDetails: [],
+        reviewSuggestions: [],
         isDone: false
       });
 
@@ -2228,7 +2282,7 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
           body: JSON.stringify({
             tenantId: tenant.id,
             limit: 40,
-            concurrency: 2
+            concurrency: 5
           })
         });
 
@@ -2248,6 +2302,12 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
             onProductsStateUpdate(updatedItems);
           }
 
+          const dbAiErrors = typeof data.aiErrors === 'number'
+            ? data.aiErrors
+            : (Array.isArray(data.rejectedDetails)
+              ? data.rejectedDetails.filter((d: any) => d.status === 'error').length
+              : 0);
+
           setBatchSyncProgress({
             total: data.total || data.results.length,
             processed: data.processed || data.results.length,
@@ -2257,8 +2317,10 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
             cached: data.reusedVerifiedCache ?? data.cached ?? 0,
             invalidEan: data.invalidEan || 0,
             rejectedLowConfidence: data.rejectedLowConfidence || 0,
+            aiErrors: dbAiErrors,
             failed: data.failed || 0,
             rejectedDetails: Array.isArray(data.rejectedDetails) ? data.rejectedDetails : [],
+            reviewSuggestions: Array.isArray(data.reviewSuggestions) ? data.reviewSuggestions : [],
             isDone: true
           });
         } else {
@@ -2271,8 +2333,10 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
             cached: 0,
             invalidEan: 0,
             rejectedLowConfidence: 0,
+            aiErrors: 0,
             failed: 0,
             rejectedDetails: [],
+            reviewSuggestions: [],
             isDone: true,
             error: 'Todos os produtos com código de barras cadastrado já possuem fotos na loja!'
           });
@@ -2283,6 +2347,115 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
         setIsBatchSyncingEan(false);
         setBatchSyncProgress(prev => prev ? ({ ...prev, isDone: true }) : null);
       }
+    }
+  };
+
+  const handleToggleReviewSuggestion = (productId: string) => {
+    setSelectedReviewIds(prev => {
+      const next = new Set(prev);
+      if (next.has(productId)) {
+        next.delete(productId);
+      } else {
+        next.add(productId);
+      }
+      return next;
+    });
+  };
+
+  const handleApproveSelectedReviewSuggestions = async () => {
+    if (!batchSyncProgress || isApprovingReviewBatch) return;
+    const toApprove = batchSyncProgress.reviewSuggestions.filter(item => selectedReviewIds.has(item.productId));
+    if (toApprove.length === 0) return;
+
+    setIsApprovingReviewBatch(true);
+    setReviewApprovalFeedback(null);
+
+    const approvedProductIds = new Set<string>();
+    const updatedProducts: Product[] = [];
+    let failedCount = 0;
+
+    try {
+      const WORKER_LIMIT = 3;
+      let cursor = 0;
+
+      const worker = async () => {
+        while (cursor < toApprove.length) {
+          const item = toApprove[cursor++];
+          try {
+            const response = await fetch('/api/products/approve-ean-image', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                tenantId: tenant.id,
+                productId: item.productId,
+                ean: item.ean,
+                candidateUrl: item.candidateUrl,
+                source: item.source
+              })
+            });
+            const data = await response.json().catch(() => null);
+            const imgUrl = data?.imageUrl || data?.url;
+            if (response.ok && data?.success && imgUrl) {
+              approvedProductIds.add(item.productId);
+              const existingProd = productsRef.current.find(p => p.id === item.productId);
+              if (existingProd) {
+                updatedProducts.push({ ...existingProd, image: imgUrl });
+              }
+            } else {
+              failedCount++;
+            }
+          } catch {
+            failedCount++;
+          }
+        }
+      };
+
+      const workers = Array.from({ length: Math.min(WORKER_LIMIT, toApprove.length) }, () => worker());
+      await Promise.all(workers);
+
+      if (updatedProducts.length > 0) {
+        onProductsStateUpdate(updatedProducts);
+      }
+
+      if (approvedProductIds.size > 0) {
+        setBatchSyncProgress(prev => {
+          if (!prev) return prev;
+          const remainingSuggestions = prev.reviewSuggestions.filter(s => !approvedProductIds.has(s.productId));
+          const remainingRejected = prev.rejectedDetails.filter(d => !approvedProductIds.has(d.productId));
+          return {
+            ...prev,
+            updated: prev.updated + approvedProductIds.size,
+            updatedHighConfidence: prev.updatedHighConfidence + approvedProductIds.size,
+            rejectedLowConfidence: Math.max(0, prev.rejectedLowConfidence - approvedProductIds.size),
+            rejectedDetails: remainingRejected,
+            reviewSuggestions: remainingSuggestions
+          };
+        });
+        setSelectedReviewIds(prev => {
+          const next = new Set(prev);
+          approvedProductIds.forEach(id => next.delete(id));
+          return next;
+        });
+      }
+
+      if (approvedProductIds.size > 0 && failedCount === 0) {
+        setReviewApprovalFeedback({
+          type: 'success',
+          message: `${approvedProductIds.size} foto(s) aprovada(s) manualmente e salva(s) no Supabase Storage!`
+        });
+      } else if (approvedProductIds.size > 0 && failedCount > 0) {
+        setReviewApprovalFeedback({
+          type: 'error',
+          message: `${approvedProductIds.size} aprovada(s), mas ${failedCount} falharam na validação técnica.`
+        });
+      } else {
+        setReviewApprovalFeedback({
+          type: 'error',
+          message: 'Não foi possível aprovar as fotos selecionadas (erro de rede ou imagem inválida).'
+        });
+      }
+    } finally {
+      setIsApprovingReviewBatch(false);
     }
   };
 
@@ -6139,7 +6312,7 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
         {/* Modal de Busca e Sincronização de Fotos por EAN em Lote */}
         {isBatchSyncModalOpen && (
             <div className="fixed inset-0 z-[160] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-                <div className="bg-white w-full max-w-xl rounded-[2.5rem] p-8 shadow-2xl animate-in zoom-in-95 flex flex-col max-h-[90vh] overflow-y-auto">
+                <div className={`bg-white w-full ${isReviewSuggestionsOpen ? 'max-w-3xl' : 'max-w-xl'} rounded-[2.5rem] p-8 shadow-2xl animate-in zoom-in-95 flex flex-col max-h-[90vh] overflow-y-auto transition-all`}>
                     <div className="flex justify-between items-center mb-6">
                         <div className="flex items-center gap-3">
                             <div className="w-12 h-12 bg-indigo-100 text-indigo-600 rounded-2xl flex items-center justify-center">
@@ -6172,7 +6345,7 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
                                     Validando e salvando fotos com alta precisão...
                                 </h4>
                                 <p className="text-xs font-medium text-gray-500 max-w-sm">
-                                    Validando GTIN Módulo-10, comparando nome/dosagem/laboratório e conferindo cada embalagem com IA visual antes de salvar no Supabase Storage.
+                                    Validando GTIN Módulo-10, comparando nome/dosagem/laboratório e conferindo cada embalagem antes de salvar no Supabase Storage.
                                 </p>
                             </div>
 
@@ -6214,6 +6387,16 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
                                         ⚠ {batchSyncProgress?.rejectedLowConfidence} recusados (evitando erro)
                                     </span>
                                 )}
+                                {(batchSyncProgress?.aiErrors || 0) > 0 && (
+                                    <span className="text-xs font-black text-rose-700 bg-rose-50 px-3 py-1.5 rounded-xl border border-rose-200">
+                                        ✕ {batchSyncProgress?.aiErrors} erro(s) IA/rede
+                                    </span>
+                                )}
+                                {(batchSyncProgress?.reviewSuggestions?.length || 0) > 0 && (
+                                    <span className="text-xs font-black text-indigo-700 bg-indigo-50 px-3 py-1.5 rounded-xl border border-indigo-200">
+                                        ✦ {batchSyncProgress?.reviewSuggestions.length} p/ revisão rápida
+                                    </span>
+                                )}
                             </div>
 
                             <button
@@ -6236,7 +6419,11 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
                                 </div>
                             )}
 
-                            {batchSyncProgress?.isDone && !batchSyncProgress.error && (
+                            {batchSyncProgress?.isDone && !batchSyncProgress.error && (() => {
+                                const notFoundOnlyCount = Math.max(0, (batchSyncProgress.failed || 0) - (batchSyncProgress.aiErrors || 0));
+                                const suggestions = batchSyncProgress.reviewSuggestions || [];
+
+                                return (
                                 <div className="space-y-4">
                                     <div className="p-4 bg-emerald-50 border border-emerald-200 rounded-2xl text-emerald-800 text-xs font-bold flex items-center gap-3">
                                         <CheckCircle2 size={20} className="text-emerald-600 shrink-0" />
@@ -6278,10 +6465,175 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
                                         </div>
                                     </div>
 
-                                    {batchSyncProgress.failed > 0 && (
+                                    {(batchSyncProgress.aiErrors || 0) > 0 && (
+                                        <div className="p-3 bg-rose-50 border border-rose-200 rounded-2xl flex items-center justify-between gap-3">
+                                            <div className="flex items-center gap-2.5 text-rose-800 text-xs font-bold">
+                                                <AlertCircle size={16} className="text-rose-600 shrink-0" />
+                                                <span>Falhas técnicas de IA / rede (separadas das recusas visuais)</span>
+                                            </div>
+                                            <span className="text-sm font-black text-rose-700 bg-white px-2.5 py-0.5 rounded-lg border border-rose-200 shrink-0">
+                                                {batchSyncProgress.aiErrors}
+                                            </span>
+                                        </div>
+                                    )}
+
+                                    {notFoundOnlyCount > 0 && (
                                         <p className="text-[11px] font-bold text-gray-500 text-center">
-                                            Outros itens sem foto encontrada nas bases: <strong className="text-gray-700">{batchSyncProgress.failed}</strong>
+                                            Outros itens sem foto encontrada nas bases: <strong className="text-gray-700">{notFoundOnlyCount}</strong>
                                         </p>
+                                    )}
+
+                                    {/* Chip clicável para revisão rápida de sugestões de confiança média (55% a 79%) */}
+                                    {suggestions.length > 0 && (
+                                        <div className="space-y-3">
+                                            <div className="flex justify-center">
+                                                <button
+                                                    type="button"
+                                                    onClick={() => {
+                                                        setIsReviewSuggestionsOpen(prev => {
+                                                            const next = !prev;
+                                                            if (next && selectedReviewIds.size === 0) {
+                                                                setSelectedReviewIds(new Set(suggestions.map(s => s.productId)));
+                                                            }
+                                                            return next;
+                                                        });
+                                                    }}
+                                                    className="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 text-xs font-black transition-all shadow-sm"
+                                                >
+                                                    <Sparkles size={14} className="text-indigo-600" />
+                                                    <span>
+                                                        {suggestions.length} {suggestions.length === 1 ? 'sugestão para revisar' : 'sugestões para revisar'} (55%–79%)
+                                                    </span>
+                                                    <ChevronDown size={14} className={`transition-transform ${isReviewSuggestionsOpen ? 'rotate-180' : ''}`} />
+                                                </button>
+                                            </div>
+
+                                            {isReviewSuggestionsOpen && (
+                                                <div className="bg-indigo-50/50 border border-indigo-200 rounded-2xl p-3.5 space-y-3">
+                                                    <div className="flex flex-wrap items-center justify-between gap-2">
+                                                        <div>
+                                                            <h5 className="text-xs font-black text-indigo-950 uppercase tracking-wide">
+                                                                Revisão Rápida de Sugestões (55%–79%)
+                                                            </h5>
+                                                            <p className="text-[11px] text-indigo-700/80 font-medium">
+                                                                Sem conflito de marca/dosagem. Selecione as fotos corretas para aprovar em lote.
+                                                            </p>
+                                                        </div>
+                                                        <div className="flex items-center gap-2">
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => setSelectedReviewIds(new Set(suggestions.map(s => s.productId)))}
+                                                                className="text-[11px] font-black text-indigo-700 hover:underline"
+                                                            >
+                                                                Selecionar todas
+                                                            </button>
+                                                            <span className="text-indigo-300">•</span>
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => setSelectedReviewIds(new Set())}
+                                                                className="text-[11px] font-bold text-gray-500 hover:underline"
+                                                            >
+                                                                Limpar
+                                                            </button>
+                                                        </div>
+                                                    </div>
+
+                                                    {reviewApprovalFeedback && (
+                                                        <div className={`p-2.5 rounded-xl text-xs font-bold flex items-center gap-2 ${
+                                                            reviewApprovalFeedback.type === 'success'
+                                                                ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                                                                : 'bg-rose-50 text-rose-800 border border-rose-200'
+                                                        }`}>
+                                                            {reviewApprovalFeedback.type === 'success'
+                                                                ? <CheckCircle2 size={15} className="shrink-0 text-emerald-600" />
+                                                                : <AlertCircle size={15} className="shrink-0 text-rose-600" />}
+                                                            <span>{reviewApprovalFeedback.message}</span>
+                                                        </div>
+                                                    )}
+
+                                                    <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2.5 max-h-72 overflow-y-auto pr-1">
+                                                        {suggestions.map((item) => {
+                                                            const isSelected = selectedReviewIds.has(item.productId);
+                                                            return (
+                                                                <button
+                                                                    key={item.productId}
+                                                                    type="button"
+                                                                    onClick={() => handleToggleReviewSuggestion(item.productId)}
+                                                                    className={`text-left rounded-xl border p-2.5 bg-white transition-all flex flex-col gap-2 ${
+                                                                        isSelected
+                                                                            ? 'border-indigo-500 ring-2 ring-indigo-500/20'
+                                                                            : 'border-gray-200 hover:border-indigo-300'
+                                                                    }`}
+                                                                >
+                                                                    <div className="relative w-full h-24 bg-gray-50 rounded-lg flex items-center justify-center overflow-hidden border border-gray-100">
+                                                                        <img
+                                                                            src={item.candidateUrl}
+                                                                            alt={item.name}
+                                                                            className="max-h-full max-w-full object-contain p-1"
+                                                                            loading="lazy"
+                                                                        />
+                                                                        <span className="absolute top-1.5 left-1.5 text-[10px] font-black px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-200">
+                                                                            {item.confidence}%
+                                                                        </span>
+                                                                        <span className={`absolute top-1.5 right-1.5 ${isSelected ? 'text-indigo-600' : 'text-gray-300'}`}>
+                                                                            {isSelected ? <CheckSquare size={16} /> : <Square size={16} />}
+                                                                        </span>
+                                                                    </div>
+                                                                    <div className="space-y-0.5 min-w-0">
+                                                                        <p className="text-[11px] font-black text-gray-900 line-clamp-2 leading-tight">
+                                                                            {item.name}
+                                                                        </p>
+                                                                        <p className="text-[10px] font-bold text-gray-400 truncate">
+                                                                            EAN {item.ean} • {item.source}
+                                                                        </p>
+                                                                        <p className="text-[10px] text-gray-500 line-clamp-2 leading-snug">
+                                                                            {item.reason}
+                                                                        </p>
+                                                                    </div>
+                                                                </button>
+                                                            );
+                                                        })}
+                                                    </div>
+
+                                                    <div className="flex items-center justify-between gap-3 pt-1">
+                                                        <span className="text-[11px] font-bold text-indigo-900">
+                                                            {selectedReviewIds.size} selecionada(s)
+                                                        </span>
+                                                        <button
+                                                            type="button"
+                                                            disabled={selectedReviewIds.size === 0 || isApprovingReviewBatch}
+                                                            onClick={handleApproveSelectedReviewSuggestions}
+                                                            className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-xl font-black text-xs uppercase tracking-wide transition-all flex items-center gap-2 shadow-sm"
+                                                        >
+                                                            {isApprovingReviewBatch ? (
+                                                                <>
+                                                                    <Loader2 size={14} className="animate-spin" />
+                                                                    <span>Aprovando...</span>
+                                                                </>
+                                                            ) : (
+                                                                <>
+                                                                    <CheckCircle size={14} />
+                                                                    <span>Aprovar selecionadas ({selectedReviewIds.size})</span>
+                                                                </>
+                                                            )}
+                                                        </button>
+                                                    </div>
+                                                </div>
+                                            )}
+                                        </div>
+                                    )}
+
+                                    {reviewApprovalFeedback && !isReviewSuggestionsOpen && (
+                                        <div className={`p-3 rounded-xl text-xs font-bold flex items-center gap-2 ${
+                                            reviewApprovalFeedback.type === 'success'
+                                                ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                                                : 'bg-rose-50 text-rose-800 border border-rose-200'
+                                        }`}>
+                                            {reviewApprovalFeedback.type === 'success'
+                                                ? <CheckCircle2 size={16} className="shrink-0 text-emerald-600" />
+                                                : <AlertCircle size={16} className="shrink-0 text-rose-600" />}
+                                            <span>{reviewApprovalFeedback.message}</span>
+                                        </div>
                                     )}
 
                                     {batchSyncProgress.rejectedDetails && batchSyncProgress.rejectedDetails.length > 0 && (
@@ -6295,14 +6647,22 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
                                                         <div className="flex items-center justify-between gap-2">
                                                             <span className="font-bold text-gray-800 truncate">{item.name}</span>
                                                             <span className={`text-[9px] font-black uppercase px-1.5 py-0.5 rounded shrink-0 ${
-                                                                item.status === 'rejected_low_confidence'
+                                                                item.status === 'error'
+                                                                    ? 'bg-rose-100 text-rose-800'
+                                                                    : item.status === 'rejected_low_confidence'
                                                                     ? 'bg-amber-100 text-amber-800'
+                                                                    : item.status === 'skipped_generic'
+                                                                    ? 'bg-purple-100 text-purple-800'
                                                                     : item.status === 'invalid_ean'
                                                                     ? 'bg-slate-200 text-slate-700'
                                                                     : 'bg-gray-100 text-gray-600'
                                                             }`}>
-                                                                {item.status === 'rejected_low_confidence'
+                                                                {item.status === 'error'
+                                                                    ? 'Erro IA / Rede'
+                                                                    : item.status === 'rejected_low_confidence'
                                                                     ? `Recusado${typeof item.confidence === 'number' ? ` (${item.confidence}%)` : ''}`
+                                                                    : item.status === 'skipped_generic'
+                                                                    ? 'Genérico s/ lab'
                                                                     : item.status === 'invalid_ean'
                                                                     ? 'EAN inválido'
                                                                     : 'Sem foto'}
@@ -6323,10 +6683,11 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
                                     )}
 
                                     <p className="text-[11px] font-medium text-gray-500 text-center">
-                                        Apenas fotos aprovadas (confiança ≥ 80% ou aprovação manual) foram gravadas no bucket <strong className="text-gray-800">products/ean/</strong> do Supabase Storage.
+                                        Apenas fotos aprovadas (EAN exato VTEX, confiança IA ≥ 80% ou aprovação manual) foram gravadas no bucket <strong className="text-gray-800">products/ean/</strong> do Supabase Storage.
                                     </p>
                                 </div>
-                            )}
+                                );
+                            })()}
 
                             <button
                                 type="button"

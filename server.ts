@@ -8382,7 +8382,7 @@ app.post("/api/products/sync-ean-images", async (req, res) => {
       return res.json(result);
     }
 
-    // 2. Processamento em lote com concorrência segura (2-3) e relatório detalhado
+    // 2. Processamento em lote com concorrência inteligente (padrão 5, máx 6; semáforo Vision em máx 2)
     if (!tenantId) {
       return res.status(400).json({
         success: false,
@@ -8394,7 +8394,7 @@ app.post("/api/products/sync-ean-images", async (req, res) => {
       productIds,
       items,
       limit: typeof limit === "number" ? Math.min(limit, 200) : 50,
-      concurrency: typeof concurrency === "number" ? Math.max(1, Math.min(concurrency, 3)) : 2,
+      concurrency: typeof concurrency === "number" ? Math.max(1, Math.min(concurrency, 6)) : 5,
     });
 
     return res.json({

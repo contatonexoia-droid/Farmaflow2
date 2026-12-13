@@ -27,12 +27,35 @@ const EAN_FOLDER = "ean";
 const MANUAL_FOLDER = "manual";
 const DEFAULT_TIMEOUT_MS = 8000;
 const VISION_TIMEOUT_MS = 13000;
-const ITEM_PIPELINE_TIMEOUT_MS = 24000;
+const ITEM_PIPELINE_TIMEOUT_MS = 30000;
 const MIN_VALID_IMAGE_BYTES = 4096; // 4KB mínimo (rejeita thumbnails quebrados e placeholders)
 const MAX_VALID_IMAGE_BYTES = 10 * 1024 * 1024; // 10MB máximo
 const MIN_IMAGE_DIMENSION_PX = 120;
 const VISION_AUTO_APPROVE_MIN_CONFIDENCE = 80;
 const META_CACHE_TTL_MS = 60 * 1000;
+const VISION_MAX_CONCURRENCY = 2;
+const ML_CIRCUIT_BREAKER_THRESHOLD = 2;
+const ML_CIRCUIT_BREAKER_COOLDOWN_MS = 10 * 60 * 1000; // 10 minutos
+
+let activeVisionCalls = 0;
+const visionWaitQueue: Array<() => void> = [];
+
+async function withVisionSemaphore<T>(task: () => Promise<T>): Promise<T> {
+  if (activeVisionCalls >= VISION_MAX_CONCURRENCY) {
+    await new Promise<void>((resolve) => visionWaitQueue.push(resolve));
+  }
+  activeVisionCalls++;
+  try {
+    return await task();
+  } finally {
+    activeVisionCalls--;
+    const next = visionWaitQueue.shift();
+    if (next) next();
+  }
+}
+
+let mlConsecutiveAuthFailures = 0;
+let mlCircuitOpenUntil = 0;
 
 export type EanSearchStatus =
   | "reused_verified_cache"
@@ -90,7 +113,7 @@ export interface EanImageMeta {
   sourceUrl?: string;
   sha256?: string;
   reason?: string;
-  verifiedBy?: "vision" | "manual";
+  verifiedBy?: "vision" | "manual" | "vtex_exact";
   verifiedAt?: string;
   invalidatedAt?: string;
   rejectedUrls: string[];
@@ -120,6 +143,16 @@ export interface BatchSyncRejectedItem {
   confidence?: number;
 }
 
+export interface BatchSyncReviewSuggestion {
+  productId: string;
+  name: string;
+  ean: string;
+  candidateUrl: string;
+  source: string;
+  confidence: number;
+  reason: string;
+}
+
 export interface BatchSyncSummary {
   total: number;
   processed: number;
@@ -130,8 +163,10 @@ export interface BatchSyncSummary {
   invalidEan: number;
   rejectedLowConfidence: number;
   skippedGeneric: number;
+  aiErrors: number;
   failed: number;
   rejectedDetails: BatchSyncRejectedItem[];
+  reviewSuggestions: BatchSyncReviewSuggestion[];
   results: Array<{
     productId: string;
     ean: string;
@@ -921,6 +956,29 @@ function setsOverlap<T>(a: Set<T>, b: Set<T>): boolean {
   return false;
 }
 
+const PHARMA_LAB_EQUIVALENCE_GROUPS: string[][] = [
+  ["medley", "sanofi"],
+  ["neo quimica", "hypera", "brainfarma", "mantecorp", "cosmed"],
+  ["ems", "germed", "legrand", "nova quimica"],
+  ["viatris", "mylan"],
+];
+
+function getLabEquivalenceGroupIndex(lab: string): number {
+  return PHARMA_LAB_EQUIVALENCE_GROUPS.findIndex((grp) => grp.includes(lab));
+}
+
+function labsMatchOrEquivalent(a: Set<string>, b: Set<string>): boolean {
+  if (setsOverlap(a, b)) return true;
+  for (const labA of a) {
+    const grpA = getLabEquivalenceGroupIndex(labA);
+    if (grpA === -1) continue;
+    for (const labB of b) {
+      if (getLabEquivalenceGroupIndex(labB) === grpA) return true;
+    }
+  }
+  return false;
+}
+
 function evaluateLexicalMatch(
   target: { productName?: string; manufacturer?: string; presentation?: string; drugType?: string },
   candidate: { title?: string; brand?: string; url?: string; eanMatched?: boolean; sourceTier: CandidateSourceTier },
@@ -980,8 +1038,16 @@ function evaluateLexicalMatch(
 
   // 2. Correspondência de forma farmacêutica (CRÍTICO)
   if (tTokens.forms.size > 0 && cTokens.forms.size > 0) {
-    if (setsOverlap(tTokens.forms, cTokens.forms)) {
+    const formsOverlap = setsOverlap(tTokens.forms, cTokens.forms);
+    const isDesodoranteSprayCompatible =
+      !formsOverlap &&
+      ((tTokens.forms.has("desodorante") && cTokens.forms.has("spray")) ||
+        (tTokens.forms.has("spray") && cTokens.forms.has("desodorante")));
+    if (formsOverlap) {
       score += 15;
+    } else if (isDesodoranteSprayCompatible) {
+      // Muitos ERPs omitem "aerosol/spray" em desodorantes e o site inclui (ou vice-versa)
+      score += 8;
     } else {
       const msg = `Forma farmacêutica incompatível (esperado ${Array.from(tTokens.forms).join("/")}, candidato ${Array.from(cTokens.forms).join("/")})`;
       warnings.push(msg);
@@ -1007,9 +1073,9 @@ function evaluateLexicalMatch(
     }
   }
 
-  // 4. Correspondência de laboratório / marca
+  // 4. Correspondência de laboratório / marca (com equivalência de grupos farmacêuticos)
   if (tTokens.labs.size > 0 && cTokens.labs.size > 0) {
-    if (setsOverlap(tTokens.labs, cTokens.labs)) {
+    if (labsMatchOrEquivalent(tTokens.labs, cTokens.labs)) {
       score += 18;
     } else {
       const msg = `Laboratório conflitante (esperado ${Array.from(tTokens.labs).join("/")}, candidato ${Array.from(cTokens.labs).join("/")})`;
@@ -1137,7 +1203,7 @@ async function collectVtexPharmacyCandidates(cleanEan: string): Promise<RawCandi
       const res = await fetchWithTimeout(
         `${pharmacy.baseUrl}${encodeURIComponent(cleanEan)}`,
         { headers: { Accept: "application/json" } },
-        5000
+        3500
       );
       if (!res.ok) return null;
       const data = await res.json();
@@ -1203,7 +1269,7 @@ async function collectCosmosCandidates(cleanEan: string): Promise<RawCandidate[]
             Accept: "application/json",
           },
         },
-        5000
+        3500
       );
       if (res.ok) {
         const data: any = await res.json();
@@ -1259,7 +1325,7 @@ async function collectOpenFactsCandidates(cleanEan: string): Promise<RawCandidat
   const settled = await Promise.allSettled(
     endpoints.map(async (ep): Promise<RawCandidate | null> => {
       try {
-        const res = await fetchWithTimeout(ep.url, { headers: { Accept: "application/json" } }, 4500);
+        const res = await fetchWithTimeout(ep.url, { headers: { Accept: "application/json" } }, 3500);
         if (!res.ok) return null;
         const data: any = await res.json();
         if (data?.status !== 1 || !data?.product) return null;
@@ -1292,6 +1358,10 @@ async function collectOpenFactsCandidates(cleanEan: string): Promise<RawCandidat
 }
 
 async function collectMercadoLivreCandidates(cleanEan: string): Promise<RawCandidate[]> {
+  if (Date.now() < mlCircuitOpenUntil) {
+    return [];
+  }
+
   const urls = [
     {
       url: `https://api.mercadolibre.com/sites/MLB/search?product_identifier=${encodeURIComponent(cleanEan)}&limit=3`,
@@ -1307,9 +1377,21 @@ async function collectMercadoLivreCandidates(cleanEan: string): Promise<RawCandi
 
   const out: RawCandidate[] = [];
   for (const entry of urls) {
+    if (Date.now() < mlCircuitOpenUntil) break;
     try {
-      const res = await fetchWithTimeout(entry.url, { headers: { Accept: "application/json" } }, 4500);
+      const res = await fetchWithTimeout(entry.url, { headers: { Accept: "application/json" } }, 3500);
+      if (res.status === 401 || res.status === 403) {
+        mlConsecutiveAuthFailures++;
+        if (mlConsecutiveAuthFailures >= ML_CIRCUIT_BREAKER_THRESHOLD) {
+          mlCircuitOpenUntil = Date.now() + ML_CIRCUIT_BREAKER_COOLDOWN_MS;
+          console.warn(
+            `[EAN Image] Circuit-breaker ativado para Mercado Livre após ${mlConsecutiveAuthFailures} respostas HTTP ${res.status} seguidas (pausa de 10 min).`
+          );
+        }
+        break;
+      }
       if (!res.ok) continue;
+      mlConsecutiveAuthFailures = 0;
       const data: any = await res.json();
       const items = Array.isArray(data?.results) ? data.results : [];
       for (const item of items.slice(0, 2)) {
@@ -1354,7 +1436,7 @@ async function collectBingImageCandidates(
 
   try {
     const bingUrl = `https://www.bing.com/images/search?q=${encodeURIComponent(query)}&form=HDRSC2&first=1`;
-    const res = await fetchWithTimeout(bingUrl, {}, 5500);
+    const res = await fetchWithTimeout(bingUrl, {}, 4500);
     if (!res.ok) return out;
     const html = await res.text();
 
@@ -1403,12 +1485,15 @@ async function collectBingImageCandidates(
 async function collectAndRankCandidates(
   cleanEan: string,
   context: ProductSearchContext,
-  rejectedUrls: Set<string>
+  rejectedUrls: Set<string>,
+  options?: { restrictToVtexExact?: boolean }
 ): Promise<{
   ranked: RankedCandidate[];
   discardedConflicts: Array<{ source: string; url: string; reason: string }>;
+  hadVtexExactBeforeFilter: boolean;
 }> {
   const allRaw: RawCandidate[] = [];
+  let hadVtexExactBeforeFilter = false;
 
   // Se o chamador passou uma URL externa explícita (ex: /api/products/save-external-image),
   // ainda assim passa pelo funil técnico + lexical + Gemini Vision!
@@ -1423,6 +1508,12 @@ async function collectAndRankCandidates(
       eanMatched: context.externalUrl.includes(cleanEan),
       sourceScore: 70,
     });
+  } else if (options?.restrictToVtexExact) {
+    // Genérico sem laboratório identificado: consulta APENAS redes farmacêuticas VTEX por EAN exato ANVISA/GS1
+    // (nunca cai para busca web aberta Bing/ML sem laboratório)
+    const vtexRes = await collectVtexPharmacyCandidates(cleanEan);
+    hadVtexExactBeforeFilter = vtexRes.some((c) => c.eanMatched);
+    allRaw.push(...vtexRes);
   } else {
     // Executa provedores em paralelo por ondas para máxima velocidade e precisão:
     // Onda 1: Redes farmacêuticas VTEX + Cosmos + OpenFacts
@@ -1431,6 +1522,7 @@ async function collectAndRankCandidates(
       collectCosmosCandidates(cleanEan),
       collectOpenFactsCandidates(cleanEan),
     ]);
+    hadVtexExactBeforeFilter = vtexRes.some((c) => c.eanMatched);
     allRaw.push(...vtexRes, ...cosmosRes, ...openFactsRes);
 
     // Onda 2: Mercado Livre + Bing Images (só se ainda temos menos de 3 candidatos fortes de farmácia)
@@ -1491,7 +1583,7 @@ async function collectAndRankCandidates(
   }
 
   ranked.sort((a, b) => b.combinedPreScore - a.combinedPreScore);
-  return { ranked: ranked.slice(0, 5), discardedConflicts };
+  return { ranked: ranked.slice(0, 5), discardedConflicts, hadVtexExactBeforeFilter };
 }
 
 // ============================================================================
@@ -1603,6 +1695,9 @@ export async function validateProductImageWithVision(params: {
     `- Título da fonte: ${params.candidateTitle || "(sem título)"}`,
     `- Marca da fonte: ${params.candidateBrand || "(não informada)"}`,
     "",
+    "SIGLAS PADRÃO DE ERP BRASILEIRO (CONSIDERE EQUIVALENTES):",
+    "- COMP/CPR = comprimidos | CAPS = cápsulas | C/30 = 30 unidades | GEN = genérico | GTS = gotas | SOL OR = solução oral | SUSP = suspensão | POM = pomada | CR = creme | ENV = envelopes | CX = caixa | FR = frasco | UN = unidades | 1G = 1000MG.",
+    "",
     "REGRAS ESTRITAS (NA DÚVIDA, REPROVE):",
     "1. isProductPhoto = false se for logo de farmácia, banner promocional, ícone, texto genérico, ilustração artificial estranha, imagem corrompida, ou foto de prateleira/pessoa sem foco claro no produto.",
     "2. matchesProduct = false se for outro produto, outro princípio ativo, outra linha/versão (ex.: adulto vs infantil, dia vs noite, shampoo vs condicionador, versão diferente).",
@@ -1638,88 +1733,90 @@ export async function validateProductImageWithVision(params: {
     ],
   };
 
-  let lastError = "Falha na validação visual";
+  return withVisionSemaphore(async () => {
+    let lastError = "Falha na validação visual";
 
-  for (const model of models) {
-    try {
-      const isGemini4 = /^gemini-4/i.test(model);
-      const config: Record<string, any> = {
-        responseMimeType: "application/json",
-        responseSchema,
-      };
-      if (isGemini4) {
-        config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
-      }
+    for (const model of models) {
+      try {
+        const isGemini4 = /^gemini-4/i.test(model);
+        const config: Record<string, any> = {
+          responseMimeType: "application/json",
+          responseSchema,
+        };
+        if (isGemini4) {
+          config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+        }
 
-      const callPromise = ai.models.generateContent({
-        model,
-        contents: [
-          {
-            role: "user",
-            parts: [
-              {
-                inlineData: {
-                  data: base64Image,
-                  mimeType: params.contentType,
+        const callPromise = ai.models.generateContent({
+          model,
+          contents: [
+            {
+              role: "user",
+              parts: [
+                {
+                  inlineData: {
+                    data: base64Image,
+                    mimeType: params.contentType,
+                  },
                 },
-              },
-              { text: promptText },
-            ],
-          },
-        ],
-        config,
-      });
+                { text: promptText },
+              ],
+            },
+          ],
+          config,
+        });
 
-      const response = await Promise.race([
-        callPromise,
-        new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error("Timeout na validação visual Gemini")), VISION_TIMEOUT_MS)
-        ),
-      ]);
+        const response = await Promise.race([
+          callPromise,
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error("Timeout na validação visual Gemini")), VISION_TIMEOUT_MS)
+          ),
+        ]);
 
-      const rawText = String((response as any)?.text || "").trim();
-      if (!rawText) {
-        lastError = `Resposta vazia do modelo ${model}`;
-        continue;
+        const rawText = String((response as any)?.text || "").trim();
+        if (!rawText) {
+          lastError = `Resposta vazia do modelo ${model}`;
+          continue;
+        }
+
+        const cleanedJson = rawText
+          .replace(/^```json\s*/i, "")
+          .replace(/^```\s*/i, "")
+          .replace(/```$/i, "")
+          .trim();
+        const parsed = JSON.parse(cleanedJson);
+
+        const confidence = Math.max(
+          0,
+          Math.min(100, Math.round(Number(parsed.confidence) || 0))
+        );
+
+        const result: VisionValidationResult = {
+          isProductPhoto: Boolean(parsed.isProductPhoto),
+          matchesProduct: Boolean(parsed.matchesProduct),
+          matchesDosageAndQuantity: normalizeTriState(parsed.matchesDosageAndQuantity),
+          matchesBrandOrLab: normalizeTriState(parsed.matchesBrandOrLab),
+          confidence,
+          reason: String(parsed.reason || "Avaliação visual concluída").trim().slice(0, 180),
+          modelUsed: model,
+        };
+
+        return { ok: true, result };
+      } catch (err: any) {
+        const msg = String(err?.message || err || "erro desconhecido");
+        lastError = msg;
+        if (/404|not found|not supported|deprecated/i.test(msg)) {
+          blacklistUnavailableGeminiModel(model, msg, apiKey);
+        }
+        // tenta próximo modelo candidato
       }
-
-      const cleanedJson = rawText
-        .replace(/^```json\s*/i, "")
-        .replace(/^```\s*/i, "")
-        .replace(/```$/i, "")
-        .trim();
-      const parsed = JSON.parse(cleanedJson);
-
-      const confidence = Math.max(
-        0,
-        Math.min(100, Math.round(Number(parsed.confidence) || 0))
-      );
-
-      const result: VisionValidationResult = {
-        isProductPhoto: Boolean(parsed.isProductPhoto),
-        matchesProduct: Boolean(parsed.matchesProduct),
-        matchesDosageAndQuantity: normalizeTriState(parsed.matchesDosageAndQuantity),
-        matchesBrandOrLab: normalizeTriState(parsed.matchesBrandOrLab),
-        confidence,
-        reason: String(parsed.reason || "Avaliação visual concluída").trim().slice(0, 180),
-        modelUsed: model,
-      };
-
-      return { ok: true, result };
-    } catch (err: any) {
-      const msg = String(err?.message || err || "erro desconhecido");
-      lastError = msg;
-      if (/404|not found|not supported|deprecated/i.test(msg)) {
-        blacklistUnavailableGeminiModel(model, msg, apiKey);
-      }
-      // tenta próximo modelo candidato
     }
-  }
 
-  return {
-    ok: false,
-    reason: `Validação visual indisponível (${lastError.slice(0, 90)}) — foto não salva automaticamente para evitar produto errado`,
-  };
+    return {
+      ok: false,
+      reason: `Validação visual indisponível (${lastError.slice(0, 90)}) — foto não salva automaticamente para evitar produto errado`,
+    };
+  });
 }
 
 // ============================================================================
@@ -2137,25 +2234,16 @@ async function runEanSearchPipelineInternal(
   }
   const cleanEan = gtinCheck.cleanEan;
 
-  // Regra de proteção para genéricos sem laboratório identificado em lote automático
-  if (
+  // Genérico sem laboratório identificado: NÃO bloqueia antes da Onda 1 (EAN-13 GS1 ANVISA já identifica o laboratório nas redes VTEX).
+  // Só retorna skipped_generic se não houver candidato VTEX exato e o fluxo precisasse cair para busca web aberta (Bing/ML).
+  const isGenericWithoutLab =
     !context.skipGenericCheck &&
     !context.externalUrl &&
     isGenericProductWithoutKnownLab({
       name: context.productName,
       manufacturer: context.manufacturer,
       drugType: context.drugType,
-    })
-  ) {
-    return {
-      success: false,
-      status: "skipped_generic",
-      ean: cleanEan,
-      reason:
-        "Medicamento genérico sem laboratório identificado no cadastro — informe o laboratório ou use busca manual com seleção visual.",
-      error: "Medicamento genérico sem laboratório identificado.",
-    };
-  }
+    });
 
   // Carrega metadados / blacklist deste EAN
   const existingMeta = await readEanImageMeta(supabaseAdmin, cleanEan, Boolean(context.forceRefresh));
@@ -2212,13 +2300,25 @@ async function runEanSearchPipelineInternal(
   }
 
   // 3. COLETA MULTI-CANDIDATO + RANKING + FILTRO LEXICAL
-  const { ranked, discardedConflicts } = await collectAndRankCandidates(
+  const { ranked, discardedConflicts, hadVtexExactBeforeFilter } = await collectAndRankCandidates(
     cleanEan,
     context,
-    rejectedUrls
+    rejectedUrls,
+    { restrictToVtexExact: isGenericWithoutLab }
   );
 
   if (ranked.length === 0) {
+    if (isGenericWithoutLab && !hadVtexExactBeforeFilter) {
+      return {
+        success: false,
+        status: "skipped_generic",
+        ean: cleanEan,
+        reason:
+          "Medicamento genérico sem laboratório identificado e sem correspondência VTEX exata por EAN — informe o laboratório ou use busca manual.",
+        error: "Medicamento genérico sem laboratório identificado.",
+        candidates: [],
+      };
+    }
     if (discardedConflicts.length > 0) {
       const topReason = discardedConflicts[0].reason;
       return {
@@ -2228,6 +2328,17 @@ async function runEanSearchPipelineInternal(
         confidence: 0,
         reason: `Candidatos descartados por divergência: ${topReason}`,
         error: `Candidatos descartados por divergência: ${topReason}`,
+        candidates: [],
+      };
+    }
+    if (isGenericWithoutLab) {
+      return {
+        success: false,
+        status: "skipped_generic",
+        ean: cleanEan,
+        reason:
+          "Medicamento genérico sem laboratório identificado e sem candidato VTEX elegível — informe o laboratório ou use busca manual.",
+        error: "Medicamento genérico sem laboratório identificado.",
         candidates: [],
       };
     }
@@ -2241,14 +2352,24 @@ async function runEanSearchPipelineInternal(
     };
   }
 
-  // 4. DOWNLOAD + FILTRO TÉCNICO + VALIDAÇÃO VISUAL GEMINI VISION
+  // 4. DOWNLOAD + FILTRO TÉCNICO + FAST-PATH VTEX SEGURO + VALIDAÇÃO VISUAL GEMINI VISION
   const evaluatedPreviews: EanCandidatePreview[] = [];
   const seenHashes = new Set<string>();
   let bestRejectedReason = "";
   let bestRejectedConfidence = 0;
+  let visionApiFailureCount = 0;
+  let realVisionEvaluationsCount = 0;
+  let lastVisionApiError = "";
 
-  // Avaliamos até 3 candidatos tecnicamente válidos (no modo automático, paramos no 1º aprovado >= 80!)
-  const maxToVisionCheck = context.returnCandidates ? 3 : 3;
+  // Redes VTEX distintas que retornaram o mesmo EAN exato sem conflito lexical
+  const distinctVtexExactSources = new Set(
+    ranked
+      .filter((c) => c.sourceTier === "pharmacy_vtex" && c.eanMatched && !c.lexicalHardConflict)
+      .map((c) => c.source)
+  );
+
+  // No modo automático limita a 2 candidatos no Vision (mantendo 3 no modo manual)
+  const maxToVisionCheck = context.returnCandidates ? 3 : 2;
   let visionChecksDone = 0;
 
   for (const candidate of ranked) {
@@ -2263,6 +2384,93 @@ async function runEanSearchPipelineInternal(
       continue;
     }
     seenHashes.add(dl.data.sha256);
+
+    // FAST-PATH SEGURO PARA EAN EXATO EM REDES FARMACÊUTICAS VTEX (SEM CHAMAR GEMINI VISION):
+    // (a) >= 2 redes VTEX distintas retornaram o mesmo EAN sem conflito lexical, OU
+    // (b) 1 rede VTEX retornou eanMatched=true com lexicalScore >= 18 e lexicalWarnings.length === 0.
+    // Gemini Vision permanece OBRIGATÓRIO para cosmos, open_facts, marketplace, web_search, external
+    // e para qualquer candidato VTEX com lexicalWarnings > 0 ou lexicalScore < 18 (com apenas 1 rede).
+    const qualifiesVtexFastPath =
+      !context.returnCandidates &&
+      candidate.sourceTier === "pharmacy_vtex" &&
+      candidate.eanMatched === true &&
+      candidate.lexicalHardConflict === false &&
+      (distinctVtexExactSources.size >= 2 ||
+        (candidate.lexicalScore >= 18 && candidate.lexicalWarnings.length === 0));
+
+    if (qualifiesVtexFastPath) {
+      const storagePath = getEanImageStoragePath(cleanEan);
+      const uploadedUrl = await uploadImageToSupabaseStorage(
+        supabaseAdmin,
+        storagePath,
+        dl.data.buffer,
+        dl.data.contentType
+      );
+
+      if (!uploadedUrl) {
+        return {
+          success: false,
+          status: "error",
+          ean: cleanEan,
+          reason: "Erro ao salvar imagem aprovada no Supabase Storage",
+          error: "Erro ao salvar imagem aprovada no Supabase Storage",
+        };
+      }
+
+      const versionedUrl = context.forceRefresh
+        ? `${uploadedUrl}?v=${Date.now()}`
+        : uploadedUrl;
+      const fastPathSource = `${candidate.source} (EAN Exato)`;
+      const fastPathReason =
+        distinctVtexExactSources.size >= 2
+          ? `EAN exato confirmado em ${distinctVtexExactSources.size} redes farmacêuticas VTEX sem conflito lexical`
+          : "EAN exato confirmado em rede farmacêutica VTEX com alta correspondência lexical";
+
+      const updatedMeta: EanImageMeta = {
+        ean: cleanEan,
+        verified: true,
+        confidence: 92,
+        source: fastPathSource,
+        sourceUrl: candidate.url,
+        sha256: dl.data.sha256,
+        reason: fastPathReason,
+        verifiedBy: "vtex_exact",
+        verifiedAt: new Date().toISOString(),
+        rejectedUrls: existingMeta?.rejectedUrls || [],
+        rejectedHashes: existingMeta?.rejectedHashes || [],
+      };
+      await writeEanImageMeta(supabaseAdmin, updatedMeta);
+
+      await Promise.all([
+        persistProductImageUpdate(supabaseAdmin, {
+          tenantId: context.tenantId,
+          productId: context.productId,
+          imageUrl: versionedUrl,
+          verified: true,
+          confidence: 92,
+          source: fastPathSource,
+        }),
+        upsertEanMasterCatalogSafe(supabaseAdmin, {
+          ean: cleanEan,
+          imageUrl: versionedUrl,
+          verified: true,
+          confidence: 92,
+          source: fastPathSource,
+        }),
+      ]);
+
+      return {
+        success: true,
+        status: "updated_high_confidence",
+        imageUrl: versionedUrl,
+        source: fastPathSource,
+        cached: false,
+        confidence: 92,
+        reason: fastPathReason,
+        ean: cleanEan,
+        candidates: evaluatedPreviews,
+      };
+    }
 
     visionChecksDone++;
     const visionRes = await validateProductImageWithVision({
@@ -2279,7 +2487,9 @@ async function runEanSearchPipelineInternal(
     });
 
     if (!visionRes.ok) {
-      bestRejectedReason = visionRes.reason;
+      visionApiFailureCount++;
+      lastVisionApiError = visionRes.reason || "Validação visual indisponível";
+      bestRejectedReason = lastVisionApiError;
       evaluatedPreviews.push({
         id: candidate.id,
         url: candidate.url,
@@ -2300,6 +2510,7 @@ async function runEanSearchPipelineInternal(
       continue;
     }
 
+    realVisionEvaluationsCount++;
     const vision = visionRes.result;
     const approved = isVisionApproved(vision);
     let rejectionReason: string | undefined;
@@ -2425,9 +2636,15 @@ async function runEanSearchPipelineInternal(
   // Se o modo era returnCandidates (ex: "Foto errada / Refazer busca"), retorna os top 3 para escolha manual
   if (context.returnCandidates) {
     const topApproved = evaluatedPreviews.find((c) => c.approved);
+    const onlyApiFailures =
+      evaluatedPreviews.length > 0 && realVisionEvaluationsCount === 0 && visionApiFailureCount > 0;
     return {
       success: evaluatedPreviews.length > 0,
-      status: topApproved ? "updated_high_confidence" : "rejected_low_confidence",
+      status: topApproved
+        ? "updated_high_confidence"
+        : onlyApiFailures
+          ? "error"
+          : "rejected_low_confidence",
       ean: cleanEan,
       confidence: topApproved?.vision?.confidence ?? bestRejectedConfidence,
       reason:
@@ -2440,8 +2657,19 @@ async function runEanSearchPipelineInternal(
     };
   }
 
-  // Modo automático sem nenhum candidato >= 80 -> NÃO SALVA!
+  // Modo automático sem nenhum candidato tecnicamente baixável
   if (evaluatedPreviews.length === 0) {
+    if (isGenericWithoutLab) {
+      return {
+        success: false,
+        status: "skipped_generic",
+        ean: cleanEan,
+        reason:
+          "Medicamento genérico sem laboratório identificado e sem foto VTEX válida — informe o laboratório ou use busca manual.",
+        error: "Medicamento genérico sem laboratório identificado.",
+        candidates: [],
+      };
+    }
     return {
       success: false,
       status: "not_found",
@@ -2449,6 +2677,20 @@ async function runEanSearchPipelineInternal(
       reason: "Nenhuma imagem baixável e tecnicamente válida encontrada para este EAN",
       error: "Nenhuma imagem tecnicamente válida encontrada",
       candidates: [],
+    };
+  }
+
+  // Separa falha técnica de IA (timeout, 429, API indisponível) de recusa visual real
+  if (realVisionEvaluationsCount === 0 && visionApiFailureCount > 0) {
+    const apiErrReason =
+      lastVisionApiError || "Falha técnica na validação visual IA (Gemini indisponível)";
+    return {
+      success: false,
+      status: "error",
+      ean: cleanEan,
+      reason: apiErrReason,
+      error: apiErrReason,
+      candidates: evaluatedPreviews.slice(0, 3),
     };
   }
 
@@ -2825,8 +3067,8 @@ export async function syncEanImagesBatch(
   }
 ): Promise<BatchSyncSummary> {
   const limit = Math.min(options?.limit || 50, 200);
-  // Concorrência segura (2 a 3 simultâneos) para proteger memória do Node e RPM do Gemini
-  const concurrency = Math.max(1, Math.min(options?.concurrency || 2, 3));
+  // Concorrência do lote aumentada (padrão 5, máximo 6) com semáforo interno do Vision em máx 2 simultâneos
+  const concurrency = Math.max(1, Math.min(options?.concurrency || 5, 6));
 
   let targetProducts: Array<{
     id: string;
@@ -2870,8 +3112,10 @@ export async function syncEanImagesBatch(
         invalidEan: 0,
         rejectedLowConfidence: 0,
         skippedGeneric: 0,
+        aiErrors: 0,
         failed: 0,
         rejectedDetails: [],
+        reviewSuggestions: [],
         results: [],
       };
     }
@@ -2899,18 +3143,77 @@ export async function syncEanImagesBatch(
     invalidEan: 0,
     rejectedLowConfidence: 0,
     skippedGeneric: 0,
+    aiErrors: 0,
     failed: 0,
     rejectedDetails: [],
+    reviewSuggestions: [],
     results: [],
   };
 
   if (targetProducts.length === 0) return summary;
 
+  // Pré-consulta em lote no cache verificado da rede (aplica imediatamente todas as fotos já verificadas)
+  const batchVerifiedMap = await resolveVerifiedEanImagesBatch(
+    supabaseAdmin,
+    targetProducts.map((p) => p.barcode)
+  );
+
+  const cacheHitProducts: Array<{
+    prod: (typeof targetProducts)[number];
+    cleanEan: string;
+    imageUrl: string;
+  }> = [];
+  const externalQueue: typeof targetProducts = [];
+
+  for (const prod of targetProducts) {
+    const cleanEan = validateAndCleanEan(prod.barcode) || prod.barcode;
+    const cachedUrl = batchVerifiedMap.get(prod.barcode) || batchVerifiedMap.get(cleanEan);
+    if (cachedUrl) {
+      cacheHitProducts.push({ prod, cleanEan, imageUrl: cachedUrl });
+    } else {
+      externalQueue.push(prod);
+    }
+  }
+
+  // Persiste os acertos do pré-cache em lote controlado
+  const CACHE_PERSIST_BATCH = 10;
+  for (let i = 0; i < cacheHitProducts.length; i += CACHE_PERSIST_BATCH) {
+    const slice = cacheHitProducts.slice(i, i + CACHE_PERSIST_BATCH);
+    await Promise.all(
+      slice.map(async ({ prod, cleanEan, imageUrl }) => {
+        await persistProductImageUpdate(supabaseAdmin, {
+          tenantId,
+          productId: prod.id,
+          imageUrl,
+          verified: true,
+          confidence: 95,
+          source: "Cache EAN Verificado (Rede)",
+        });
+        summary.processed++;
+        summary.reusedVerifiedCache++;
+        summary.cached++;
+        summary.updated++;
+        summary.results.push({
+          productId: prod.id,
+          ean: cleanEan,
+          name: prod.name,
+          status: "reused_verified_cache",
+          imageUrl,
+          source: "Cache EAN Verificado (Rede)",
+          confidence: 95,
+          reason: "Foto verificada reaproveitada em lote da base EAN da rede",
+        });
+      })
+    );
+  }
+
+  if (externalQueue.length === 0) return summary;
+
   let index = 0;
   const worker = async () => {
-    while (index < targetProducts.length) {
+    while (index < externalQueue.length) {
       const currentIdx = index++;
-      const prod = targetProducts[currentIdx];
+      const prod = externalQueue[currentIdx];
 
       const res = await fetchAndStoreProductImageByEan(
         supabaseAdmin,
@@ -2954,6 +3257,31 @@ export async function syncEanImagesBatch(
           reason: res.reason || "Baixa confiança visual — foto não salva para evitar erro",
           confidence: res.confidence,
         });
+
+        // Resgata melhor candidato de confiança média (55% a 79%) sem conflitos para revisão rápida
+        const bestSuggestion = (res.candidates || []).find(
+          (c) =>
+            c.vision &&
+            c.vision.isProductPhoto === true &&
+            c.vision.matchesDosageAndQuantity !== "false" &&
+            c.vision.matchesBrandOrLab !== "false" &&
+            Number(c.vision.confidence) >= 55 &&
+            Number(c.vision.confidence) <= 79
+        );
+        if (bestSuggestion && bestSuggestion.vision) {
+          summary.reviewSuggestions.push({
+            productId: prod.id,
+            name: prod.name || prod.barcode,
+            ean: res.ean || prod.barcode,
+            candidateUrl: bestSuggestion.url,
+            source: bestSuggestion.source,
+            confidence: bestSuggestion.vision.confidence,
+            reason:
+              bestSuggestion.vision.reason ||
+              bestSuggestion.rejectionReason ||
+              "Confiança média — confirmar visualmente",
+          });
+        }
       } else if (res.status === "skipped_generic") {
         summary.skippedGeneric++;
         summary.rejectedDetails.push({
@@ -2963,13 +3291,23 @@ export async function syncEanImagesBatch(
           status: "skipped_generic",
           reason: res.reason || "Genérico sem laboratório identificado",
         });
+      } else if (res.status === "error") {
+        summary.aiErrors++;
+        summary.failed++;
+        summary.rejectedDetails.push({
+          productId: prod.id,
+          name: prod.name || prod.barcode,
+          ean: prod.barcode,
+          status: "error",
+          reason: res.reason || res.error || "Falha técnica na validação visual IA",
+        });
       } else {
         summary.failed++;
         summary.rejectedDetails.push({
           productId: prod.id,
           name: prod.name || prod.barcode,
           ean: prod.barcode,
-          status: res.status === "not_found" ? "not_found" : "error",
+          status: "not_found",
           reason: res.reason || res.error || "Não encontrada",
         });
       }
@@ -2987,7 +3325,7 @@ export async function syncEanImagesBatch(
     }
   };
 
-  const workers = Array.from({ length: Math.min(concurrency, targetProducts.length) }, () => worker());
+  const workers = Array.from({ length: Math.min(concurrency, externalQueue.length) }, () => worker());
   await Promise.all(workers);
 
   return summary;
