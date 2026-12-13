@@ -26874,9 +26874,18 @@ async function resolveChatAnalyticsOperatorAccess(req: express.Request) {
   }
 
   // Se selecionou uma loja específica, valida se pertence à rede (para Matriz) ou à própria loja (para Filial/Avulsa)
+  const rawHeaderTenantName = String(req.headers["x-tenant-name"] || "").trim();
+  let decodedHeaderTenantName = rawHeaderTenantName;
+  if (rawHeaderTenantName) {
+    try {
+      decodedHeaderTenantName = decodeURIComponent(rawHeaderTenantName).trim();
+    } catch {
+      decodedHeaderTenantName = rawHeaderTenantName;
+    }
+  }
   let targetSingleTenant: MatrixNetworkStoreRecord = anchorTenant || {
     id: canonicalAnchorId,
-    name: String(req.headers["x-tenant-name"] || "").trim() || "Loja",
+    name: decodedHeaderTenantName || "Loja",
     slug: "",
     is_network_master: false,
     network_id: null,

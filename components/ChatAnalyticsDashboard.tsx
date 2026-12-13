@@ -148,6 +148,38 @@ function formatCurrencyBRL(value: number | null | undefined): string {
   return num.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
 }
 
+function sanitizeAsciiHeaderValue(value?: string | null): string {
+  return String(value ?? '')
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/[^\x20-\x7E]/g, '')
+    .trim();
+}
+
+function encodeUnicodeHeaderValue(value?: string | null): string {
+  const cleaned = String(value ?? '').replace(/[\r\n]+/g, ' ').trim();
+  if (!cleaned) return '';
+  try {
+    return encodeURIComponent(cleaned);
+  } catch {
+    return cleaned.replace(/[^\x20-\xFF]/g, '').trim();
+  }
+}
+
+function sanitizeFetchHeaders(rawHeaders: Record<string, string>): Record<string, string> {
+  const safeHeaders: Record<string, string> = {};
+  for (const [key, val] of Object.entries(rawHeaders)) {
+    if (val === undefined || val === null) continue;
+    const cleaned = String(val)
+      .replace(/[\r\n]+/g, ' ')
+      .replace(/[^\x20-\xFF]/g, '')
+      .trim();
+    if (cleaned) {
+      safeHeaders[key] = cleaned;
+    }
+  }
+  return safeHeaders;
+}
+
 export const ChatAnalyticsDashboard: React.FC<ChatAnalyticsDashboardProps> = ({
   tenantId,
   tenantName,
@@ -243,36 +275,46 @@ export const ChatAnalyticsDashboard: React.FC<ChatAnalyticsDashboardProps> = ({
   const effectiveRole = userRole || currentUser?.role || '';
 
   const buildAuthHeaders = useCallback(async () => {
+    const safeTenantId = sanitizeAsciiHeaderValue(effectiveStoreId) || 'default';
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
-      'x-tenant-id': effectiveStoreId || 'default',
+      'x-tenant-id': safeTenantId,
     };
-    if (currentUser?.id) headers['x-user-id'] = String(currentUser.id);
-    if (currentUser?.email) headers['x-user-email'] = String(currentUser.email);
-    if (effectiveRole) headers['x-user-role'] = String(effectiveRole);
+    const safeUserId = sanitizeAsciiHeaderValue(currentUser?.id);
+    const safeUserEmail = sanitizeAsciiHeaderValue(currentUser?.email);
+    const safeRole = sanitizeAsciiHeaderValue(effectiveRole);
+    const safeMasterTenantId = sanitizeAsciiHeaderValue(masterTenantId);
+    const encodedStoreName = encodeUnicodeHeaderValue(effectiveStoreName);
+
+    if (safeUserId) headers['x-user-id'] = safeUserId;
+    if (safeUserEmail) headers['x-user-email'] = safeUserEmail;
+    if (safeRole) headers['x-user-role'] = safeRole;
     if (effectiveMatrixFlag) headers['x-is-matrix-admin'] = 'true';
-    if (masterTenantId) headers['x-master-tenant-id'] = String(masterTenantId);
-    if (effectiveStoreName) headers['x-tenant-name'] = String(effectiveStoreName);
+    if (safeMasterTenantId) headers['x-master-tenant-id'] = safeMasterTenantId;
+    if (encodedStoreName) headers['x-tenant-name'] = encodedStoreName;
 
     try {
       const { data: sessionData } = await supabase.auth.getSession();
       const supaSession = sessionData?.session;
-      const token = supaSession?.access_token || accessToken;
-      if (token) {
-        headers['Authorization'] = `Bearer ${token}`;
+      const safeToken = sanitizeAsciiHeaderValue(supaSession?.access_token || accessToken);
+      if (safeToken) {
+        headers['Authorization'] = `Bearer ${safeToken}`;
       }
       if (!headers['x-user-id'] && supaSession?.user?.id) {
-        headers['x-user-id'] = String(supaSession.user.id);
+        const supaUid = sanitizeAsciiHeaderValue(supaSession.user.id);
+        if (supaUid) headers['x-user-id'] = supaUid;
       }
       if (!headers['x-user-email'] && supaSession?.user?.email) {
-        headers['x-user-email'] = String(supaSession.user.email);
+        const supaEmail = sanitizeAsciiHeaderValue(supaSession.user.email);
+        if (supaEmail) headers['x-user-email'] = supaEmail;
       }
     } catch {
-      if (accessToken) {
-        headers['Authorization'] = `Bearer ${accessToken}`;
+      const safeFallbackToken = sanitizeAsciiHeaderValue(accessToken);
+      if (safeFallbackToken) {
+        headers['Authorization'] = `Bearer ${safeFallbackToken}`;
       }
     }
-    return headers;
+    return sanitizeFetchHeaders(headers);
   }, [
     effectiveStoreId,
     effectiveStoreName,
