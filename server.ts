@@ -47,7 +47,7 @@ import { continuousUseRefillManager } from "./services/continuousUseRefillManage
 import { csatManager } from "./services/csatManager.js";
 import { contactMergeManager } from "./services/contactMergeManager.js";
 import { inboxStore } from "./services/inboxStore.js";
-import { chatStore, resolveConversationKanbanStage } from "./services/chatStore.js";
+import { chatStore, resolveConversationKanbanStage, unwrapMessageContent } from "./services/chatStore.js";
 import {
   authenticateChatAssignmentUser,
   listEligibleChatAgents,
@@ -23154,33 +23154,39 @@ app.post("/api/v1/chat/webhook", requireChatEnabled, async (req, res) => {
         if (!remoteJid || remoteJid === "status@broadcast") continue; // Ignora status
         const isGroup = Boolean(remoteJid && remoteJid.endsWith("@g.us"));
 
-        const text = msg.message?.conversation || 
-                     msg.message?.extendedTextMessage?.text || 
-                     msg.message?.imageMessage?.caption || 
-                     msg.message?.videoMessage?.caption || 
+        const unwrappedHookMsg = unwrapMessageContent(msg.message || msg.data?.message || {});
+        const text = unwrappedHookMsg.conversation || 
+                     unwrappedHookMsg.extendedTextMessage?.text || 
+                     unwrappedHookMsg.imageMessage?.caption || 
+                     unwrappedHookMsg.videoMessage?.caption || 
+                     unwrappedHookMsg.documentMessage?.caption ||
+                     unwrappedHookMsg.productMessage?.product?.title ||
                      msg.text || 
                      msg.body || 
-                     (msg.message?.imageMessage ? "[Imagem]" : 
-                     (msg.message?.videoMessage ? "[Vídeo]" : 
-                     (msg.message?.audioMessage ? "[Áudio]" : 
-                     (msg.message?.documentMessage ? "[Documento]" : 
-                     (msg.message?.stickerMessage ? "[Figurinha]" : "[Mensagem WhatsApp]")))));
+                     (unwrappedHookMsg.imageMessage ? "[Imagem]" : 
+                     (unwrappedHookMsg.productMessage ? "[Produto]" :
+                     (unwrappedHookMsg.videoMessage ? "[Vídeo]" : 
+                     (unwrappedHookMsg.audioMessage ? "[Áudio]" : 
+                     (unwrappedHookMsg.documentMessage ? "[Documento]" : 
+                     (unwrappedHookMsg.stickerMessage ? "[Figurinha]" : "[Mensagem WhatsApp]"))))));
 
         const messageType = String(
+          (unwrappedHookMsg.audioMessage ? 'audioMessage' :
+           unwrappedHookMsg.imageMessage ? 'imageMessage' :
+           unwrappedHookMsg.productMessage ? 'productMessage' :
+           unwrappedHookMsg.documentMessage ? 'documentMessage' :
+           unwrappedHookMsg.videoMessage ? 'videoMessage' :
+           unwrappedHookMsg.stickerMessage ? 'stickerMessage' : null) ||
           msg.messageType || 
           msg.type || 
-          (msg.message?.audioMessage ? 'audioMessage' :
-           msg.message?.imageMessage ? 'imageMessage' :
-           msg.message?.documentMessage ? 'documentMessage' :
-           msg.message?.videoMessage ? 'videoMessage' :
-           msg.message?.stickerMessage ? 'stickerMessage' : 'conversation')
+          'conversation'
         ).toLowerCase();
 
         const mimetype = String(
           msg.mimetype || 
-          msg.message?.audioMessage?.mimetype || 
-          msg.message?.imageMessage?.mimetype || 
-          msg.message?.documentMessage?.mimetype || 
+          unwrappedHookMsg.audioMessage?.mimetype || 
+          unwrappedHookMsg.imageMessage?.mimetype || 
+          unwrappedHookMsg.documentMessage?.mimetype || 
           msg.data?.message?.audioMessage?.mimetype ||
           ''
         ).toLowerCase();
@@ -23189,7 +23195,7 @@ app.post("/api/v1/chat/webhook", requireChatEnabled, async (req, res) => {
           messageType === 'audiomessage' ||
           messageType === 'ptt' ||
           messageType === 'audio' ||
-          Boolean(msg.message?.audioMessage) ||
+          Boolean(unwrappedHookMsg.audioMessage) ||
           Boolean(msg.data?.message?.audioMessage) ||
           mimetype.startsWith('audio/');
 
@@ -23197,8 +23203,10 @@ app.post("/api/v1/chat/webhook", requireChatEnabled, async (req, res) => {
           !isAudio && (
             messageType === 'imagemessage' ||
             messageType === 'documentmessage' ||
-            Boolean(msg.message?.imageMessage) ||
-            Boolean(msg.message?.documentMessage) ||
+            messageType === 'productmessage' ||
+            Boolean(unwrappedHookMsg.imageMessage) ||
+            Boolean(unwrappedHookMsg.documentMessage) ||
+            Boolean(unwrappedHookMsg.productMessage) ||
             mimetype.startsWith('image/') ||
             mimetype.startsWith('application/pdf')
           );
@@ -27254,8 +27262,12 @@ function buildOnDemandMessageMediaUrl(
 const LIGHT_CHAT_MESSAGES_SELECT_FULL =
   "id, conversation_id, sender_type, sender_id, content, media_type, is_private, message_ack, reaction, reactions, remote_id, is_deleted, deleted_at, deleted_by, created_at";
 
+const LIGHT_CHAT_MESSAGES_SELECT_WITH_META = `${LIGHT_CHAT_MESSAGES_SELECT_FULL}, metadata`;
+
 const LIGHT_CHAT_MESSAGES_SELECT_CORE =
   "id, conversation_id, sender_type, content, media_type, is_private, created_at";
+
+let chatMessagesHasMetadataCol: boolean | null = null;
 
 let chatConvLastReadAtMissingUntil = 0;
 
@@ -27591,6 +27603,29 @@ const handleGetChatMessages = async (req: express.Request, res: express.Response
     // PROJEÇÃO LEVE OBRIGATÓRIA: NUNCA seleciona `media_url` no SELECT de listagem para evitar leitura TOAST
     // de dezenas de megabytes de Base64 (ex.: data:video/mp4;base64,...) no PostgreSQL.
     const fetchLightMessagesFromDb = async () => {
+      if (chatMessagesHasMetadataCol !== false) {
+        let q0 = supabaseAdmin
+          .from("chat_messages")
+          .select(LIGHT_CHAT_MESSAGES_SELECT_WITH_META)
+          .eq("conversation_id", conversationId);
+        if (validAfterIso) {
+          q0 = q0.gte("created_at", validAfterIso);
+        }
+        const metaTry = await q0.order("created_at", { ascending: false }).limit(safeLimit);
+        if (!metaTry.error) {
+          chatMessagesHasMetadataCol = true;
+          return metaTry;
+        }
+        const metaErrMsg = String(metaTry.error.message || "") + " " + String(metaTry.error.details || "");
+        if (
+          metaTry.error.code === "42703" ||
+          metaTry.error.code === "PGRST204" ||
+          /metadata/i.test(metaErrMsg)
+        ) {
+          chatMessagesHasMetadataCol = false;
+        }
+      }
+
       let q1 = supabaseAdmin
         .from("chat_messages")
         .select(LIGHT_CHAT_MESSAGES_SELECT_FULL)
@@ -27676,17 +27711,40 @@ const handleGetChatMessages = async (req: express.Request, res: express.Response
           safeContent = isMediaRow ? `[${mediaType.toUpperCase()}]` : `${safeContent.slice(0, 10_000)}...`;
         }
 
-        let parsedReactions = row.reactions;
-        if (typeof parsedReactions === "string") {
+        let rawReactionsList = row.reactions;
+        if (typeof rawReactionsList === "string") {
           try {
-            parsedReactions = JSON.parse(parsedReactions);
+            rawReactionsList = JSON.parse(rawReactionsList);
           } catch (_) {
-            parsedReactions = [];
+            rawReactionsList = [];
           }
         }
-        if (!Array.isArray(parsedReactions)) {
-          parsedReactions = row.reaction ? [{ emoji: row.reaction, created_at: row.created_at }] : [];
+        let quotedFromReactions: any = null;
+        let parsedReactions: any[] = [];
+        if (Array.isArray(rawReactionsList)) {
+          for (const item of rawReactionsList) {
+            if (item && typeof item === "object" && item._kind === "__quoted__" && item.quoted) {
+              quotedFromReactions = item.quoted;
+            } else if (item && typeof item === "object" && item.emoji) {
+              parsedReactions.push(item);
+            }
+          }
         }
+        if (parsedReactions.length === 0 && row.reaction) {
+          parsedReactions = [{ emoji: row.reaction, created_at: row.created_at }];
+        }
+
+        let parsedMeta = row.metadata;
+        if (typeof parsedMeta === "string") {
+          try {
+            parsedMeta = JSON.parse(parsedMeta);
+          } catch (_) {
+            parsedMeta = null;
+          }
+        }
+        const resolvedQuoted = isDeleted
+          ? null
+          : (parsedMeta?.quoted || parsedMeta?.quotedMessage || quotedFromReactions || null);
 
         return {
           ...row,
@@ -27701,6 +27759,12 @@ const handleGetChatMessages = async (req: express.Request, res: express.Response
           media_type: mediaType,
           mediaType: mediaType,
           type: mediaType,
+          ...(resolvedQuoted
+            ? {
+                quoted: resolvedQuoted,
+                metadata: { ...(parsedMeta && typeof parsedMeta === "object" ? parsedMeta : {}), quoted: resolvedQuoted },
+              }
+            : (parsedMeta && typeof parsedMeta === "object" ? { metadata: parsedMeta } : {})),
         };
       });
 

@@ -391,6 +391,61 @@ const isMsgDeleted = (msg: any): boolean =>
     msg?.content === '🚫 Nota interna apagada'
   );
 
+interface ChatQuotedInfo {
+  isStatus?: boolean;
+  quotedType?: 'image' | 'video' | 'document' | 'product' | 'audio' | 'text' | string;
+  quotedCaption?: string | null;
+  quotedText?: string | null;
+  stanzaId?: string | null;
+  remoteJid?: string | null;
+  participant?: string | null;
+  quotedThumbnail?: string | null;
+  quotedImageUrl?: string | null;
+}
+
+const splitMsgReactions = (rawReactions: any): { realReactions: any[]; quotedFromReactions: ChatQuotedInfo | null } => {
+  let list = rawReactions;
+  if (typeof list === 'string') {
+    try {
+      list = JSON.parse(list);
+    } catch {
+      list = [];
+    }
+  }
+  if (!Array.isArray(list)) {
+    return { realReactions: [], quotedFromReactions: null };
+  }
+  const realReactions: any[] = [];
+  let quotedFromReactions: ChatQuotedInfo | null = null;
+  for (const item of list) {
+    if (item && typeof item === 'object' && item._kind === '__quoted__' && item.quoted) {
+      quotedFromReactions = item.quoted;
+    } else if (item && typeof item === 'object' && item.emoji) {
+      realReactions.push(item);
+    }
+  }
+  return { realReactions, quotedFromReactions };
+};
+
+const extractQuotedFromMsg = (msg: any): ChatQuotedInfo | null => {
+  if (!msg || typeof msg !== 'object') return null;
+  if (msg.quoted && typeof msg.quoted === 'object') return msg.quoted;
+  let meta = msg.metadata;
+  if (typeof meta === 'string') {
+    try {
+      meta = JSON.parse(meta);
+    } catch {
+      meta = null;
+    }
+  }
+  if (meta && typeof meta === 'object') {
+    const q = meta.quoted || meta.quotedMessage;
+    if (q && typeof q === 'object') return q;
+  }
+  const { quotedFromReactions } = splitMsgReactions(msg.reactions);
+  return quotedFromReactions;
+};
+
 const deduplicateChatMessages = (list: any[]): any[] => {
   if (!Array.isArray(list) || list.length === 0) return [];
 
@@ -418,6 +473,14 @@ const deduplicateChatMessages = (list: any[]): any[] => {
         isMsgDeleted(item) ||
         isMsgDeleted(existing)
       );
+      const mergedQuoted = mergedDeleted
+        ? null
+        : (extractQuotedFromMsg(item) || extractQuotedFromMsg(existing) || undefined);
+      const rawMergedReactions =
+        item.reactions !== undefined ? item.reactions : existing.reactions;
+      const cleanMergedReactions = mergedDeleted
+        ? []
+        : splitMsgReactions(rawMergedReactions).realReactions;
       const merged = {
         ...existing,
         ...item,
@@ -434,7 +497,17 @@ const deduplicateChatMessages = (list: any[]): any[] => {
         media_type: mergedDeleted ? 'text' : (item.media_type || item.mediaType || existing.media_type || existing.mediaType),
         mediaType: mergedDeleted ? 'text' : (item.mediaType || item.media_type || existing.mediaType || existing.media_type),
         reaction: mergedDeleted ? null : (item.reaction !== undefined ? item.reaction : existing.reaction),
-        reactions: mergedDeleted ? [] : (item.reactions !== undefined ? item.reactions : existing.reactions),
+        reactions: cleanMergedReactions,
+        ...(mergedQuoted
+          ? {
+              quoted: mergedQuoted,
+              metadata: {
+                ...(existing.metadata && typeof existing.metadata === 'object' ? existing.metadata : {}),
+                ...(item.metadata && typeof item.metadata === 'object' ? item.metadata : {}),
+                quoted: mergedQuoted,
+              },
+            }
+          : {}),
         localStatus: mergedDeleted ? undefined : (item.localStatus || existing.localStatus),
       };
       result[matchIdx] = merged;
@@ -1435,22 +1508,17 @@ export const ChatCentral = ({
         (payload) => {
           const row: any = payload.new;
           if (row) {
-            let parsedReactions = row.reactions;
-            if (typeof parsedReactions === 'string') {
-              try {
-                parsedReactions = JSON.parse(parsedReactions);
-              } catch (_) {
-                parsedReactions = [];
-              }
-            }
-            if (!Array.isArray(parsedReactions)) {
-              parsedReactions = row.reaction ? [{ emoji: row.reaction, created_at: row.created_at }] : [];
-            }
+            const { realReactions, quotedFromReactions } = splitMsgReactions(row.reactions);
+            const parsedReactions =
+              realReactions.length > 0
+                ? realReactions
+                : (row.reaction ? [{ emoji: row.reaction, created_at: row.created_at }] : []);
             const rowDeleted = Boolean(
               row.is_deleted === true ||
               row.content === '🚫 Mensagem apagada' ||
               row.content === '🚫 Nota interna apagada'
             );
+            const resolvedQuoted = rowDeleted ? null : (extractQuotedFromMsg(row) || quotedFromReactions);
             const rawMediaType = rowDeleted
               ? 'text'
               : (row.media_type || row.mediaType || row.type || (row.media_url || row.mediaUrl ? 'image' : 'text'));
@@ -1476,7 +1544,16 @@ export const ChatCentral = ({
               type: mediaType,
               remote_id: getExternalMsgId(row),
               reaction: rowDeleted ? null : (row.reaction || (parsedReactions.length > 0 ? parsedReactions[parsedReactions.length - 1].emoji : null)),
-              reactions: rowDeleted ? [] : parsedReactions
+              reactions: rowDeleted ? [] : parsedReactions,
+              ...(resolvedQuoted
+                ? {
+                    quoted: resolvedQuoted,
+                    metadata: {
+                      ...(row.metadata && typeof row.metadata === 'object' ? row.metadata : {}),
+                      quoted: resolvedQuoted,
+                    },
+                  }
+                : {}),
             };
 
             const rowExtId = getExternalMsgId(formattedMsg);
@@ -3062,22 +3139,17 @@ export const ChatCentral = ({
         }
         const chronological = [...data].reverse();
         const formatted = deduplicateChatMessages(chronological.map((row: any) => {
-          let parsedReactions = row.reactions;
-          if (typeof parsedReactions === 'string') {
-            try {
-              parsedReactions = JSON.parse(parsedReactions);
-            } catch (_) {
-              parsedReactions = [];
-            }
-          }
-          if (!Array.isArray(parsedReactions)) {
-            parsedReactions = row.reaction ? [{ emoji: row.reaction, created_at: row.created_at }] : [];
-          }
+          const { realReactions, quotedFromReactions } = splitMsgReactions(row.reactions);
+          const parsedReactions =
+            realReactions.length > 0
+              ? realReactions
+              : (row.reaction ? [{ emoji: row.reaction, created_at: row.created_at }] : []);
           const rowDeleted = Boolean(
             row.is_deleted === true ||
             row.content === '🚫 Mensagem apagada' ||
             row.content === '🚫 Nota interna apagada'
           );
+          const resolvedQuoted = rowDeleted ? null : (extractQuotedFromMsg(row) || quotedFromReactions);
           const rawType = String(row.media_type || row.mediaType || 'text').toLowerCase();
           const isMediaRow = !rowDeleted && rawType !== 'text';
           const onDemandUrl = isMediaRow && row.id
@@ -3092,7 +3164,16 @@ export const ChatCentral = ({
             media_type: rowDeleted ? 'text' : (row.media_type || row.mediaType || 'text'),
             mediaType: rowDeleted ? 'text' : (row.mediaType || row.media_type || 'text'),
             reaction: rowDeleted ? null : (row.reaction || (parsedReactions.length > 0 ? parsedReactions[parsedReactions.length - 1].emoji : null)),
-            reactions: rowDeleted ? [] : parsedReactions
+            reactions: rowDeleted ? [] : parsedReactions,
+            ...(resolvedQuoted
+              ? {
+                  quoted: resolvedQuoted,
+                  metadata: {
+                    ...(row.metadata && typeof row.metadata === 'object' ? row.metadata : {}),
+                    quoted: resolvedQuoted,
+                  },
+                }
+              : {}),
           };
         }));
         if (isStale()) return;
@@ -6354,6 +6435,107 @@ export const ChatCentral = ({
                             </div>
                           )}
 
+                          {/* Bloco de citação / resposta ao Status estilo WhatsApp no topo interno da bolha */}
+                          {!deleted && (() => {
+                            const quotedData = extractQuotedFromMsg(msg);
+                            if (!quotedData) return null;
+                            const quotedPreviewUrl =
+                              (typeof quotedData.quotedImageUrl === 'string' && quotedData.quotedImageUrl.trim()) ||
+                              (typeof quotedData.quotedThumbnail === 'string' && quotedData.quotedThumbnail.trim()) ||
+                              null;
+                            const quotedFallbackThumb =
+                              typeof quotedData.quotedThumbnail === 'string' && quotedData.quotedThumbnail.trim()
+                                ? quotedData.quotedThumbnail.trim()
+                                : null;
+                            const quotedLabelText =
+                              quotedData.quotedCaption ||
+                              quotedData.quotedText ||
+                              (quotedData.quotedType === 'image'
+                                ? quotedData.isStatus
+                                  ? 'Foto do Status'
+                                  : 'Imagem'
+                                : quotedData.quotedType === 'video'
+                                  ? 'Vídeo'
+                                  : quotedData.quotedType === 'document'
+                                    ? 'Documento'
+                                    : quotedData.quotedType === 'product'
+                                      ? 'Produto do catálogo'
+                                      : quotedData.quotedType === 'audio'
+                                        ? 'Áudio'
+                                        : quotedData.isStatus
+                                          ? 'Status do WhatsApp'
+                                          : 'Mensagem citada');
+
+                            return (
+                              <div
+                                className={`mb-1.5 rounded-md border-l-[3px] px-2.5 py-1.5 flex items-center justify-between gap-2.5 overflow-hidden ${
+                                  quotedData.isStatus
+                                    ? isDarkTheme
+                                      ? 'border-[#00a884] bg-black/25'
+                                      : 'border-emerald-600 bg-black/[0.06]'
+                                    : isDarkTheme
+                                      ? 'border-[#53bdeb] bg-black/25'
+                                      : 'border-emerald-500 bg-black/[0.05]'
+                                }`}
+                              >
+                                <div className="min-w-0 flex-1 space-y-0.5">
+                                  <div className="flex items-center gap-1.5">
+                                    {quotedData.isStatus ? (
+                                      <span
+                                        className={`inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold uppercase tracking-wide leading-none ${
+                                          isDarkTheme
+                                            ? 'bg-[#00a884]/25 text-[#06cf9c]'
+                                            : 'bg-emerald-600/15 text-emerald-800'
+                                        }`}
+                                      >
+                                        Status
+                                      </span>
+                                    ) : (
+                                      <span
+                                        className={`text-[10.5px] font-bold leading-tight ${
+                                          isDarkTheme ? 'text-[#53bdeb]' : 'text-emerald-700'
+                                        }`}
+                                      >
+                                        Respondendo a...
+                                      </span>
+                                    )}
+                                  </div>
+                                  <p
+                                    className={`text-[12px] leading-snug line-clamp-3 break-words [overflow-wrap:anywhere] ${
+                                      isDarkTheme ? 'text-[#aebac1]' : 'text-gray-700'
+                                    }`}
+                                  >
+                                    {quotedLabelText}
+                                  </p>
+                                </div>
+
+                                {quotedPreviewUrl && (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setSelectedImagePreview(quotedPreviewUrl);
+                                    }}
+                                    title="Clique para ampliar a imagem"
+                                    className="shrink-0 w-14 h-14 rounded overflow-hidden border border-black/10 bg-black/5 cursor-pointer hover:opacity-90 transition-opacity focus:outline-none"
+                                  >
+                                    <img
+                                      src={quotedPreviewUrl}
+                                      alt={quotedData.isStatus ? 'Miniatura do Status' : 'Miniatura citada'}
+                                      className="w-full h-full object-cover"
+                                      onError={(ev) => {
+                                        const target = ev.currentTarget;
+                                        if (quotedFallbackThumb && target.src !== quotedFallbackThumb) {
+                                          target.src = quotedFallbackThumb;
+                                        }
+                                      }}
+                                    />
+                                  </button>
+                                )}
+                              </div>
+                            );
+                          })()}
+
                           {/* Renderização Condicional de Mídia / Texto / Mensagem Apagada */}
                           {deleted ? (
                             <p
@@ -6536,16 +6718,17 @@ export const ChatCentral = ({
                           )}
 
                           {/* WhatsApp-Native Reaction Floating Badge */}
-                          {!deleted &&
-                            ((Array.isArray(msg.reactions) && msg.reactions.length > 0) ||
-                              msg.reaction) && (
+                          {!deleted && (() => {
+                            const visibleReactions = splitMsgReactions(msg.reactions).realReactions;
+                            if (visibleReactions.length === 0 && !msg.reaction) return null;
+                            return (
                               <div
                                 className={`absolute -bottom-2.5 ${
                                   isCustomer ? 'left-3' : 'right-3'
                                 } flex items-center gap-0.5 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 shadow-sm rounded-full px-1.5 py-0.5 z-10 cursor-pointer select-none hover:scale-110 transition-transform`}
                                 title={
-                                  Array.isArray(msg.reactions) && msg.reactions.length > 0
-                                    ? msg.reactions
+                                  visibleReactions.length > 0
+                                    ? visibleReactions
                                         .map(
                                           (r: any) =>
                                             `${r.emoji} (${r.fromMe ? 'Atendente' : 'Cliente'})`
@@ -6560,10 +6743,10 @@ export const ChatCentral = ({
                                   );
                                 }}
                               >
-                                {Array.isArray(msg.reactions) && msg.reactions.length > 0 ? (
+                                {visibleReactions.length > 0 ? (
                                   <>
                                     {Array.from(
-                                      new Set(msg.reactions.map((r: any) => r.emoji))
+                                      new Set(visibleReactions.map((r: any) => r.emoji))
                                     )
                                       .slice(0, 3)
                                       .map((em: any, emIdx) => (
@@ -6571,9 +6754,9 @@ export const ChatCentral = ({
                                           {em}
                                         </span>
                                       ))}
-                                    {msg.reactions.length > 1 && (
+                                    {visibleReactions.length > 1 && (
                                       <span className="text-[10px] font-semibold text-gray-500 ml-0.5">
-                                        {msg.reactions.length}
+                                        {visibleReactions.length}
                                       </span>
                                     )}
                                   </>
@@ -6581,7 +6764,8 @@ export const ChatCentral = ({
                                   <span className="text-xs leading-none">{msg.reaction}</span>
                                 )}
                               </div>
-                            )}
+                            );
+                          })()}
 
                           {/* Quick Bubble Actions (Reagir / Excluir) coladas ao balão sem gerar overflow horizontal */}
                           {!deleted && (!msg.is_private || allowDelete) && (

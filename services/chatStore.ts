@@ -278,10 +278,309 @@ function clearInFlightOutboundSend(conversationId: string, tempUuid: string): vo
   }
 }
 
-const OPTIONAL_CHAT_MESSAGE_COLUMNS = ["remote_id", "sender_id", "message_ack", "reaction", "reactions", "is_deleted", "deleted_at", "deleted_by"] as const;
+const OPTIONAL_CHAT_MESSAGE_COLUMNS = ["remote_id", "sender_id", "message_ack", "reaction", "reactions", "is_deleted", "deleted_at", "deleted_by", "metadata"] as const;
 const REVOKE_EXTERNAL_ID_COLUMNS = ["remote_id", "external_id", "whatsapp_message_id", "provider_message_id"] as const;
 const detectedMissingChatMessageCols = new Set<string>();
 const recentRemoteKeyToMsgId = new Map<string, { msgId: string; ts: number }>();
+
+const CHAT_MEDIA_BUCKET = "chat-media";
+let chatMediaBucketVerified = false;
+const quotedHighResUrlCache = new Map<string, { url: string; ts: number }>();
+const QUOTED_HIGHRES_CACHE_TTL_MS = 12 * 60 * 60 * 1000;
+
+export function unwrapMessageContent(msg: any): Record<string, any> {
+  if (!msg || typeof msg !== "object") return {};
+  let cur: any = msg;
+  for (let depth = 0; depth < 8 && cur && typeof cur === "object"; depth++) {
+    if (cur.ephemeralMessage?.message && typeof cur.ephemeralMessage.message === "object") {
+      cur = cur.ephemeralMessage.message;
+      continue;
+    }
+    if (cur.viewOnceMessage?.message && typeof cur.viewOnceMessage.message === "object") {
+      cur = cur.viewOnceMessage.message;
+      continue;
+    }
+    if (cur.viewOnceMessageV2?.message && typeof cur.viewOnceMessageV2.message === "object") {
+      cur = cur.viewOnceMessageV2.message;
+      continue;
+    }
+    if (cur.viewOnceMessageV2Extension?.message && typeof cur.viewOnceMessageV2Extension.message === "object") {
+      cur = cur.viewOnceMessageV2Extension.message;
+      continue;
+    }
+    if (cur.documentWithCaptionMessage?.message && typeof cur.documentWithCaptionMessage.message === "object") {
+      cur = cur.documentWithCaptionMessage.message;
+      continue;
+    }
+    if (cur.editedMessage?.message && typeof cur.editedMessage.message === "object") {
+      const innerEdited = cur.editedMessage.message;
+      if (innerEdited.protocolMessage?.editedMessage && typeof innerEdited.protocolMessage.editedMessage === "object") {
+        cur = innerEdited.protocolMessage.editedMessage;
+      } else {
+        cur = innerEdited;
+      }
+      continue;
+    }
+    break;
+  }
+  return cur && typeof cur === "object" ? cur : {};
+}
+
+export function normalizeJpegThumbnailToDataUri(rawThumb: unknown, mime = "image/jpeg"): string | null {
+  if (!rawThumb) return null;
+
+  // (a) String base64 direta ou Data URI
+  if (typeof rawThumb === "string") {
+    const trimmed = rawThumb.trim();
+    if (!trimmed) return null;
+    if (/^data:image\/[a-zA-Z0-9.+-]+;base64,/i.test(trimmed)) {
+      return trimmed;
+    }
+    const cleanB64 = trimmed.replace(/\s+/g, "");
+    if (cleanB64.length < 24) return null;
+    return `data:${mime};base64,${cleanB64}`;
+  }
+
+  // Buffer / Uint8Array nativo
+  if (Buffer.isBuffer(rawThumb)) {
+    if (rawThumb.length < 16) return null;
+    return `data:${mime};base64,${rawThumb.toString("base64")}`;
+  }
+  if (rawThumb instanceof Uint8Array) {
+    if (rawThumb.length < 16) return null;
+    return `data:${mime};base64,${Buffer.from(rawThumb).toString("base64")}`;
+  }
+
+  // Array de números direto
+  if (Array.isArray(rawThumb)) {
+    if (rawThumb.length < 16) return null;
+    const buf = Buffer.from(rawThumb.map((n) => Number(n) & 0xff));
+    return `data:${mime};base64,${buf.toString("base64")}`;
+  }
+
+  if (typeof rawThumb === "object") {
+    const obj = rawThumb as Record<string, any>;
+
+    // (b) Objeto serializado { type: "Buffer", data: number[] }
+    if (obj.type === "Buffer" && Array.isArray(obj.data) && obj.data.length >= 16) {
+      const buf = Buffer.from(obj.data.map((n: any) => Number(n) & 0xff));
+      return `data:${mime};base64,${buf.toString("base64")}`;
+    }
+
+    // (c) Objeto indexado por números { "0": 255, "1": 216, ... }
+    const keys = Object.keys(obj);
+    if (keys.length >= 16) {
+      const numericKeys = keys.filter((k) => /^\d+$/.test(k));
+      if (numericKeys.length >= 16 && numericKeys.length === keys.length) {
+        numericKeys.sort((a, b) => Number(a) - Number(b));
+        const bytes = new Uint8Array(numericKeys.length);
+        for (let i = 0; i < numericKeys.length; i++) {
+          bytes[i] = Number(obj[numericKeys[i]]) & 0xff;
+        }
+        return `data:${mime};base64,${Buffer.from(bytes).toString("base64")}`;
+      }
+    }
+  }
+
+  return null;
+}
+
+function extractContextInfoFromMessage(unwrappedMsg: Record<string, any>, rawOuterMsg?: any): Record<string, any> | null {
+  const knownKeys = [
+    "extendedTextMessage",
+    "imageMessage",
+    "videoMessage",
+    "audioMessage",
+    "stickerMessage",
+    "documentMessage",
+    "productMessage",
+    "buttonsResponseMessage",
+    "listResponseMessage",
+    "templateButtonReplyMessage",
+    "interactiveResponseMessage",
+    "contactMessage",
+    "contactsArrayMessage",
+    "locationMessage",
+    "liveLocationMessage",
+  ];
+  for (const k of knownKeys) {
+    const ci = unwrappedMsg?.[k]?.contextInfo;
+    if (ci && typeof ci === "object") return ci;
+  }
+  if (unwrappedMsg && typeof unwrappedMsg === "object") {
+    for (const val of Object.values(unwrappedMsg)) {
+      if (val && typeof val === "object" && (val as any).contextInfo && typeof (val as any).contextInfo === "object") {
+        return (val as any).contextInfo;
+      }
+    }
+  }
+  const fallbackCandidates = [
+    unwrappedMsg?.contextInfo,
+    rawOuterMsg?.contextInfo,
+    rawOuterMsg?.message?.contextInfo,
+    rawOuterMsg?.data?.contextInfo,
+  ];
+  for (const cand of fallbackCandidates) {
+    if (cand && typeof cand === "object") return cand;
+  }
+  return null;
+}
+
+function extractQuotedDataFromContextInfo(contextInfo: Record<string, any> | null): {
+  quoted: ChatMessageQuoted;
+  unwrappedQuotedMsg: Record<string, any>;
+} | null {
+  if (!contextInfo || typeof contextInfo !== "object" || !contextInfo.quotedMessage || typeof contextInfo.quotedMessage !== "object") {
+    return null;
+  }
+
+  const unwrappedQuoted = unwrapMessageContent(contextInfo.quotedMessage);
+  const stanzaId = String(contextInfo.stanzaId || "").trim() || null;
+  const ctxRemoteJid = String(contextInfo.remoteJid || "").trim() || null;
+  const participant = String(contextInfo.participant || "").trim() || null;
+
+  const isStatus = Boolean(
+    ctxRemoteJid === "status@broadcast" ||
+    (ctxRemoteJid && ctxRemoteJid.toLowerCase().includes("status@broadcast")) ||
+    Boolean(contextInfo.statusAttributionType) ||
+    Boolean((contextInfo.quotedMessage as any)?.statusMessage)
+  );
+
+  let quotedType: ChatMessageQuoted["quotedType"] = "text";
+  let quotedCaption: string | null = null;
+  let quotedText: string | null = null;
+  let quotedThumbnail: string | null = null;
+
+  if (unwrappedQuoted.imageMessage && typeof unwrappedQuoted.imageMessage === "object") {
+    const img = unwrappedQuoted.imageMessage;
+    quotedType = "image";
+    quotedCaption = String(img.caption || "").trim() || null;
+    quotedText = quotedCaption;
+    quotedThumbnail = normalizeJpegThumbnailToDataUri(img.jpegThumbnail, img.mimetype?.startsWith("image/") ? "image/jpeg" : "image/jpeg");
+  } else if (unwrappedQuoted.videoMessage && typeof unwrappedQuoted.videoMessage === "object") {
+    const vid = unwrappedQuoted.videoMessage;
+    quotedType = "video";
+    quotedCaption = String(vid.caption || "").trim() || null;
+    quotedText = quotedCaption;
+    quotedThumbnail = normalizeJpegThumbnailToDataUri(vid.jpegThumbnail);
+  } else if (unwrappedQuoted.documentMessage && typeof unwrappedQuoted.documentMessage === "object") {
+    const doc = unwrappedQuoted.documentMessage;
+    quotedType = "document";
+    quotedCaption = String(doc.caption || doc.fileName || doc.title || "").trim() || null;
+    quotedText = quotedCaption;
+    quotedThumbnail = normalizeJpegThumbnailToDataUri(doc.jpegThumbnail);
+  } else if (unwrappedQuoted.productMessage && typeof unwrappedQuoted.productMessage === "object") {
+    const pm = unwrappedQuoted.productMessage;
+    const prod = pm.product && typeof pm.product === "object" ? pm.product : {};
+    quotedType = "product";
+    const title = String(prod.title || pm.title || "").trim();
+    const desc = String(prod.description || pm.body || "").trim();
+    const priceRaw = Number(prod.priceAmount1000);
+    const priceLabel = Number.isFinite(priceRaw) && priceRaw > 0
+      ? `${prod.currencyCode || "R$"} ${(priceRaw / 1000).toFixed(2).replace(".", ",")}`
+      : "";
+    const parts = [title, priceLabel, desc].filter(Boolean);
+    quotedCaption = parts.join(" • ").slice(0, 260) || "Produto do catálogo";
+    quotedText = quotedCaption;
+    quotedThumbnail = normalizeJpegThumbnailToDataUri(
+      prod.productImage?.jpegThumbnail || pm.productImage?.jpegThumbnail || pm.jpegThumbnail
+    );
+  } else if (unwrappedQuoted.audioMessage && typeof unwrappedQuoted.audioMessage === "object") {
+    quotedType = "audio";
+    quotedText = "[Áudio]";
+  } else if (unwrappedQuoted.stickerMessage && typeof unwrappedQuoted.stickerMessage === "object") {
+    const stk = unwrappedQuoted.stickerMessage;
+    quotedType = "image";
+    quotedCaption = "[Figurinha]";
+    quotedText = quotedCaption;
+    quotedThumbnail = normalizeJpegThumbnailToDataUri(stk.jpegThumbnail || stk.pngThumbnail);
+  } else {
+    quotedType = "text";
+    const rawTxt =
+      unwrappedQuoted.conversation ||
+      unwrappedQuoted.extendedTextMessage?.text ||
+      unwrappedQuoted.buttonsMessage?.contentText ||
+      unwrappedQuoted.templateMessage?.hydratedTemplate?.hydratedContentText ||
+      unwrappedQuoted.listMessage?.description ||
+      "";
+    quotedText = String(rawTxt || "").trim() || (isStatus ? "Status do WhatsApp" : null);
+    quotedCaption = quotedText;
+  }
+
+  return {
+    quoted: {
+      isStatus,
+      quotedType,
+      quotedCaption,
+      quotedText,
+      stanzaId,
+      remoteJid: ctxRemoteJid,
+      participant,
+      quotedThumbnail,
+      quotedImageUrl: null,
+    },
+    unwrappedQuotedMsg: unwrappedQuoted,
+  };
+}
+
+function extractQuotedFromRow(row: any): ChatMessageQuoted | null {
+  if (!row || typeof row !== "object") return null;
+  if (row.quoted && typeof row.quoted === "object") return row.quoted as ChatMessageQuoted;
+  let parsedMeta = row.metadata;
+  if (typeof parsedMeta === "string") {
+    try {
+      parsedMeta = JSON.parse(parsedMeta);
+    } catch {
+      parsedMeta = null;
+    }
+  }
+  if (parsedMeta && typeof parsedMeta === "object") {
+    const fromMeta = parsedMeta.quoted || parsedMeta.quotedMessage;
+    if (fromMeta && typeof fromMeta === "object") return fromMeta as ChatMessageQuoted;
+  }
+  let parsedReactions = row.reactions;
+  if (typeof parsedReactions === "string") {
+    try {
+      parsedReactions = JSON.parse(parsedReactions);
+    } catch {
+      parsedReactions = null;
+    }
+  }
+  if (Array.isArray(parsedReactions)) {
+    const sentinel = parsedReactions.find((r: any) => r && typeof r === "object" && r._kind === "__quoted__" && r.quoted);
+    if (sentinel?.quoted && typeof sentinel.quoted === "object") {
+      return sentinel.quoted as ChatMessageQuoted;
+    }
+  }
+  return null;
+}
+
+function splitReactionsAndQuotedSentinel(rawReactions: any): {
+  realReactions: ChatMessageReaction[];
+  quotedSentinel: any | null;
+} {
+  let list = rawReactions;
+  if (typeof list === "string") {
+    try {
+      list = JSON.parse(list);
+    } catch {
+      list = [];
+    }
+  }
+  if (!Array.isArray(list)) {
+    return { realReactions: [], quotedSentinel: null };
+  }
+  const realReactions: ChatMessageReaction[] = [];
+  let quotedSentinel: any | null = null;
+  for (const item of list) {
+    if (item && typeof item === "object" && item._kind === "__quoted__") {
+      quotedSentinel = item;
+    } else if (item && typeof item === "object" && item.emoji) {
+      realReactions.push(item as ChatMessageReaction);
+    }
+  }
+  return { realReactions, quotedSentinel };
+}
 
 function sanitizePostgrestFilterVal(raw: string): string {
   return String(raw || "").replace(/[,()]/g, "").trim();
@@ -426,6 +725,18 @@ export interface ChatMessageReaction {
   created_at?: string;
 }
 
+export interface ChatMessageQuoted {
+  isStatus: boolean;
+  quotedType: "image" | "video" | "document" | "product" | "audio" | "text";
+  quotedCaption?: string | null;
+  quotedText?: string | null;
+  stanzaId?: string | null;
+  remoteJid?: string | null;
+  participant?: string | null;
+  quotedThumbnail?: string | null;
+  quotedImageUrl?: string | null;
+}
+
 export interface ChatMessage {
   id: string;
   conversation_id: string;
@@ -445,6 +756,8 @@ export interface ChatMessage {
   is_deleted?: boolean;
   deleted_at?: string | null;
   deleted_by?: string | null;
+  quoted?: ChatMessageQuoted | null;
+  metadata?: Record<string, any> | null;
   created_at: string;
 }
 
@@ -485,6 +798,7 @@ export const VALID_CHAT_MESSAGE_COLUMNS = new Set([
   "is_deleted",
   "deleted_at",
   "deleted_by",
+  "metadata",
   "created_at"
 ]);
 
@@ -501,9 +815,17 @@ export function sanitizeChatMessagePayload(data: Record<string, any>): Record<st
       continue;
     }
 
-    // Só envia reactions se houver reações reais definidas
+    // Só envia reactions se houver reações reais definidas (ou sentinel de citação quando fallback ativo)
     if (key === "reactions") {
       if (Array.isArray(value) && value.length > 0) {
+        sanitized[key] = value;
+      }
+      continue;
+    }
+
+    // Só envia metadata se for objeto não vazio
+    if (key === "metadata") {
+      if (value && typeof value === "object" && Object.keys(value).length > 0) {
         sanitized[key] = value;
       }
       continue;
@@ -1134,17 +1456,14 @@ class ChatStore {
             ? "audio"
             : "image"
           : "text"));
-    let parsedReactions = row.reactions;
-    if (typeof parsedReactions === "string") {
-      try {
-        parsedReactions = JSON.parse(parsedReactions);
-      } catch (_) {
-        parsedReactions = [];
-      }
-    }
-    if (!Array.isArray(parsedReactions)) {
-      parsedReactions = row.reaction ? [{ emoji: row.reaction, created_at: row.created_at }] : [];
-    }
+    const quoted = isDeleted ? null : extractQuotedFromRow(row);
+    const { realReactions } = splitReactionsAndQuotedSentinel(row.reactions);
+    const parsedReactions =
+      realReactions.length > 0
+        ? realReactions
+        : (row.reaction ? [{ emoji: row.reaction, created_at: row.created_at }] : []);
+    const baseMeta =
+      row.metadata && typeof row.metadata === "object" ? row.metadata : undefined;
     return {
       ...row,
       is_deleted: isDeleted,
@@ -1157,15 +1476,236 @@ class ChatStore {
       media_type: mediaType,
       mediaType: mediaType,
       type: mediaType,
+      ...(quoted ? { quoted, metadata: { ...(baseMeta || {}), quoted } } : (baseMeta ? { metadata: baseMeta } : {})),
     };
+  }
+
+  private async ensureChatMediaBucketExists(): Promise<boolean> {
+    if (chatMediaBucketVerified) return true;
+    try {
+      const { data: buckets, error } = await supabaseAdmin.storage.listBuckets();
+      if (!error && Array.isArray(buckets)) {
+        const exists = buckets.some((b: any) => b.name === CHAT_MEDIA_BUCKET || b.id === CHAT_MEDIA_BUCKET);
+        if (exists) {
+          chatMediaBucketVerified = true;
+          return true;
+        }
+        const { error: createErr } = await supabaseAdmin.storage.createBucket(CHAT_MEDIA_BUCKET, {
+          public: true,
+          fileSizeLimit: 10 * 1024 * 1024,
+        });
+        if (!createErr || /already exists/i.test(String(createErr.message || ""))) {
+          chatMediaBucketVerified = true;
+          return true;
+        }
+      }
+    } catch (err: any) {
+      console.warn("[ChatStore] Aviso ao garantir bucket chat-media:", err?.message || err);
+    }
+    return false;
+  }
+
+  /**
+   * Resolve e faz cache em alta resolução (1 única vez por stanzaId) da imagem de um Status
+   * ou mensagem citada usando POST /chat/getBase64FromMediaMessage/{instance} (timeout 4s)
+   * e Supabase Storage determinístico: chat-media/{tenantId}/status-{stanzaId}.jpg.
+   * Nunca lança exceção e preserva o quotedThumbnail como fallback garantido.
+   */
+  private async resolveHighResQuotedImage(params: {
+    storeId: string;
+    instanceName?: string | null;
+    quoted: ChatMessageQuoted;
+    unwrappedQuotedMsg: Record<string, any>;
+    conversationRemoteJid?: string | null;
+  }): Promise<string | null> {
+    const { storeId, instanceName, quoted, unwrappedQuotedMsg, conversationRemoteJid } = params;
+    const cleanStanzaId = String(quoted.stanzaId || "").trim();
+    if (!cleanStanzaId) return null;
+    if (quoted.quotedType !== "image" && quoted.quotedType !== "product") return null;
+
+    const cleanStore = String(storeId || "default").trim().replace(/^store_/, "") || "default";
+    const safeStoreSlug = cleanStore.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64) || "default";
+    const safeStanzaSlug = cleanStanzaId.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 96);
+    const cacheKey = `${safeStoreSlug}::${safeStanzaSlug}`;
+
+    // 1. Cache em memória por stanzaId (O(1) — múltiplos clientes respondendo ao mesmo Status)
+    const memHit = quotedHighResUrlCache.get(cacheKey);
+    if (memHit && Date.now() - memHit.ts < QUOTED_HIGHRES_CACHE_TTL_MS) {
+      return memHit.url;
+    }
+
+    // 2. Se for mensagem citada comum (não Status) que já existe em chat_messages com media_url direto, reaproveita
+    if (!quoted.isStatus && !detectedMissingChatMessageCols.has("remote_id")) {
+      try {
+        const { data: existingQuotedRow } = await supabaseAdmin
+          .from("chat_messages")
+          .select("media_url")
+          .eq("remote_id", cleanStanzaId)
+          .limit(1)
+          .maybeSingle();
+        const existingUrl = String(existingQuotedRow?.media_url || "").trim();
+        if (existingUrl && (existingUrl.startsWith("https://") || existingUrl.startsWith("http://") || existingUrl.startsWith("data:image/"))) {
+          if (!existingUrl.includes("whatsapp.net") && !existingUrl.includes("whatsapp.com")) {
+            quotedHighResUrlCache.set(cacheKey, { url: existingUrl, ts: Date.now() });
+            return existingUrl;
+          }
+        }
+      } catch (_) {}
+    }
+
+    const filePrefix = quoted.isStatus ? "status" : "quoted";
+    const fileName = `${filePrefix}-${safeStanzaSlug}.jpg`;
+    const storagePath = `${safeStoreSlug}/${fileName}`;
+
+    const bucketReady = await this.ensureChatMediaBucketExists();
+    if (bucketReady) {
+      // 3. Verifica se o arquivo determinístico já foi salvo no Supabase Storage por outro cliente
+      try {
+        const { data: existingFiles } = await supabaseAdmin.storage
+          .from(CHAT_MEDIA_BUCKET)
+          .list(safeStoreSlug, { search: fileName, limit: 5 });
+        const alreadyStored = Array.isArray(existingFiles) && existingFiles.some((f: any) => f?.name === fileName);
+        if (alreadyStored) {
+          const { data: pubData } = supabaseAdmin.storage.from(CHAT_MEDIA_BUCKET).getPublicUrl(storagePath);
+          if (pubData?.publicUrl) {
+            quotedHighResUrlCache.set(cacheKey, { url: pubData.publicUrl, ts: Date.now() });
+            return pubData.publicUrl;
+          }
+        }
+      } catch (_) {}
+    }
+
+    // 4. Download sob demanda em alta resolução via Evolution API com timeout curto de 4s (sem religar webhookBase64)
+    const cleanInstance = String(instanceName || "").trim();
+    if (!cleanInstance || /^[0-9a-f-]{36}$/i.test(cleanInstance)) {
+      return null;
+    }
+
+    let evoUrl = "";
+    let evoKey = "";
+    try {
+      const cfg = await evolutionApiService.getInstanceConfig(cleanInstance);
+      evoUrl = String(cfg?.url || "").trim().replace(/\/+$/, "");
+      evoKey = String(cfg?.key || "").trim();
+    } catch (_) {
+      return null;
+    }
+    if (!evoUrl || !evoKey) return null;
+
+    const endpoint = `${evoUrl}/chat/getBase64FromMediaMessage/${encodeURIComponent(cleanInstance)}`;
+    const quotedRemoteJid = quoted.isStatus
+      ? "status@broadcast"
+      : (quoted.remoteJid || conversationRemoteJid || "");
+    const payload = {
+      message: {
+        key: {
+          id: cleanStanzaId,
+          ...(quotedRemoteJid ? { remoteJid: quotedRemoteJid } : {}),
+          fromMe: quoted.isStatus ? true : false,
+          ...(quoted.participant ? { participant: quoted.participant } : {}),
+        },
+        message: unwrappedQuotedMsg,
+      },
+      convertToMp4: false,
+    };
+
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 4000) : null;
+
+    try {
+      const response = await fetch(endpoint, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "apikey": evoKey,
+        },
+        body: JSON.stringify(payload),
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+      if (timer) clearTimeout(timer);
+      if (!response.ok) return null;
+
+      const parsed: any = await response.json().catch(() => null);
+      let rawBase64: string =
+        parsed?.base64 ||
+        parsed?.data?.base64 ||
+        (typeof parsed?.data === "string" && parsed.data.length > 50 ? parsed.data : "") ||
+        "";
+      let mimetype = String(parsed?.mimetype || parsed?.data?.mimetype || "image/jpeg").trim();
+
+      if (typeof rawBase64 !== "string" || rawBase64.trim().length < 50) {
+        return null;
+      }
+
+      rawBase64 = rawBase64.trim();
+      if (rawBase64.startsWith("data:")) {
+        const commaIdx = rawBase64.indexOf(",");
+        if (commaIdx > 0) {
+          const headerMime = rawBase64.slice(5, commaIdx).split(";")[0]?.trim();
+          if (headerMime) mimetype = headerMime;
+          rawBase64 = rawBase64.slice(commaIdx + 1);
+        }
+      }
+      const cleanBase64 = rawBase64.replace(/\s+/g, "");
+      if (!cleanBase64 || !mimetype.toLowerCase().startsWith("image/")) {
+        return null;
+      }
+
+      if (bucketReady) {
+        const fileBuffer = Buffer.from(cleanBase64, "base64");
+        if (fileBuffer.length > 100 && fileBuffer.length <= 8 * 1024 * 1024) {
+          const { error: upErr } = await supabaseAdmin.storage
+            .from(CHAT_MEDIA_BUCKET)
+            .upload(storagePath, fileBuffer, {
+              contentType: mimetype || "image/jpeg",
+              upsert: true,
+              cacheControl: "86400",
+            });
+          if (!upErr) {
+            const { data: pubData } = supabaseAdmin.storage.from(CHAT_MEDIA_BUCKET).getPublicUrl(storagePath);
+            if (pubData?.publicUrl) {
+              quotedHighResUrlCache.set(cacheKey, { url: pubData.publicUrl, ts: Date.now() });
+              return pubData.publicUrl;
+            }
+          }
+        }
+      }
+    } catch (err: any) {
+      if (timer) clearTimeout(timer);
+      const isTimeout = err?.name === "AbortError";
+      console.warn(
+        `[ChatStore] Fallback para thumbnail na mídia citada (stanzaId=${cleanStanzaId}):`,
+        isTimeout ? "timeout 4s" : (err?.message || err)
+      );
+    }
+
+    return null;
   }
 
   private async safeInsertChatMessage(
     rawPayload: Record<string, any>
   ): Promise<{ inserted: boolean; duplicate: boolean; error?: any }> {
+    const pendingQuoted: ChatMessageQuoted | null =
+      rawPayload?.metadata?.quoted && typeof rawPayload.metadata.quoted === "object"
+        ? rawPayload.metadata.quoted
+        : null;
     const attemptPayload = sanitizeChatMessagePayload(rawPayload);
     for (const missing of detectedMissingChatMessageCols) {
       delete attemptPayload[missing];
+    }
+
+    // Se a coluna 'metadata' já foi detectada como ausente neste banco, persiste o quoted
+    // na coluna JSONB 'reactions' existente como entrada sentinel {_kind: "__quoted__", quoted}
+    if (
+      pendingQuoted &&
+      detectedMissingChatMessageCols.has("metadata") &&
+      !detectedMissingChatMessageCols.has("reactions")
+    ) {
+      const currentReacts = Array.isArray(attemptPayload.reactions) ? [...attemptPayload.reactions] : [];
+      if (!currentReacts.some((r: any) => r?._kind === "__quoted__")) {
+        currentReacts.push({ _kind: "__quoted__", quoted: pendingQuoted });
+      }
+      attemptPayload.reactions = currentReacts;
     }
 
     for (let attempt = 0; attempt <= OPTIONAL_CHAT_MESSAGE_COLUMNS.length + 1; attempt++) {
@@ -1186,6 +1726,17 @@ class ChatStore {
             `[ChatStore] Coluna '${missingCol}' ausente em chat_messages (${error.code || "schema"}). Inserindo com fallback automático.`
           );
           delete attemptPayload[missingCol];
+          if (
+            missingCol === "metadata" &&
+            pendingQuoted &&
+            !detectedMissingChatMessageCols.has("reactions")
+          ) {
+            const currentReacts = Array.isArray(attemptPayload.reactions) ? [...attemptPayload.reactions] : [];
+            if (!currentReacts.some((r: any) => r?._kind === "__quoted__")) {
+              currentReacts.push({ _kind: "__quoted__", quoted: pendingQuoted });
+            }
+            attemptPayload.reactions = currentReacts;
+          }
           continue;
         }
 
@@ -1895,8 +2446,15 @@ class ChatStore {
       ? "Grupo WhatsApp"
       : (resolvedReadablePrivateName || phone || "Contato WhatsApp");
     
-    // Extração estruturada de Mídia e Texto (Evolution API v2)
-    const rawMsg = msg.message || msg.data?.message || msg.data || {};
+    // Extração estruturada de Mídia, Citação/Status e Texto (Evolution API v2 + wrappers Baileys)
+    const rawMsgEnvelope = msg.message || msg.data?.message || msg.data || {};
+    const rawMsg = unwrapMessageContent(rawMsgEnvelope);
+
+    // Captura contextInfo de qualquer tipo de mensagem (extendedTextMessage, imageMessage, videoMessage, etc.)
+    const extractedContextInfo = extractContextInfoFromMessage(rawMsg, msg);
+    const extractedQuotedBundle = extractQuotedDataFromContextInfo(extractedContextInfo);
+    const extractedQuoted: ChatMessageQuoted | null = extractedQuotedBundle?.quoted || null;
+    const unwrappedQuotedMsg: Record<string, any> | null = extractedQuotedBundle?.unwrappedQuotedMsg || null;
 
     // 0. Detecção imediata de Mensagem de Revogação / Exclusão (protocolMessage REVOKE ou stub REVOKE)
     const inlineProto = unwrapProtocolMessageInStore(msg);
@@ -1948,6 +2506,7 @@ class ChatStore {
 
     let extractedMediaType = "text";
     let extractedMediaUrl: string | undefined = undefined;
+    let fallbackInlineThumb: string | null = null;
     let text = "";
 
     // Helper para verificar se a URL é consumível diretamente pelo navegador sem headers/criptografia
@@ -1966,6 +2525,7 @@ class ChatStore {
       extractedMediaType = "image";
       const img = rawMsg.imageMessage || {};
       text = img.caption || msg.caption || msg.text || msg.body || "[Imagem]";
+      fallbackInlineThumb = normalizeJpegThumbnailToDataUri(img.jpegThumbnail);
       
       const rawMedia = img.base64 || msg.base64 || img.url || img.mediaUrl || msg.mediaUrl || msg.url || "";
       if (rawMedia && typeof rawMedia === "string") {
@@ -1977,6 +2537,36 @@ class ChatStore {
         } else if (isValidDirectMedia(rawMedia)) {
           extractedMediaUrl = rawMedia;
         }
+      }
+    } else if (rawMsg.productMessage || msg.messageType === "productMessage") {
+      const pm = rawMsg.productMessage || {};
+      const prod = pm.product && typeof pm.product === "object" ? pm.product : {};
+      const prodTitle = String(prod.title || pm.title || "").trim();
+      const prodDesc = String(prod.description || pm.body || "").trim();
+      const prodPrice = Number(prod.priceAmount1000);
+      const prodPriceText = Number.isFinite(prodPrice) && prodPrice > 0
+        ? `${prod.currencyCode || "R$"} ${(prodPrice / 1000).toFixed(2).replace(".", ",")}`
+        : "";
+      const prodParts = [prodTitle, prodPriceText, prodDesc].filter(Boolean);
+      text = prodParts.length > 0 ? prodParts.join(" — ") : "[Produto do Catálogo]";
+
+      const prodImg = prod.productImage || pm.productImage || {};
+      fallbackInlineThumb = normalizeJpegThumbnailToDataUri(prodImg.jpegThumbnail || pm.jpegThumbnail);
+      const rawMedia = prodImg.base64 || prodImg.url || msg.base64 || "";
+      if (rawMedia && typeof rawMedia === "string") {
+        if (rawMedia.startsWith("data:image/")) {
+          extractedMediaUrl = rawMedia;
+        } else if (!rawMedia.startsWith("http") && rawMedia.length > 50) {
+          const mime = prodImg.mimetype || "image/jpeg";
+          extractedMediaUrl = `data:${mime};base64,${rawMedia.replace(/\s/g, '')}`;
+        } else if (isValidDirectMedia(rawMedia)) {
+          extractedMediaUrl = rawMedia;
+        }
+      }
+      if (extractedMediaUrl || fallbackInlineThumb) {
+        extractedMediaType = "image";
+      } else {
+        extractedMediaType = "text";
       }
     } else if (rawMsg.audioMessage || msg.messageType === "audioMessage" || msg.type === "audio") {
       extractedMediaType = "audio";
@@ -1998,6 +2588,7 @@ class ChatStore {
       extractedMediaType = "video";
       const vid = rawMsg.videoMessage || {};
       text = vid.caption || "[Vídeo]";
+      fallbackInlineThumb = normalizeJpegThumbnailToDataUri(vid.jpegThumbnail);
       const rawMedia = vid.base64 || msg.base64 || vid.url || vid.mediaUrl || msg.mediaUrl || "";
       if (rawMedia && typeof rawMedia === "string") {
         if (rawMedia.startsWith("data:video/")) {
@@ -2012,7 +2603,7 @@ class ChatStore {
     } else if (rawMsg.documentMessage || msg.messageType === "documentMessage" || msg.type === "document") {
       extractedMediaType = "document";
       const doc = rawMsg.documentMessage || {};
-      text = doc.fileName || doc.title || "[Documento]";
+      text = doc.caption || doc.fileName || doc.title || "[Documento]";
       const rawMedia = doc.base64 || msg.base64 || doc.url || doc.mediaUrl || msg.mediaUrl || "";
       if (rawMedia && typeof rawMedia === "string") {
         if (rawMedia.startsWith("data:application/")) {
@@ -2028,6 +2619,7 @@ class ChatStore {
       extractedMediaType = "sticker";
       const stk = rawMsg.stickerMessage || {};
       text = "[Figurinha]";
+      fallbackInlineThumb = normalizeJpegThumbnailToDataUri(stk.jpegThumbnail || stk.pngThumbnail);
       const rawMedia = stk.base64 || msg.base64 || stk.url || stk.mediaUrl || msg.mediaUrl || "";
       if (rawMedia && typeof rawMedia === "string") {
         if (rawMedia.startsWith("data:image/")) {
@@ -2043,6 +2635,9 @@ class ChatStore {
       extractedMediaType = "text";
       text = rawMsg.conversation || 
              rawMsg.extendedTextMessage?.text || 
+             rawMsg.buttonsResponseMessage?.selectedDisplayText ||
+             rawMsg.listResponseMessage?.title ||
+             rawMsg.templateButtonReplyMessage?.selectedDisplayText ||
              msg.text || 
              msg.body || 
              "[Mensagem WhatsApp]";
@@ -2808,7 +3403,32 @@ class ChatStore {
           console.warn("[ChatStore] Aviso ao buscar mídia na Evolution API:", mediaErr.message);
         }
       }
+      // Fallback garantido para viewOnce/ephemeral/productMessage com miniatura embutida
+      if (!extractedMediaUrl && fallbackInlineThumb && (extractedMediaType === "image" || extractedMediaType === "sticker")) {
+        extractedMediaUrl = fallbackInlineThumb;
+      }
     }
+
+    // Alta resolução com cache por stanzaId para respostas a Status ou imagem citada (timeout curto 4s, mantendo thumbnail garantido)
+    if (extractedQuoted && unwrappedQuotedMsg && (extractedQuoted.quotedType === "image" || extractedQuoted.quotedType === "product")) {
+      const targetInstForQuoted = instanceName || instanceNameFromDb;
+      try {
+        const highResUrl = await this.resolveHighResQuotedImage({
+          storeId: cleanStoreId || storeId,
+          instanceName: targetInstForQuoted,
+          quoted: extractedQuoted,
+          unwrappedQuotedMsg,
+          conversationRemoteJid: remoteJid,
+        });
+        if (highResUrl) {
+          extractedQuoted.quotedImageUrl = highResUrl;
+        }
+      } catch (quotedErr: any) {
+        console.warn("[ChatStore] Aviso ao resolver imagem citada em alta resolução (usando thumbnail):", quotedErr?.message || quotedErr);
+      }
+    }
+
+    const messageMetadata = extractedQuoted ? { quoted: extractedQuoted } : undefined;
 
     const newMsg: ChatMessage = {
       id: msgId,
@@ -2825,13 +3445,14 @@ class ChatStore {
       reaction: null,
       reactions: [],
       is_private: false,
+      ...(extractedQuoted ? { quoted: extractedQuoted, metadata: messageMetadata } : {}),
       created_at: now
     };
 
     let insertedAsDuplicate = false;
     let messagePersisted = false;
     if (!isBotEcho) {
-      const msgInsertData = {
+      const msgInsertData: Record<string, any> = {
         id: msgId,
         conversation_id: convId,
         sender_type: senderType,
@@ -2841,6 +3462,7 @@ class ChatStore {
         remote_id: explicitMsgKey || rawMsgKey,
         message_ack: fromMe ? "SENT" : undefined,
         is_private: false,
+        ...(messageMetadata ? { metadata: messageMetadata } : {}),
         created_at: now
       };
 
@@ -3093,18 +3715,16 @@ class ChatStore {
       return null;
     }
 
-    // 2. Calcula a nova lista de reações
+    // 2. Calcula a nova lista de reações (preservando eventual entrada sentinel _kind === "__quoted__")
+    const splitDbReactions = splitReactionsAndQuotedSentinel(matchedDbMessage?.reactions);
+    const splitMemReactions = splitReactionsAndQuotedSentinel(matchedMemoryMsg?.reactions);
+    const preservedQuotedSentinel = splitDbReactions.quotedSentinel || splitMemReactions.quotedSentinel;
+
     let existingReactions: ChatMessageReaction[] = [];
-    if (matchedDbMessage?.reactions) {
-      if (Array.isArray(matchedDbMessage.reactions)) {
-        existingReactions = [...matchedDbMessage.reactions];
-      } else if (typeof matchedDbMessage.reactions === "string") {
-        try {
-          existingReactions = JSON.parse(matchedDbMessage.reactions);
-        } catch (_) {}
-      }
-    } else if (matchedMemoryMsg?.reactions && Array.isArray(matchedMemoryMsg.reactions)) {
-      existingReactions = [...matchedMemoryMsg.reactions];
+    if (splitDbReactions.realReactions.length > 0) {
+      existingReactions = [...splitDbReactions.realReactions];
+    } else if (splitMemReactions.realReactions.length > 0) {
+      existingReactions = [...splitMemReactions.realReactions];
     } else if (matchedDbMessage?.reaction) {
       existingReactions = [{ emoji: matchedDbMessage.reaction, fromMe: false, sender: "CUSTOMER", created_at: new Date().toISOString() }];
     } else if (matchedMemoryMsg?.reaction) {
@@ -3128,6 +3748,9 @@ class ChatStore {
     }
 
     const finalReaction = existingReactions.length > 0 ? existingReactions[existingReactions.length - 1].emoji : null;
+    const reactionsPayloadForDb: any[] = preservedQuotedSentinel
+      ? [...existingReactions, preservedQuotedSentinel]
+      : existingReactions;
 
     console.log(`[ChatStore] [REACTION] Reação atualizada: "${finalReaction}" | Total reações: ${existingReactions.length} | Alvo: ${targetMessageId}`);
 
@@ -3138,7 +3761,7 @@ class ChatStore {
           .from("chat_messages")
           .update({
             reaction: finalReaction,
-            reactions: existingReactions
+            reactions: reactionsPayloadForDb
           })
           .eq("id", targetMessageId);
 
@@ -3160,7 +3783,7 @@ class ChatStore {
       matchedMemoryMsg.reactions = existingReactions;
     } else if (matchedDbMessage) {
       const memoryObj: ChatMessage = {
-        ...matchedDbMessage,
+        ...this.formatDbMessageRow(matchedDbMessage),
         reaction: finalReaction,
         reactions: existingReactions
       };
@@ -3283,17 +3906,10 @@ class ChatStore {
         });
       }
 
-      // 3. Atualiza localmente no banco e memória
-      let existingReactions: ChatMessageReaction[] = [];
-      if (msgToReact.reactions) {
-        if (Array.isArray(msgToReact.reactions)) {
-          existingReactions = [...msgToReact.reactions];
-        } else if (typeof msgToReact.reactions === "string") {
-          try {
-            existingReactions = JSON.parse(msgToReact.reactions);
-          } catch (_) {}
-        }
-      } else if (msgToReact.reaction) {
+      // 3. Atualiza localmente no banco e memória (preservando sentinel _kind === "__quoted__" se existir)
+      const splitTargetReactions = splitReactionsAndQuotedSentinel(msgToReact.reactions);
+      let existingReactions: ChatMessageReaction[] = [...splitTargetReactions.realReactions];
+      if (existingReactions.length === 0 && msgToReact.reaction) {
         existingReactions = [{ emoji: msgToReact.reaction, fromMe: false, sender: "CUSTOMER", created_at: new Date().toISOString() }];
       }
 
@@ -3312,13 +3928,16 @@ class ChatStore {
       }
 
       const finalReaction = existingReactions.length > 0 ? existingReactions[existingReactions.length - 1].emoji : null;
+      const reactionsPayloadForDb: any[] = splitTargetReactions.quotedSentinel
+        ? [...existingReactions, splitTargetReactions.quotedSentinel]
+        : existingReactions;
 
       try {
         const { error: updateErr } = await supabaseAdmin
           .from("chat_messages")
           .update({
             reaction: finalReaction,
-            reactions: existingReactions
+            reactions: reactionsPayloadForDb
           })
           .eq("id", messageId);
 
@@ -3340,7 +3959,7 @@ class ChatStore {
       this.saveToFile();
 
       const updatedMsg: ChatMessage = {
-        ...msgToReact,
+        ...this.formatDbMessageRow(msgToReact),
         reaction: finalReaction,
         reactions: existingReactions
       };
