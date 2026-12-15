@@ -4894,12 +4894,14 @@ const App: React.FC = () => {
   const isDeliverer = session.role === "entregador";
   const isChatWorkspace =
     view === ViewMode.ADMIN_PHARMACY &&
-    adminTab === "chat" &&
+    !isDeliveryManagerUser &&
+    !isCourierUser &&
+    (adminTab === "chat" || isChatOnlyUser) &&
     Boolean(currentTenant?.isChatEnabled);
 
   return (
     <>
-      <div className={isChatWorkspace ? "h-[100dvh] overflow-hidden flex flex-col bg-[#fcfdfe]" : "min-h-screen bg-[#fcfdfe]"}>
+      <div className={isChatWorkspace ? "h-screen h-[100dvh] max-h-[100dvh] overflow-hidden overscroll-none flex flex-col bg-[#fcfdfe]" : "min-h-screen bg-[#fcfdfe]"}>
         <Toaster position="top-right" richColors />
         {view !== ViewMode.LOGIN && view !== ViewMode.CATALOG && (
           <Navbar
@@ -5263,7 +5265,7 @@ const App: React.FC = () => {
             ? "max-w-full px-0 py-0"
             : view === ViewMode.ADMIN_PHARMACY
             ? isChatWorkspace
-              ? "max-w-full px-1 sm:px-2 lg:px-3 py-1 md:py-1.5 flex-1 min-h-0 overflow-hidden"
+              ? "max-w-full px-0 sm:px-2 lg:px-3 py-0 md:py-1.5 flex-1 min-h-0 overflow-hidden"
               : "max-w-[1920px] px-4 sm:px-6 lg:px-8 py-10"
             : "max-w-7xl px-4 sm:px-6 lg:px-8 py-10"
         } mx-auto ${

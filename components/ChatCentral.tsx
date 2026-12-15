@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
-import { Search, Send, FileText, Image as ImageIcon, Paperclip, User, Users, Clock, ShoppingBag, ShoppingCart, CreditCard, MessageSquare, Lock, AlertCircle, RefreshCw, RotateCcw, Smartphone, ChevronLeft, ChevronDown, ChevronUp, Info, BarChart2, CheckCircle2, UserPlus, Inbox, MoreVertical, Kanban, LayoutList, Columns, QrCode, Pill, Sparkles, Calendar, X, Download, Smile, Trash2, BellRing, Copy, SlidersHorizontal, Sun, Moon, CheckCheck } from 'lucide-react';
+import { Search, Send, FileText, Image as ImageIcon, Paperclip, User, Users, Clock, ShoppingBag, ShoppingCart, CreditCard, MessageSquare, Lock, AlertCircle, RefreshCw, RotateCcw, Smartphone, ChevronLeft, ChevronDown, ChevronUp, Info, BarChart2, CheckCircle2, UserPlus, Inbox, MoreVertical, Kanban, LayoutList, Columns, QrCode, Pill, Sparkles, Calendar, X, Download, Smile, Trash2, BellRing, Copy, SlidersHorizontal, Sun, Moon, CheckCheck, MapPin, ExternalLink } from 'lucide-react';
 import { toast } from 'sonner';
 import { ChatTransferModal } from './ChatTransferModal';
 import { AiChatCopilot } from './AiChatCopilot';
@@ -353,9 +353,7 @@ const normalizeMsgTextForDedup = (val: any): string =>
     .trim()
     .replace(/\s+/g, ' ');
 
-const renderWhatsAppFormattedText = (text: any): React.ReactNode => {
-  if (text === null || text === undefined) return '';
-  const str = String(text);
+const renderWhatsAppBoldSegment = (str: string, keyPrefix: string): React.ReactNode => {
   if (!str.includes('*')) return str;
 
   const regex = /\*\*([^*\n]+)\*\*|\*([^\s*\n](?:[^*\n]*[^\s*\n])?)\*/g;
@@ -370,7 +368,7 @@ const renderWhatsAppFormattedText = (text: any): React.ReactNode => {
     }
     const boldContent = match[1] ?? match[2] ?? '';
     parts.push(
-      <strong key={`wa-b-${keyIdx++}`} className="font-bold">
+      <strong key={`${keyPrefix}-b-${keyIdx++}`} className="font-bold">
         {boldContent}
       </strong>
     );
@@ -384,12 +382,165 @@ const renderWhatsAppFormattedText = (text: any): React.ReactNode => {
   return parts.length > 0 ? parts : str;
 };
 
+const renderWhatsAppFormattedText = (text: any): React.ReactNode => {
+  if (text === null || text === undefined) return '';
+  const str = String(text);
+  const urlRegex = /(https?:\/\/[^\s<]+)/gi;
+  if (!urlRegex.test(str)) {
+    return renderWhatsAppBoldSegment(str, 'wa');
+  }
+  urlRegex.lastIndex = 0;
+
+  const parts: React.ReactNode[] = [];
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  let idx = 0;
+
+  while ((match = urlRegex.exec(str)) !== null) {
+    if (match.index > lastIndex) {
+      parts.push(
+        <React.Fragment key={`wa-txt-${idx++}`}>
+          {renderWhatsAppBoldSegment(str.slice(lastIndex, match.index), `wa-${idx}`)}
+        </React.Fragment>
+      );
+    }
+
+    let rawUrl = match[0];
+    let trailing = '';
+    while (rawUrl.length > 0 && /[.,;!?)}\]]$/.test(rawUrl)) {
+      trailing = rawUrl.slice(-1) + trailing;
+      rawUrl = rawUrl.slice(0, -1);
+    }
+
+    const isGoogleMaps = /^https?:\/\/(?:www\.)?(?:google\.com\/maps|maps\.google\.com|maps\.app\.goo\.gl)/i.test(rawUrl);
+    parts.push(
+      <a
+        key={`wa-url-${idx++}`}
+        href={rawUrl}
+        target="_blank"
+        rel="noopener noreferrer"
+        onClick={(e) => e.stopPropagation()}
+        className={
+          isGoogleMaps
+            ? 'inline-flex items-center gap-1 font-semibold underline decoration-emerald-500/70 underline-offset-2 text-emerald-700 dark:text-emerald-300 hover:opacity-85 break-all'
+            : 'underline underline-offset-2 text-emerald-700 dark:text-[#53bdeb] hover:opacity-85 break-all'
+        }
+      >
+        {isGoogleMaps ? (
+          <>
+            <span>Abrir no Google Maps</span>
+            <ExternalLink className="w-3 h-3 inline shrink-0" />
+          </>
+        ) : (
+          rawUrl
+        )}
+      </a>
+    );
+
+    if (trailing) {
+      parts.push(trailing);
+    }
+
+    lastIndex = urlRegex.lastIndex;
+  }
+
+  if (lastIndex < str.length) {
+    parts.push(
+      <React.Fragment key={`wa-tail-${idx++}`}>
+        {renderWhatsAppBoldSegment(str.slice(lastIndex), `wa-tail-${idx}`)}
+      </React.Fragment>
+    );
+  }
+
+  return parts.length > 0 ? parts : str;
+};
+
 const isMsgDeleted = (msg: any): boolean =>
   Boolean(
     msg?.is_deleted === true ||
     msg?.content === '🚫 Mensagem apagada' ||
+    msg?.content === 'Mensagem apagada' ||
     msg?.content === '🚫 Nota interna apagada'
   );
+
+const parseEditedMessageContent = (rawContent: any): { text: string; isEdited: boolean } => {
+  const str = rawContent === null || rawContent === undefined ? '' : String(rawContent);
+  if (/\s*\(editada\)\s*$/i.test(str)) {
+    return {
+      text: str.replace(/\s*\(editada\)\s*$/i, '').trimEnd(),
+      isEdited: true,
+    };
+  }
+  return { text: str, isEdited: false };
+};
+
+const extractLocationDisplay = (
+  text: string
+): { isLive: boolean; title: string; details: string[]; mapsUrl: string } | null => {
+  const trimmed = text.trim();
+  if (!/^(?:📍\s*)?Localização/i.test(trimmed)) return null;
+  const mapsMatch = trimmed.match(/https?:\/\/(?:www\.)?google\.com\/maps\?[^\s]+/i);
+  if (!mapsMatch) return null;
+  const mapsUrl = mapsMatch[0];
+  const lines = trimmed
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l && l !== mapsUrl);
+  const firstLine = lines[0] || '';
+  const isLive = /tempo real/i.test(firstLine);
+  const cleanedFirst = firstLine
+    .replace(/^📍\s*/i, '')
+    .replace(/^Localização(?:\s+em tempo real)?\s*:?\s*/i, '')
+    .trim();
+  const details = [
+    ...(cleanedFirst ? [cleanedFirst] : []),
+    ...lines.slice(1),
+  ];
+  return {
+    isLive,
+    title: isLive ? 'Localização em tempo real' : 'Localização compartilhada',
+    details,
+    mapsUrl,
+  };
+};
+
+const extractSharedContactsDisplay = (
+  text: string
+): { entries: { name: string; phone?: string }[] } | null => {
+  const trimmed = text.trim();
+  const singleMatch = trimmed.match(/^(?:👤\s*)?Contato compartilhado:\s*(.+)$/i);
+  if (singleMatch) {
+    const body = singleMatch[1].trim();
+    const parts = body.split(/\s+—\s+|\s+-\s+/);
+    return {
+      entries: [
+        {
+          name: parts[0]?.trim() || body,
+          phone: parts.slice(1).join(' — ').trim() || undefined,
+        },
+      ],
+    };
+  }
+  if (/^(?:👤\s*)?Contatos compartilhados:/i.test(trimmed)) {
+    const lines = trimmed
+      .split(/\r?\n/)
+      .slice(1)
+      .map((l) => l.replace(/^[•\-*]\s*/, '').trim())
+      .filter(Boolean);
+    if (lines.length > 0) {
+      return {
+        entries: lines.map((line) => {
+          const parts = line.split(/\s+—\s+|\s+-\s+/);
+          return {
+            name: parts[0]?.trim() || line,
+            phone: parts.slice(1).join(' — ').trim() || undefined,
+          };
+        }),
+      };
+    }
+  }
+  return null;
+};
 
 interface ChatQuotedInfo {
   isStatus?: boolean;
@@ -2434,7 +2585,30 @@ export const ChatCentral = ({
     }
   };
 
-  const scrollMessagesToBottom = (smooth = true) => {
+  // Trava o scroll da janela externa enquanto a Central de Atendimento estiver montada (impede arraste da página no Android/iOS Chrome)
+  useEffect(() => {
+    if (typeof document === 'undefined' || typeof window === 'undefined') return;
+    const html = document.documentElement;
+    const body = document.body;
+    const prevHtmlOverscrollY = html.style.overscrollBehaviorY;
+    const prevBodyOverflow = body.style.overflow;
+    const prevBodyOverscrollY = body.style.overscrollBehaviorY;
+
+    html.style.overscrollBehaviorY = 'none';
+    body.style.overflow = 'hidden';
+    body.style.overscrollBehaviorY = 'none';
+    if (window.scrollY > 0) {
+      window.scrollTo(0, 0);
+    }
+
+    return () => {
+      html.style.overscrollBehaviorY = prevHtmlOverscrollY;
+      body.style.overflow = prevBodyOverflow;
+      body.style.overscrollBehaviorY = prevBodyOverscrollY;
+    };
+  }, []);
+
+  const scrollMessagesToBottom = (smooth = false) => {
     const container = messagesContainerRef.current;
     if (!container) return;
     isNearBottomRef.current = true;
@@ -2443,6 +2617,9 @@ export const ChatCentral = ({
       container.scrollTo({ top: container.scrollHeight, behavior: 'smooth' });
     } else {
       container.scrollTop = container.scrollHeight;
+    }
+    if (typeof window !== 'undefined' && window.scrollY > 0) {
+      window.scrollTo(0, 0);
     }
   };
 
@@ -2471,6 +2648,9 @@ export const ChatCentral = ({
           container.scrollTop = container.scrollHeight;
           isNearBottomRef.current = true;
           setShowNewMessageJumpBtn(false);
+          if (typeof window !== 'undefined' && window.scrollY > 0) {
+            window.scrollTo(0, 0);
+          }
         }
       });
       scrolledInitialConvIdRef.current = convId;
@@ -2491,13 +2671,12 @@ export const ChatCentral = ({
         requestAnimationFrame(() => {
           const container = messagesContainerRef.current;
           if (container && selectedChatIdRef.current === convId) {
-            if (typeof container.scrollTo === 'function') {
-              container.scrollTo({ top: container.scrollHeight, behavior: 'smooth' });
-            } else {
-              container.scrollTop = container.scrollHeight;
-            }
+            container.scrollTop = container.scrollHeight;
             isNearBottomRef.current = true;
             setShowNewMessageJumpBtn(false);
+            if (typeof window !== 'undefined' && window.scrollY > 0) {
+              window.scrollTo(0, 0);
+            }
           }
         });
       } else {
@@ -4928,7 +5107,7 @@ export const ChatCentral = ({
 
   return (
     <div
-      className={`flex flex-col flex-1 min-h-0 h-full max-h-[calc(100vh-56px)] md:rounded-xl md:shadow-lg overflow-hidden border-0 md:border relative ${
+      className={`flex flex-col flex-1 min-h-0 h-full max-h-full md:rounded-xl md:shadow-lg overflow-hidden border-0 md:border relative ${
         isDarkTheme ? 'bg-[#111b21] md:border-[#222d34]' : 'bg-white md:border-gray-200'
       }`}
     >
@@ -5051,7 +5230,7 @@ export const ChatCentral = ({
           <div
             className={`${
               activeView === 'LIST' ? 'flex' : 'hidden'
-            } md:flex w-full md:w-[290px] lg:w-[320px] xl:w-[340px] shrink-0 h-full min-h-0 border-r flex-col absolute inset-0 md:relative z-20 ${
+            } md:flex w-full md:w-[290px] lg:w-[320px] xl:w-[340px] shrink-0 h-full min-h-0 overflow-hidden border-r flex-col absolute inset-0 md:relative z-20 ${
               isDarkTheme
                 ? 'bg-[#111b21] border-[#222d34]'
                 : 'bg-white border-gray-200'
@@ -5402,7 +5581,7 @@ export const ChatCentral = ({
             </div>
 
             {/* Lista de Contatos Estilo WhatsApp Web (~64px por item, sem rolagem horizontal) */}
-            <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden divide-y divide-transparent">
+            <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-y-contain divide-y divide-transparent">
               {displayedConversations.length === 0 && (
                 <div className="flex flex-col items-center justify-center h-full text-gray-400 p-6 text-center space-y-2">
                   <MessageSquare size={36} className="opacity-30" />
@@ -5660,7 +5839,7 @@ export const ChatCentral = ({
           <div
             className={`${
               activeView === 'CHAT' ? 'flex' : 'hidden'
-            } md:flex w-full md:flex-1 md:min-w-0 h-full min-h-0 flex-col absolute inset-0 md:relative z-10 ${
+            } md:flex w-full md:flex-1 md:min-w-0 h-full min-h-0 overflow-hidden flex-col absolute inset-0 md:relative z-10 ${
               isDarkTheme ? 'bg-[#0b141a]' : 'bg-[#efeae2]'
             }`}
           >
@@ -6160,7 +6339,7 @@ export const ChatCentral = ({
                 )}
 
                 {/* Messages Container: Sem rolagem horizontal, fundo com padrão sutil do WhatsApp Web */}
-                <div className="relative flex-1 min-h-0 flex flex-col">
+                <div className="relative flex-1 min-h-0 flex flex-col overflow-hidden">
                 <div
                   ref={messagesContainerRef}
                   onScroll={handleMessagesScroll}
@@ -6169,7 +6348,7 @@ export const ChatCentral = ({
                       ? WA_BG_PATTERN_DARK
                       : WA_BG_PATTERN_LIGHT,
                   }}
-                  className={`flex-1 min-h-0 overflow-y-auto overflow-x-hidden px-3 md:px-6 py-3 space-y-2 ${
+                  className={`flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-y-contain px-3 md:px-6 py-3 space-y-2 ${
                     isDarkTheme ? 'bg-[#0b141a]' : 'bg-[#efeae2]'
                   }`}
                 >
@@ -6387,6 +6566,15 @@ export const ChatCentral = ({
                     );
 
                     const isCustomer = msg.sender_type === 'CUSTOMER';
+                    const { text: displayTextContent, isEdited: isEditedMsg } =
+                      parseEditedMessageContent(msg.content);
+                    const locationDisplay = !deleted
+                      ? extractLocationDisplay(displayTextContent)
+                      : null;
+                    const sharedContactsDisplay =
+                      !deleted && !locationDisplay
+                        ? extractSharedContactsDisplay(displayTextContent)
+                        : null;
 
                     return (
                       <React.Fragment key={`${msg.id || 'msg'}_${index}`}>
@@ -6562,9 +6750,9 @@ export const ChatCentral = ({
                                     }
                                   }}
                                 />
-                                {msg.content && msg.content !== '[Imagem]' && msg.content !== '[Figurinha]' && (
+                                {displayTextContent && displayTextContent !== '[Imagem]' && displayTextContent !== '[Figurinha]' && (
                                   <p className="text-[13.5px] leading-snug mt-1.5 whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
-                                    {renderWhatsAppFormattedText(msg.content)}
+                                    {renderWhatsAppFormattedText(displayTextContent)}
                                   </p>
                                 )}
                               </div>
@@ -6614,9 +6802,9 @@ export const ChatCentral = ({
                                     }
                                   }}
                                 />
-                                {msg.content && msg.content !== '[Vídeo]' && msg.content !== '[Video]' && (
+                                {displayTextContent && displayTextContent !== '[Vídeo]' && displayTextContent !== '[Video]' && (
                                   <p className="text-[13.5px] leading-snug mt-1.5 whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
-                                    {renderWhatsAppFormattedText(msg.content)}
+                                    {renderWhatsAppFormattedText(displayTextContent)}
                                   </p>
                                 )}
                               </div>
@@ -6655,9 +6843,100 @@ export const ChatCentral = ({
                                 <FileText className="w-4 h-4 text-[#00a884] shrink-0" />
                               )
                             )
+                          ) : locationDisplay ? (
+                            <div
+                              className={`my-0.5 rounded-lg border p-2.5 space-y-1.5 ${
+                                isDarkTheme
+                                  ? 'bg-black/20 border-white/10'
+                                  : 'bg-black/[0.04] border-black/10'
+                              }`}
+                            >
+                              <div className="flex items-start gap-2">
+                                <div className="w-8 h-8 rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0 mt-0.5">
+                                  <MapPin className="w-4 h-4" />
+                                </div>
+                                <div className="min-w-0 flex-1 space-y-0.5">
+                                  <p className="text-[12.5px] font-bold leading-snug">
+                                    {locationDisplay.title}
+                                  </p>
+                                  {locationDisplay.details.map((detailLine, idxLine) => (
+                                    <p
+                                      key={idxLine}
+                                      className={`text-[12px] leading-snug break-words [overflow-wrap:anywhere] ${
+                                        isDarkTheme ? 'text-[#aebac1]' : 'text-gray-700'
+                                      }`}
+                                    >
+                                      {renderWhatsAppFormattedText(detailLine)}
+                                    </p>
+                                  ))}
+                                </div>
+                              </div>
+                              <a
+                                href={locationDisplay.mapsUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                onClick={(e) => e.stopPropagation()}
+                                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11.5px] font-bold transition-colors ${
+                                  isDarkTheme
+                                    ? 'bg-[#00a884]/20 text-[#06cf9c] hover:bg-[#00a884]/30'
+                                    : 'bg-emerald-600 text-white hover:bg-emerald-700'
+                                }`}
+                              >
+                                <MapPin className="w-3.5 h-3.5 shrink-0" />
+                                <span>Abrir no Google Maps</span>
+                                <ExternalLink className="w-3 h-3 shrink-0" />
+                              </a>
+                            </div>
+                          ) : sharedContactsDisplay ? (
+                            <div
+                              className={`my-0.5 rounded-lg border p-2.5 space-y-2 ${
+                                isDarkTheme
+                                  ? 'bg-black/20 border-white/10'
+                                  : 'bg-black/[0.04] border-black/10'
+                              }`}
+                            >
+                              <p
+                                className={`text-[10.5px] font-bold uppercase tracking-wide ${
+                                  isDarkTheme ? 'text-[#8696a0]' : 'text-gray-500'
+                                }`}
+                              >
+                                {sharedContactsDisplay.entries.length > 1
+                                  ? 'Contatos compartilhados'
+                                  : 'Contato compartilhado'}
+                              </p>
+                              <div className="space-y-1.5">
+                                {sharedContactsDisplay.entries.map((entry, entryIdx) => (
+                                  <div key={entryIdx} className="flex items-center gap-2 min-w-0">
+                                    <div
+                                      className={`w-8 h-8 rounded-full flex items-center justify-center shrink-0 ${
+                                        isDarkTheme
+                                          ? 'bg-[#2a3942] text-[#aebac1]'
+                                          : 'bg-emerald-100 text-emerald-700'
+                                      }`}
+                                    >
+                                      <User className="w-4 h-4" />
+                                    </div>
+                                    <div className="min-w-0 flex-1">
+                                      <p className="text-[13px] font-bold leading-tight truncate">
+                                        {entry.name}
+                                      </p>
+                                      {entry.phone && (
+                                        <p
+                                          className={`text-[12px] leading-tight truncate ${
+                                            isDarkTheme ? 'text-[#aebac1]' : 'text-gray-600'
+                                          }`}
+                                        >
+                                          {entry.phone}
+                                        </p>
+                                      )}
+                                    </div>
+                                  </div>
+                                ))}
+                              </div>
+                            </div>
                           ) : (
                             <p className="text-[13.5px] leading-snug whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
-                              {renderWhatsAppFormattedText(msg.content)}
+                              {renderWhatsAppFormattedText(displayTextContent)}
                             </p>
                           )}
 
@@ -6670,6 +6949,15 @@ export const ChatCentral = ({
                                 }`}
                               >
                                 Enviando...
+                              </span>
+                            )}
+                            {!deleted && isEditedMsg && (
+                              <span
+                                className={`text-[10px] italic leading-none ${
+                                  isDarkTheme ? 'text-[#8696a0]' : 'text-[#667781]'
+                                }`}
+                              >
+                                Editada
                               </span>
                             )}
                             <span

@@ -288,10 +288,21 @@ let chatMediaBucketVerified = false;
 const quotedHighResUrlCache = new Map<string, { url: string; ts: number }>();
 const QUOTED_HIGHRES_CACHE_TTL_MS = 12 * 60 * 60 * 1000;
 
+const AUXILIARY_MESSAGE_KEYS = new Set([
+  "messageContextInfo",
+  "senderKeyDistributionMessage",
+  "deviceListMetadata",
+  "deviceListMetadataVersion",
+]);
+
 export function unwrapMessageContent(msg: any): Record<string, any> {
   if (!msg || typeof msg !== "object") return {};
   let cur: any = msg;
-  for (let depth = 0; depth < 8 && cur && typeof cur === "object"; depth++) {
+  for (let depth = 0; depth < 10 && cur && typeof cur === "object"; depth++) {
+    if (cur.deviceSentMessage?.message && typeof cur.deviceSentMessage.message === "object") {
+      cur = cur.deviceSentMessage.message;
+      continue;
+    }
     if (cur.ephemeralMessage?.message && typeof cur.ephemeralMessage.message === "object") {
       cur = cur.ephemeralMessage.message;
       continue;
@@ -312,6 +323,22 @@ export function unwrapMessageContent(msg: any): Record<string, any> {
       cur = cur.documentWithCaptionMessage.message;
       continue;
     }
+    if (cur.associatedChildMessage?.message && typeof cur.associatedChildMessage.message === "object") {
+      cur = cur.associatedChildMessage.message;
+      continue;
+    }
+    if (cur.groupStatusMessage?.message && typeof cur.groupStatusMessage.message === "object") {
+      cur = cur.groupStatusMessage.message;
+      continue;
+    }
+    if (cur.groupStatusMessageV2?.message && typeof cur.groupStatusMessageV2.message === "object") {
+      cur = cur.groupStatusMessageV2.message;
+      continue;
+    }
+    if (cur.botInvokeMessage?.message && typeof cur.botInvokeMessage.message === "object") {
+      cur = cur.botInvokeMessage.message;
+      continue;
+    }
     if (cur.editedMessage?.message && typeof cur.editedMessage.message === "object") {
       const innerEdited = cur.editedMessage.message;
       if (innerEdited.protocolMessage?.editedMessage && typeof innerEdited.protocolMessage.editedMessage === "object") {
@@ -324,6 +351,251 @@ export function unwrapMessageContent(msg: any): Record<string, any> {
     break;
   }
   return cur && typeof cur === "object" ? cur : {};
+}
+
+function getMeaningfulMessageKeys(unwrapped: Record<string, any>): string[] {
+  if (!unwrapped || typeof unwrapped !== "object") return [];
+  return Object.keys(unwrapped).filter(
+    (k) => !AUXILIARY_MESSAGE_KEYS.has(k) && unwrapped[k] !== undefined && unwrapped[k] !== null
+  );
+}
+
+function extractPhoneFromVcard(vcard?: string | null): string {
+  const raw = String(vcard || "");
+  if (!raw) return "";
+  const waidMatch = raw.match(/waid=(\d{8,15})/i);
+  if (waidMatch?.[1]) return waidMatch[1];
+  const telMatch = raw.match(/^TEL[^:]*:([^\r\n]+)/im);
+  if (telMatch?.[1]) {
+    return telMatch[1].trim();
+  }
+  return "";
+}
+
+function extractStructuredTextFromUnwrappedMessage(unwrapped: Record<string, any>): string | null {
+  if (!unwrapped || typeof unwrapped !== "object") return null;
+
+  // Texto direto / estendido
+  if (typeof unwrapped.conversation === "string" && unwrapped.conversation.trim()) {
+    return unwrapped.conversation.trim();
+  }
+  if (typeof unwrapped.extendedTextMessage?.text === "string" && unwrapped.extendedTextMessage.text.trim()) {
+    return unwrapped.extendedTextMessage.text.trim();
+  }
+
+  // Localização e localização em tempo real
+  if (unwrapped.locationMessage && typeof unwrapped.locationMessage === "object") {
+    const loc = unwrapped.locationMessage;
+    const lat = loc.degreesLatitude;
+    const lng = loc.degreesLongitude;
+    const name = String(loc.name || "").trim();
+    const address = String(loc.address || "").trim();
+    const comment = String(loc.comment || loc.caption || "").trim();
+    const hasCoords = typeof lat === "number" && typeof lng === "number" && Number.isFinite(lat) && Number.isFinite(lng);
+    const lines: string[] = ["📍 Localização compartilhada"];
+    const placeLine = [name, address].filter(Boolean).join(" — ");
+    if (placeLine) lines.push(placeLine);
+    if (comment) lines.push(comment);
+    if (hasCoords) {
+      lines.push(`https://www.google.com/maps?q=${lat},${lng}`);
+    }
+    return lines.join("\n");
+  }
+  if (unwrapped.liveLocationMessage && typeof unwrapped.liveLocationMessage === "object") {
+    const loc = unwrapped.liveLocationMessage;
+    const lat = loc.degreesLatitude;
+    const lng = loc.degreesLongitude;
+    const comment = String(loc.caption || loc.comment || "").trim();
+    const hasCoords = typeof lat === "number" && typeof lng === "number" && Number.isFinite(lat) && Number.isFinite(lng);
+    const lines: string[] = ["📍 Localização em tempo real"];
+    if (comment) lines.push(comment);
+    if (hasCoords) {
+      lines.push(`https://www.google.com/maps?q=${lat},${lng}`);
+    }
+    return lines.join("\n");
+  }
+
+  // Contato único e lista de contatos
+  if (unwrapped.contactMessage && typeof unwrapped.contactMessage === "object") {
+    const ct = unwrapped.contactMessage;
+    const displayName = String(ct.displayName || "").trim() || "Contato";
+    const phone = extractPhoneFromVcard(ct.vcard);
+    return `Contato compartilhado: ${displayName}${phone ? ` — ${phone}` : ""}`;
+  }
+  if (unwrapped.contactsArrayMessage && typeof unwrapped.contactsArrayMessage === "object") {
+    const arr = Array.isArray(unwrapped.contactsArrayMessage.contacts) ? unwrapped.contactsArrayMessage.contacts : [];
+    const formatted = arr
+      .slice(0, 10)
+      .map((ct: any) => {
+        const displayName = String(ct?.displayName || "").trim() || "Contato";
+        const phone = extractPhoneFromVcard(ct?.vcard);
+        return `${displayName}${phone ? ` — ${phone}` : ""}`;
+      })
+      .filter(Boolean);
+    if (formatted.length === 1) {
+      return `Contato compartilhado: ${formatted[0]}`;
+    }
+    if (formatted.length > 1) {
+      return `Contatos compartilhados:\n${formatted.map((c: string) => `• ${c}`).join("\n")}`;
+    }
+    return `Contato compartilhado: ${String(unwrapped.contactsArrayMessage.displayName || "Contatos")}`;
+  }
+
+  // Mensagens interativas, botões, templates e listas
+  if (unwrapped.interactiveMessage && typeof unwrapped.interactiveMessage === "object") {
+    const im = unwrapped.interactiveMessage;
+    const headerTitle = String(im.header?.title || im.header?.subtitle || "").trim();
+    const bodyText = String(im.body?.text || "").trim();
+    const footerText = String(im.footer?.text || "").trim();
+    const parts = [headerTitle, bodyText, footerText].filter(Boolean);
+    if (parts.length > 0) return parts.join("\n");
+    const buttons = im.nativeFlowMessage?.buttons;
+    if (Array.isArray(buttons) && buttons.length > 0) {
+      const btnLabels = buttons
+        .map((b: any) => {
+          if (b?.name) return String(b.name);
+          if (typeof b?.buttonParamsJson === "string") {
+            try {
+              const parsed = JSON.parse(b.buttonParamsJson);
+              return String(parsed?.display_text || parsed?.title || "").trim();
+            } catch {
+              return "";
+            }
+          }
+          return "";
+        })
+        .filter(Boolean);
+      if (btnLabels.length > 0) return btnLabels.join(" • ");
+    }
+    return "Mensagem interativa";
+  }
+  if (unwrapped.buttonsMessage && typeof unwrapped.buttonsMessage === "object") {
+    const bm = unwrapped.buttonsMessage;
+    const parts = [
+      String(bm.contentText || "").trim(),
+      String(bm.footerText || "").trim(),
+    ].filter(Boolean);
+    if (parts.length > 0) return parts.join("\n");
+    const btnTexts = Array.isArray(bm.buttons)
+      ? bm.buttons.map((b: any) => String(b?.buttonText?.displayText || "").trim()).filter(Boolean)
+      : [];
+    if (btnTexts.length > 0) return btnTexts.join(" • ");
+  }
+  if (unwrapped.templateMessage && typeof unwrapped.templateMessage === "object") {
+    const tm = unwrapped.templateMessage;
+    const hydrated = tm.hydratedTemplate || tm.hydratedFourRowTemplate || tm.fourRowTemplate || {};
+    const parts = [
+      String(hydrated.hydratedTitleText || hydrated.title || "").trim(),
+      String(hydrated.hydratedContentText || hydrated.content || "").trim(),
+      String(hydrated.hydratedFooterText || hydrated.footer || "").trim(),
+    ].filter(Boolean);
+    if (parts.length > 0) return parts.join("\n");
+  }
+  if (unwrapped.listMessage && typeof unwrapped.listMessage === "object") {
+    const lm = unwrapped.listMessage;
+    const parts = [
+      String(lm.title || "").trim(),
+      String(lm.description || "").trim(),
+      String(lm.buttonText || "").trim(),
+      String(lm.footerText || "").trim(),
+    ].filter(Boolean);
+    if (parts.length > 0) return parts.join("\n");
+  }
+  if (unwrapped.buttonsResponseMessage && typeof unwrapped.buttonsResponseMessage === "object") {
+    const br = unwrapped.buttonsResponseMessage;
+    const label = String(br.selectedDisplayText || br.selectedButtonId || "").trim();
+    if (label) return label;
+  }
+  if (unwrapped.listResponseMessage && typeof unwrapped.listResponseMessage === "object") {
+    const lr = unwrapped.listResponseMessage;
+    const parts = [
+      String(lr.title || "").trim(),
+      String(lr.description || "").trim(),
+    ].filter(Boolean);
+    if (parts.length > 0) return parts.join(" — ");
+    const rowId = String(lr.singleSelectReply?.selectedRowId || "").trim();
+    if (rowId) return rowId;
+  }
+  if (unwrapped.templateButtonReplyMessage && typeof unwrapped.templateButtonReplyMessage === "object") {
+    const tr = unwrapped.templateButtonReplyMessage;
+    const label = String(tr.selectedDisplayText || tr.selectedId || "").trim();
+    if (label) return label;
+  }
+  if (unwrapped.interactiveResponseMessage && typeof unwrapped.interactiveResponseMessage === "object") {
+    const ir = unwrapped.interactiveResponseMessage;
+    const bodyText = String(ir.body?.text || "").trim();
+    if (bodyText) return bodyText;
+    const paramsJson = ir.nativeFlowResponseMessage?.paramsJson;
+    if (typeof paramsJson === "string" && paramsJson.trim()) {
+      try {
+        const parsed = JSON.parse(paramsJson);
+        const label = String(parsed?.display_text || parsed?.id || parsed?.flow_token || "").trim();
+        if (label) return label;
+      } catch {
+        // ignore invalid json
+      }
+    }
+  }
+
+  // Enquetes (V1 / V2 / V3)
+  const pollMsg =
+    unwrapped.pollCreationMessage ||
+    unwrapped.pollCreationMessageV2 ||
+    unwrapped.pollCreationMessageV3;
+  if (pollMsg && typeof pollMsg === "object") {
+    const title = String(pollMsg.name || "").trim() || "Enquete";
+    const opts = Array.isArray(pollMsg.options)
+      ? pollMsg.options.map((o: any) => String(o?.optionName || "").trim()).filter(Boolean)
+      : [];
+    return opts.length > 0
+      ? `📊 Enquete: ${title}\n${opts.map((o: string) => `• ${o}`).join("\n")}`
+      : `📊 Enquete: ${title}`;
+  }
+  if (unwrapped.pollUpdateMessage && typeof unwrapped.pollUpdateMessage === "object") {
+    return "📊 Voto em enquete";
+  }
+
+  // Pedido WhatsApp (orderMessage)
+  if (unwrapped.orderMessage && typeof unwrapped.orderMessage === "object") {
+    const om = unwrapped.orderMessage;
+    const title = String(om.orderTitle || "").trim();
+    const itemCount = Number(om.itemCount);
+    const totalRaw = Number(om.totalAmount1000);
+    const totalLabel = Number.isFinite(totalRaw) && totalRaw > 0
+      ? `${om.totalCurrencyCode || "R$"} ${(totalRaw / 1000).toFixed(2).replace(".", ",")}`
+      : "";
+    const note = String(om.message || "").trim();
+    const parts = [
+      `🛒 Pedido WhatsApp${title ? `: ${title}` : ""}`,
+      Number.isFinite(itemCount) && itemCount > 0 ? `${itemCount} ${itemCount === 1 ? "item" : "itens"}` : "",
+      totalLabel,
+      note,
+    ].filter(Boolean);
+    return parts.join(" • ");
+  }
+
+  // Evento (eventMessage)
+  if (unwrapped.eventMessage && typeof unwrapped.eventMessage === "object") {
+    const ev = unwrapped.eventMessage;
+    const name = String(ev.name || "").trim() || "Evento";
+    const desc = String(ev.description || "").trim();
+    const locName = String(ev.location?.name || "").trim();
+    const parts = [`📅 Evento: ${name}`, desc, locName ? `Local: ${locName}` : ""].filter(Boolean);
+    return parts.join("\n");
+  }
+
+  // Legendas de mídia quando editadas dentro de protocolMessage.editedMessage
+  if (typeof unwrapped.imageMessage?.caption === "string" && unwrapped.imageMessage.caption.trim()) {
+    return unwrapped.imageMessage.caption.trim();
+  }
+  if (typeof unwrapped.videoMessage?.caption === "string" && unwrapped.videoMessage.caption.trim()) {
+    return unwrapped.videoMessage.caption.trim();
+  }
+  if (typeof unwrapped.documentMessage?.caption === "string" && unwrapped.documentMessage.caption.trim()) {
+    return unwrapped.documentMessage.caption.trim();
+  }
+
+  return null;
 }
 
 export function normalizeJpegThumbnailToDataUri(rawThumb: unknown, mime = "image/jpeg"): string | null {
@@ -591,16 +863,22 @@ function unwrapProtocolMessageInStore(raw: any): any | null {
   const candidates = [raw.message, raw.data?.message, raw.update, raw];
   for (const start of candidates) {
     let cur = start;
-    for (let depth = 0; depth < 5 && cur && typeof cur === "object"; depth++) {
+    for (let depth = 0; depth < 8 && cur && typeof cur === "object"; depth++) {
       if (cur.protocolMessage && typeof cur.protocolMessage === "object") {
         return cur.protocolMessage;
       }
       cur =
+        cur.deviceSentMessage?.message ||
         cur.ephemeralMessage?.message ||
         cur.editedMessage?.message ||
         cur.viewOnceMessage?.message ||
         cur.viewOnceMessageV2?.message ||
+        cur.viewOnceMessageV2Extension?.message ||
         cur.documentWithCaptionMessage?.message ||
+        cur.associatedChildMessage?.message ||
+        cur.groupStatusMessage?.message ||
+        cur.groupStatusMessageV2?.message ||
+        cur.botInvokeMessage?.message ||
         null;
     }
   }
@@ -611,6 +889,17 @@ function isProtocolRevokeInStore(proto: any): boolean {
   if (!proto || typeof proto !== "object") return false;
   const tUpper = String(proto.type ?? "").trim().toUpperCase();
   return proto.type === 0 || proto.type === "0" || tUpper === "REVOKE" || tUpper === "MESSAGE_REVOKE";
+}
+
+function isProtocolEditInStore(proto: any): boolean {
+  if (!proto || typeof proto !== "object") return false;
+  const tUpper = String(proto.type ?? "").trim().toUpperCase();
+  return (
+    proto.type === 14 ||
+    proto.type === "14" ||
+    tUpper === "MESSAGE_EDIT" ||
+    Boolean(proto.editedMessage && typeof proto.editedMessage === "object")
+  );
 }
 
 function rememberRemoteKeyMapping(conversationId: string, remoteId?: string | null, msgId?: string | null): void {
@@ -2448,15 +2737,9 @@ class ChatStore {
     
     // Extração estruturada de Mídia, Citação/Status e Texto (Evolution API v2 + wrappers Baileys)
     const rawMsgEnvelope = msg.message || msg.data?.message || msg.data || {};
-    const rawMsg = unwrapMessageContent(rawMsgEnvelope);
+    let rawMsg = unwrapMessageContent(rawMsgEnvelope);
 
-    // Captura contextInfo de qualquer tipo de mensagem (extendedTextMessage, imageMessage, videoMessage, etc.)
-    const extractedContextInfo = extractContextInfoFromMessage(rawMsg, msg);
-    const extractedQuotedBundle = extractQuotedDataFromContextInfo(extractedContextInfo);
-    const extractedQuoted: ChatMessageQuoted | null = extractedQuotedBundle?.quoted || null;
-    const unwrappedQuotedMsg: Record<string, any> | null = extractedQuotedBundle?.unwrappedQuotedMsg || null;
-
-    // 0. Detecção imediata de Mensagem de Revogação / Exclusão (protocolMessage REVOKE ou stub REVOKE)
+    // 0. Detecção imediata de protocolMessage (REVOKE, MESSAGE_EDIT ou pacotes internos sem conteúdo)
     const inlineProto = unwrapProtocolMessageInStore(msg);
     const inlineIsRevoke =
       isProtocolRevokeInStore(inlineProto) ||
@@ -2477,6 +2760,82 @@ class ChatStore {
       }
       return null;
     }
+
+    // 0.0.1 Edição de mensagem (protocolMessage.type === 14 ou presence de protocolMessage.editedMessage)
+    let isEditedMessageEvent = false;
+    if (inlineProto && isProtocolEditInStore(inlineProto)) {
+      const editedUnwrapped = unwrapMessageContent(inlineProto.editedMessage || {});
+      const editedReadable = extractStructuredTextFromUnwrappedMessage(editedUnwrapped);
+      const targetEditKeyId = String(inlineProto.key?.id || "").trim();
+
+      if (editedReadable) {
+        const formattedEditedText = editedReadable.endsWith("(editada)")
+          ? editedReadable
+          : `${editedReadable} (editada)`;
+        const convIdForEdit = stringToUuid(`conv_${phone}_${cleanStoreId}`);
+        if (targetEditKeyId) {
+          const targetDetId = /^[0-9a-f-]{36}$/i.test(targetEditKeyId)
+            ? targetEditKeyId
+            : stringToUuid(`msg_${targetEditKeyId}_${convIdForEdit}`);
+          const existingToEdit = await this.findExistingMessageByRemoteId(convIdForEdit, targetEditKeyId, targetDetId);
+          if (existingToEdit?.id) {
+            await this.safeUpdateChatMessage(existingToEdit.id, { content: formattedEditedText });
+            const updatedEditedMsg = this.formatDbMessageRow({
+              ...existingToEdit,
+              content: formattedEditedText,
+            });
+            const memIdx = this.messages.findIndex((m) => m.id === existingToEdit.id);
+            if (memIdx >= 0) {
+              this.messages[memIdx] = { ...this.messages[memIdx], ...updatedEditedMsg };
+            }
+            const existingConv = this.conversations.find((c) => c.id === convIdForEdit) || {
+              id: convIdForEdit,
+              store_id: storeId,
+              contact_id: stringToUuid(`contact_${phone}_${cleanStoreId}`),
+              status: "OPEN",
+              last_message_at: new Date().toISOString(),
+              last_message_content: formattedEditedText,
+              created_at: new Date().toISOString(),
+            };
+            return { conversation: existingConv as ChatConversation, message: updatedEditedMsg, deduplicated: true };
+          }
+        }
+        // Mensagem original não encontrada no banco: salva a versão editada legível normalmente
+        rawMsg = editedUnwrapped;
+        isEditedMessageEvent = true;
+      } else {
+        return null;
+      }
+    } else if (inlineProto) {
+      // Outros tipos internos de protocolMessage (sync de histórico, chaves, config efêmera): ignora silenciosamente
+      const nonProtoKeys = getMeaningfulMessageKeys(rawMsg).filter((k) => k !== "protocolMessage");
+      if (nonProtoKeys.length === 0) {
+        return null;
+      }
+    }
+
+    // 0.0.2 Ignora silenciosamente pacotes internos contendo apenas metadados auxiliares (senderKeyDistributionMessage / messageContextInfo)
+    const meaningfulKeys = getMeaningfulMessageKeys(rawMsg);
+    const hasTopLevelFallbackText = Boolean(
+      (typeof msg.text === "string" && msg.text.trim()) ||
+      (typeof msg.body === "string" && msg.body.trim()) ||
+      (typeof msg.caption === "string" && msg.caption.trim())
+    );
+    const hasExplicitTopLevelMedia = Boolean(
+      msg.messageType &&
+      ["imageMessage", "audioMessage", "videoMessage", "documentMessage", "stickerMessage", "ptvMessage", "lottieStickerMessage", "productMessage"].includes(
+        String(msg.messageType)
+      )
+    );
+    if (meaningfulKeys.length === 0 && !hasTopLevelFallbackText && !hasExplicitTopLevelMedia) {
+      return null;
+    }
+
+    // Captura contextInfo de qualquer tipo de mensagem (extendedTextMessage, imageMessage, videoMessage, etc.)
+    const extractedContextInfo = extractContextInfoFromMessage(rawMsg, msg);
+    const extractedQuotedBundle = extractQuotedDataFromContextInfo(extractedContextInfo);
+    const extractedQuoted: ChatMessageQuoted | null = extractedQuotedBundle?.quoted || null;
+    const unwrappedQuotedMsg: Record<string, any> | null = extractedQuotedBundle?.unwrappedQuotedMsg || null;
 
     // 0.1 Detecção imediata de Mensagem de Reação (WhatsApp Reaction Message)
     const isReactionMessage = Boolean(
@@ -2584,10 +2943,10 @@ class ChatStore {
           extractedMediaUrl = rawMedia;
         }
       }
-    } else if (rawMsg.videoMessage || msg.messageType === "videoMessage" || msg.type === "video") {
+    } else if (rawMsg.videoMessage || rawMsg.ptvMessage || msg.messageType === "videoMessage" || msg.messageType === "ptvMessage" || msg.type === "video") {
       extractedMediaType = "video";
-      const vid = rawMsg.videoMessage || {};
-      text = vid.caption || "[Vídeo]";
+      const vid = rawMsg.videoMessage || rawMsg.ptvMessage || {};
+      text = vid.caption || (rawMsg.ptvMessage || msg.messageType === "ptvMessage" ? "🎥 Recado de vídeo" : "[Vídeo]");
       fallbackInlineThumb = normalizeJpegThumbnailToDataUri(vid.jpegThumbnail);
       const rawMedia = vid.base64 || msg.base64 || vid.url || vid.mediaUrl || msg.mediaUrl || "";
       if (rawMedia && typeof rawMedia === "string") {
@@ -2615,9 +2974,16 @@ class ChatStore {
           extractedMediaUrl = rawMedia;
         }
       }
-    } else if (rawMsg.stickerMessage || msg.messageType === "stickerMessage" || msg.type === "sticker") {
+    } else if (
+      rawMsg.stickerMessage ||
+      rawMsg.lottieStickerMessage ||
+      msg.messageType === "stickerMessage" ||
+      msg.messageType === "lottieStickerMessage" ||
+      msg.type === "sticker"
+    ) {
       extractedMediaType = "sticker";
-      const stk = rawMsg.stickerMessage || {};
+      const lottieInner = rawMsg.lottieStickerMessage?.message?.stickerMessage || rawMsg.lottieStickerMessage || {};
+      const stk = rawMsg.stickerMessage || lottieInner || {};
       text = "[Figurinha]";
       fallbackInlineThumb = normalizeJpegThumbnailToDataUri(stk.jpegThumbnail || stk.pngThumbnail);
       const rawMedia = stk.base64 || msg.base64 || stk.url || stk.mediaUrl || msg.mediaUrl || "";
@@ -2633,14 +2999,22 @@ class ChatStore {
       }
     } else {
       extractedMediaType = "text";
-      text = rawMsg.conversation || 
-             rawMsg.extendedTextMessage?.text || 
-             rawMsg.buttonsResponseMessage?.selectedDisplayText ||
-             rawMsg.listResponseMessage?.title ||
-             rawMsg.templateButtonReplyMessage?.selectedDisplayText ||
-             msg.text || 
-             msg.body || 
-             "[Mensagem WhatsApp]";
+      const structuredText = extractStructuredTextFromUnwrappedMessage(rawMsg);
+      const resolvedFallbackText =
+        structuredText ||
+        (typeof msg.text === "string" && msg.text.trim() ? msg.text.trim() : "") ||
+        (typeof msg.body === "string" && msg.body.trim() ? msg.body.trim() : "");
+
+      if (resolvedFallbackText) {
+        text = resolvedFallbackText;
+      } else {
+        console.warn("[ChatStore] Tipo de mensagem não mapeado:", Object.keys(rawMsg));
+        text = "[Mensagem WhatsApp]";
+      }
+    }
+
+    if (isEditedMessageEvent && text && !text.endsWith("(editada)")) {
+      text = `${text} (editada)`;
     }
 
     // Robust self-message / owner-message check to avoid contact name pollution
