@@ -1590,12 +1590,9 @@ export const Cart: React.FC<CartProps> = ({
 
         {showOrderCompletePushPrompt && tenant && (
           <PushOptInPrompt
-            tenantId={tenant.id}
-            tenantName={tenant.name}
-            primaryColor={tenant.primaryColor}
-            context="order_complete"
-            variant="inline"
-            onClose={(dismissedByUser) => onCloseOrderCompletePushPrompt?.(dismissedByUser)}
+            tenant={tenant}
+            onClose={() => onCloseOrderCompletePushPrompt?.(true)}
+            onSubscribed={() => onCloseOrderCompletePushPrompt?.(false)}
           />
         )}
 

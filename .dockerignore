@@ -11,3 +11,30 @@ npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
 .DS_Store
+
+# Scripts temporários, patches, testes e backups da raiz
+patch_*.cjs
+patch_*.js
+patch*.py
+fix_*.cjs
+fix_*.js
+test_*.js
+test_*.cjs
+test_*.ts
+test-*.js
+test-*.ts
+import_code*.txt
+out.txt
+temp.txt
+*.patch
+*.xlsx
+/*.zip
+test_*.zip
+backups/
+tests/
+tmp/
+.aistudio/
+
+# Preservar instaladores oficiais dos agentes de ERP
+!public/installers/
+!public/installers/*.zip

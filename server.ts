@@ -22523,46 +22523,7 @@ async function sendAudioFallbackIfAiExplicitlyEnabled(params: {
 app.post("/api/v1/chat/webhook", requireChatEnabled, async (req, res) => {
   try {
     const { event, data, instance: bodyInstance } = req.body;
-    
-    // Log enxuto para diagnóstico de payload sem imprimir campos base64 nos logs do container
-    const sanitizeWebhookBodyForLog = (payload: any): string => {
-      try {
-        return JSON.stringify(
-          payload,
-          (key, value) => {
-            const lowerKey = String(key || "").toLowerCase();
-            if (
-              lowerKey === "base64" ||
-              lowerKey.includes("base64") ||
-              lowerKey === "jpegthumbnail" ||
-              lowerKey === "fileencsha256" ||
-              lowerKey === "filesha256" ||
-              lowerKey === "mediakey"
-            ) {
-              return typeof value === "string"
-                ? `[omitted:${value.length} chars]`
-                : "[omitted]";
-            }
-            if (typeof value === "string" && value.length > 500) {
-              const trimmed = value.trim();
-              if (
-                trimmed.startsWith("data:") ||
-                /^[A-Za-z0-9+/=\r\n]+$/.test(trimmed.slice(0, 200))
-              ) {
-                return `[base64/encoded omitted:${value.length} chars]`;
-              }
-              return `${value.slice(0, 300)}... [truncated:${value.length} chars]`;
-            }
-            return value;
-          },
-          2
-        );
-      } catch {
-        return "[unserializable webhook payload]";
-      }
-    };
-    console.log(`[Webhook RAW Payload] Evento: ${event}`, sanitizeWebhookBodyForLog(req.body));
-    
+
     // Captura prioritária e abrangente do instanceName (fonte única e canônica da conexão WhatsApp)
     const instanceName = bodyInstance || 
       data?.instance || 
@@ -22570,6 +22531,49 @@ app.post("/api/v1/chat/webhook", requireChatEnabled, async (req, res) => {
       data?.instanceName || 
       (typeof req.query.instance === 'string' ? req.query.instance : null) || 
       (typeof req.query.instanceName === 'string' ? req.query.instanceName : null);
+
+    if (process.env.DEBUG_CHAT_WEBHOOK === "true") {
+      // Log detalhado apenas sob demanda via DEBUG_CHAT_WEBHOOK=true (sem imprimir campos base64)
+      const sanitizeWebhookBodyForLog = (payload: any): string => {
+        try {
+          return JSON.stringify(
+            payload,
+            (key, value) => {
+              const lowerKey = String(key || "").toLowerCase();
+              if (
+                lowerKey === "base64" ||
+                lowerKey.includes("base64") ||
+                lowerKey === "jpegthumbnail" ||
+                lowerKey === "fileencsha256" ||
+                lowerKey === "filesha256" ||
+                lowerKey === "mediakey"
+              ) {
+                return typeof value === "string"
+                  ? `[omitted:${value.length} chars]`
+                  : "[omitted]";
+              }
+              if (typeof value === "string" && value.length > 500) {
+                const trimmed = value.trim();
+                if (
+                  trimmed.startsWith("data:") ||
+                  /^[A-Za-z0-9+/=\r\n]+$/.test(trimmed.slice(0, 200))
+                ) {
+                  return `[base64/encoded omitted:${value.length} chars]`;
+                }
+                return `${value.slice(0, 300)}... [truncated:${value.length} chars]`;
+              }
+              return value;
+            },
+            2
+          );
+        } catch {
+          return "[unserializable webhook payload]";
+        }
+      };
+      console.log(`[Webhook RAW Payload] Evento: ${event}`, sanitizeWebhookBodyForLog(req.body));
+    } else {
+      console.log(`[Webhook] evento=${event || "unknown"} instancia=${instanceName || "unknown"}`);
+    }
     
     const rawTenantId = req.query.tenantId || req.query.storeId || req.body.tenantId;
     const sanitizedTenantId = typeof rawTenantId === 'string' ? rawTenantId.trim().replace(/^store_/, '') : rawTenantId;

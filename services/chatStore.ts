@@ -966,6 +966,12 @@ function extractMissingColumnFromPgError(error: any): string | null {
 const supabaseUrl = process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL || "https://nalshjhoiecxooejpiaw.supabase.co";
 const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.VITE_SUPABASE_ANON_KEY || "sb_publishable_Y2lAqlvDUhdjSNtv80GkJA_SiOgynYy";
 const supabaseAdmin = createClient(supabaseUrl, supabaseKey);
+const isSupabaseActive = Boolean(
+  supabaseAdmin &&
+  supabaseUrl &&
+  supabaseKey &&
+  process.env.CHAT_STORE_LOCAL_ONLY !== "true"
+);
 
 const isServerless = Boolean(process.env.VERCEL || process.env.NOW_REGION || process.env.AWS_LAMBDA_FUNCTION_NAME);
 const DATA_FILE = isServerless
@@ -1251,6 +1257,10 @@ class ChatStore {
     { expiresAt: number; map: Map<string, EvolutionContactInfo> }
   >();
   private static readonly WEBHOOK_CONTACTS_CACHE_TTL_MS = 5 * 60 * 1000;
+  private static readonly MAX_WEBHOOK_CONTACTS_CACHE_ENTRIES = 30;
+  private static readonly MAX_MEMORY_MESSAGES = 500;
+  private static readonly MAX_MEMORY_CONVERSATIONS = 200;
+  private static readonly MAX_MEMORY_CONTACTS = 300;
 
   private async getCachedWebhookContactsMap(
     instanceName?: string | null,
@@ -1269,6 +1279,16 @@ class ChatStore {
       timeoutMs,
     });
     if (freshMap.size > 0) {
+      if (this.webhookContactsCache.size >= ChatStore.MAX_WEBHOOK_CONTACTS_CACHE_ENTRIES) {
+        for (const [k, v] of this.webhookContactsCache.entries()) {
+          if (v.expiresAt <= now) this.webhookContactsCache.delete(k);
+        }
+        while (this.webhookContactsCache.size >= ChatStore.MAX_WEBHOOK_CONTACTS_CACHE_ENTRIES) {
+          const oldestKey = this.webhookContactsCache.keys().next().value;
+          if (!oldestKey) break;
+          this.webhookContactsCache.delete(oldestKey);
+        }
+      }
       this.webhookContactsCache.set(cacheKey, {
         expiresAt: now + ChatStore.WEBHOOK_CONTACTS_CACHE_TTL_MS,
         map: freshMap,
@@ -1277,12 +1297,31 @@ class ChatStore {
     return freshMap;
   }
 
+  private pruneMemoryCache() {
+    if (this.messages.length > ChatStore.MAX_MEMORY_MESSAGES) {
+      this.messages = this.messages.slice(-ChatStore.MAX_MEMORY_MESSAGES);
+    }
+    if (this.conversations.length > ChatStore.MAX_MEMORY_CONVERSATIONS) {
+      this.conversations.sort((a, b) => {
+        const ta = new Date(a.last_message_at || a.updated_at || a.created_at || 0).getTime();
+        const tb = new Date(b.last_message_at || b.updated_at || b.created_at || 0).getTime();
+        return tb - ta;
+      });
+      this.conversations = this.conversations.slice(0, ChatStore.MAX_MEMORY_CONVERSATIONS);
+    }
+    if (this.contacts.length > ChatStore.MAX_MEMORY_CONTACTS) {
+      this.contacts = this.contacts.slice(-ChatStore.MAX_MEMORY_CONTACTS);
+    }
+  }
+
   constructor() {
     this.loadFromFile();
     this.ensureDefaultData();
+    this.pruneMemoryCache();
   }
 
   private loadFromFile() {
+    if (isSupabaseActive) return;
     try {
       if (fs.existsSync(DATA_FILE)) {
         const raw = fs.readFileSync(DATA_FILE, "utf-8");
@@ -1300,6 +1339,14 @@ class ChatStore {
   }
 
   private saveToFile() {
+    // Sempre aplica teto seguro em memória para evitar crescimento ilimitado de RAM
+    this.pruneMemoryCache();
+
+    // Em produção com Supabase configurado e ativo, não bloqueia o event loop com escrita síncrona em disco
+    if (isSupabaseActive) {
+      return;
+    }
+
     try {
       fs.writeFileSync(
         DATA_FILE,

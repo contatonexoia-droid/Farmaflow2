@@ -55,7 +55,6 @@ import {
   subscribeAudioState,
 } from "./utils/orderAlertAudio";
 
-import { ChatCentral } from "./components/ChatCentral";
 
 
 import {
@@ -225,6 +224,11 @@ const AdminAnalytics = lazy(() =>
   })),
 );
 const InboxManagement = lazy(() => import("./components/InboxManagement").then((m) => ({ default: m.InboxManagement })));
+const ChatCentral = lazy(() =>
+  import("./components/ChatCentral").then((m) => ({
+    default: m.ChatCentral,
+  })),
+);
 const ChatAnalyticsDashboard = lazy(() =>
   import("./components/ChatAnalyticsDashboard").then((m) => ({
     default: m.ChatAnalyticsDashboard,
@@ -6327,23 +6331,34 @@ const App: React.FC = () => {
                 )}
                 {!isDeliveryManagerUser && !isCourierUser && (adminTab === "chat" || isChatOnlyUser) && (
                   currentTenant?.isChatEnabled ? (
-                    <ChatCentral
-                      currentUser={session?.user}
-                      userRole={session?.role}
-                      tenantId={currentTenant?.id}
-                      tenant={currentTenant}
-                      initialConversationRequest={pendingChatDeepLink}
-                      onInitialConversationHandled={() => setPendingChatDeepLink(null)}
-                      onOrderCreatedLocally={(createdOrder: Order) => {
-                        if (!createdOrder?.id) return;
-                        knownOrderIdsRef.current.add(createdOrder.id);
-                        notifiedOrderIdsRef.current.add(createdOrder.id);
-                        setOrders((prev) => [
-                          createdOrder,
-                          ...prev.filter((o) => o.id !== createdOrder.id),
-                        ]);
-                      }}
-                    />
+                    <Suspense
+                      fallback={
+                        <div className="flex-1 h-full min-h-0 flex flex-col items-center justify-center bg-white md:rounded-xl border border-gray-100 p-8 gap-3">
+                          <Loader2 size={32} className="text-emerald-500 animate-spin" />
+                          <p className="text-xs font-bold uppercase tracking-wider text-gray-400">
+                            Carregando Central de Atendimento...
+                          </p>
+                        </div>
+                      }
+                    >
+                      <ChatCentral
+                        currentUser={session?.user}
+                        userRole={session?.role}
+                        tenantId={currentTenant?.id}
+                        tenant={currentTenant}
+                        initialConversationRequest={pendingChatDeepLink}
+                        onInitialConversationHandled={() => setPendingChatDeepLink(null)}
+                        onOrderCreatedLocally={(createdOrder: Order) => {
+                          if (!createdOrder?.id) return;
+                          knownOrderIdsRef.current.add(createdOrder.id);
+                          notifiedOrderIdsRef.current.add(createdOrder.id);
+                          setOrders((prev) => [
+                            createdOrder,
+                            ...prev.filter((o) => o.id !== createdOrder.id),
+                          ]);
+                        }}
+                      />
+                    </Suspense>
                   ) : isChatOnlyUser ? (
                     <div className="bg-white rounded-[2rem] border border-gray-100 p-10 text-center max-w-lg mx-auto mt-10 shadow-sm">
                       <div className="w-14 h-14 bg-gray-100 text-gray-500 rounded-2xl flex items-center justify-center mx-auto mb-4">
@@ -6475,12 +6490,9 @@ const App: React.FC = () => {
           pushOptInContext &&
           !(view === ViewMode.CART && pushOptInContext === "order_complete") && (
             <PushOptInPrompt
-              tenantId={currentTenant.id}
-              tenantName={currentTenant.name}
-              primaryColor={currentTenant.primaryColor}
-              context={pushOptInContext}
-              onClose={(dismissedByUser) => {
-                if (dismissedByUser && currentTenant?.id) {
+              tenant={currentTenant}
+              onClose={() => {
+                if (currentTenant?.id) {
                   try {
                     const key =
                       pushOptInContext === "order_complete"
@@ -6489,6 +6501,9 @@ const App: React.FC = () => {
                     sessionStorage.setItem(key, "true");
                   } catch {}
                 }
+                setPushOptInContext(null);
+              }}
+              onSubscribed={() => {
                 setPushOptInContext(null);
               }}
             />
