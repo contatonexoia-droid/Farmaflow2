@@ -420,6 +420,14 @@ const CONTROLLED_ACTIVE_PRINCIPLES = [
   'stavigile',
 ];
 
+// Regex pré-compilada uma única vez na carga do módulo (evita 95+ `new RegExp` por produto)
+const CONTROLLED_ACTIVE_PRINCIPLES_REGEX = new RegExp(
+  `(?:^|\\s|\\/|\\-)(?:${CONTROLLED_ACTIVE_PRINCIPLES.map((a) =>
+    a.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+')
+  ).join('|')})(?:$|\\s|\\/|\\-)`,
+  'i'
+);
+
 function isTruthyFlag(val: unknown): boolean {
   if (val === true || val === 1) return true;
   if (typeof val === 'string') {
@@ -484,17 +492,12 @@ export function isControlledMedication(product: RecommendableProduct | null | un
     return true;
   }
 
-  // Checar princípios ativos estritamente controlados por fronteira de palavra
+  // Checar princípios ativos estritamente controlados por fronteira de palavra (1 único regex pré-compilado)
   const nameAndPrinciple = normalizeText(
     [product.name, product.activePrinciple, product.active_principle].filter(Boolean).join(' ')
   );
-  if (nameAndPrinciple) {
-    for (const active of CONTROLLED_ACTIVE_PRINCIPLES) {
-      const regex = new RegExp(`(?:^|\\s|\\/|\\-)${active}(?:$|\\s|\\/|\\-)`, 'i');
-      if (regex.test(nameAndPrinciple)) {
-        return true;
-      }
-    }
+  if (nameAndPrinciple && CONTROLLED_ACTIVE_PRINCIPLES_REGEX.test(nameAndPrinciple)) {
+    return true;
   }
 
   return false;
@@ -796,15 +799,29 @@ export function extractVariationSize(product: RecommendableProduct): {
   return null;
 }
 
+// Regex única pré-compilada para detecção O(1) de marcas conhecidas (maior comprimento primeiro)
+const SORTED_KNOWN_BRANDS = [...KNOWN_BRANDS].sort((a, b) => b.length - a.length);
+const KNOWN_BRAND_COMBINED_REGEX = new RegExp(
+  `(?:^|\\s)(${SORTED_KNOWN_BRANDS.map((b) =>
+    b.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+')
+  ).join('|')})(?:$|\\s)`,
+  'i'
+);
+
+function canonicalizeBrand(rawBrand: string): string {
+  const normalized = rawBrand.toLowerCase().replace(/\s+/g, ' ').trim();
+  if (normalized === 'pompom') return 'pom pom';
+  if (normalized === 'johnson') return 'johnsons';
+  if (normalized === 'cor e ton') return 'cor ton';
+  return normalized;
+}
+
 function detectBrand(product: RecommendableProduct): string {
   const combined = normalizeText(`${product.name || ''} ${product.manufacturer || ''}`);
-  for (const brand of KNOWN_BRANDS) {
-    const rx = new RegExp(`(?:^|\\s)${brand.replace(/\s+/g, '\\s+')}(?:$|\\s)`, 'i');
-    if (rx.test(combined)) {
-      if (brand === 'pompom') return 'pom pom';
-      if (brand === 'johnson') return 'johnsons';
-      if (brand === 'cor e ton') return 'cor ton';
-      return brand;
+  if (combined) {
+    const m = combined.match(KNOWN_BRAND_COMBINED_REGEX);
+    if (m && m[1]) {
+      return canonicalizeBrand(m[1]);
     }
   }
   const manu = normalizeText(product.manufacturer);
@@ -924,9 +941,450 @@ function tokenOverlapScore(a: string[], b: string[]): { matches: number; jaccard
   return { matches, jaccard: union > 0 ? matches / union : 0 };
 }
 
+// ============================================================================
+// 4B. EXTRAÇÃO DE DOSAGEM / APRESENTAÇÃO E PRÉ-INDEXAÇÃO DO CATÁLOGO (WeakMap)
+// ============================================================================
+
+const PRESENTATION_TYPE_RULES: Array<{ type: string; regex: RegExp }> = [
+  {
+    type: 'comprimido',
+    regex: /\b(?:comprimido|comprimidos|comp|cpr|drg|dragea|drageas|capsula|capsulas|cap|caps|cps)\b/,
+  },
+  { type: 'gotas', regex: /\b(?:gotas|gota|gts)\b/ },
+  {
+    type: 'xarope',
+    regex: /\b(?:xarope|xaropes|xpe|solucao\s+oral|suspensao\s+oral)\b/,
+  },
+  {
+    type: 'pomada',
+    regex: /\b(?:pomada|pomadas|pom|creme|cremes|gel|geis)\b/,
+  },
+  {
+    type: 'injetavel',
+    regex: /\b(?:injetavel|injetaveis|inj|ampola|ampolas|amp)\b/,
+  },
+  { type: 'supositorio', regex: /\b(?:supositorio|supositorios|sup)\b/ },
+  { type: 'po', regex: /\b(?:po|envelope|envelopes|env)\b/ },
+  { type: 'spray', regex: /\b(?:spray|sprays|aerosol|aerosois)\b/ },
+  { type: 'colirio', regex: /\b(?:colirio|colirios|solucao\s+oftalmica)\b/ },
+];
+
+const INVALID_ACTIVE_PRINCIPLES = new Set([
+  'isento',
+  'n/a',
+  'nenhum',
+  'nao se aplica',
+  'outros',
+  'diversos',
+]);
+
+function canonicalizeDosageToken(rawNum: string, rawUnit: string, rawPer?: string): string {
+  // Normalizar separador de milhar em UI (ex: "2.000 ui" -> "2000ui") e decimal vírgula -> ponto
+  let numClean = rawNum.replace(/\s+/g, '');
+  const unitClean = rawUnit.toLowerCase().replace(/\./g, '').replace(/\s+/g, '');
+  if ((unitClean === 'ui' || unitClean === 'mcg' || unitClean === 'mg') && /^\d{1,3}\.\d{3}$/.test(numClean)) {
+    numClean = numClean.replace('.', '');
+  } else {
+    numClean = numClean.replace(',', '.');
+  }
+  const numVal = parseFloat(numClean);
+  const formattedNum = Number.isFinite(numVal) ? String(numVal) : numClean;
+  const perClean = rawPer ? rawPer.toLowerCase().replace(/\s+/g, '').replace(',', '.') : '';
+  return `${formattedNum}${unitClean}${perClean}`;
+}
+
+/**
+ * Extrai a dosagem/concentração canônica (ex: "25mg", "50mg+12.5mg", "500mg/ml", "1g", "2000ui")
+ * e o tipo de apresentação farmacêutica.
+ * Prioriza concentrações reais (mg, mcg, g, ui, meq, %, mg/ml) antes de volume de frasco (ml).
+ */
+export function parseDosageAndPresentation(
+  productName: string | null | undefined,
+  presentationField?: string | null | undefined
+): { dosage: string; presentationType: string } {
+  const name = normalizeText(productName);
+  const pres = normalizeText(presentationField || '');
+
+  const extractFromText = (text: string): string => {
+    if (!text) return '';
+    // 1. Concentrações primárias (incluindo compostas como "50mg + 12,5mg" ou "500/30mg" ou "500mg/ml")
+    const primaryRegex =
+      /\b(\d+(?:[.,]\d+)?)\s*(mg|mcg|g|ui|u\.i\.|meq|%)(\/\d*(?:[.,]\d+)?\s*(?:ml|g|mg|dose|gota|gotas))?\b/gi;
+    const primaryMatches: string[] = [];
+    let m: RegExpExecArray | null;
+    while ((m = primaryRegex.exec(text)) !== null) {
+      const token = canonicalizeDosageToken(m[1], m[2], m[3]);
+      if (token && !primaryMatches.includes(token)) {
+        primaryMatches.push(token);
+      }
+    }
+    if (primaryMatches.length > 0) {
+      return primaryMatches.join('+');
+    }
+
+    // 2. Forma compacta composta (ex: "50/12,5mg" ou "500+30mg")
+    const compactCompound = text.match(/\b(\d+(?:[.,]\d+)?)\s*([/+])\s*(\d+(?:[.,]\d+)?)\s*(mg|mcg|g|ui)\b/i);
+    if (compactCompound) {
+      const a = canonicalizeDosageToken(compactCompound[1], compactCompound[4]);
+      const b = canonicalizeDosageToken(compactCompound[3], compactCompound[4]);
+      return `${a}+${b}`;
+    }
+
+    return '';
+  };
+
+  const dosage = extractFromText(name) || extractFromText(pres);
+
+  let presentationType = '';
+  const combined = pres ? `${name} ${pres}` : name;
+  for (const pt of PRESENTATION_TYPE_RULES) {
+    if (pt.regex.test(combined)) {
+      presentationType = pt.type;
+      break;
+    }
+  }
+
+  return { dosage, presentationType };
+}
+
+interface IndexedProductEntry<T extends RecommendableProduct = RecommendableProduct> {
+  product: T;
+  id: string;
+  price: number;
+  stock: number;
+  active: boolean;
+  isControlled: boolean;
+  isEligibleCrossSell: boolean;
+  hasValidImg: boolean;
+  imgPriority: number;
+  hasPromo: boolean;
+  isPediatric: boolean;
+  subtype: ProductSubtype;
+  impulseBucket: ImpulseBucket;
+  brand: string;
+  categoryNorm: string;
+  groupingSlug: string;
+  activePrincipleNorm: string;
+  dosageNorm: string;
+  presentationType: string;
+  isDiaper: boolean;
+  _lineProfile?: ProductLineProfile;
+  _baseTokenSet?: Set<string>;
+}
+
+function getEntryLineProfile<T extends RecommendableProduct>(
+  entry: IndexedProductEntry<T>
+): ProductLineProfile {
+  if (!entry._lineProfile) {
+    entry._lineProfile = buildLineProfile(entry.product);
+  }
+  return entry._lineProfile;
+}
+
+function getEntryBaseTokenSet<T extends RecommendableProduct>(
+  entry: IndexedProductEntry<T>
+): Set<string> {
+  if (!entry._baseTokenSet) {
+    entry._baseTokenSet = new Set(getEntryLineProfile(entry).baseTokens);
+  }
+  return entry._baseTokenSet;
+}
+
+function tokenOverlapWithSet(a: string[], setB: Set<string>): { matches: number; jaccard: number } {
+  if (a.length === 0 || setB.size === 0) return { matches: 0, jaccard: 0 };
+  let matches = 0;
+  for (let i = 0; i < a.length; i++) {
+    if (setB.has(a[i])) matches++;
+  }
+  const union = a.length + setB.size - matches;
+  return { matches, jaccard: union > 0 ? matches / union : 0 };
+}
+
+export interface PrecomputedCatalogIndex<T extends RecommendableProduct = RecommendableProduct> {
+  size: number;
+  entries: IndexedProductEntry<T>[];
+  byId: Map<string, IndexedProductEntry<T>>;
+  byBrand: Map<string, IndexedProductEntry<T>[]>;
+  byCategory: Map<string, IndexedProductEntry<T>[]>;
+  byGroupingSlug: Map<string, IndexedProductEntry<T>[]>;
+  byActivePrinciple: Map<string, IndexedProductEntry<T>[]>;
+  diapers: IndexedProductEntry<T>[];
+  eligibleCrossSellAll: IndexedProductEntry<T>[];
+  eligibleCrossSellWithImg: IndexedProductEntry<T>[];
+  bySubtypeAll: Map<ProductSubtype, IndexedProductEntry<T>[]>;
+  bySubtypeWithImg: Map<ProductSubtype, IndexedProductEntry<T>[]>;
+  impulseBucketsAll: Record<ImpulseBucket, { p2: IndexedProductEntry<T>[]; p1: IndexedProductEntry<T>[]; p0: IndexedProductEntry<T>[] }>;
+  impulseBucketsWithImg: Record<ImpulseBucket, { p2: IndexedProductEntry<T>[]; p1: IndexedProductEntry<T>[]; p0: IndexedProductEntry<T>[] }>;
+}
+
+const catalogIndexCache = new WeakMap<RecommendableProduct[], PrecomputedCatalogIndex<any>>();
+
+function pushToMapBucket<K, V>(map: Map<K, V[]>, key: K, val: V): void {
+  const existing = map.get(key);
+  if (existing) {
+    existing.push(val);
+  } else {
+    map.set(key, [val]);
+  }
+}
+
+function createEmptyImpulseBuckets<T extends RecommendableProduct>(): Record<
+  ImpulseBucket,
+  { p2: IndexedProductEntry<T>[]; p1: IndexedProductEntry<T>[]; p0: IndexedProductEntry<T>[] }
+> {
+  return {
+    promo: { p2: [], p1: [], p0: [] },
+    convenience: { p2: [], p1: [], p0: [] },
+    hygiene_perfumery: { p2: [], p1: [], p0: [] },
+    common_meds: { p2: [], p1: [], p0: [] },
+  };
+}
+
+function addEntryToImpulseBuckets<T extends RecommendableProduct>(
+  buckets: Record<ImpulseBucket, { p2: IndexedProductEntry<T>[]; p1: IndexedProductEntry<T>[]; p0: IndexedProductEntry<T>[] }>,
+  entry: IndexedProductEntry<T>
+): void {
+  const b = buckets[entry.impulseBucket];
+  if (entry.imgPriority === 2) b.p2.push(entry);
+  else if (entry.imgPriority === 1) b.p1.push(entry);
+  else b.p0.push(entry);
+}
+
+/**
+ * Constrói e cacheia por referência (WeakMap) o índice pré-computado do catálogo.
+ * Evita varredura O(N) com normalização NFD e regex a cada clique no modal ou busca.
+ */
+export function getPrecomputedCatalogIndex<T extends RecommendableProduct>(
+  catalogProducts: T[]
+): PrecomputedCatalogIndex<T> {
+  const cached = catalogIndexCache.get(catalogProducts);
+  if (cached && cached.size === catalogProducts.length) {
+    return cached as PrecomputedCatalogIndex<T>;
+  }
+
+  const entries: IndexedProductEntry<T>[] = [];
+  const byId = new Map<string, IndexedProductEntry<T>>();
+  const byBrand = new Map<string, IndexedProductEntry<T>[]>();
+  const byCategory = new Map<string, IndexedProductEntry<T>[]>();
+  const byGroupingSlug = new Map<string, IndexedProductEntry<T>[]>();
+  const byActivePrinciple = new Map<string, IndexedProductEntry<T>[]>();
+  const diapers: IndexedProductEntry<T>[] = [];
+  const eligibleCrossSellAll: IndexedProductEntry<T>[] = [];
+  const eligibleCrossSellWithImg: IndexedProductEntry<T>[] = [];
+  const bySubtypeAll = new Map<ProductSubtype, IndexedProductEntry<T>[]>();
+  const bySubtypeWithImg = new Map<ProductSubtype, IndexedProductEntry<T>[]>();
+  const impulseBucketsAll = createEmptyImpulseBuckets<T>();
+  const impulseBucketsWithImg = createEmptyImpulseBuckets<T>();
+
+  for (let i = 0; i < catalogProducts.length; i++) {
+    const p = catalogProducts[i];
+    if (!p || !p.id || byId.has(p.id)) continue;
+
+    const price = Number(p.price) || 0;
+    const stock = Number(p.stock) || 0;
+    const active = p.active !== false;
+    const imgPriority = getImagePriorityScore(p);
+    const hasValidImg = imgPriority > 0;
+    const isControlled = isControlledMedication(p);
+    const isEligibleCrossSell =
+      active && Number.isFinite(price) && price > 0 && Number.isFinite(stock) && stock > 0 && !isControlled;
+    const hasPromo = hasActivePromo(p);
+    const isPediatric = isPediatricProduct(p);
+    const subtype = detectProductSubtype(p);
+    const impulseBucket = classifyImpulseBucket(p, subtype);
+    const brand = detectBrand(p);
+    const categoryNorm = normalizeText(p.category);
+    const groupingSlug = normalizeText(p.groupingSlug || p.grouping_slug || '');
+    const rawPrinciple = normalizeText(p.activePrinciple || p.active_principle || '');
+    const activePrincipleNorm =
+      rawPrinciple && !INVALID_ACTIVE_PRINCIPLES.has(rawPrinciple) ? rawPrinciple : '';
+    const { dosage: dosageNorm, presentationType } = parseDosageAndPresentation(
+      p.name,
+      p.presentation
+    );
+    const isDiaper =
+      subtype === 'fralda_infantil' ||
+      subtype === 'fralda_geriatrica' ||
+      categoryNorm.includes('fralda');
+
+    const entry: IndexedProductEntry<T> = {
+      product: p,
+      id: p.id,
+      price,
+      stock,
+      active,
+      isControlled,
+      isEligibleCrossSell,
+      hasValidImg,
+      imgPriority,
+      hasPromo,
+      isPediatric,
+      subtype,
+      impulseBucket,
+      brand,
+      categoryNorm,
+      groupingSlug,
+      activePrincipleNorm,
+      dosageNorm,
+      presentationType,
+      isDiaper,
+    };
+
+    entries.push(entry);
+    byId.set(p.id, entry);
+
+    if (active && price > 0) {
+      if (brand) pushToMapBucket(byBrand, brand, entry);
+      if (categoryNorm) pushToMapBucket(byCategory, categoryNorm, entry);
+      if (groupingSlug) pushToMapBucket(byGroupingSlug, groupingSlug, entry);
+      if (isDiaper) diapers.push(entry);
+      if (activePrincipleNorm) pushToMapBucket(byActivePrinciple, activePrincipleNorm, entry);
+    }
+
+    if (isEligibleCrossSell) {
+      eligibleCrossSellAll.push(entry);
+      pushToMapBucket(bySubtypeAll, subtype, entry);
+      addEntryToImpulseBuckets(impulseBucketsAll, entry);
+
+      if (hasValidImg) {
+        eligibleCrossSellWithImg.push(entry);
+        pushToMapBucket(bySubtypeWithImg, subtype, entry);
+        addEntryToImpulseBuckets(impulseBucketsWithImg, entry);
+      }
+    }
+  }
+
+  const index: PrecomputedCatalogIndex<T> = {
+    size: catalogProducts.length,
+    entries,
+    byId,
+    byBrand,
+    byCategory,
+    byGroupingSlug,
+    byActivePrinciple,
+    diapers,
+    eligibleCrossSellAll,
+    eligibleCrossSellWithImg,
+    bySubtypeAll,
+    bySubtypeWithImg,
+    impulseBucketsAll,
+    impulseBucketsWithImg,
+  };
+
+  catalogIndexCache.set(catalogProducts, index);
+  return index;
+}
+
+/**
+ * Pré-aquece o índice em segundo plano (ex: via requestIdleCallback) para que até o 1º clique seja < 5ms.
+ */
+export function warmCatalogRecommendationIndex<T extends RecommendableProduct>(
+  catalogProducts: T[]
+): void {
+  if (!Array.isArray(catalogProducts) || catalogProducts.length === 0) return;
+  getPrecomputedCatalogIndex(catalogProducts);
+}
+
+/**
+ * Busca equivalentes pela mesma fórmula (princípio ativo) em O(1) via índice pré-computado,
+ * aplicando CORRESPONDÊNCIA ESTRITA DE DOSAGEM (ex: 25mg NUNCA lista equivalente de 50mg).
+ */
+export function findFormulaEquivalents<T extends RecommendableProduct>(
+  currentProduct: T | null | undefined,
+  catalogProducts: T[],
+  options: {
+    limit?: number;
+    requireSameCategory?: boolean;
+  } = {}
+): {
+  items: SuggestedProduct<T>[];
+  dosage: string;
+  presentationType: string;
+} {
+  if (!currentProduct || !Array.isArray(catalogProducts) || catalogProducts.length === 0) {
+    return { items: [], dosage: '', presentationType: '' };
+  }
+
+  const index = getPrecomputedCatalogIndex(catalogProducts);
+  const curEntry = index.byId.get(currentProduct.id);
+  const rawPrinciple =
+    curEntry?.activePrincipleNorm ??
+    normalizeText(currentProduct.activePrinciple || currentProduct.active_principle || '');
+  const curInfo = curEntry
+    ? { dosage: curEntry.dosageNorm, presentationType: curEntry.presentationType }
+    : parseDosageAndPresentation(currentProduct.name, currentProduct.presentation);
+
+  if (!rawPrinciple || INVALID_ACTIVE_PRINCIPLES.has(rawPrinciple)) {
+    return { items: [], dosage: curInfo.dosage, presentationType: curInfo.presentationType };
+  }
+
+  const bucket = index.byActivePrinciple.get(rawPrinciple);
+  if (!bucket || bucket.length === 0) {
+    return { items: [], dosage: curInfo.dosage, presentationType: curInfo.presentationType };
+  }
+
+  const requireSameCategory = options.requireSameCategory !== false;
+  const curCatNorm = curEntry?.categoryNorm ?? normalizeText(currentProduct.category);
+  const limit = Math.max(1, options.limit ?? 8);
+
+  const matched: Array<{ entry: IndexedProductEntry<T>; matchScore: number }> = [];
+
+  for (let i = 0; i < bucket.length; i++) {
+    const cand = bucket[i];
+    if (cand.id === currentProduct.id) continue;
+    if (!cand.active || cand.price <= 0 || cand.stock <= 0) continue;
+    if (requireSameCategory && curCatNorm && cand.categoryNorm && cand.categoryNorm !== curCatNorm) {
+      continue;
+    }
+
+    // TRAVA ESTRITA DE DOSAGEM:
+    // Se o produto selecionado tem dosagem identificada (ex: 25mg),
+    // exige correspondência EXATA da dosagem (ex: 50mg ou sem dosagem são descartados).
+    if (curInfo.dosage) {
+      if (!cand.dosageNorm || cand.dosageNorm !== curInfo.dosage) {
+        continue;
+      }
+    } else if (cand.dosageNorm) {
+      // Se o selecionado não tem dosagem, ainda permite se necessário, mas prioriza compatíveis
+    }
+
+    let matchScore = 0;
+    if (curInfo.dosage && cand.dosageNorm === curInfo.dosage) {
+      matchScore += 2;
+    }
+    if (curInfo.presentationType && cand.presentationType === curInfo.presentationType) {
+      matchScore += 1;
+    }
+
+    matched.push({ entry: cand, matchScore });
+  }
+
+  matched.sort((a, b) => {
+    if (a.entry.hasValidImg !== b.entry.hasValidImg) {
+      return a.entry.hasValidImg ? -1 : 1;
+    }
+    if (b.matchScore !== a.matchScore) {
+      return b.matchScore - a.matchScore;
+    }
+    return a.entry.price - b.entry.price;
+  });
+
+  const items: SuggestedProduct<T>[] = matched.slice(0, limit).map(({ entry }) => ({
+    ...entry.product,
+    suggestionBadge: 'Mesma Fórmula',
+  }));
+
+  return {
+    items,
+    dosage: curInfo.dosage,
+    presentationType: curInfo.presentationType,
+  };
+}
+
 /**
  * Agrupa variações exatas da mesma linha/faixa de preço (ex: Fralda Huggies M - Hiper 72 -> RN/P/M/G/XG/XXG Hiper)
  * separando `exactSiblings` (seletor rápido no topo) de `relatedLineItems` (ordenados por proximidade de preço).
+ * Consulta apenas os buckets pré-indexados (marca/categoria/groupingSlug) em < 5ms.
  */
 export function findExactLineVariations<T extends RecommendableProduct>(
   currentProduct: T | null | undefined,
@@ -941,9 +1399,36 @@ export function findExactLineVariations<T extends RecommendableProduct>(
     };
   }
 
-  const curProfile = buildLineProfile(currentProduct);
+  const index = getPrecomputedCatalogIndex(catalogProducts);
+  const curEntry = index.byId.get(currentProduct.id);
+  const curProfile = curEntry ? getEntryLineProfile(curEntry) : buildLineProfile(currentProduct);
   const curPrice = Number(currentProduct.price) || 0;
   const curVariation = curProfile.variation;
+
+  // Selecionar apenas candidatos dos buckets relevantes (dezenas em vez de milhares)
+  const candidateMap = new Map<string, IndexedProductEntry<T>>();
+  const addBucket = (bucket?: IndexedProductEntry<T>[]) => {
+    if (!bucket) return;
+    for (let i = 0; i < bucket.length; i++) {
+      const e = bucket[i];
+      if (e.id !== currentProduct.id && !candidateMap.has(e.id)) {
+        candidateMap.set(e.id, e);
+      }
+    }
+  };
+
+  if (curProfile.groupingSlug) {
+    addBucket(index.byGroupingSlug.get(curProfile.groupingSlug));
+  }
+  if (curProfile.brand) {
+    addBucket(index.byBrand.get(curProfile.brand));
+  }
+  if (curProfile.categoryNorm) {
+    addBucket(index.byCategory.get(curProfile.categoryNorm));
+  }
+  if (curProfile.isDiaper && !curProfile.brand) {
+    addBucket(index.diapers);
+  }
 
   const exactCandidates: Array<{
     item: VariationItem<T>;
@@ -961,33 +1446,34 @@ export function findExactLineVariations<T extends RecommendableProduct>(
     imgPriority: number;
   }> = [];
 
-  for (const candidate of catalogProducts) {
-    if (!candidate || !candidate.id || candidate.id === currentProduct.id) continue;
-    if (candidate.active === false) continue;
-    const candPrice = Number(candidate.price) || 0;
-    if (candPrice <= 0) continue;
+  for (const candEntry of candidateMap.values()) {
+    const candidate = candEntry.product;
+    if (!candEntry.active || candEntry.price <= 0) continue;
 
-    const candProfile = buildLineProfile(candidate);
-
-    // 1. Compatibilidade básica de categoria / tipo de produto
+    // 1. Compatibilidade básica de categoria / tipo de produto (fail fast usando índice)
     const sameGroupingSlug =
-      Boolean(curProfile.groupingSlug) && curProfile.groupingSlug === candProfile.groupingSlug;
+      Boolean(curProfile.groupingSlug) && curProfile.groupingSlug === candEntry.groupingSlug;
 
-    if (curProfile.isDiaper !== candProfile.isDiaper && !sameGroupingSlug) {
+    if (curProfile.isDiaper !== candEntry.isDiaper && !sameGroupingSlug) {
       continue;
     }
 
     const sameCategory =
       Boolean(curProfile.categoryNorm) &&
-      Boolean(candProfile.categoryNorm) &&
-      curProfile.categoryNorm === candProfile.categoryNorm;
+      Boolean(candEntry.categoryNorm) &&
+      curProfile.categoryNorm === candEntry.categoryNorm;
 
     const sameBrand =
       Boolean(curProfile.brand) &&
-      Boolean(candProfile.brand) &&
-      curProfile.brand === candProfile.brand;
+      Boolean(candEntry.brand) &&
+      curProfile.brand === candEntry.brand;
 
-    const overlap = tokenOverlapScore(curProfile.baseTokens, candProfile.baseTokens);
+    if (!sameGroupingSlug && !sameBrand && !sameCategory) {
+      continue;
+    }
+
+    const candProfile = getEntryLineProfile(candEntry);
+    const overlap = tokenOverlapWithSet(curProfile.baseTokens, getEntryBaseTokenSet(candEntry));
 
     // Precisa compartilhar marca OU groupingSlug OU forte sobreposição de tokens na mesma categoria
     if (!sameGroupingSlug) {
@@ -1004,6 +1490,7 @@ export function findExactLineVariations<T extends RecommendableProduct>(
       continue;
     }
 
+    const candPrice = candEntry.price;
     const priceDiff = Math.abs(candPrice - curPrice);
     const priceRatio = curPrice > 0 ? priceDiff / curPrice : 1;
 
@@ -1042,8 +1529,8 @@ export function findExactLineVariations<T extends RecommendableProduct>(
     const isHardSublineConflict =
       swimMismatch || adultMismatch || pantsMismatch || nightMismatch || sublineConflict;
 
-    const hasStock = Number(candidate.stock) > 0;
-    const imgPriority = getImagePriorityScore(candidate);
+    const hasStock = candEntry.stock > 0;
+    const imgPriority = candEntry.imgPriority;
 
     // 3. Decisão: É irmão exato (exactSiblings) ou item relacionado da linha (relatedLineItems)?
     let isExactSibling = false;
@@ -1052,14 +1539,13 @@ export function findExactLineVariations<T extends RecommendableProduct>(
       if (sameGroupingSlug && (isClearSizeVariation || isClearOtherVariation || priceRatio <= 0.15)) {
         isExactSibling = true;
       } else if (curProfile.isDiaper && sameBrand && isClearSizeVariation) {
-        // Para fraldas: mesma marca + sem conflito de sublinha/tier + preço dentro de ±10%
-        // (ou ±20% quando ambos têm exatamente o mesmo tier, ex: Hiper, para tolerar pequenas variações de preço do ERP)
         const withinExactPrice = priceRatio <= 0.105;
         const withinTierPrice = samePackTier && priceRatio <= 0.22;
-        const sameNameTokens = overlap.matches >= Math.min(2, curProfile.baseTokens.length) || sharedSublines.length > 0 || samePackTier;
+        const sameNameTokens =
+          overlap.matches >= Math.min(2, curProfile.baseTokens.length) ||
+          sharedSublines.length > 0 ||
+          samePackTier;
         if (sameNameTokens && (withinExactPrice || withinTierPrice)) {
-          // Se apenas um tem packTier declarado (ex: atual é "Hiper" e candidato não diz "Hiper"),
-          // exigir preço muito próximo (±10%) para não misturar pacote pequeno com Hiper
           if (Boolean(curProfile.packTier) !== Boolean(candProfile.packTier)) {
             isExactSibling = withinExactPrice;
           } else {
@@ -1067,12 +1553,10 @@ export function findExactLineVariations<T extends RecommendableProduct>(
           }
         }
       } else if (!curProfile.isDiaper && (isClearSizeVariation || isClearOtherVariation)) {
-        // Perfumaria / drogaria (protetores solares por FPS, colorações por cor, shampoos por volume, absorventes)
         const requiredOverlap = Math.min(2, Math.max(1, curProfile.baseTokens.length));
         const strongLineMatch =
           overlap.matches >= requiredOverlap && (sameBrand || sameCategory) && overlap.jaccard >= 0.45;
         if (strongLineMatch) {
-          // Para volume (200ml vs 400ml) o preço varia proporcionalmente; para tamanho/cor/FPS o preço costuma ser próximo
           if (curVariation!.kind === 'volume') {
             isExactSibling = priceRatio <= 1.25;
           } else {
@@ -1115,8 +1599,6 @@ export function findExactLineVariations<T extends RecommendableProduct>(
         imgPriority,
       });
     } else {
-      // Candidato da mesma marca/linha (outros pacotes, outros tiers, ou sublinhas secundárias)
-      // Evita incluir itens de categoria completamente desconexa
       if (sameBrand || sameGroupingSlug || (sameCategory && overlap.matches >= 2)) {
         const isSecondarySubline = swimMismatch || adultMismatch;
         let lineScore = 0;
@@ -1149,7 +1631,6 @@ export function findExactLineVariations<T extends RecommendableProduct>(
     if (!existing) {
       siblingBySize.set(key, cand);
     } else {
-      // Preferir: tem estoque > preço mais próximo > melhor score > melhor imagem
       const candBetter =
         (cand.hasStock && !existing.hasStock) ||
         (cand.hasStock === existing.hasStock && cand.score > existing.score);
@@ -1181,9 +1662,6 @@ export function findExactLineVariations<T extends RecommendableProduct>(
   });
 
   // Ordenar relatedLineItems:
-  // 1. Sublinhas compatíveis primeiro (piscina/geriátrica pro final quando atual é fralda infantil comum)
-  // 2. Estoque disponível primeiro
-  // 3. Similaridade de linha + PROXIMIDADE DE PREÇO ao produto atual (NÃO menor preço absoluto!)
   const exactIds = new Set(resolvedSiblings.map((s) => s.product.id));
   const sortedRelated = relatedCandidates
     .filter((c) => !exactIds.has(c.item.product.id))
@@ -1194,7 +1672,6 @@ export function findExactLineVariations<T extends RecommendableProduct>(
       if (a.hasStock !== b.hasStock) {
         return a.hasStock ? -1 : 1;
       }
-      // Agrupar por faixa de proximidade de preço + linha
       const aPriceNear = curPrice > 0 ? a.priceDiff / curPrice : a.priceDiff;
       const bPriceNear = curPrice > 0 ? b.priceDiff / curPrice : b.priceDiff;
       const aRank = a.lineScore - aPriceNear * 90 + a.imgPriority * 12;
@@ -1651,11 +2128,35 @@ function classifyImpulseBucket(product: RecommendableProduct, subtype: ProductSu
 }
 
 /**
+ * Amostragem pseudo-aleatória esparsa O(K) sem clonar ou embaralhar todo o array de milhares de itens.
+ */
+function seededSampleEntries<T>(items: T[], count: number, seed: string | number): T[] {
+  const n = items.length;
+  if (n === 0 || count <= 0) return [];
+  const k = Math.min(n, count);
+  if (n <= 64) {
+    return seededShuffle(items, seed).slice(0, k);
+  }
+  const rng = createSeededRng(seed);
+  const swaps = new Map<number, number>();
+  const out: T[] = new Array(k);
+  for (let i = 0; i < k; i++) {
+    const j = i + Math.floor(rng() * (n - i));
+    const idxJ = swaps.get(j) ?? j;
+    const idxI = swaps.get(i) ?? i;
+    out[i] = items[idxJ];
+    swaps.set(j, idxI);
+  }
+  return out;
+}
+
+/**
  * Motor híbrido de sugestões ("O que outros clientes levaram" / Cross-sell no Carrinho e Chat):
  * - BLOCO 1 (primeiros ~4–5 itens): Complementares reais pelo mapa de afinidade (nunca repete o mesmo subtipo do item de origem).
  * - BLOCO 2 (restante até `limit`): Compra por impulso pseudo-aleatória controlada por `shuffleSeed`,
  *   misturando ofertas, conveniência, higiene/perfumaria e medicamentos comuns não controlados,
  *   sem repetir a mesma categoria consecutivamente.
+ * Usa pré-indexação via WeakMap<Product[], PrecomputedCatalogIndex> para rodar em < 5ms.
  */
 export function findComplementarySuggestions<T extends RecommendableProduct>(
   sourceProducts: T | T[] | null | undefined,
@@ -1663,36 +2164,38 @@ export function findComplementarySuggestions<T extends RecommendableProduct>(
   options: ComplementarySuggestionOptions = {}
 ): SuggestedProduct<T>[] {
   const limit = Math.max(1, options.limit ?? 10);
-  const preferBlock1Count = Math.min(limit, options.preferBlock1Count ?? (limit >= 8 ? 5 : Math.ceil(limit * 0.55)));
-  const sources = (Array.isArray(sourceProducts) ? sourceProducts : sourceProducts ? [sourceProducts] : []).filter(
-    (p): p is T => Boolean(p && p.id)
+  const preferBlock1Count = Math.min(
+    limit,
+    options.preferBlock1Count ?? (limit >= 8 ? 5 : Math.ceil(limit * 0.55))
   );
+  const sources = (
+    Array.isArray(sourceProducts) ? sourceProducts : sourceProducts ? [sourceProducts] : []
+  ).filter((p): p is T => Boolean(p && p.id));
 
   if (!Array.isArray(catalogProducts) || catalogProducts.length === 0) {
     return [];
   }
 
+  const index = getPrecomputedCatalogIndex(catalogProducts);
+  if (index.eligibleCrossSellAll.length === 0) return [];
+
   const excludedIds = new Set<string>(options.excludeIds || []);
   for (const s of sources) excludedIds.add(s.id);
 
-  // Deduplicar catálogo e aplicar elegibilidade (trava de controlados + estoque > 0 + preço > 0)
-  const seenIds = new Set<string>();
-  const allEligible: T[] = [];
-  for (const p of catalogProducts) {
-    if (!p || !p.id || excludedIds.has(p.id) || seenIds.has(p.id)) continue;
-    if (!isEligibleForCrossSell(p)) continue;
-    seenIds.add(p.id);
-    allEligible.push(p);
-  }
-
-  if (allEligible.length === 0) return [];
-
-  // Filtrar imagens válidas prioritariamente (só relaxa se o catálogo não tiver itens suficientes com foto)
-  const withValidImg = allEligible.filter((p) => hasValidDisplayImage(p));
-  const pool = withValidImg.length >= Math.min(limit, allEligible.length) ? withValidImg : allEligible;
+  // Priorizar pool pré-filtrado com foto válida (só relaxa se catálogo não tiver itens suficientes com foto)
+  const useImgOnly =
+    index.eligibleCrossSellWithImg.length >=
+    Math.min(limit + excludedIds.size, index.eligibleCrossSellAll.length);
+  const poolSize = useImgOnly
+    ? index.eligibleCrossSellWithImg.length
+    : index.eligibleCrossSellAll.length;
+  const bySubtypeMap = useImgOnly ? index.bySubtypeWithImg : index.bySubtypeAll;
+  const impulseBuckets = useImgOnly ? index.impulseBucketsWithImg : index.impulseBucketsAll;
 
   const seedBase =
-    options.shuffleSeed !== undefined && options.shuffleSeed !== null && String(options.shuffleSeed).trim() !== ''
+    options.shuffleSeed !== undefined &&
+    options.shuffleSeed !== null &&
+    String(options.shuffleSeed).trim() !== ''
       ? String(options.shuffleSeed)
       : sources.map((s) => s.id).sort().join('|') || 'default-seed';
 
@@ -1702,16 +2205,19 @@ export function findComplementarySuggestions<T extends RecommendableProduct>(
   let anySourceGeriatric = false;
 
   for (const s of sources) {
-    const st = detectProductSubtype(s);
+    const sEntry = index.byId.get(s.id);
+    const st = sEntry ? sEntry.subtype : detectProductSubtype(s);
     if (st !== 'outro') sourceSubtypes.add(st);
-    const b = detectBrand(s);
+    const b = sEntry ? sEntry.brand : detectBrand(s);
     if (b) sourceBrands.add(b);
-    if (isPediatricProduct(s) || st === 'fralda_infantil') anySourcePediatric = true;
+    if ((sEntry ? sEntry.isPediatric : isPediatricProduct(s)) || st === 'fralda_infantil') {
+      anySourcePediatric = true;
+    }
     if (st === 'fralda_geriatrica') anySourceGeriatric = true;
   }
 
   // ========================================================================
-  // BLOCO 1: Complementares reais (mapa de afinidade + FBT real de pedidos)
+  // BLOCO 1: Complementares reais (consulta direta nos buckets de subtipo + FBT)
   // ========================================================================
   const targetRules = new Map<
     ProductSubtype,
@@ -1722,7 +2228,6 @@ export function findComplementarySuggestions<T extends RecommendableProduct>(
     const rule = COMPLEMENTARY_AFFINITY_MAP[st];
     if (!rule) continue;
     for (const t of rule.targets) {
-      // Nunca sugerir o mesmo subtipo que já está sendo visto/no carrinho
       if (sourceSubtypes.has(t.subtype)) continue;
       const existing = targetRules.get(t.subtype);
       if (!existing || t.weight > existing.weight) {
@@ -1739,39 +2244,37 @@ export function findComplementarySuggestions<T extends RecommendableProduct>(
   const salesCounts = options.salesCounts || {};
 
   const block1Scored: Array<{
-    product: T;
-    subtype: ProductSubtype;
+    entry: IndexedProductEntry<T>;
     score: number;
     reason: string;
     badge: string;
   }> = [];
+  const block1SeenIds = new Set<string>();
 
-  for (const cand of pool) {
-    const candSubtype = detectProductSubtype(cand);
-    // Nunca repetir exatamente o mesmo subtipo do item de origem no Bloco 1
-    if (candSubtype !== 'outro' && sourceSubtypes.has(candSubtype)) continue;
+  const scoreBlock1Candidate = (cand: IndexedProductEntry<T>) => {
+    if (excludedIds.has(cand.id) || block1SeenIds.has(cand.id)) return;
+    if (!cand.isEligibleCrossSell) return;
+    if (useImgOnly && !cand.hasValidImg) return;
+    if (cand.subtype !== 'outro' && sourceSubtypes.has(cand.subtype)) return;
+    if (anySourceGeriatric && !anySourcePediatric && cand.isPediatric) return;
+    if (!anySourcePediatric && cand.subtype === 'fralda_infantil') return;
 
-    // Se origem é fralda geriátrica, evitar lenço/sabonete explicitamente infantil; vice-versa
-    if (anySourceGeriatric && !anySourcePediatric && isPediatricProduct(cand)) continue;
-    if (!anySourcePediatric && candSubtype === 'fralda_infantil') continue;
-
-    const rule = targetRules.get(candSubtype);
+    const rule = targetRules.get(cand.subtype);
     const fbtScore = fbtCounts[cand.id] || 0;
+    if (!rule && fbtScore <= 0) return;
 
-    if (!rule && fbtScore <= 0) continue;
+    block1SeenIds.add(cand.id);
 
-    const candBrand = detectBrand(cand);
-    const isSameBrand = Boolean(candBrand) && sourceBrands.has(candBrand);
-    const imgPriority = getImagePriorityScore(cand);
+    const isSameBrand = Boolean(cand.brand) && sourceBrands.has(cand.brand);
 
     let score = 0;
-    let reason = rule?.reason || 'Comprados Juntos';
+    const reason = rule?.reason || 'Comprados Juntos';
     let badge = rule?.reason || 'Combinar';
 
     if (rule) {
       score += rule.weight * 2;
       if (rule.preferSameBrand && isSameBrand) {
-        score += 95; // Ex: Fralda Huggies -> Toalha Umedecida Huggies
+        score += 95;
         badge = 'Mesma Marca';
       }
     }
@@ -1781,104 +2284,114 @@ export function findComplementarySuggestions<T extends RecommendableProduct>(
       if (!rule) badge = 'Comprados Juntos';
     }
 
-    if (hasActivePromo(cand)) score += 22;
-    score += imgPriority * 25;
+    if (cand.hasPromo) score += 22;
+    score += cand.imgPriority * 25;
     score += Math.min(20, (salesCounts[cand.id] || 0) * 0.5);
 
-    // Pequeno ruído determinístico por shuffleSeed para variar entre sessões sem quebrar a relevância
     const jitter = (fnv1aHash(`${seedBase}:b1:${cand.id}`) % 1000) / 1000;
     score += jitter * 28;
 
     block1Scored.push({
-      product: cand,
-      subtype: candSubtype,
+      entry: cand,
       score,
       reason,
       badge,
     });
+  };
+
+  if (preferBlock1Count > 0) {
+    for (const targetSubtype of targetRules.keys()) {
+      const bucket = bySubtypeMap.get(targetSubtype);
+      if (!bucket) continue;
+      for (let i = 0; i < bucket.length; i++) {
+        scoreBlock1Candidate(bucket[i]);
+      }
+    }
+
+    for (const fbtId of Object.keys(fbtCounts)) {
+      if ((fbtCounts[fbtId] || 0) <= 0) continue;
+      const cand = index.byId.get(fbtId);
+      if (cand) scoreBlock1Candidate(cand);
+    }
   }
 
   block1Scored.sort((a, b) => b.score - a.score);
 
-  // Selecionar Bloco 1 garantindo diversidade de subtipos (1º passe: 1 por subtipo, 2º passe: até 2 por subtipo)
   const block1Selected: SuggestedProduct<T>[] = [];
-  const chosenIds = new Set<string>();
+  const chosenIds = new Set<string>(excludedIds);
   const subtypeCount = new Map<ProductSubtype, number>();
 
   for (let pass = 1; pass <= 2 && block1Selected.length < preferBlock1Count; pass++) {
-    for (const entry of block1Scored) {
+    for (let i = 0; i < block1Scored.length; i++) {
       if (block1Selected.length >= preferBlock1Count) break;
-      if (chosenIds.has(entry.product.id)) continue;
-      const count = subtypeCount.get(entry.subtype) || 0;
+      const item = block1Scored[i];
+      if (chosenIds.has(item.entry.id)) continue;
+      const count = subtypeCount.get(item.entry.subtype) || 0;
       if (count >= pass) continue;
 
-      chosenIds.add(entry.product.id);
-      subtypeCount.set(entry.subtype, count + 1);
+      chosenIds.add(item.entry.id);
+      subtypeCount.set(item.entry.subtype, count + 1);
       block1Selected.push({
-        ...entry.product,
-        suggestionBadge: entry.badge,
+        ...item.entry.product,
+        suggestionBadge: item.badge,
         _suggestionBlock: 'complementary',
-        _suggestionReason: entry.reason,
+        _suggestionReason: item.reason,
       });
     }
   }
 
   // ========================================================================
-  // BLOCO 2: Compra por impulso pseudo-aleatória (seed estável)
-  // Mistura promoções, conveniência, higiene/perfumaria e medicamentos comuns
+  // BLOCO 2: Compra por impulso pseudo-aleatória O(K) via buckets pré-indexados
   // ========================================================================
   const remainingSlots = limit - block1Selected.length;
   const block2Selected: SuggestedProduct<T>[] = [];
 
   if (remainingSlots > 0) {
-    const remainingPool = pool.filter((p) => {
-      if (chosenIds.has(p.id)) return false;
-      const st = detectProductSubtype(p);
-      // Nunca misturar fralda infantil com fralda geriátrica ou repetir fralda no Bloco 2
-      if (
-        (sourceSubtypes.has('fralda_infantil') || sourceSubtypes.has('fralda_geriatrica')) &&
-        (st === 'fralda_infantil' || st === 'fralda_geriatrica')
-      ) {
+    const sourceHasDiaper =
+      sourceSubtypes.has('fralda_infantil') || sourceSubtypes.has('fralda_geriatrica');
+    const largePool = poolSize > limit * 2;
+
+    const isBlock2Allowed = (entry: IndexedProductEntry<T>): boolean => {
+      if (chosenIds.has(entry.id)) return false;
+      const st = entry.subtype;
+      if (sourceHasDiaper && (st === 'fralda_infantil' || st === 'fralda_geriatrica')) {
         return false;
       }
-      // Evitar sugerir outro item idêntico ao subtipo da origem se houver bastante catálogo
-      if (st !== 'outro' && sourceSubtypes.has(st) && pool.length > limit * 2) return false;
-      // Evitar poluir produto adulto com item infantil/bebê (ou vice-versa)
-      if (!anySourcePediatric && isPediatricProduct(p) && pool.length > limit * 2) return false;
+      if (st !== 'outro' && sourceSubtypes.has(st) && largePool) return false;
+      if (!anySourcePediatric && entry.isPediatric && largePool) return false;
       if (anySourcePediatric && !anySourceGeriatric && st === 'fralda_geriatrica') return false;
       return true;
-    });
-
-    const buckets: Record<ImpulseBucket, T[]> = {
-      promo: [],
-      convenience: [],
-      hygiene_perfumery: [],
-      common_meds: [],
     };
 
-    for (const p of remainingPool) {
-      const st = detectProductSubtype(p);
-      const bucket = classifyImpulseBucket(p, st);
-      buckets[bucket].push(p);
-    }
-
-    // Dentro de cada bucket, priorizar Supabase Storage + embaralhamento determinístico por shuffleSeed
-    const sortAndShuffleBucket = (list: T[], bucketKey: string): T[] => {
-      const storageItems = list.filter((p) => getImagePriorityScore(p) === 2);
-      const otherImgItems = list.filter((p) => getImagePriorityScore(p) === 1);
-      const noImgItems = list.filter((p) => getImagePriorityScore(p) === 0);
-      return [
-        ...seededShuffle(storageItems, `${seedBase}:${bucketKey}:storage`),
-        ...seededShuffle(otherImgItems, `${seedBase}:${bucketKey}:ext`),
-        ...seededShuffle(noImgItems, `${seedBase}:${bucketKey}:noimg`),
-      ];
+    const samplePerBucket = Math.max(24, remainingSlots * 6);
+    const buildShuffledSample = (bucketKey: ImpulseBucket): IndexedProductEntry<T>[] => {
+      const b = impulseBuckets[bucketKey];
+      const result: IndexedProductEntry<T>[] = [];
+      const addSample = (arr: IndexedProductEntry<T>[], suffix: string) => {
+        if (arr.length === 0 || result.length >= samplePerBucket) return;
+        const needed = samplePerBucket - result.length;
+        const sampled = seededSampleEntries(
+          arr,
+          Math.min(arr.length, needed * 2 + 12),
+          `${seedBase}:${bucketKey}:${suffix}`
+        );
+        for (let i = 0; i < sampled.length && result.length < samplePerBucket; i++) {
+          if (isBlock2Allowed(sampled[i])) {
+            result.push(sampled[i]);
+          }
+        }
+      };
+      addSample(b.p2, 'storage');
+      addSample(b.p1, 'ext');
+      addSample(b.p0, 'noimg');
+      return result;
     };
 
-    const shuffledBuckets: Record<ImpulseBucket, T[]> = {
-      promo: sortAndShuffleBucket(buckets.promo, 'promo'),
-      convenience: sortAndShuffleBucket(buckets.convenience, 'convenience'),
-      hygiene_perfumery: sortAndShuffleBucket(buckets.hygiene_perfumery, 'hygiene_perfumery'),
-      common_meds: sortAndShuffleBucket(buckets.common_meds, 'common_meds'),
+    const shuffledBuckets: Record<ImpulseBucket, IndexedProductEntry<T>[]> = {
+      promo: buildShuffledSample('promo'),
+      convenience: buildShuffledSample('convenience'),
+      hygiene_perfumery: buildShuffledSample('hygiene_perfumery'),
+      common_meds: buildShuffledSample('common_meds'),
     };
 
     const bucketOrder = seededShuffle<ImpulseBucket>(
@@ -1898,15 +2411,17 @@ export function findComplementarySuggestions<T extends RecommendableProduct>(
         ? normalizeText(block1Selected[block1Selected.length - 1].category)
         : '';
 
-    const pickNextFromBucket = (bucket: ImpulseBucket, enforceDiffCategory: boolean): T | null => {
+    const pickNextFromBucket = (
+      bucket: ImpulseBucket,
+      enforceDiffCategory: boolean
+    ): IndexedProductEntry<T> | null => {
       const list = shuffledBuckets[bucket];
       let idx = pointers[bucket];
       while (idx < list.length) {
         const candidate = list[idx];
         idx++;
         if (chosenIds.has(candidate.id)) continue;
-        const candCat = normalizeText(candidate.category);
-        if (enforceDiffCategory && lastCat && candCat && candCat === lastCat) {
+        if (enforceDiffCategory && lastCat && candidate.categoryNorm && candidate.categoryNorm === lastCat) {
           continue;
         }
         pointers[bucket] = idx;
@@ -1915,7 +2430,6 @@ export function findComplementarySuggestions<T extends RecommendableProduct>(
       return null;
     };
 
-    // Passe 1: alternando buckets e exigindo categoria diferente da anterior
     let safety = 0;
     while (block2Selected.length < remainingSlots && safety < remainingSlots * 8) {
       safety++;
@@ -1926,9 +2440,10 @@ export function findComplementarySuggestions<T extends RecommendableProduct>(
         if (picked) {
           pickedAny = true;
           chosenIds.add(picked.id);
-          lastCat = normalizeText(picked.category);
+          lastCat = picked.categoryNorm;
           const isDiscount =
-            Number(picked.originalPrice ?? picked.original_price ?? 0) > Number(picked.price);
+            Number(picked.product.originalPrice ?? picked.product.original_price ?? 0) >
+            picked.price;
           const badge =
             bucket === 'promo'
               ? isDiscount
@@ -1940,7 +2455,7 @@ export function findComplementarySuggestions<T extends RecommendableProduct>(
                   ? 'Mais Vendidos'
                   : 'Aproveite';
           block2Selected.push({
-            ...picked,
+            ...picked.product,
             suggestionBadge: badge,
             _suggestionBlock: 'impulse',
             _suggestionReason: bucket === 'promo' ? 'Oferta' : 'Aproveite também',
@@ -1952,18 +2467,21 @@ export function findComplementarySuggestions<T extends RecommendableProduct>(
 
     // Passe 2 (fallback se faltarem itens após regra estrita de categoria consecutiva)
     if (block2Selected.length < remainingSlots) {
-      const leftovers = seededShuffle(
-        remainingPool.filter((p) => !chosenIds.has(p.id)),
+      const allPool = useImgOnly ? index.eligibleCrossSellWithImg : index.eligibleCrossSellAll;
+      const leftovers = seededSampleEntries(
+        allPool,
+        Math.min(allPool.length, remainingSlots * 6 + 20),
         `${seedBase}:leftovers`
       );
-      for (const picked of leftovers) {
-        if (block2Selected.length >= remainingSlots) break;
+      for (let i = 0; i < leftovers.length && block2Selected.length < remainingSlots; i++) {
+        const picked = leftovers[i];
+        if (!isBlock2Allowed(picked)) continue;
         chosenIds.add(picked.id);
         block2Selected.push({
-          ...picked,
-          suggestionBadge: hasActivePromo(picked) ? 'Oferta do Dia' : 'Aproveite',
+          ...picked.product,
+          suggestionBadge: picked.hasPromo ? 'Oferta do Dia' : 'Aproveite',
           _suggestionBlock: 'impulse',
-          _suggestionReason: hasActivePromo(picked) ? 'Oferta' : 'Aproveite também',
+          _suggestionReason: picked.hasPromo ? 'Oferta' : 'Aproveite também',
         });
       }
     }

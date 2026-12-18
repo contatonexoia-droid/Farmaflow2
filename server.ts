@@ -7436,20 +7436,26 @@ function getLevenshteinDistance(a: string, b: string): number {
   return matrix[a.length][b.length];
 }
 
+// Colunas enxutas para listagem e busca da vitrine pública (evita trafegar bula completa/blobs desnecessários)
+const STOREFRONT_SEARCH_CARD_COLUMNS =
+  "id, tenant_id, internal_code, barcode, name, active_principle, drug_type, manufacturer, presentation, price, original_price, promotional_price, stock, category, grouping_slug, variant_attribute, image, is_featured, requires_prescription, promotion_type, buy_x, pay_y, discount_qty_threshold, discount_qty_percentage, indications";
+
 // Paginated Products Endpoint for Infinite Scroll & Reactive Search
 app.get("/api/v1/store/:tenantId/products", async (req, res) => {
+  const searchStartMs = Date.now();
   try {
     const tenantId = req.params.tenantId;
     const page = parseInt(req.query.page as string) || 1;
-    const limit = parseInt(req.query.limit as string) || 50;
+    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit as string) || 50));
     const category = req.query.category as string;
     const search = req.query.search as string;
+    const hasSearch = Boolean(search && search.trim().length > 0);
 
     const from = (page - 1) * limit;
     const to = from + limit - 1;
 
     // 1. Try to use the high-performance Postgres RPC search if available
-    if (search && search.trim().length > 0) {
+    if (hasSearch) {
       const cleanSearch = normalizeText(search);
       const isDiaSeguinte = 
         cleanSearch.includes("pilula do dia seguinte") || 
@@ -7497,7 +7503,10 @@ app.get("/api/v1/store/:tenantId/products", async (req, res) => {
             (!detectedSize || productMatchesSize(p, detectedSize))
           );
           if (validRpcData.length > 0 && !detectedSize) {
+            const elapsedMs = Date.now() - searchStartMs;
+            res.setHeader("X-Search-Time-Ms", String(elapsedMs));
             res.setHeader("Cache-Control", "public, s-maxage=60, stale-while-revalidate=300");
+            console.debug(`[Storefront Search] RPC tenant=${tenantId} q="${search}" results=${validRpcData.length} time=${elapsedMs}ms`);
             return res.json({
               data: validRpcData,
               total: validRpcData.length >= limit ? -1 : validRpcData.length + from,
@@ -7506,21 +7515,22 @@ app.get("/api/v1/store/:tenantId/products", async (req, res) => {
               source: "postgres_rpc"
             });
           }
-          console.log(`[Search Fallback] RPC search_products_v2 retornou ${validRpcData.length} itens para "${searchTermToUse}" (detectedSize=${detectedSize || 'none'}). Acionando busca inteligente com abreviações de ERP e filtro estrito de tamanho...`);
+          console.debug(`[Search Fallback] RPC search_products_v2 retornou ${validRpcData.length} itens para "${searchTermToUse}" (detectedSize=${detectedSize || 'none'}).`);
         } else {
-          console.warn("RPC search_products_v2 failed or not found, falling back to server intelligent search:", rpcError);
+          console.debug("RPC search_products_v2 failed or not found, falling back to server intelligent search:", rpcError?.message || rpcError);
         }
-      } catch (rpcExc) {
-        console.warn("Exception calling search_products_v2, falling back:", rpcExc);
+      } catch (rpcExc: any) {
+        console.debug("Exception calling search_products_v2, falling back:", rpcExc?.message || rpcExc);
       }
     }
 
-    // 2. Server-side intelligent search fallback
+    // 2. Server-side intelligent search fallback (colunas enxutas + sem COUNT(*) full-scan durante busca)
     let query = supabase
       .from("products")
-      .select("id, tenant_id, internal_code, barcode, name, active_principle, drug_type, manufacturer, presentation, price, original_price, promotional_price, stock, category, grouping_slug, variant_attribute, image, is_featured, requires_prescription, promotion_type, buy_x, pay_y, discount_qty_threshold, discount_qty_percentage, video_uri, description, indications, usage, side_effects, contraindications, is_ai_enriched", { count: "exact" })
+      .select(STOREFRONT_SEARCH_CARD_COLUMNS, hasSearch ? undefined : { count: "estimated" })
       .eq("tenant_id", tenantId)
-      .gt("price", 0);
+      .gt("price", 0)
+      .gt("stock", 0);
 
     if (category && category !== "Todos") {
       query = query.ilike("category", `%${category}%`);
@@ -7763,11 +7773,14 @@ app.get("/api/v1/store/:tenantId/products", async (req, res) => {
       });
     }
 
+    const elapsedMs = Date.now() - searchStartMs;
+    res.setHeader("X-Search-Time-Ms", String(elapsedMs));
     res.setHeader(
       "Cache-Control",
       "public, s-maxage=60, stale-while-revalidate=300",
     );
-    res.json({ data: finalData, total: count || 0, page, limit });
+    console.debug(`[Storefront Search] SQL tenant=${tenantId} q="${search || ""}" results=${finalData.length} time=${elapsedMs}ms`);
+    res.json({ data: finalData, total: count ?? finalData.length, page, limit });
   } catch (e: any) {
     res.status(500).json({ error: e.message });
   }
@@ -9267,6 +9280,7 @@ app.post(
 );
 
 app.get("/api/v1/products/:id", async (req, res, next) => {
+  const detailStartMs = Date.now();
   try {
     const rawId = req.params.id;
     const lowerId = String(rawId || "").trim().toLowerCase();
@@ -9280,10 +9294,18 @@ app.get("/api/v1/products/:id", async (req, res, next) => {
     }
     const tenantId = String(req.query.tenantId || req.query.tenant_id || "").trim();
 
+    const sendDetail = (row: any) => {
+      const elapsedMs = Date.now() - detailStartMs;
+      res.setHeader("X-Search-Time-Ms", String(elapsedMs));
+      res.setHeader("Cache-Control", "public, max-age=30, stale-while-revalidate=120");
+      console.debug(`[Product Detail] id=${rawId} tenant=${tenantId || "any"} time=${elapsedMs}ms`);
+      return res.json(row);
+    };
+
     // 1. Tenta buscar por ID direto (filtrando por tenantId se informado)
     let idQuery = supabase
       .from("products")
-      .select("*")
+      .select("id, tenant_id, internal_code, barcode, name, active_principle, drug_type, manufacturer, presentation, price, original_price, promotional_price, stock, category, grouping_slug, variant_attribute, image, image_url_2, image_url_3, is_featured, requires_prescription, promotion_type, buy_x, pay_y, discount_qty_threshold, discount_qty_percentage, video_uri, description, indications, usage, side_effects, contraindications, is_ai_enriched")
       .eq("id", rawId);
     if (tenantId) {
       idQuery = idQuery.eq("tenant_id", tenantId);
@@ -9291,7 +9313,7 @@ app.get("/api/v1/products/:id", async (req, res, next) => {
     const { data: byId, error: errId } = await idQuery.maybeSingle();
 
     if (!errId && byId) {
-      return res.json(byId);
+      return sendDetail(byId);
     }
 
     // 2. Fallback unificado com o resolvedor SEO/Sitemap (internal_code case-insensitive, zeros à esquerda, barcode ou slug amigável)
@@ -9300,18 +9322,18 @@ app.get("/api/v1/products/:id", async (req, res, next) => {
       if (seoMatched && seoMatched.id) {
         const { data: fullMatched } = await supabaseAdmin
           .from("products")
-          .select("*")
+          .select("id, tenant_id, internal_code, barcode, name, active_principle, drug_type, manufacturer, presentation, price, original_price, promotional_price, stock, category, grouping_slug, variant_attribute, image, image_url_2, image_url_3, is_featured, requires_prescription, promotion_type, buy_x, pay_y, discount_qty_threshold, discount_qty_percentage, video_uri, description, indications, usage, side_effects, contraindications, is_ai_enriched")
           .eq("id", seoMatched.id)
           .eq("tenant_id", tenantId)
           .maybeSingle();
-        return res.json(fullMatched || seoMatched);
+        return sendDetail(fullMatched || seoMatched);
       }
     }
 
     // 3. Fallback: Tenta por internal_code ou barcode
     let codeQuery = supabase
       .from("products")
-      .select("*")
+      .select("id, tenant_id, internal_code, barcode, name, active_principle, drug_type, manufacturer, presentation, price, original_price, promotional_price, stock, category, grouping_slug, variant_attribute, image, image_url_2, image_url_3, is_featured, requires_prescription, promotion_type, buy_x, pay_y, discount_qty_threshold, discount_qty_percentage, video_uri, description, indications, usage, side_effects, contraindications, is_ai_enriched")
       .or(`internal_code.ilike.${rawId},barcode.eq.${rawId}`);
     if (tenantId) {
       codeQuery = codeQuery.eq("tenant_id", tenantId);
@@ -9319,13 +9341,13 @@ app.get("/api/v1/products/:id", async (req, res, next) => {
     const { data: byCode } = await codeQuery.limit(1).maybeSingle();
 
     if (byCode) {
-      return res.json(byCode);
+      return sendDetail(byCode);
     }
 
     // 4. Fallback: Tenta por aproximação de nome
     let nameQuery = supabase
       .from("products")
-      .select("*")
+      .select("id, tenant_id, internal_code, barcode, name, active_principle, drug_type, manufacturer, presentation, price, original_price, promotional_price, stock, category, grouping_slug, variant_attribute, image, image_url_2, image_url_3, is_featured, requires_prescription, promotion_type, buy_x, pay_y, discount_qty_threshold, discount_qty_percentage, video_uri, description, indications, usage, side_effects, contraindications, is_ai_enriched")
       .ilike("name", `%${rawId}%`);
     if (tenantId) {
       nameQuery = nameQuery.eq("tenant_id", tenantId);
@@ -9333,7 +9355,7 @@ app.get("/api/v1/products/:id", async (req, res, next) => {
     const { data: byName } = await nameQuery.limit(1).maybeSingle();
 
     if (byName) {
-      return res.json(byName);
+      return sendDetail(byName);
     }
 
     return res.status(404).json({ error: "Produto não encontrado" });

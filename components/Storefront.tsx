@@ -71,6 +71,7 @@ import {
   Zap,
   Timer,
   Menu,
+  Loader2,
 } from "lucide-react";
 import {
   saveAppReview,
@@ -1005,40 +1006,70 @@ const ProductCardComponent = ({
 
 const ProductCard = React.memo(ProductCardComponent, areProductCardPropsEqual);
 
-const SearchInput = ({
+const SearchInput = React.memo(({
   initialValue,
   onChange,
   onFocus,
   onSubmit,
+  isSearching = false,
 }: {
   initialValue: string;
   onChange: (val: string) => void;
   onFocus: () => void;
   onSubmit: () => void;
+  isSearching?: boolean;
 }) => {
   const [localValue, setLocalValue] = useState(initialValue);
-  const debounceTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const [isDebouncing, setIsDebouncing] = useState(false);
+  const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
 
   useEffect(() => {
     setLocalValue(initialValue);
+    setIsDebouncing(false);
   }, [initialValue]);
+
+  useEffect(() => {
+    return () => {
+      if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+    };
+  }, []);
 
   const handleChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const val = e.target.value;
     setLocalValue(val);
 
     if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+    if (val.trim().length === 0) {
+      setIsDebouncing(false);
+      onChangeRef.current("");
+      return;
+    }
+
+    setIsDebouncing(true);
     debounceTimerRef.current = setTimeout(() => {
-      onChange(val);
-    }, 300);
+      setIsDebouncing(false);
+      onChangeRef.current(val);
+    }, 220);
+  };
+
+  const handleClear = () => {
+    if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+    setLocalValue("");
+    setIsDebouncing(false);
+    onChangeRef.current("");
   };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
-    onChange(localValue);
+    setIsDebouncing(false);
+    onChangeRef.current(localValue);
     onSubmit();
   };
+
+  const showSpinner = isDebouncing || isSearching;
 
   return (
     <form
@@ -1055,14 +1086,31 @@ const SearchInput = ({
       <input
         type="text"
         placeholder="O que você precisa hoje?"
-        className="w-full bg-slate-100 hover:bg-slate-50 focus:bg-white pl-11 pr-4 py-2 sm:py-2.5 rounded-full font-medium shadow-inner outline-none focus:ring-2 focus:ring-red-500/20 focus:border-red-500 transition-all text-gray-900 border border-slate-200 text-sm"
+        className="w-full bg-slate-100 hover:bg-slate-50 focus:bg-white pl-11 pr-10 py-2 sm:py-2.5 rounded-full font-medium shadow-inner outline-none focus:ring-2 focus:ring-red-500/20 focus:border-red-500 transition-all text-gray-900 border border-slate-200 text-sm"
         value={localValue}
         onChange={handleChange}
         onFocus={onFocus}
       />
+      {showSpinner ? (
+        <span
+          aria-label="Buscando..."
+          className="absolute right-3.5 top-1/2 -translate-y-1/2 text-red-500 pointer-events-none flex items-center"
+        >
+          <Loader2 size={16} className="animate-spin" />
+        </span>
+      ) : localValue.length > 0 ? (
+        <button
+          type="button"
+          onClick={handleClear}
+          aria-label="Limpar busca"
+          className="absolute right-3 top-1/2 -translate-y-1/2 p-1 text-gray-400 hover:text-gray-600 rounded-full transition-colors"
+        >
+          <X size={15} />
+        </button>
+      ) : null}
     </form>
   );
-};
+});
 
 const SmartBanner: React.FC<{
   searchTerm: string;
@@ -1542,7 +1590,7 @@ const buildPromoLookup = (
   return { idSet, barcodeSet, matches };
 };
 
-export const Storefront: React.FC<StorefrontProps> = ({
+const StorefrontComponent: React.FC<StorefrontProps> = ({
   tenant,
   products,
   promotions = [],
@@ -1656,6 +1704,38 @@ export const Storefront: React.FC<StorefrontProps> = ({
   const validStoreProducts = useMemo(() => {
     return (products || []).filter(isValidStoreProduct);
   }, [products]);
+
+  // Índice pré-normalizado de busca (computado 1x por catálogo, elimina normalizeStr NFD O(N) em cada tecla)
+  const searchIndexedMap = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        nameNorm: string;
+        activeNorm: string;
+        typeNorm: string;
+        manufNorm: string;
+        catNorm: string;
+        indNorm: string;
+        presNorm: string;
+        hasValidImg: boolean;
+      }
+    >();
+    for (let i = 0; i < validStoreProducts.length; i++) {
+      const p = validStoreProducts[i];
+      if (!p || !p.id) continue;
+      map.set(p.id, {
+        nameNorm: normalizeStr(p.name || ""),
+        activeNorm: normalizeStr(p.activePrinciple || ""),
+        typeNorm: normalizeStr(p.drugType || ""),
+        manufNorm: normalizeStr(p.manufacturer || ""),
+        catNorm: normalizeStr(p.category || ""),
+        indNorm: normalizeStr(p.indications || ""),
+        presNorm: normalizeStr(p.presentation || ""),
+        hasValidImg: hasValidProductImage(p),
+      });
+    }
+    return map;
+  }, [validStoreProducts]);
 
   useEffect(() => {
     if (tenant?.networkId && tenant.networkId !== tenant.id) {
@@ -2156,17 +2236,20 @@ export const Storefront: React.FC<StorefrontProps> = ({
   // Track last search to prevent loops
   const lastSearchRef = useRef({ term: "", count: -1 });
 
-  // Debouncing: Atualiza o termo de busca real após 500ms de inatividade
-  useEffect(() => {
-    const handler = setTimeout(() => {
-      // Só processa busca se tiver 3+ caracteres ou se estiver limpando a busca
-      if (deferredSearchTerm.length >= 3 || deferredSearchTerm.length === 0) {
-        setDebouncedSearchTerm(deferredSearchTerm);
-      }
-    }, 500);
+  // Estado para busca complementar no servidor (com AbortController) quando o catálogo local ainda está hidratando ou sem resultados
+  const [remoteSearchResults, setRemoteSearchResults] = useState<Product[]>([]);
+  const [isRemoteSearching, setIsRemoteSearching] = useState(false);
+  const searchAbortControllerRef = useRef<AbortController | null>(null);
 
-    return () => clearTimeout(handler);
-  }, [deferredSearchTerm]);
+  // Sincronização direta sem segundo debounce (SearchInput já aplica debounce único de 220ms)
+  useEffect(() => {
+    const trimmed = deferredSearchTerm.trim();
+    if (trimmed.length >= 2 || trimmed.length === 0) {
+      startFilterTransition(() => {
+        setDebouncedSearchTerm(deferredSearchTerm);
+      });
+    }
+  }, [deferredSearchTerm, startFilterTransition]);
 
   // Listener para eventos de busca disparados por deep link ou integrações externas
   useEffect(() => {
@@ -2439,27 +2522,38 @@ export const Storefront: React.FC<StorefrontProps> = ({
   const searchFallback = useMemo(() => {
     const term = normalizeStr(debouncedSearchTerm);
     if (!term || term.trim().length === 0) return null;
-    
-    const strongMatches = validStoreProducts.filter(p => p.id && isValidStoreProduct(p) && normalizeStr(p.name).includes(term));
-    
-    if (strongMatches.length > 0) {
-      const hasInStock = strongMatches.some(p => p.stock > 0);
-      if (!hasInStock) {
-        const reference = strongMatches[0];
-        const principle = reference.activePrinciple ? normalizeStr(reference.activePrinciple) : null;
-        const presentation = reference.presentation ? normalizeStr(reference.presentation) : null;
-        
-        if (principle) {
-           return {
-             originalName: reference.name,
-             principle,
-             presentation
-           };
+
+    let firstMatch: Product | null = null;
+    let hasInStock = false;
+    for (let i = 0; i < validStoreProducts.length; i++) {
+      const p = validStoreProducts[i];
+      if (!p.id) continue;
+      const idx = searchIndexedMap.get(p.id);
+      const pName = idx ? idx.nameNorm : normalizeStr(p.name);
+      if (pName.includes(term)) {
+        if (!firstMatch) firstMatch = p;
+        if (p.stock > 0) {
+          hasInStock = true;
+          break;
         }
       }
     }
+
+    if (firstMatch && !hasInStock) {
+      const refIdx = searchIndexedMap.get(firstMatch.id);
+      const principle = refIdx ? refIdx.activeNorm || null : (firstMatch.activePrinciple ? normalizeStr(firstMatch.activePrinciple) : null);
+      const presentation = refIdx ? refIdx.presNorm || null : (firstMatch.presentation ? normalizeStr(firstMatch.presentation) : null);
+
+      if (principle) {
+        return {
+          originalName: firstMatch.name,
+          principle,
+          presentation,
+        };
+      }
+    }
     return null;
-  }, [debouncedSearchTerm, validStoreProducts]);
+  }, [debouncedSearchTerm, validStoreProducts, searchIndexedMap]);
 
   const filteredProducts = useMemo<Product[]>(() => {
     const term = normalizeStr(debouncedSearchTerm);
@@ -2552,14 +2646,16 @@ export const Storefront: React.FC<StorefrontProps> = ({
     // Identifica se há correspondência exata para buscar o princípio ativo (only if search is active)
     const activePrinciplesToInclude = new Set<string>();
     if (processedTerm.trim().length > 0) {
-      const strongMatches = sourceList.filter(
-        (p) => p.id && normalizeStr(p.name).includes(processedTerm),
-      );
-      strongMatches.forEach((p) => {
-        if (p.activePrinciple) {
-          activePrinciplesToInclude.add(normalizeStr(p.activePrinciple));
+      for (let i = 0; i < sourceList.length; i++) {
+        const p = sourceList[i];
+        if (!p.id) continue;
+        const idx = searchIndexedMap.get(p.id);
+        const pName = idx ? idx.nameNorm : normalizeStr(p.name);
+        if (pName.includes(processedTerm)) {
+          const pActive = idx ? idx.activeNorm : normalizeStr(p.activePrinciple || "");
+          if (pActive) activePrinciplesToInclude.add(pActive);
         }
-      });
+      }
     }
 
 
@@ -2607,6 +2703,28 @@ export const Storefront: React.FC<StorefrontProps> = ({
     });
     expandedTokens = Array.from(new Set(expandedTokens));
 
+    // Pré-compila regexes de fronteira de palavra UMA ÚNICA VEZ por busca (fora do loop O(N) de produtos)
+    const escapeRx = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const compiledSearchTokens = searchTokens.map((token) => {
+      const syns = SYNONYM_MAP[token] || [];
+      return {
+        token,
+        isSingleChar: token.length === 1,
+        singleCharRegex:
+          token.length === 1
+            ? new RegExp(`(?:^|\\s|-)${escapeRx(token)}(?:\\s|-|$)`, "i")
+            : null,
+        wordBoundaryRegex:
+          token.length > 1
+            ? new RegExp(`(?:^|\\s|-|\\+|\\/)${escapeRx(token)}(?:\\s|-|\\+|\\/|$)`, "i")
+            : null,
+        syns,
+        synRegexes: syns.map(
+          (syn) => new RegExp(`(?:^|\\s|-|\\+|\\/)${escapeRx(syn)}(?:\\s|-|\\+|\\/|$)`, "i"),
+        ),
+      };
+    });
+
     const baseList = sourceList
       .map((p) => {
         if (!p.id) return null; // Filter out ghost products
@@ -2638,12 +2756,13 @@ export const Storefront: React.FC<StorefrontProps> = ({
 
         let matchScore = 0;
 
-        if (isDiaSeguinte) {
-          const pName = normalizeStr(p.name);
-          const pActive = normalizeStr(p.activePrinciple || "");
-          const pCat = normalizeStr(p.category || "");
-          const pInd = normalizeStr(p.indications || "");
+        const pIndexed = searchIndexedMap.get(p.id);
+        const pName = pIndexed ? pIndexed.nameNorm : normalizeStr(p.name);
+        const pActive = pIndexed ? pIndexed.activeNorm : normalizeStr(p.activePrinciple || "");
+        const pCat = pIndexed ? pIndexed.catNorm : normalizeStr(p.category || "");
+        const pInd = pIndexed ? pIndexed.indNorm : normalizeStr(p.indications || "");
 
+        if (isDiaSeguinte) {
           const isEmergencyContraceptive = 
             pName.includes("dia d") ||
             pName.includes("diad") ||
@@ -2665,11 +2784,6 @@ export const Storefront: React.FC<StorefrontProps> = ({
           }
         }
         else if (isEstomago) {
-          const pName = normalizeStr(p.name);
-          const pActive = normalizeStr(p.activePrinciple || "");
-          const pCat = normalizeStr(p.category || "");
-          const pInd = normalizeStr(p.indications || "");
-
           const isGastrico = 
             pName.includes("omeprazol") ||
             pName.includes("pantoprazol") ||
@@ -2723,10 +2837,6 @@ export const Storefront: React.FC<StorefrontProps> = ({
           }
         }
         else if (isFarmacinha) {
-          const pName = normalizeStr(p.name);
-          const pActive = normalizeStr(p.activePrinciple || "");
-          const pCat = normalizeStr(p.category || "");
-          
           const isEssential = 
             pName.includes("paracetamol") ||
             pName.includes("dipirona") ||
@@ -2753,35 +2863,28 @@ export const Storefront: React.FC<StorefrontProps> = ({
           const promoPriority = getPriority(p);
           const isOferta = promoPriority > 1 || (p as any).suggestionBadge === "OFERTA";
 
-          // If it is either essential OR has an offer badge/discount
           if (isEssential || isOferta) {
              matchScore = 500;
              if (isEssential) matchScore += 100;
-             if (isOferta) matchScore += 500; // Prioritize offers above all
+             if (isOferta) matchScore += 500;
           } else {
              return null;
           }
         }
         // Fallback Logic overrides normal search
         else if (searchFallback) {
-           if (p.stock <= 0) return null; // must be in stock
-           const pPrinciple = normalizeStr(p.activePrinciple || "");
-           const pPres = normalizeStr(p.presentation || "");
-           const pName = normalizeStr(p.name || "");
-           
-           const matchesPrinciple = searchFallback.principle === pPrinciple;
+           if (p.stock <= 0) return null;
+           const pPres = pIndexed ? pIndexed.presNorm : normalizeStr(p.presentation || "");
+           const matchesPrinciple = searchFallback.principle === pActive;
            
            if (matchesPrinciple) {
-              matchScore += 100; // Base score for fallback principle match
+              matchScore += 100;
               
               const presentationKeywords = ["gotas", "comprimido", "xarope", "supositorio", "spray", "capsula", "pomada", "creme", "solucao", "injetavel"];
               
-              // 1. Exact presentation match via product struct
               if (searchFallback.presentation && pPres && searchFallback.presentation === pPres) {
                  matchScore += 800;
-              } 
-              // 2. Exact presentation match via extracted keywords
-              else {
+              } else {
                  let hasPresMatch = false;
                  const originalName = normalizeStr(searchFallback.originalName || "");
                  for (const kw of presentationKeywords) {
@@ -2797,60 +2900,60 @@ export const Storefront: React.FC<StorefrontProps> = ({
                  }
               }
            } else {
-              return null; // strictly filter out everything else
+              return null;
            }
         }
-        // 4. NLP / Search logic: Only executed if there is a search term query active
-        else if (searchTokens.length > 0) {
-          const pName = normalizeStr(p.name);
-          const pActive = normalizeStr(p.activePrinciple || "");
-          const pType = normalizeStr(p.drugType || "");
-          const pManuf = normalizeStr(p.manufacturer || "");
-          const pCat = normalizeStr(p.category || "");
-          const pInd = normalizeStr(p.indications || "");
+        // 4. NLP / Search logic: usa campos pré-normalizados e regexes pré-compiladas
+        else if (compiledSearchTokens.length > 0) {
+          const pType = pIndexed ? pIndexed.typeNorm : normalizeStr(p.drugType || "");
+          const pManuf = pIndexed ? pIndexed.manufNorm : normalizeStr(p.manufacturer || "");
 
-          let hasExactTokenMatch = false;
-          let hasExpandedMatch = false;
           let manufacturerMatched = false;
           let categoryMatched = false;
           let tokensMatchedCount = 0;
           let exactWordMatched = false;
 
-          searchTokens.forEach((token) => {
+          for (let ti = 0; ti < compiledSearchTokens.length; ti++) {
+            const ct = compiledSearchTokens[ti];
             let matchedManuf = false;
             let matchedCat = false;
             let nameMatched = false;
             let otherMatched = false;
 
-            if (token.length === 1) {
-              // Para caracteres únicos (como "C" ou "E"), precisamos que seja uma palavra isolada e no nome/ativo apenas
-              const regex = new RegExp(`(?:^|\\s|-)${token}(?:\\s|-|$)`, "i");
-              nameMatched = regex.test(pName) || regex.test(pActive);
+            if (ct.isSingleChar && ct.singleCharRegex) {
+              nameMatched = ct.singleCharRegex.test(pName) || ct.singleCharRegex.test(pActive);
               if (nameMatched) exactWordMatched = true;
             } else {
-              matchedManuf = pManuf.includes(token);
+              matchedManuf = pManuf.includes(ct.token);
               matchedCat =
-                pCat.includes(token) ||
-                SYNONYM_MAP[token]?.some((syn) => pCat.includes(syn));
-              nameMatched = 
-                pName.includes(token) || 
-                pActive.includes(token) ||
-                SYNONYM_MAP[token]?.some((syn) => pName.includes(syn) || pActive.includes(syn));
-              otherMatched = 
-                pInd.includes(token) || 
-                pType.includes(token) ||
-                SYNONYM_MAP[token]?.some((syn) => pInd.includes(syn) || pType.includes(syn));
+                pCat.includes(ct.token) ||
+                (ct.syns.length > 0 && ct.syns.some((syn) => pCat.includes(syn)));
+              nameMatched =
+                pName.includes(ct.token) ||
+                pActive.includes(ct.token) ||
+                (ct.syns.length > 0 && ct.syns.some((syn) => pName.includes(syn) || pActive.includes(syn)));
+              otherMatched =
+                pInd.includes(ct.token) ||
+                pType.includes(ct.token) ||
+                (ct.syns.length > 0 && ct.syns.some((syn) => pInd.includes(syn) || pType.includes(syn)));
 
-              // Check for exact word boundary match for higher relevancy scoring
-              const regex = new RegExp(`(?:^|\\s|-|\\+|\\/)${token}(?:\\s|-|\\+|\\/|$)`, "i");
-              if (regex.test(pName) || regex.test(pActive) || regex.test(pCat)) exactWordMatched = true;
-              
-              if (!exactWordMatched && SYNONYM_MAP[token]) {
-                for (const syn of SYNONYM_MAP[token]) {
-                  const regexSyn = new RegExp(`(?:^|\\s|-|\\+|\\/)${syn}(?:\\s|-|\\+|\\/|$)`, "i");
-                  if (regexSyn.test(pName) || regexSyn.test(pActive) || regexSyn.test(pCat)) {
-                    exactWordMatched = true;
-                    break;
+              if (nameMatched || matchedManuf || matchedCat || otherMatched) {
+                if (
+                  !exactWordMatched &&
+                  ct.wordBoundaryRegex &&
+                  (ct.wordBoundaryRegex.test(pName) ||
+                    ct.wordBoundaryRegex.test(pActive) ||
+                    ct.wordBoundaryRegex.test(pCat))
+                ) {
+                  exactWordMatched = true;
+                }
+                if (!exactWordMatched && ct.synRegexes.length > 0) {
+                  for (let si = 0; si < ct.synRegexes.length; si++) {
+                    const rx = ct.synRegexes[si];
+                    if (rx.test(pName) || rx.test(pActive) || rx.test(pCat)) {
+                      exactWordMatched = true;
+                      break;
+                    }
                   }
                 }
               }
@@ -2860,42 +2963,29 @@ export const Storefront: React.FC<StorefrontProps> = ({
             if (matchedCat) categoryMatched = true;
 
             if (nameMatched || matchedManuf || matchedCat || otherMatched) {
-              hasExactTokenMatch = true;
               tokensMatchedCount++;
+            } else {
+              // Fail fast: lógica AND estrita — se falhou 1 token, descarta imediatamente
+              return null;
             }
-          });
-
-          expandedTokens.forEach((token) => {
-            if (
-              pName.includes(token) ||
-              pCat.includes(token) ||
-              pManuf.includes(token)
-            ) {
-              hasExpandedMatch = true;
-            }
-          });
-
-          // Requirement 2: Strict AND for searchTokens if no advanced matching conditions apply
-          const matchedAllOriginalTokens =
-            tokensMatchedCount === searchTokens.length;
-
-          if (!matchedAllOriginalTokens) {
-            return null; // Strict AND logic
           }
 
-          // Sistema de Pesos
+          if (tokensMatchedCount !== compiledSearchTokens.length) {
+            return null;
+          }
+
           if (manufacturerMatched && categoryMatched) {
-            matchScore += 300; // Peso 3: Marca pesquisada + Categoria
+            matchScore += 300;
           } else if (manufacturerMatched) {
-            matchScore += 200; // Peso 2: Marca pesquisada + Termo da mesma linha
+            matchScore += 200;
           } else if (categoryMatched) {
-            matchScore += 200; // Peso 2: Apenas Categoria
+            matchScore += 200;
           } else {
-            matchScore += 100; // Match exato (todos os tokens presentes)
+            matchScore += 100;
           }
 
           if (exactWordMatched) {
-            matchScore += 1000; // Huge boost for exact word or synonym match (avoids 'sh' matching 'blush' above 'shampoo')
+            matchScore += 1000;
           }
 
           if (
@@ -2906,16 +2996,16 @@ export const Storefront: React.FC<StorefrontProps> = ({
           }
 
           if (matchScore === 0) {
-            return null; // Does not match search
+            return null;
           }
         }
 
         // Precompute product priority score once (O(N)) to avoid O(N log N) recalculations during sorting
         const priorityScore = getPriority(p);
 
-        return { ...p, _searchScore: matchScore, _priority: priorityScore };
+        return { ...p, _searchScore: matchScore, _priority: priorityScore, _normName: pName, _hasValidImg: pIndexed ? pIndexed.hasValidImg : hasValidProductImage(p) };
       })
-      .filter(Boolean) as (Product & { _searchScore: number; _priority: number })[];
+      .filter(Boolean) as (Product & { _searchScore: number; _priority: number; _normName: string; _hasValidImg: boolean })[];
 
     let finalBaseList = baseList;
 
@@ -2933,22 +3023,22 @@ export const Storefront: React.FC<StorefrontProps> = ({
             return null;
           }
 
-          const pName = normalizeStr(p.name);
+          const pIdx = searchIndexedMap.get(p.id);
+          const pName = pIdx ? pIdx.nameNorm : normalizeStr(p.name);
           const dist = levenshteinDistance(
             processedTerm,
             pName.substring(0, processedTerm.length),
           );
           if (dist <= 2) {
-            return { ...p, _searchScore: 10 - dist, _priority: getPriority(p) };
+            return { ...p, _searchScore: 10 - dist, _priority: getPriority(p), _normName: pName, _hasValidImg: pIdx ? pIdx.hasValidImg : hasValidProductImage(p) };
           }
           return null;
         })
-        .filter(Boolean) as (Product & { _searchScore: number; _priority: number })[];
+        .filter(Boolean) as (Product & { _searchScore: number; _priority: number; _normName: string; _hasValidImg: boolean })[];
     }
 
-    // 3. Algoritmo de Priorização (Ranking de Exibição)
+    // 3. Algoritmo de Priorização (Ranking de Exibição) — usa _normName e _hasValidImg pré-calculados
     const result = [...finalBaseList].sort((a, b) => {
-      // Primeiro: Score de Busca (mantém a relevância textual se houver busca ativa)
       if (debouncedSearchTerm.length > 0 && b._searchScore !== a._searchScore) {
         return (b._searchScore || 0) - (a._searchScore || 0);
       }
@@ -2956,38 +3046,28 @@ export const Storefront: React.FC<StorefrontProps> = ({
       const aInStock = typeof a.stock === 'number' && a.stock > 0;
       const bInStock = typeof b.stock === 'number' && b.stock > 0;
 
-      // 1. Regra de Ouro: Estoque sempre primeiro
       if (aInStock && !bInStock) return -1;
       if (!aInStock && bInStock) return 1;
 
-      // Ordenação inteligente na aba "Todos": primeiro itens com imagem válida (preenchida e sem imgur.com)
       if (selectedDepartment === "Todos" && !debouncedSearchTerm.trim()) {
-        const aValidImg = hasValidProductImage(a);
-        const bValidImg = hasValidProductImage(b);
-        if (aValidImg && !bValidImg) return -1;
-        if (!aValidImg && bValidImg) return 1;
+        if (a._hasValidImg && !b._hasValidImg) return -1;
+        if (!a._hasValidImg && b._hasValidImg) return 1;
       }
 
-      // Use precalculated priority score (O(1) lookup, incredibly fast)
       const priorityA = a._priority ?? 1;
       const priorityB = b._priority ?? 1;
 
-      // Aplica a ordem de prioridade comercial estrita (Destaque > Estruturada > Desconto > Geral)
       if (priorityA !== priorityB) {
         return priorityB - priorityA;
       }
 
-      // Sub-ordenação de Relevância de Texto (quando estão na mesma prioridade e há busca)
       if (debouncedSearchTerm.length > 0) {
-        const aName = normalizeStr(a.name);
-        const bName = normalizeStr(b.name);
-        const aStarts = aName.startsWith(processedTerm);
-        const bStarts = bName.startsWith(processedTerm);
+        const aStarts = a._normName.startsWith(processedTerm);
+        const bStarts = b._normName.startsWith(processedTerm);
         if (aStarts && !bStarts) return -1;
         if (!aStarts && bStarts) return 1;
       }
 
-      // Desempate Final: Ordem Alfabética
       return a.name.localeCompare(b.name);
     });
 
@@ -3017,11 +3097,93 @@ export const Storefront: React.FC<StorefrontProps> = ({
     productsByDept,
     getFastDept,
     searchFallback,
+    searchIndexedMap,
   ]);
 
+  // Busca complementar no backend com AbortController (cancela requisições anteriores em voo)
+  // Dispara quando a busca local retorna 0 itens ou enquanto o catálogo completo ainda está hidratando
+  useEffect(() => {
+    const trimmed = debouncedSearchTerm.trim();
+    if (searchAbortControllerRef.current) {
+      searchAbortControllerRef.current.abort();
+      searchAbortControllerRef.current = null;
+    }
+
+    const shouldFetchRemote =
+      Boolean(tenant?.id) &&
+      trimmed.length >= 3 &&
+      !selectedPromotion &&
+      !activeCouponFilter &&
+      (filteredProducts.length === 0 || validStoreProducts.length <= 60);
+
+    if (!shouldFetchRemote) {
+      setRemoteSearchResults([]);
+      setIsRemoteSearching(false);
+      return;
+    }
+
+    const controller = new AbortController();
+    searchAbortControllerRef.current = controller;
+    setIsRemoteSearching(true);
+
+    const categoryParam =
+      selectedCategory && selectedCategory !== "Todos"
+        ? `&category=${encodeURIComponent(selectedCategory)}`
+        : "";
+    fetch(
+      `/api/v1/store/${encodeURIComponent(tenant.id)}/products?search=${encodeURIComponent(trimmed)}&limit=36${categoryParam}`,
+      { signal: controller.signal },
+    )
+      .then((res) => (res.ok ? res.json() : null))
+      .then((payload) => {
+        if (controller.signal.aborted) return;
+        const rows = Array.isArray(payload?.data) ? payload.data : [];
+        const mapped = rows
+          .map((row: any) => mapDbProductToApp(row))
+          .filter((p: Product) => isValidStoreProduct(p));
+        startFilterTransition(() => {
+          setRemoteSearchResults(mapped);
+          setIsRemoteSearching(false);
+        });
+      })
+      .catch((err) => {
+        if (err?.name === "AbortError" || controller.signal.aborted) return;
+        setIsRemoteSearching(false);
+      });
+
+    return () => {
+      controller.abort();
+    };
+  }, [
+    debouncedSearchTerm,
+    tenant?.id,
+    selectedCategory,
+    selectedPromotion,
+    activeCouponFilter,
+    filteredProducts.length,
+    validStoreProducts.length,
+    startFilterTransition,
+  ]);
+
+  const effectiveFilteredProducts = useMemo(() => {
+    if (!debouncedSearchTerm.trim() || remoteSearchResults.length === 0) {
+      return filteredProducts;
+    }
+    const seen = new Set<string>(filteredProducts.map((p) => p.id));
+    const merged = [...filteredProducts];
+    for (let i = 0; i < remoteSearchResults.length; i++) {
+      const rp = remoteSearchResults[i];
+      if (rp && rp.id && !seen.has(rp.id)) {
+        seen.add(rp.id);
+        merged.push(rp);
+      }
+    }
+    return merged;
+  }, [filteredProducts, remoteSearchResults, debouncedSearchTerm]);
+
   const paginatedProducts = useMemo(() => {
-    return filteredProducts.slice(0, visibleCount);
-  }, [filteredProducts, visibleCount]);
+    return effectiveFilteredProducts.slice(0, visibleCount);
+  }, [effectiveFilteredProducts, visibleCount]);
 
   // Infinite scroll fluido com IntersectionObserver antecipado (pré-carregamento invisível com rootMargin)
   useEffect(() => {
@@ -3033,8 +3195,8 @@ export const Storefront: React.FC<StorefrontProps> = ({
         const [entry] = entries;
         if (entry && entry.isIntersecting) {
           setVisibleCount((prev) => {
-            if (prev >= filteredProducts.length) return prev;
-            return Math.min(filteredProducts.length, prev + BATCH_PAGE_SIZE);
+            if (prev >= effectiveFilteredProducts.length) return prev;
+            return Math.min(effectiveFilteredProducts.length, prev + BATCH_PAGE_SIZE);
           });
         }
       },
@@ -3047,7 +3209,7 @@ export const Storefront: React.FC<StorefrontProps> = ({
 
     observer.observe(sentinel);
     return () => observer.disconnect();
-  }, [filteredProducts.length, BATCH_PAGE_SIZE]);
+  }, [effectiveFilteredProducts.length, BATCH_PAGE_SIZE]);
 
   const storefrontSessionSaltRef = useRef<string>(
     `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
@@ -3056,15 +3218,15 @@ export const Storefront: React.FC<StorefrontProps> = ({
   const crossSellSuggestions = useMemo(() => {
     if (!validStoreProducts || validStoreProducts.length === 0) return [];
 
-    const currentResultIds = filteredProducts.slice(0, 24).map((p) => p.id);
+    const currentResultIds = effectiveFilteredProducts.slice(0, 24).map((p) => p.id);
     const seedKey = `${storefrontSessionSaltRef.current}:${tenant?.id || "store"}:${normalizeStr(debouncedSearchTerm)}:${selectedCategory}`;
 
     // Fontes de afinidade: itens no carrinho (se houver) ou principais resultados da busca atual
     const sourceItems: Product[] =
       cartItems && cartItems.length > 0
         ? cartItems
-        : debouncedSearchTerm.trim().length >= 2 && filteredProducts.length > 0
-          ? filteredProducts.slice(0, 3)
+        : debouncedSearchTerm.trim().length >= 2 && effectiveFilteredProducts.length > 0
+          ? effectiveFilteredProducts.slice(0, 3)
           : [];
 
     const hybrid = findComplementarySuggestions(sourceItems, validStoreProducts, {
@@ -3085,13 +3247,13 @@ export const Storefront: React.FC<StorefrontProps> = ({
     validStoreProducts,
     debouncedSearchTerm,
     selectedCategory,
-    filteredProducts,
+    effectiveFilteredProducts,
     cartItems,
     tenant?.id,
   ]);
 
   useEffect(() => {
-    const inStockCount = filteredProducts.filter((p) => p.stock > 0).length;
+    const inStockCount = effectiveFilteredProducts.filter((p) => p.stock > 0).length;
     if (
       onSearch &&
       (lastSearchRef.current.term !== debouncedSearchTerm ||
@@ -3103,7 +3265,7 @@ export const Storefront: React.FC<StorefrontProps> = ({
         count: inStockCount,
       };
     }
-  }, [debouncedSearchTerm, filteredProducts, onSearch]);
+  }, [debouncedSearchTerm, effectiveFilteredProducts, onSearch]);
 
   const intelligentSuggestions = useMemo(() => {
     if (debouncedSearchTerm.length < 3) return [];
@@ -3153,10 +3315,11 @@ export const Storefront: React.FC<StorefrontProps> = ({
     if (isDiaSeguinte) {
       return dedupe(validStoreProducts
         .filter((p) => {
-          const pName = normalizeStr(p.name);
-          const pActive = normalizeStr(p.activePrinciple || "");
-          const pCat = normalizeStr(p.category || "");
-          const pInd = normalizeStr(p.indications || "");
+          const idx = searchIndexedMap.get(p.id);
+          const pName = idx ? idx.nameNorm : normalizeStr(p.name);
+          const pActive = idx ? idx.activeNorm : normalizeStr(p.activePrinciple || "");
+          const pCat = idx ? idx.catNorm : normalizeStr(p.category || "");
+          const pInd = idx ? idx.indNorm : normalizeStr(p.indications || "");
 
           return (
             pName.includes("dia d") ||
@@ -3178,10 +3341,11 @@ export const Storefront: React.FC<StorefrontProps> = ({
     if (isEstomago) {
       return dedupe(validStoreProducts
         .filter((p) => {
-          const pName = normalizeStr(p.name);
-          const pActive = normalizeStr(p.activePrinciple || "");
-          const pCat = normalizeStr(p.category || "");
-          const pInd = normalizeStr(p.indications || "");
+          const idx = searchIndexedMap.get(p.id);
+          const pName = idx ? idx.nameNorm : normalizeStr(p.name);
+          const pActive = idx ? idx.activeNorm : normalizeStr(p.activePrinciple || "");
+          const pCat = idx ? idx.catNorm : normalizeStr(p.category || "");
+          const pInd = idx ? idx.indNorm : normalizeStr(p.indications || "");
 
           return (
             pName.includes("omeprazol") ||
@@ -3241,54 +3405,62 @@ export const Storefront: React.FC<StorefrontProps> = ({
       })
       .map(singularize);
 
+    const escapeRx = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const compiledSuggTokens = searchTokens.map((token) => ({
+      token,
+      singleCharRx:
+        token.length === 1 ? new RegExp(`(?:^|\\s|-)${escapeRx(token)}(?:\\s|-|$)`, "i") : null,
+      syns: SYNONYM_MAP[token] || [],
+    }));
+
     return dedupe(validStoreProducts
       .filter((p) => {
-        const pName = normalizeStr(p.name);
-        const pActive = normalizeStr(p.activePrinciple || "");
-        const pInd = normalizeStr(p.indications || "");
-        const pCat = normalizeStr(p.category || "");
-        const pManuf = normalizeStr(p.manufacturer || "");
+        const idx = searchIndexedMap.get(p.id);
+        const pName = idx ? idx.nameNorm : normalizeStr(p.name);
+        const pActive = idx ? idx.activeNorm : normalizeStr(p.activePrinciple || "");
+        const pInd = idx ? idx.indNorm : normalizeStr(p.indications || "");
+        const pCat = idx ? idx.catNorm : normalizeStr(p.category || "");
+        const pManuf = idx ? idx.manufNorm : normalizeStr(p.manufacturer || "");
 
-        return searchTokens.every((token) => {
-          let nameMatched = false;
-          let otherMatched = false;
-          if (token.length === 1) {
-            const regex = new RegExp(`(?:^|\\s|-)${token}(?:\\s|-|$)`, "i");
-            nameMatched = regex.test(pName) || regex.test(pActive);
-            // Ignore single letter matches in category/manufacturer/indications
-            // to prevent matching almost all products.
-            otherMatched = false;
+        for (let i = 0; i < compiledSuggTokens.length; i++) {
+          const ct = compiledSuggTokens[i];
+          if (ct.singleCharRx) {
+            if (!ct.singleCharRx.test(pName) && !ct.singleCharRx.test(pActive)) {
+              return false;
+            }
           } else {
-            nameMatched = 
-              pName.includes(token) || 
-              pActive.includes(token) ||
-              SYNONYM_MAP[token]?.some((syn) => pName.includes(syn) || pActive.includes(syn));
-            otherMatched =
-              pInd.includes(token) ||
-              pCat.includes(token) ||
-              pManuf.includes(token) ||
-              SYNONYM_MAP[token]?.some((syn) => pInd.includes(syn) || pCat.includes(syn) || pManuf.includes(syn));
+            const nameMatched =
+              pName.includes(ct.token) ||
+              pActive.includes(ct.token) ||
+              (ct.syns.length > 0 && ct.syns.some((syn) => pName.includes(syn) || pActive.includes(syn)));
+            if (nameMatched) continue;
+            const otherMatched =
+              pInd.includes(ct.token) ||
+              pCat.includes(ct.token) ||
+              pManuf.includes(ct.token) ||
+              (ct.syns.length > 0 &&
+                ct.syns.some((syn) => pInd.includes(syn) || pCat.includes(syn) || pManuf.includes(syn)));
+            if (!otherMatched) return false;
           }
-          return nameMatched || otherMatched;
-        });
+        }
+        return true;
       })
       .sort((a, b) => {
-        const aName = normalizeStr(a.name);
-        const bName = normalizeStr(b.name);
+        const aIdx = searchIndexedMap.get(a.id);
+        const bIdx = searchIndexedMap.get(b.id);
+        const aName = aIdx ? aIdx.nameNorm : normalizeStr(a.name);
+        const bName = bIdx ? bIdx.nameNorm : normalizeStr(b.name);
 
-        // 1. Prioridade por Nome (Match no início)
         const aStarts = aName.startsWith(term);
         const bStarts = bName.startsWith(term);
         if (aStarts && !bStarts) return -1;
         if (!aStarts && bStarts) return 1;
 
-        // Imagem válida primeiro
-        const aValidImg = hasValidProductImage(a);
-        const bValidImg = hasValidProductImage(b);
+        const aValidImg = aIdx ? aIdx.hasValidImg : hasValidProductImage(a);
+        const bValidImg = bIdx ? bIdx.hasValidImg : hasValidProductImage(b);
         if (aValidImg && !bValidImg) return -1;
         if (!aValidImg && bValidImg) return 1;
 
-        // Helper para verificar promoção
         const checkPromo = (p: Product) => {
           if (p.promotionType && p.promotionType !== "NONE") return true;
           return activePromotions.some((promo) => isProductInRule(promo, p));
@@ -3299,19 +3471,15 @@ export const Storefront: React.FC<StorefrontProps> = ({
         const aInStock = a.stock > 0;
         const bInStock = b.stock > 0;
 
-        // 2. Promoção + Estoque (Prioridade Máxima)
         if (aHasPromo && aInStock && !(bHasPromo && bInStock)) return -1;
         if (!(aHasPromo && aInStock) && bHasPromo && bInStock) return 1;
 
-        // 3. Apenas Promoção
         if (aHasPromo && !bHasPromo) return -1;
         if (!aHasPromo && bHasPromo) return 1;
 
-        // 4. Apenas Estoque
         if (aInStock && !bInStock) return -1;
         if (!aInStock && bInStock) return 1;
 
-        // 5. Prioridade por Nome (Contém o termo)
         const aContains = aName.includes(term);
         const bContains = bName.includes(term);
         if (aContains && !bContains) return -1;
@@ -3321,7 +3489,7 @@ export const Storefront: React.FC<StorefrontProps> = ({
         if (!a.isFeatured && b.isFeatured) return 1;
         return 0;
       }));
-  }, [debouncedSearchTerm, validStoreProducts, activePromotions]);
+  }, [debouncedSearchTerm, validStoreProducts, activePromotions, searchIndexedMap]);
 
   const urlBase64ToUint8Array = useCallback((base64String: string) => {
     const clean = String(base64String || "").trim();
@@ -4500,39 +4668,42 @@ export const Storefront: React.FC<StorefrontProps> = ({
           <div className="max-w-3xl mx-auto w-full relative">
             <SearchInput
                     initialValue={searchTerm}
+                    isSearching={isPendingFilter || isRemoteSearching}
                     onChange={(val) => {
-                      setFilters((prev) => {
-                        const newFilters = { ...prev, termo_busca: val };
-                        if (val.trim() !== "") {
-                          newFilters.promocao_id = null;
-                          newFilters.cupom_id = null;
-                          newFilters.departamento = "Todos";
-                          newFilters.categoria = "Todos";
+                      startFilterTransition(() => {
+                        setFilters((prev) => {
+                          const newFilters = { ...prev, termo_busca: val };
+                          if (val.trim() !== "") {
+                            newFilters.promocao_id = null;
+                            newFilters.cupom_id = null;
+                            newFilters.departamento = "Todos";
+                            newFilters.categoria = "Todos";
 
-                          const url = new URL(window.location.href);
-                          let urlChanged = false;
-                          if (url.searchParams.has("promo_id")) {
-                            url.searchParams.delete("promo_id");
-                            urlChanged = true;
+                            const url = new URL(window.location.href);
+                            let urlChanged = false;
+                            if (url.searchParams.has("promo_id")) {
+                              url.searchParams.delete("promo_id");
+                              urlChanged = true;
+                            }
+                            if (url.searchParams.has("cupom_id")) {
+                              url.searchParams.delete("cupom_id");
+                              urlChanged = true;
+                            }
+                            if (url.searchParams.has("dept_id")) {
+                              url.searchParams.delete("dept_id");
+                              urlChanged = true;
+                            }
+                            if (url.searchParams.has("category_id")) {
+                              url.searchParams.delete("category_id");
+                              urlChanged = true;
+                            }
+                            if (urlChanged) {
+                              window.history.replaceState({}, "", url.toString());
+                              notifySeoUrlChange();
+                            }
                           }
-                          if (url.searchParams.has("cupom_id")) {
-                            url.searchParams.delete("cupom_id");
-                            urlChanged = true;
-                          }
-                          if (url.searchParams.has("dept_id")) {
-                            url.searchParams.delete("dept_id");
-                            urlChanged = true;
-                          }
-                          if (url.searchParams.has("category_id")) {
-                            url.searchParams.delete("category_id");
-                            urlChanged = true;
-                          }
-                          if (urlChanged) {
-                            window.history.replaceState({}, "", url.toString());
-                            notifySeoUrlChange();
-                          }
-                        }
-                        return newFilters;
+                          return newFilters;
+                        });
                       });
                       setShowSuggestions(true);
                     }}
@@ -5079,7 +5250,7 @@ export const Storefront: React.FC<StorefrontProps> = ({
              </div>
           </div>
         )}
-        {!(debouncedSearchTerm.length > 0 && filteredProducts.length > 0) && (
+        {!(debouncedSearchTerm.length > 0 && effectiveFilteredProducts.length > 0) && (
           <SmartBanner
             searchTerm={debouncedSearchTerm}
             selectedCategory={selectedCategory}
@@ -5092,7 +5263,7 @@ export const Storefront: React.FC<StorefrontProps> = ({
           />
         )}
         {(selectedCategory !== "Todos" || searchTerm || selectedPromotion) &&
-          filteredProducts.length > 0 && (
+          effectiveFilteredProducts.length > 0 && (
             <div className="flex items-center justify-between mb-6 animate-in fade-in slide-in-from-bottom-2">
               <div className="flex items-center gap-3">
                 <div className="p-2 bg-gray-100 text-gray-600 rounded-xl">
@@ -5109,7 +5280,7 @@ export const Storefront: React.FC<StorefrontProps> = ({
                         : selectedCategory}
                   </h3>
                   <p className="text-gray-400 text-[10px] font-bold uppercase tracking-wide mt-0.5">
-                    {filteredProducts.length} produtos
+                    {effectiveFilteredProducts.length} produtos
                   </p>
                 </div>
               </div>
@@ -5134,7 +5305,15 @@ export const Storefront: React.FC<StorefrontProps> = ({
             ></div>
             Carregando visualização...
           </div>
-        ) : filteredProducts.length === 0 ? (
+        ) : effectiveFilteredProducts.length === 0 && isRemoteSearching ? (
+          <div className="py-24 text-center text-gray-500 font-bold flex flex-col items-center justify-center gap-3">
+            <div
+              className="w-7 h-7 border-4 border-gray-200 border-t-brand rounded-full animate-spin"
+              style={{ borderTopColor: tenant.primaryColor }}
+            />
+            <span className="text-sm">Buscando produtos...</span>
+          </div>
+        ) : effectiveFilteredProducts.length === 0 ? (
           <div className="py-32 text-center space-y-6">
             <div className="w-24 h-24 bg-gray-100 rounded-full flex items-center justify-center mx-auto shadow-inner">
               <Package size={48} className="text-gray-300" />
@@ -5182,24 +5361,24 @@ export const Storefront: React.FC<StorefrontProps> = ({
             </div>
 
             {/* Sentinela de Infinite Scroll nativo com pré-carregamento invisível */}
-            {filteredProducts.length > visibleCount && (
+            {effectiveFilteredProducts.length > visibleCount && (
               <div ref={sentinelRef} className="w-full h-10 flex items-center justify-center my-2 pointer-events-none opacity-0" aria-hidden="true" />
             )}
 
             {/* Controle de Paginação/Carregamento em Lotes por Demanda */}
-            {filteredProducts.length > visibleCount && (
+            {effectiveFilteredProducts.length > visibleCount && (
               <div className="flex flex-col items-center justify-center mt-8 mb-6 gap-4 animate-in fade-in duration-300">
                 <p className="text-sm font-semibold text-gray-500">
-                  Exibindo <span className="font-extrabold text-gray-800">{Math.min(visibleCount, filteredProducts.length)}</span> de <span className="font-extrabold text-gray-800">{filteredProducts.length}</span> produtos
+                  Exibindo <span className="font-extrabold text-gray-800">{Math.min(visibleCount, effectiveFilteredProducts.length)}</span> de <span className="font-extrabold text-gray-800">{effectiveFilteredProducts.length}</span> produtos
                 </p>
                 <div className="w-full max-w-xs bg-gray-100 h-1.5 rounded-full overflow-hidden">
                   <div 
                     className="bg-emerald-600 h-full rounded-full transition-all duration-500" 
-                    style={{ width: `${(Math.min(visibleCount, filteredProducts.length) / filteredProducts.length) * 100}%` }}
+                    style={{ width: `${(Math.min(visibleCount, effectiveFilteredProducts.length) / effectiveFilteredProducts.length) * 100}%` }}
                   />
                 </div>
                 <button
-                  onClick={() => setVisibleCount((prev) => Math.min(filteredProducts.length, prev + BATCH_PAGE_SIZE))}
+                  onClick={() => setVisibleCount((prev) => Math.min(effectiveFilteredProducts.length, prev + BATCH_PAGE_SIZE))}
                   className="px-8 py-3.5 bg-emerald-600 text-white hover:bg-emerald-700 active:scale-95 transition-all rounded-full font-black uppercase tracking-widest text-xs shadow-lg cursor-pointer flex items-center gap-2 border border-transparent"
                 >
                   Carregar Mais Produtos
@@ -5485,3 +5664,5 @@ export const Storefront: React.FC<StorefrontProps> = ({
     </div>
   );
 };
+
+export const Storefront = React.memo(StorefrontComponent);

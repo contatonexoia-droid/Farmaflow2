@@ -8,6 +8,7 @@ import React, {
   useRef,
   Suspense,
   lazy,
+  startTransition,
 } from "react";
 import {
 
@@ -46,6 +47,9 @@ import { silentSyncPushSubscription } from "./lib/webPushClient";
 import {
   findExactLineVariations,
   findComplementarySuggestions,
+  findFormulaEquivalents,
+  parseDosageAndPresentation,
+  warmCatalogRecommendationIndex,
   hasValidDisplayImage,
   isImageUrlValid,
   VariationItem,
@@ -309,7 +313,7 @@ const LoadingFallback = () => (
 
 const GENERIC_PLACEHOLDER = "https://i.imgur.com/fLz8F3X.png";
 
-const fixImageUrl = (url?: string, width: number = 400): string | null => {
+const fixImageUrl = (url?: string, width: number = 400, quality: number = 80): string | null => {
   if (!url || url === "IGNORE" || url === "PENDENTE_CURADORIA") return null;
   if (url.startsWith("data:")) return url;
   if (url.includes("cdn-cosmos.bluesoft.com.br")) return url;
@@ -319,7 +323,54 @@ const fixImageUrl = (url?: string, width: number = 400): string | null => {
     return url;
   }
 
-  return `https://wsrv.nl/?url=${encodeURIComponent(url)}&output=webp&q=80&w=${width}&we&default=${encodeURIComponent(GENERIC_PLACEHOLDER)}`;
+  return `https://wsrv.nl/?url=${encodeURIComponent(url)}&output=webp&q=${quality}&w=${width}&we&default=${encodeURIComponent(GENERIC_PLACEHOLDER)}`;
+};
+
+// Reaproveita exatamente a mesma URL cacheada no card da vitrine (w=240, q=75) para abertura instantânea sem flash
+const resolveInstantProductImage = (
+  product: Product | null | undefined,
+  tenant: PharmacyConfig | null | undefined,
+  preferCardThumb: boolean = true,
+): string | null => {
+  if (!product) return null;
+  const width = preferCardThumb ? 240 : 400;
+  const quality = preferCardThumb ? 75 : 80;
+  const rawImg = product.image;
+  const isCorrupted = (() => {
+    if (!rawImg || typeof rawImg !== "string") return true;
+    const l = rawImg.toLowerCase();
+    return (
+      l === "ignore" ||
+      l === "pendente_curadoria" ||
+      l.includes("placeholder") ||
+      l.includes("sem-foto") ||
+      l.includes("no-image") ||
+      l.includes("meli+") ||
+      l.includes("meliplus") ||
+      l.includes("meli-plus") ||
+      l.includes("loyalty")
+    );
+  })();
+  let initialImage = !isCorrupted ? fixImageUrl(rawImg, width, quality) : null;
+  const isGeneric =
+    product.drugType?.trim().toLowerCase() === "genérico" ||
+    product.drugType?.trim().toLowerCase() === "generico" ||
+    /\b(generico|genérico|gen\.)\b/i.test(product.name || "");
+  if (isGeneric) {
+    const mfgKey = product.manufacturer
+      ? Object.keys(tenant?.manufacturerLogos || {}).find(
+          (k) =>
+            k.trim().toLowerCase() === product.manufacturer?.trim().toLowerCase(),
+        )
+      : null;
+    const isScrapedEanImage = Boolean(rawImg && String(rawImg).includes("/products/ean/"));
+    if ((!initialImage || isScrapedEanImage) && mfgKey && tenant?.manufacturerLogos?.[mfgKey]) {
+      initialImage = fixImageUrl(tenant.manufacturerLogos[mfgKey], width, quality);
+    } else if (!initialImage || isScrapedEanImage) {
+      initialImage = GENERIC_PLACEHOLDER;
+    }
+  }
+  return initialImage;
 };
 
 const THERAPEUTIC_AFFINITY: Record<string, string[]> = {
@@ -1565,8 +1616,18 @@ const App: React.FC = () => {
     }
   }, []);
 
+  const productDetailAbortRef = useRef<AbortController | null>(null);
+  const productDetailsCacheRef = useRef<Map<string, Partial<Product>>>(new Map());
+
   const handleProductClick = useCallback((product: Product) => {
-    setSelectedProduct(product);
+    // 1. Abertura IMEDIATA com os dados do card + URL de imagem já cacheada pelo card (sem flash cinza)
+    const cachedDetails = productDetailsCacheRef.current.get(product.id);
+    const instantProduct = cachedDetails ? { ...product, ...cachedDetails } : product;
+    const instantImg = resolveInstantProductImage(instantProduct, currentTenant, true);
+
+    setPreviewImage(instantImg);
+    setSelectedProduct(instantProduct);
+
     try {
       if (typeof window !== "undefined" && product) {
         const currentPathname = window.location.pathname || "/";
@@ -1576,7 +1637,6 @@ const App: React.FC = () => {
           const normalizedCurrentPath = currentPathname.replace(/\/+$/, "") || "/";
           const normalizedTargetPath = (targetPath || "").replace(/\/+$/, "") || "/";
           if (targetPath && normalizedCurrentPath.toLowerCase() !== normalizedTargetPath.toLowerCase()) {
-            // Se já estamos em uma URL de produto (ex.: trocando de variação/sugestão no modal), substitui; caso contrário, pushState para o botão Voltar fechar o modal
             if (/\/produto\//i.test(currentPathname)) {
               window.history.replaceState(
                 { isModal: true, productId: product.id, view, adminTab },
@@ -1597,43 +1657,68 @@ const App: React.FC = () => {
     } catch (_) {}
 
     if (productModalScrollRef.current) {
-      productModalScrollRef.current.scrollTo({ top: 0, behavior: "smooth" });
+      productModalScrollRef.current.scrollTo({ top: 0, behavior: "auto" });
     }
     const scrollEl = document.getElementById("product-detail-scroll-container");
     if (scrollEl) {
-      scrollEl.scrollTo({ top: 0, behavior: "smooth" });
+      scrollEl.scrollTo({ top: 0, behavior: "auto" });
     }
-    
-    // On-demand fetch of detailed product properties (payload reduction pattern)
-    const detailTenantQuery = currentTenant?.id ? `?tenantId=${encodeURIComponent(currentTenant.id)}` : "";
-    fetch(`/api/v1/products/${encodeURIComponent(product.id)}${detailTenantQuery}`)
-      .then(res => {
-        if (!res.ok) throw new Error("Failed to fetch product details");
-        return res.json();
+
+    // 2. Complemento de bula/fotos extras em segundo plano (nunca bloqueia a abertura; cancela fetch anterior)
+    if (productDetailAbortRef.current) {
+      productDetailAbortRef.current.abort();
+      productDetailAbortRef.current = null;
+    }
+
+    if (!cachedDetails) {
+      const controller = new AbortController();
+      productDetailAbortRef.current = controller;
+      const detailTenantQuery = currentTenant?.id ? `?tenantId=${encodeURIComponent(currentTenant.id)}` : "";
+      fetch(`/api/v1/products/${encodeURIComponent(product.id)}${detailTenantQuery}`, {
+        signal: controller.signal,
       })
-      .then(dbProduct => {
-        if (dbProduct) {
+        .then((res) => {
+          if (!res.ok) throw new Error("Failed to fetch product details");
+          return res.json();
+        })
+        .then((dbProduct) => {
+          if (controller.signal.aborted || !dbProduct) return;
           const fullProduct = mapDbProductToApp(dbProduct);
-          setSelectedProduct(prev => {
-            if (prev && prev.id === product.id) {
-              return {
-                ...prev,
-                description: fullProduct.description || prev.description,
-                indications: fullProduct.indications || prev.indications,
-                usage: fullProduct.usage || prev.usage,
-                sideEffects: fullProduct.sideEffects || prev.sideEffects,
-                contraindications: fullProduct.contraindications || prev.contraindications,
-                image_url_2: fullProduct.image_url_2 || (prev as any).image_url_2,
-                image_url_3: fullProduct.image_url_3 || (prev as any).image_url_3,
-                videoUri: fullProduct.videoUri || prev.videoUri,
-              };
-            }
-            return prev;
+          const extraPatch: Partial<Product> = {
+            description: fullProduct.description || product.description,
+            indications: fullProduct.indications || product.indications,
+            usage: fullProduct.usage || product.usage,
+            sideEffects: fullProduct.sideEffects || product.sideEffects,
+            contraindications: fullProduct.contraindications || product.contraindications,
+            image_url_2: fullProduct.image_url_2 || (product as any).image_url_2,
+            image_url_3: fullProduct.image_url_3 || (product as any).image_url_3,
+            videoUri: fullProduct.videoUri || product.videoUri,
+          };
+          productDetailsCacheRef.current.set(product.id, extraPatch);
+          startTransition(() => {
+            setSelectedProduct((prev) => {
+              if (!prev || prev.id !== product.id) return prev;
+              const hasChanges =
+                extraPatch.description !== prev.description ||
+                extraPatch.indications !== prev.indications ||
+                extraPatch.usage !== prev.usage ||
+                extraPatch.sideEffects !== prev.sideEffects ||
+                extraPatch.contraindications !== prev.contraindications ||
+                extraPatch.image_url_2 !== (prev as any).image_url_2 ||
+                extraPatch.image_url_3 !== (prev as any).image_url_3 ||
+                extraPatch.videoUri !== prev.videoUri;
+              if (!hasChanges) return prev;
+              return { ...prev, ...extraPatch };
+            });
           });
-        }
-      })
-      .catch(err => console.warn("Could not load full product details:", err));
-    
+        })
+        .catch((err) => {
+          if (err?.name !== "AbortError") {
+            console.warn("Could not load full product details:", err);
+          }
+        });
+    }
+
     if (currentTenant?.id) {
       const source = sessionStorage.getItem("traffic_source") || "direct";
       fetch(`/api/v1/analytics/${currentTenant.id}/track-event`, {
@@ -1642,9 +1727,9 @@ const App: React.FC = () => {
         body: JSON.stringify({
           productId: product.id,
           productName: product.name,
-          source: source
-        })
-      }).catch(err => console.warn("Analytics tracking failed:", err));
+          source: source,
+        }),
+      }).catch((err) => console.warn("Analytics tracking failed:", err));
     }
   }, [currentTenant, view, adminTab]);
 
@@ -2347,32 +2432,15 @@ const App: React.FC = () => {
     }
   }, [products]);
 
+  // Sincroniza previewImage apenas quando muda o ID do produto selecionado (evita flash cinza e re-render extra ao chegar bula)
   useEffect(() => {
-    if (selectedProduct) {
-      let initialImage = fixImageUrl(selectedProduct.image) || null;
-
-      const isGeneric =
-        selectedProduct.drugType?.trim().toLowerCase() === "genérico" ||
-        selectedProduct.drugType?.trim().toLowerCase() === "generico";
-      if (!initialImage && isGeneric) {
-        const mfgKey = selectedProduct.manufacturer
-          ? Object.keys(currentTenant?.manufacturerLogos || {}).find(
-              (k) =>
-                k.trim().toLowerCase() ===
-                selectedProduct.manufacturer?.trim().toLowerCase(),
-            )
-          : null;
-        if (mfgKey && currentTenant?.manufacturerLogos?.[mfgKey]) {
-          initialImage = fixImageUrl(currentTenant.manufacturerLogos[mfgKey]);
-        } else {
-          initialImage = GENERIC_PLACEHOLDER;
-        }
-      }
-      setPreviewImage(initialImage);
-    } else {
+    if (!selectedProduct?.id) {
       setPreviewImage(null);
+      return;
     }
-  }, [selectedProduct, currentTenant]);
+    const instantImg = resolveInstantProductImage(selectedProduct, currentTenant, true);
+    setPreviewImage((prev) => (prev === instantImg ? prev : instantImg));
+  }, [selectedProduct?.id, currentTenant]);
 
   const [activePromoIds, setActivePromoIds] = useState("");
 
@@ -2475,292 +2543,244 @@ const App: React.FC = () => {
     return `${modalSessionSaltRef.current}:${selectedProduct.id}`;
   }, [selectedProduct?.id]);
 
-  const productSuggestions = useMemo(() => {
-    if (!selectedProduct || !currentTenant || products.length === 0)
-      return {
-        exactSiblings: [] as VariationItem<Product>[],
-        variationKind: null as 'size' | 'volume' | 'fps' | 'shade' | 'variant' | null,
-        samePrinciple: [],
-        samePrincipleTitle: "",
-        samePrincipleSubtitle: "",
-        otherSuggestions: [],
-        selectedInfo: { dosage: "", presentationType: "" },
+  // Referência estável do catálogo válido para reaproveitar 100% o cache WeakMap em lib/productRecommendations.ts
+  const validCatalogProducts = useMemo(
+    () => products.filter((p) => isValidStoreProduct(p)),
+    [products],
+  );
+
+  // Pré-aquecimento silencioso do índice WeakMap em tempo ocioso (até o 1º clique roda em < 5ms)
+  useEffect(() => {
+    if (validCatalogProducts.length === 0) return;
+    let idleId: any = null;
+    if (typeof window !== "undefined" && "requestIdleCallback" in window) {
+      idleId = (window as any).requestIdleCallback(
+        () => warmCatalogRecommendationIndex(validCatalogProducts),
+        { timeout: 1200 },
+      );
+      return () => {
+        if (idleId && "cancelIdleCallback" in window) {
+          (window as any).cancelIdleCallback(idleId);
+        }
+      };
+    }
+    const timer = setTimeout(() => {
+      warmCatalogRecommendationIndex(validCatalogProducts);
+    }, 150);
+    return () => clearTimeout(timer);
+  }, [validCatalogProducts]);
+
+  // Pré-cálculo único de vendas por produto (não refaz em cada clique)
+  const salesCountsByProduct = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (let i = 0; i < orders.length; i++) {
+      const items = orders[i]?.items;
+      if (!items) continue;
+      for (let j = 0; j < items.length; j++) {
+        const item = items[j];
+        counts[item.id] = (counts[item.id] || 0) + item.quantity;
+      }
+    }
+    return counts;
+  }, [orders]);
+
+  const EMPTY_PRODUCT_SUGGESTIONS = useMemo(
+    () => ({
+      forProductId: null as string | null,
+      exactSiblings: [] as VariationItem<Product>[],
+      variationKind: null as 'size' | 'volume' | 'fps' | 'shade' | 'variant' | null,
+      samePrinciple: [] as any[],
+      samePrincipleTitle: "",
+      samePrincipleSubtitle: "",
+      otherSuggestions: [] as any[],
+      selectedInfo: { dosage: "", presentationType: "" },
+    }),
+    [],
+  );
+
+  const [productSuggestionsState, setProductSuggestionsState] = useState(
+    EMPTY_PRODUCT_SUGGESTIONS,
+  );
+  const selectedProductRef = useRef<Product | null>(null);
+  selectedProductRef.current = selectedProduct;
+
+  // Cálculo NÃO BLOQUEANTE de variações, equivalentes (com trava estrita de dosagem) e cross-sell:
+  // Abre o modal imediatamente no frame 0 e preenche os carrosséis no frame seguinte via requestAnimationFrame + startTransition.
+  // Chaveado por `selectedProduct?.id` para NÃO recalcular quando o fetch em background da bula concluir.
+  useEffect(() => {
+    const targetId = selectedProduct?.id || null;
+    if (!targetId || !currentTenant || validCatalogProducts.length === 0) {
+      setProductSuggestionsState(EMPTY_PRODUCT_SUGGESTIONS);
+      return;
+    }
+
+    let cancelled = false;
+    const rafId = window.requestAnimationFrame(() => {
+      if (cancelled) return;
+      const activeProduct = selectedProductRef.current;
+      if (!activeProduct || activeProduct.id !== targetId) return;
+
+      const selectedInfo = parseDosageAndPresentation(
+        activeProduct.name,
+        activeProduct.presentation,
+      );
+
+      const isSelectedMedicine = checkIsMedicine(activeProduct);
+      const validPrinciple =
+        activeProduct.activePrinciple &&
+        !["isento", "n/a", "nenhum", "nao se aplica"].includes(
+          normalize(activeProduct.activePrinciple),
+        );
+
+      // 1. Variações exatas da linha via WeakMap pré-indexado (< 5ms)
+      const variations = findExactLineVariations(activeProduct, validCatalogProducts);
+      const exactSiblings = variations.exactSiblings;
+
+      let samePrinciple: any[] = [];
+      let samePrincipleTitle = "Opções com a mesma fórmula";
+      let samePrincipleSubtitle = "Mesma fórmula e apresentação";
+
+      if (isSelectedMedicine && validPrinciple) {
+        // 2. Equivalentes por princípio ativo via índice O(1) + CORRESPONDÊNCIA ESTRITA DE DOSAGEM (ex: 25mg não lista 50mg)
+        const eqResult = findFormulaEquivalents(activeProduct, validCatalogProducts, {
+          limit: 8,
+          requireSameCategory: true,
+        });
+        samePrinciple = eqResult.items;
+
+        if (eqResult.dosage || eqResult.presentationType) {
+          samePrincipleTitle =
+            `Opções equivalentes em ${eqResult.dosage || ""} ${eqResult.presentationType ? eqResult.presentationType.charAt(0).toUpperCase() + eqResult.presentationType.slice(1) : ""}`.trim();
+        }
+      } else {
+        const nCatStr = normalize(activeProduct.category);
+        let customVariantWord = "opções";
+        if (
+          nCatStr.includes("desodorante") ||
+          nCatStr.includes("sabonete") ||
+          nCatStr.includes("perfume")
+        ) {
+          customVariantWord = "fragrâncias";
+        } else if (nCatStr.includes("fralda") || variations.variationKind === "size") {
+          customVariantWord = "tamanhos";
+        } else if (
+          nCatStr.includes("cabelo") ||
+          nCatStr.includes("shampoo") ||
+          nCatStr.includes("tintura")
+        ) {
+          customVariantWord = "variações/cores";
+        }
+
+        if (activeProduct.manufacturer && activeProduct.manufacturer !== "Outros") {
+          samePrincipleTitle = `Mais ${customVariantWord} de ${activeProduct.manufacturer}`;
+        } else {
+          samePrincipleTitle = `Outras ${customVariantWord} deste produto`;
+        }
+
+        samePrincipleSubtitle = "Tamanhos da mesma linha e pacotes relacionados";
+
+        const exactCards = exactSiblings
+          .filter((s) => !s.isCurrent)
+          .map((s) => ({
+            ...s.product,
+            suggestionBadge:
+              s.variationKind === "size" ? `Tam. ${s.sizeLabel}` : s.sizeLabel,
+          }));
+
+        const relatedCards = variations.relatedLineItems.map((s) => ({
+          ...s.product,
+          suggestionBadge:
+            s.variationKind === "size"
+              ? `Tam. ${s.sizeLabel}`
+              : s.sizeLabel !== "Variação"
+                ? s.sizeLabel
+                : "Mesma Marca",
+        }));
+
+        samePrinciple = [...exactCards, ...relatedCards];
+      }
+
+      const fbtCounts: Record<string, number> = {};
+      for (let i = 0; i < orders.length; i++) {
+        const orderItems = orders[i]?.items;
+        if (!orderItems || !orderItems.some((item) => item.id === activeProduct.id)) continue;
+        for (let j = 0; j < orderItems.length; j++) {
+          const item = orderItems[j];
+          if (item.id !== activeProduct.id) {
+            fbtCounts[item.id] = (fbtCounts[item.id] || 0) + 1;
+          }
+        }
+      }
+
+      const dedupeKeepOrder = (list: any[]) => {
+        const map = new Map<string, any>();
+        for (const item of list) {
+          if (item && item.id && isValidStoreProduct(item) && !map.has(item.id)) {
+            map.set(item.id, item);
+          }
+        }
+        return Array.from(map.values());
       };
 
-    const parseDosageAndPresentation = (
-      productName: string,
-      presentationField?: string,
-    ) => {
-      const name = normalize(productName);
-      const pres = normalize(presentationField || "");
-
-      const dosageRegex =
-        /\b(\d+(?:[.,]\d+)?\s*(?:mg|g|mcg|ml|ui|u\.i\.|meq|%)(?:\/\d*(?:ml|g|mg))?)\b/i;
-
-      let dosage = "";
-      const nameDosageMatch = name.match(dosageRegex);
-      if (nameDosageMatch) {
-        dosage = nameDosageMatch[1].replace(/\s+/g, "");
-      } else {
-        const presDosageMatch = pres.match(dosageRegex);
-        if (presDosageMatch) {
-          dosage = presDosageMatch[1].replace(/\s+/g, "");
-        }
-      }
-
-      let presentationType = "";
-      const presTypes = [
-        {
-          type: "comprimido",
-          keywords: [
-            "comprimido",
-            "comprimidos",
-            "comp",
-            "cpr",
-            "drg",
-            "dragea",
-            "drageas",
-            "capsula",
-            "capsulas",
-            "cap",
-            "caps",
-            "cps",
-          ],
-        },
-        { type: "gotas", keywords: ["gotas", "gota", "gts"] },
-        {
-          type: "xarope",
-          keywords: [
-            "xarope",
-            "xaropes",
-            "xpe",
-            "solucao oral",
-            "suspensao oral",
-          ],
-        },
-        {
-          type: "pomada",
-          keywords: [
-            "pomada",
-            "pomadas",
-            "pom",
-            "creme",
-            "cremes",
-            "gel",
-            "geis",
-          ],
-        },
-        {
-          type: "injetavel",
-          keywords: [
-            "injetavel",
-            "injetaveis",
-            "inj",
-            "ampola",
-            "ampolas",
-            "amp",
-          ],
-        },
-        {
-          type: "supositorio",
-          keywords: ["supositorio", "supositorios", "sup"],
-        },
-        { type: "po", keywords: ["po", "envelope", "envelopes", "env"] },
-        { type: "spray", keywords: ["spray", "sprays", "aerosol", "aerosois"] },
-        {
-          type: "colirio",
-          keywords: ["colirio", "colirios", "solucao oftalmica"],
-        },
+      const finalSamePrinciple = dedupeKeepOrder(samePrinciple).slice(0, 8);
+      const excludeFromCrossSell = [
+        activeProduct.id,
+        ...exactSiblings.map((s) => s.product.id),
+        ...finalSamePrinciple.map((s) => s.id),
       ];
 
-      for (const pt of presTypes) {
-        if (
-          pt.keywords.some(
-            (k) =>
-              name.match(new RegExp(`\\b${k}\\b`)) ||
-              pres.match(new RegExp(`\\b${k}\\b`)),
-          )
-        ) {
-          presentationType = pt.type;
-          break;
-        }
-      }
+      // 3. Motor híbrido via WeakMap pré-indexado (< 5ms)
+      const hybridSuggestions = findComplementarySuggestions(
+        activeProduct,
+        validCatalogProducts,
+        {
+          limit: 10,
+          shuffleSeed: modalShuffleSeed,
+          excludeIds: excludeFromCrossSell,
+          preferBlock1Count: 5,
+          fbtCounts,
+          salesCounts: salesCountsByProduct,
+        },
+      );
 
-      return { dosage, presentationType };
-    };
-
-    const selectedInfo = parseDosageAndPresentation(
-      selectedProduct.name,
-      selectedProduct.presentation,
-    );
-
-    const validCatalogProducts = products.filter((p) => isValidStoreProduct(p));
-    const otherProducts = validCatalogProducts.filter(
-      (p) => p.id !== selectedProduct.id,
-    );
-
-    const salesCounts: Record<string, number> = {};
-    orders.forEach((order) => {
-      order.items.forEach((item) => {
-        salesCounts[item.id] = (salesCounts[item.id] || 0) + item.quantity;
+      if (cancelled) return;
+      startTransition(() => {
+        setProductSuggestionsState({
+          forProductId: targetId,
+          exactSiblings,
+          variationKind: variations.variationKind,
+          samePrinciple: finalSamePrinciple,
+          samePrincipleTitle,
+          samePrincipleSubtitle,
+          otherSuggestions: hybridSuggestions.slice(0, 10),
+          selectedInfo,
+        });
       });
     });
 
-    const isSelectedMedicine = checkIsMedicine(selectedProduct);
-    const validPrinciple =
-      selectedProduct.activePrinciple &&
-      !["isento", "n/a", "nenhum", "nao se aplica"].includes(
-        normalize(selectedProduct.activePrinciple),
-      );
-
-    // Agrupamento exato de variações/tamanhos da mesma linha (RN, P, M, G, XG, XXG)
-    const variations = findExactLineVariations(selectedProduct, validCatalogProducts);
-    const exactSiblings = variations.exactSiblings;
-
-    let samePrinciple: any[] = [];
-    let samePrincipleTitle = "Opções com a mesma fórmula";
-    let samePrincipleSubtitle = "Mesma fórmula e apresentação";
-
-    const categoryRestrictedProducts = otherProducts.filter(
-      (p) => p.category === selectedProduct.category,
-    );
-
-    if (isSelectedMedicine && validPrinciple) {
-      samePrinciple = categoryRestrictedProducts
-        .filter((p) => {
-          if (!p.activePrinciple) return false;
-          return (
-            normalize(p.activePrinciple) ===
-            normalize(selectedProduct.activePrinciple)
-          );
-        })
-        .map((p) => {
-          const pInfo = parseDosageAndPresentation(p.name, p.presentation);
-          let matchScore = 0;
-          if (selectedInfo.dosage && pInfo.dosage === selectedInfo.dosage)
-            matchScore += 2;
-          if (
-            selectedInfo.presentationType &&
-            pInfo.presentationType === selectedInfo.presentationType
-          )
-            matchScore += 1;
-          return { ...p, suggestionBadge: "Mesma Fórmula", matchScore };
-        })
-        .sort((a, b) => {
-          const aValidImg = hasValidDisplayImage(a);
-          const bValidImg = hasValidDisplayImage(b);
-          if (aValidImg && !bValidImg) return -1;
-          if (!aValidImg && bValidImg) return 1;
-          if (b.matchScore !== a.matchScore) return b.matchScore - a.matchScore;
-          return a.price - b.price;
-        });
-
-      if (selectedInfo.dosage || selectedInfo.presentationType) {
-        samePrincipleTitle =
-          `Opções equivalentes em ${selectedInfo.dosage || ""} ${selectedInfo.presentationType ? selectedInfo.presentationType.charAt(0).toUpperCase() + selectedInfo.presentationType.slice(1) : ""}`.trim();
-      }
-    } else {
-      const nCatStr = normalize(selectedProduct.category);
-      let customVariantWord = "opções";
-      if (
-        nCatStr.includes("desodorante") ||
-        nCatStr.includes("sabonete") ||
-        nCatStr.includes("perfume")
-      ) {
-        customVariantWord = "fragrâncias";
-      } else if (nCatStr.includes("fralda") || variations.variationKind === "size") {
-        customVariantWord = "tamanhos";
-      } else if (
-        nCatStr.includes("cabelo") ||
-        nCatStr.includes("shampoo") ||
-        nCatStr.includes("tintura")
-      ) {
-        customVariantWord = "variações/cores";
-      }
-
-      if (selectedProduct.manufacturer && selectedProduct.manufacturer !== "Outros") {
-        samePrincipleTitle = `Mais ${customVariantWord} de ${selectedProduct.manufacturer}`;
-      } else {
-        samePrincipleTitle = `Outras ${customVariantWord} deste produto`;
-      }
-
-      samePrincipleSubtitle = "Tamanhos da mesma linha e pacotes relacionados";
-
-      // 1º: exactSiblings em ordem natural de tamanho (RN, P, M, G, XG, XXG), excluindo o item atual
-      const exactCards = exactSiblings
-        .filter((s) => !s.isCurrent)
-        .map((s) => ({
-          ...s.product,
-          suggestionBadge:
-            s.variationKind === "size" ? `Tam. ${s.sizeLabel}` : s.sizeLabel,
-        }));
-
-      // 2º: relatedLineItems ordenados por similaridade de linha e proximidade de preço
-      const relatedCards = variations.relatedLineItems.map((s) => ({
-        ...s.product,
-        suggestionBadge:
-          s.variationKind === "size"
-            ? `Tam. ${s.sizeLabel}`
-            : s.sizeLabel !== "Variação"
-              ? s.sizeLabel
-              : "Mesma Marca",
-      }));
-
-      samePrinciple = [...exactCards, ...relatedCards];
-    }
-
-    const fbtCounts: Record<string, number> = {};
-    orders.forEach((order) => {
-      if (order.items.some((item) => item.id === selectedProduct.id)) {
-        order.items.forEach((item) => {
-          if (item.id !== selectedProduct.id) {
-            fbtCounts[item.id] = (fbtCounts[item.id] || 0) + 1;
-          }
-        });
-      }
-    });
-
-    const dedupeKeepOrder = (list: any[]) => {
-      const map = new Map<string, any>();
-      for (const item of list) {
-        if (item && item.id && isValidStoreProduct(item) && !map.has(item.id)) {
-          map.set(item.id, item);
-        }
-      }
-      return Array.from(map.values());
+    return () => {
+      cancelled = true;
+      window.cancelAnimationFrame(rafId);
     };
+  }, [
+    selectedProduct?.id,
+    validCatalogProducts,
+    currentTenant?.id,
+    orders,
+    salesCountsByProduct,
+    modalShuffleSeed,
+    EMPTY_PRODUCT_SUGGESTIONS,
+  ]);
 
-    const finalSamePrinciple = dedupeKeepOrder(samePrinciple).slice(0, 8);
-    const excludeFromCrossSell = [
-      selectedProduct.id,
-      ...exactSiblings.map((s) => s.product.id),
-      ...finalSamePrinciple.map((s) => s.id),
-    ];
-
-    // Motor híbrido: Bloco 1 (Complementares reais) + Bloco 2 (Impulso pseudo-aleatório com seed estável)
-    const hybridSuggestions = findComplementarySuggestions(
-      selectedProduct,
-      validCatalogProducts,
-      {
-        limit: 10,
-        shuffleSeed: modalShuffleSeed,
-        excludeIds: excludeFromCrossSell,
-        preferBlock1Count: 5,
-        fbtCounts,
-        salesCounts,
-      },
-    );
-
-    return {
-      exactSiblings,
-      variationKind: variations.variationKind,
-      samePrinciple: finalSamePrinciple,
-      samePrincipleTitle,
-      samePrincipleSubtitle,
-      otherSuggestions: hybridSuggestions.slice(0, 10),
-      selectedInfo,
-    };
-  }, [selectedProduct, products, currentTenant, orders, modalShuffleSeed]);
+  const isProductSuggestionsLoading = Boolean(
+    selectedProduct?.id &&
+      validCatalogProducts.length > 0 &&
+      productSuggestionsState.forProductId !== selectedProduct.id,
+  );
+  const productSuggestions =
+    selectedProduct?.id && productSuggestionsState.forProductId === selectedProduct.id
+      ? productSuggestionsState
+      : EMPTY_PRODUCT_SUGGESTIONS;
 
   const licenseDays = useMemo(() => {
     if (!currentTenant?.licenseExpiration) return Infinity;
@@ -4016,6 +4036,86 @@ const App: React.FC = () => {
     }
   };
 
+  const addToCartRef = useRef(addToCart);
+  addToCartRef.current = addToCart;
+  const handleStorefrontAddToCart = useCallback(
+    (
+      product: Product,
+      isMainProduct: boolean = false,
+      showGlobalToast: boolean = true,
+      quantityToAdd: number = 1,
+    ) => {
+      addToCartRef.current(product, isMainProduct, showGlobalToast, quantityToAdd);
+    },
+    [],
+  );
+
+  const storefrontCartCount = useMemo(
+    () => cart.reduce((a, c) => a + c.quantity, 0),
+    [cart],
+  );
+
+  const handleStorefrontOpenCart = useCallback(() => {
+    if (
+      currentTenant?.id &&
+      typeof window !== "undefined" &&
+      "Notification" in window &&
+      Notification.permission === "granted"
+    ) {
+      void silentSyncPushSubscription(currentTenant.id);
+    }
+    handleViewChange(ViewMode.CART);
+  }, [currentTenant?.id, handleViewChange]);
+
+  const handleStorefrontBack = useMemo(() => {
+    if (session.type === "GUEST") return undefined;
+    return () =>
+      handleViewChange(
+        session.type === "SUPER_ADMIN"
+          ? ViewMode.ADMIN_SUPER
+          : ViewMode.ADMIN_PHARMACY,
+      );
+  }, [session.type, handleViewChange]);
+
+  const handleStorefrontApplyRepeatOrder = useCallback(
+    (
+      itemsToAdd: Array<{ product: Product; quantity: number }>,
+      unavailableItems: string[],
+    ) => {
+      if (itemsToAdd.length > 0) {
+        setCart((prev) => {
+          const next = [...prev];
+          for (const { product, quantity } of itemsToAdd) {
+            const safeQty = Math.max(1, Math.min(quantity, product.stock));
+            const idx = next.findIndex((i) => i.id === product.id);
+            if (idx >= 0) {
+              next[idx] = {
+                ...product,
+                quantity: Math.min(product.stock, Math.max(next[idx].quantity, safeQty)),
+              };
+            } else {
+              next.push({ ...product, quantity: safeQty });
+            }
+          }
+          return next;
+        });
+      }
+      setRepeatOrderBanner({
+        addedCount: itemsToAdd.length,
+        unavailableItems,
+      });
+      if (itemsToAdd.length > 0) {
+        handleViewChange(ViewMode.CART);
+      }
+    },
+    [handleViewChange],
+  );
+
+  const handleStorefrontDismissRepeatBanner = useCallback(
+    () => setRepeatOrderBanner(null),
+    [],
+  );
+
   const updateCartQuantity = (id: string, delta: number) => {
     setCart((prev) =>
       prev
@@ -4924,62 +5024,17 @@ const App: React.FC = () => {
               products={products}
               promotions={promotions}
               coupons={coupons}
-              cartCount={cart.reduce((a, c) => a + c.quantity, 0)}
+              cartCount={storefrontCartCount}
               cartItems={cart}
-              onAddToCart={addToCart}
+              onAddToCart={handleStorefrontAddToCart}
               onProductClick={handleProductClick}
               selectedProduct={selectedProduct}
-              onOpenCart={() => {
-                if (
-                  currentTenant?.id &&
-                  typeof window !== "undefined" &&
-                  "Notification" in window &&
-                  Notification.permission === "granted"
-                ) {
-                  void silentSyncPushSubscription(currentTenant.id);
-                }
-                handleViewChange(ViewMode.CART);
-              }}
-              onBack={
-                session.type !== "GUEST"
-                  ? () =>
-                      handleViewChange(
-                        session.type === "SUPER_ADMIN"
-                          ? ViewMode.ADMIN_SUPER
-                          : ViewMode.ADMIN_PHARMACY,
-                      )
-                  : undefined
-              }
+              onOpenCart={handleStorefrontOpenCart}
+              onBack={handleStorefrontBack}
               onSearch={handleSearch}
-              onApplyRepeatOrder={(itemsToAdd, unavailableItems) => {
-                if (itemsToAdd.length > 0) {
-                  setCart((prev) => {
-                    const next = [...prev];
-                    for (const { product, quantity } of itemsToAdd) {
-                      const safeQty = Math.max(1, Math.min(quantity, product.stock));
-                      const idx = next.findIndex((i) => i.id === product.id);
-                      if (idx >= 0) {
-                        next[idx] = {
-                          ...product,
-                          quantity: Math.min(product.stock, Math.max(next[idx].quantity, safeQty)),
-                        };
-                      } else {
-                        next.push({ ...product, quantity: safeQty });
-                      }
-                    }
-                    return next;
-                  });
-                }
-                setRepeatOrderBanner({
-                  addedCount: itemsToAdd.length,
-                  unavailableItems,
-                });
-                if (itemsToAdd.length > 0) {
-                  handleViewChange(ViewMode.CART);
-                }
-              }}
+              onApplyRepeatOrder={handleStorefrontApplyRepeatOrder}
               repeatOrderBanner={repeatOrderBanner}
-              onDismissRepeatBanner={() => setRepeatOrderBanner(null)}
+              onDismissRepeatBanner={handleStorefrontDismissRepeatBanner}
             />
           )}
           {view === ViewMode.ADMIN_PHARMACY && currentTenant && (
@@ -6185,36 +6240,43 @@ const App: React.FC = () => {
                 <div
                   className={`w-full md:w-[40%] bg-gray-50 flex flex-col items-center justify-center p-6 md:p-8 md:rounded-3xl gap-4 border-b md:border border-gray-100 relative min-h-[300px] md:min-h-[400px]`}
                 >
-                  <div
-                    className="relative w-full h-[250px] md:h-[350px] flex items-center justify-center group cursor-zoom-in"
-                    onClick={() => previewImage && setZoomImage(previewImage)}
-                  >
-                    {previewImage ? (
-                      <picture>
-                        <source srcSet={previewImage} type="image/webp" />
-                        <img
-                          src={previewImage.replace(
-                            "&output=webp",
-                            "&output=jpeg",
-                          )}
-                          className="max-w-full max-h-full object-contain rounded-xl shadow-sm transition-transform duration-500 group-hover:scale-105"
-                          alt={selectedProduct.name}
-                          referrerPolicy="no-referrer"
-                          loading="lazy"
-                          decoding="async"
-                        />
-                      </picture>
-                    ) : (
-                      <Package size={100} className="text-gray-300" />
-                    )}
-                    {previewImage && (
-                      <div className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity bg-black/10 rounded-xl">
-                        <div className="bg-white/90 backdrop-blur text-gray-900 p-3 rounded-full shadow-lg">
-                          <Maximize2 size={24} />
-                        </div>
+                  {(() => {
+                    const effectiveModalImage =
+                      previewImage ||
+                      resolveInstantProductImage(selectedProduct, currentTenant, true);
+                    return (
+                      <div
+                        className="relative w-full h-[250px] md:h-[350px] flex items-center justify-center group cursor-zoom-in"
+                        onClick={() => effectiveModalImage && setZoomImage(effectiveModalImage)}
+                      >
+                        {effectiveModalImage ? (
+                          <picture>
+                            <source srcSet={effectiveModalImage} type="image/webp" />
+                            <img
+                              src={effectiveModalImage.replace(
+                                "&output=webp",
+                                "&output=jpeg",
+                              )}
+                              className="max-w-full max-h-full object-contain rounded-xl shadow-sm transition-transform duration-300 group-hover:scale-105"
+                              alt={selectedProduct.name}
+                              referrerPolicy="no-referrer"
+                              loading="eager"
+                              decoding="async"
+                            />
+                          </picture>
+                        ) : (
+                          <Package size={100} className="text-gray-300" />
+                        )}
+                        {effectiveModalImage && (
+                          <div className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity bg-black/10 rounded-xl">
+                            <div className="bg-white/90 backdrop-blur text-gray-900 p-3 rounded-full shadow-lg">
+                              <Maximize2 size={24} />
+                            </div>
+                          </div>
+                        )}
                       </div>
-                    )}
-                  </div>
+                    );
+                  })()}
                   {(selectedProduct.image_url_2 ||
                     selectedProduct.image_url_3) && (
                     <div className="flex gap-2 overflow-x-auto w-full pb-2 no-scrollbar snap-x justify-center">
@@ -6802,6 +6864,20 @@ const App: React.FC = () => {
                   </div>
                 </div>
               </div>
+
+              {isProductSuggestionsLoading && (
+                <div className="mt-8 pt-6 border-t-2 border-dashed border-gray-100 p-6 md:p-0">
+                  <div className="h-5 w-52 bg-gray-100 rounded-lg animate-pulse mb-4" />
+                  <div className="flex gap-4 overflow-hidden pb-4">
+                    {[0, 1, 2, 3].map((idx) => (
+                      <div
+                        key={idx}
+                        className="w-[160px] md:w-[180px] h-[215px] shrink-0 rounded-[2rem] bg-gray-100/80 animate-pulse"
+                      />
+                    ))}
+                  </div>
+                </div>
+              )}
 
               {productSuggestions.samePrinciple &&
                 productSuggestions.samePrinciple.length > 0 && (
