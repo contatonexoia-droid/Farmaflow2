@@ -181,6 +181,7 @@ import {
   hasTenantErpPassword,
   saveTenantInovafarmaState,
   touchInovafarmaHeartbeat,
+  recordInovafarmaApiError,
   isCachedInovafarmaTokenValid,
   deriveInovafarmaDateRange,
   sanitizeTenantErpCredentialsForClient,
@@ -10003,10 +10004,10 @@ if (!process.env.VERCEL) {
       "[Cron] Starting Nightly Reconciliation (Conciliação Noturna)...",
     );
     try {
-      // Busca todas as farmácias que têm integração configurada (erp_url)
+      // Busca apenas farmácias com erp_url configurada para conciliação via /api/stock-dump (exclui API Cloud Inovafarma)
       const { data: tenants } = await supabase
         .from("tenants")
-        .select("id, erp_url, integration_token")
+        .select("id, erp_url, erp_type, integration_token")
         .not("erp_url", "is", null)
         .neq("erp_url", "");
 
@@ -10020,22 +10021,16 @@ if (!process.env.VERCEL) {
       for (const tenant of tenants) {
         try {
           if (!tenant.erp_url) continue;
+          const erpTypeNorm = String((tenant as any).erp_type || "").toLowerCase().trim();
+          // Lojas API Cloud Inovafarma possuem agendador próprio e não usam /api/stock-dump
+          if (erpTypeNorm === "inovafarma") continue;
 
           const sanitizedUrl = tenant.erp_url.startsWith('http://') || tenant.erp_url.startsWith('https://') 
               ? tenant.erp_url 
               : `https://${tenant.erp_url}`;
-              
-          console.log(`[AGENTE] Iniciando conciliação para tenant ${tenant.id}...`);
-          console.log(`[AGENTE] Status: ONLINE para tenant ${tenant.id}`);
-          
-          try {
-            await supabaseAdmin.from('agent_integrations').upsert({ 
-              tenant_id: tenant.id,
-              last_seen: new Date().toISOString(), 
-              is_active: true 
-            }, { onConflict: 'tenant_id' });
-          } catch (e) {}
-          
+
+          // IMPORTANTE: NÃO gravar agent_integrations.last_seen aqui.
+          // O heartbeat só deve ser gravado quando um Agente Desktop real chama /heartbeat ou /sync autenticado.
           console.log(`[Cron] Reconciling tenant ${tenant.id} with ERP ${sanitizedUrl}...`);
           const controller = new AbortController();
           const timeoutId = setTimeout(() => controller.abort(), 8000);
@@ -16354,16 +16349,15 @@ async function touchAgentHeartbeat(tenantId: string, machineId?: string | null, 
       }
     }
 
-    // 3. SEMPRE atualizar também na tabela tenants (garantindo sincronia perfeita de leitura)
+    // 3. SEMPRE atualizar também na tabela tenants apenas o campo dedicado last_ping_at (sem poluir updated_at)
     try {
       await supabaseAdmin
         .from('tenants')
         .update({ 
-          last_ping_at: now,
-          updated_at: now
+          last_ping_at: now
         })
         .eq('id', tenantId);
-      console.log(`[AGENT DB WRITE] Sucesso: sincronizado timestamp na tabela tenants para tenant: "${tenantId}"`);
+      console.log(`[AGENT DB WRITE] Sucesso: sincronizado last_ping_at na tabela tenants para tenant: "${tenantId}"`);
     } catch (tErr: any) {
       console.warn(`[AGENT DB WRITE] Aviso ao atualizar tabela tenants:`, tErr?.message || tErr);
     }
@@ -17092,78 +17086,106 @@ const handleAgentStatus = async (req: express.Request, res: express.Response) =>
         processedTenantIds.add(t.id);
         const agent = agentMap.get(t.id);
         const erpTypeNorm = String(t.erp_type || '').toLowerCase().trim();
+        const rawAgentMachineId =
+          agent?.machine_id && String(agent.machine_id).trim() && String(agent.machine_id).trim().toLowerCase() !== 'unknown'
+            ? String(agent.machine_id).trim()
+            : null;
         const isInovafarma =
           erpTypeNorm === 'inovafarma' ||
-          String(agent?.machine_id || '').includes('Inovafarma');
+          Boolean(rawAgentMachineId && rawAgentMachineId.includes('Inovafarma'));
         const erpCfg = isInovafarma ? extractTenantErpConfig(t) : null;
+        const erpCredsJson =
+          t.smart_banners?._erpCredentials && typeof t.smart_banners._erpCredentials === 'object'
+            ? t.smart_banners._erpCredentials
+            : {};
 
-        const rawCandidateStrings = [
-          agent?.last_seen,
-          t.agent_last_seen,
-          t.last_seen,
-          t.last_ping_at,
-          ...(isInovafarma
-            ? [
-                t.smart_banners?._erpCredentials?.last_seen,
-                t.smart_banners?._erpCredentials?.last_product_sync,
-                t.last_product_sync,
-                erpCfg?.last_product_sync,
-                t.smart_banners?._erpCredentials?.updated_at,
-              ]
-            : []),
-        ].filter(Boolean);
+        const hasCachedValidToken = Boolean(
+          isInovafarma &&
+            erpCfg?.erp_access_token &&
+            isCachedInovafarmaTokenValid(
+              erpCfg.erp_access_token,
+              erpCfg.erp_token_expiration,
+            ),
+        );
+        const hasValidCredentials = Boolean(
+          isInovafarma &&
+            erpCfg &&
+            (hasCachedValidToken || (erpCfg.erp_login && erpCfg.has_erp_password)),
+        );
+
+        // Para Agente Desktop (não-Inovafarma): ignora linhas fantasmas criadas pelo cron antigo da meia-noite
+        // (que gravava apenas agent_integrations.last_seen sem machine_id, sem activation_token e sem tenants.last_ping_at)
+        const desktopMachineId =
+          !isInovafarma && rawAgentMachineId && !rawAgentMachineId.includes('Inovafarma')
+            ? rawAgentMachineId
+            : null;
+        const hasRealDesktopAgent = Boolean(
+          !isInovafarma &&
+            (desktopMachineId ||
+              agent?.activation_token ||
+              t.last_ping_at ||
+              t.agent_last_seen),
+        );
+
+        // NUNCA usar updated_at (de tenants, agent_integrations ou _erpCredentials) como fallback de heartbeat!
+        let rawCandidateStrings: any[] = [];
+        if (isInovafarma) {
+          // Somente timestamps de sucesso real na API Cloud (Inovafarma)
+          if (hasValidCredentials) {
+            rawCandidateStrings = [
+              rawAgentMachineId && rawAgentMachineId.includes('Inovafarma')
+                ? agent?.last_seen
+                : null,
+              erpCredsJson.last_seen,
+              erpCredsJson.last_product_sync,
+              t.last_product_sync,
+              erpCfg?.last_product_sync,
+            ].filter(Boolean);
+          }
+        } else if (hasRealDesktopAgent) {
+          // Somente timestamps gravados por um Agente Desktop real autenticado
+          rawCandidateStrings = [
+            agent?.last_seen,
+            t.agent_last_seen,
+            t.last_ping_at,
+            t.last_seen,
+          ].filter(Boolean);
+        }
 
         const parsedTimestamps = rawCandidateStrings
           .map((d: any) => parseDbTimeMs(d))
-          .filter((n) => !isNaN(n) && n > 0);
+          .filter((n) => !isNaN(n) && n > 0 && n <= nowMs + 60000);
 
-        const hasFutureStoredTimestamp = parsedTimestamps.some(
-          (n) => n > nowMs + 60000,
-        );
-
-        // Ignora timestamps que estejam no futuro (> Date.now() + 60000) para que um registro com fuso errado não esconda o heartbeat real
-        const validPastDates = parsedTimestamps.filter((n) => n <= nowMs + 60000);
-
-        // Se havia valor no futuro salvo no banco, corrige imediatamente no banco com new Date().toISOString()
-        if (hasFutureStoredTimestamp) {
-          if (isInovafarma) {
-            touchInovafarmaHeartbeat(supabaseAdmin, t.id, {
-              lastProductSync: nowUtcIso,
-            }).catch(() => {});
-          } else {
-            touchAgentHeartbeat(t.id, agent?.machine_id, agent?.activation_token).catch(() => {});
-          }
-        }
-
+        // Rota GET somente leitura: NUNCA grava heartbeat falso nem fabrica nowUtcIso para datas futuras/ausentes
         const latestTimestamp =
-          validPastDates.length > 0
-            ? new Date(Math.max(...validPastDates)).toISOString()
-            : hasFutureStoredTimestamp
-              ? nowUtcIso
-              : null;
+          parsedTimestamps.length > 0
+            ? new Date(Math.max(...parsedTimestamps)).toISOString()
+            : null;
 
         const rawProdSyncMs = parseDbTimeMs(
-          t.smart_banners?._erpCredentials?.last_product_sync ||
+          erpCredsJson.last_product_sync ||
             t.last_product_sync ||
             erpCfg?.last_product_sync,
         );
         const safeLastProductSync =
-          !isNaN(rawProdSyncMs) && rawProdSyncMs > 0
-            ? rawProdSyncMs > nowMs
-              ? nowUtcIso
-              : new Date(rawProdSyncMs).toISOString()
+          !isNaN(rawProdSyncMs) && rawProdSyncMs > 0 && rawProdSyncMs <= nowMs + 60000
+            ? new Date(rawProdSyncMs).toISOString()
             : null;
 
-        const hasActiveToken = isInovafarma && erpCfg
-          ? Boolean(
-              (erpCfg.erp_access_token &&
-                isCachedInovafarmaTokenValid(
-                  erpCfg.erp_access_token,
-                  erpCfg.erp_token_expiration,
-                )) ||
-                (erpCfg.erp_login && erpCfg.has_erp_password),
-            )
-          : false;
+        const lastApiError = isInovafarma && erpCredsJson.last_api_error
+          ? String(erpCredsJson.last_api_error)
+          : null;
+        const rawApiErrorAtMs = isInovafarma
+          ? parseDbTimeMs(erpCredsJson.last_api_error_at)
+          : NaN;
+        const lastApiErrorAt =
+          !isNaN(rawApiErrorAtMs) && rawApiErrorAtMs > 0 && rawApiErrorAtMs <= nowMs + 60000
+            ? new Date(rawApiErrorAtMs).toISOString()
+            : null;
+
+        const agentConfigured = isInovafarma
+          ? hasValidCredentials
+          : hasRealDesktopAgent && Boolean(desktopMachineId || latestTimestamp);
 
         const forceSyncState = getTenantForceFullSyncState(t.id, agent);
 
@@ -17172,12 +17194,18 @@ const handleAgentStatus = async (req: express.Request, res: express.Response) =>
           tenant_id: t.id,
           erp_type: isInovafarma ? 'inovafarma' : erpTypeNorm || null,
           machine_id: isInovafarma
-            ? 'API Cloud (Inovafarma)'
-            : agent?.machine_id || 'Servidor Local',
-          is_active: agent?.is_active ?? true,
-          has_active_token: hasActiveToken,
+            ? hasValidCredentials
+              ? 'API Cloud (Inovafarma)'
+              : null
+            : desktopMachineId,
+          agent_configured: agentConfigured,
+          is_active: agentConfigured ? (agent?.is_active ?? true) : false,
+          has_valid_credentials: hasValidCredentials,
+          has_active_token: hasCachedValidToken,
           last_seen: latestTimestamp,
           last_product_sync: safeLastProductSync,
+          last_api_error: lastApiError,
+          last_api_error_at: lastApiErrorAt,
           activation_token: agent?.activation_token || t.integration_token || null,
           force_full_sync: forceSyncState.force_full_sync,
           force_full_sync_requested_at: forceSyncState.force_full_sync_requested_at,
@@ -17198,17 +17226,30 @@ const handleAgentStatus = async (req: express.Request, res: express.Response) =>
     if (agentRows) {
       for (const agent of agentRows) {
         if (agent.tenant_id && !processedTenantIds.has(agent.tenant_id)) {
-          const isInovaAgent = String(agent.machine_id || '').includes('Inovafarma');
+          const rawMachine =
+            agent.machine_id && String(agent.machine_id).trim() && String(agent.machine_id).trim().toLowerCase() !== 'unknown'
+              ? String(agent.machine_id).trim()
+              : null;
+          const isInovaAgent = Boolean(rawMachine && rawMachine.includes('Inovafarma'));
+          const hasRealAgent = Boolean(rawMachine || agent.activation_token);
+          const parsedSeenMs = hasRealAgent ? parseDbTimeMs(agent.last_seen) : NaN;
+          const validLastSeen =
+            !isNaN(parsedSeenMs) && parsedSeenMs > 0 && parsedSeenMs <= nowMs + 60000
+              ? new Date(parsedSeenMs).toISOString()
+              : null;
           const forceSyncState = getTenantForceFullSyncState(agent.tenant_id, agent);
           finalIntegrations.push({
             id: agent.id,
             tenant_id: agent.tenant_id,
             erp_type: isInovaAgent ? 'inovafarma' : null,
-            machine_id: isInovaAgent
-              ? 'API Cloud (Inovafarma)'
-              : agent.machine_id || 'Servidor Local',
-            is_active: agent.is_active ?? true,
-            last_seen: agent.last_seen || null,
+            machine_id: isInovaAgent ? 'API Cloud (Inovafarma)' : rawMachine,
+            agent_configured: hasRealAgent && Boolean(rawMachine || validLastSeen),
+            is_active: hasRealAgent ? (agent.is_active ?? true) : false,
+            has_valid_credentials: isInovaAgent,
+            has_active_token: false,
+            last_seen: validLastSeen,
+            last_api_error: null,
+            last_api_error_at: null,
             activation_token: agent.activation_token || null,
             force_full_sync: forceSyncState.force_full_sync,
             force_full_sync_requested_at: forceSyncState.force_full_sync_requested_at,
@@ -34906,11 +34947,12 @@ async function runInovafarmaAutoSyncScheduler(triggerSource = "cron_15m"): Promi
       const erpType = String(t.erp_type || "").toLowerCase().trim();
       if (erpType !== "inovafarma") return false;
       const cfg = extractTenantErpConfig(t);
-      const hasCreds = Boolean(
-        (cfg.erp_login && cfg.has_erp_password) ||
-          cfg.erp_access_token ||
-          t.integration_token,
+      // Exige credenciais reais do Inovafarma (login+senha ou token válido em cache); nunca dispara só por integration_token genérico
+      const hasValidToken = Boolean(
+        cfg.erp_access_token &&
+          isCachedInovafarmaTokenValid(cfg.erp_access_token, cfg.erp_token_expiration),
       );
+      const hasCreds = Boolean((cfg.erp_login && cfg.has_erp_password) || hasValidToken);
       return hasCreds;
     });
 
@@ -34925,26 +34967,6 @@ async function runInovafarmaAutoSyncScheduler(triggerSource = "cron_15m"): Promi
     for (const tenant of inovafarmaTenants) {
       const tenantId = String(tenant.id);
       const tenantName = tenant.name || tenant.slug || tenantId;
-      const rawStoredSync =
-        tenant.smart_banners?._erpCredentials?.last_product_sync ||
-        tenant.last_product_sync ||
-        "";
-      const rawStoredSeen =
-        tenant.smart_banners?._erpCredentials?.last_seen ||
-        tenant.agent_last_seen ||
-        tenant.last_seen ||
-        "";
-
-      // Se o valor atual de last_product_sync ou last_seen no banco estiver no futuro, sobrescreve imediatamente com new Date().toISOString()
-      if (
-        (rawStoredSync && new Date(rawStoredSync).getTime() > Date.now()) ||
-        (rawStoredSeen && new Date(rawStoredSeen).getTime() > Date.now())
-      ) {
-        await touchInovafarmaHeartbeat(supabaseAdmin, tenantId, {
-          lastProductSync: new Date().toISOString(),
-        });
-      }
-
       const cfg = extractTenantErpConfig(tenant);
 
       try {
@@ -34966,8 +34988,19 @@ async function runInovafarmaAutoSyncScheduler(triggerSource = "cron_15m"): Promi
           });
           if (serverRes.connected) {
             await touchInovafarmaHeartbeat(supabaseAdmin, tenantId);
+          } else {
+            await recordInovafarmaApiError(
+              supabaseAdmin,
+              tenantId,
+              serverRes.message || `HTTP ${serverRes.status}`,
+            );
           }
         } catch (connErr: any) {
+          await recordInovafarmaApiError(
+            supabaseAdmin,
+            tenantId,
+            connErr?.message || "Falha de conectividade /server",
+          );
           console.warn(
             `[INOVAFARMA CRON] Aviso no teste /server para ${tenantName} (${tenantId}):`,
             connErr?.message,
@@ -35072,6 +35105,11 @@ async function runInovafarmaAutoSyncScheduler(triggerSource = "cron_15m"): Promi
           );
         }
       } catch (tenantErr: any) {
+        await recordInovafarmaApiError(
+          supabaseAdmin,
+          tenantId,
+          tenantErr?.message || "Erro na autenticação/sincronização Inovafarma",
+        );
         console.error(
           `[INOVAFARMA CRON] Erro ao processar farmácia ${tenantName} (${tenantId}):`,
           tenantErr?.message || tenantErr,

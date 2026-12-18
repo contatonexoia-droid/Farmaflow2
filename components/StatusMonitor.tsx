@@ -6,11 +6,15 @@ interface Integration {
   id: string;
   tenant_id: string;
   erp_type?: string | null;
-  machine_id: string;
+  machine_id: string | null;
+  agent_configured?: boolean;
   is_active: boolean;
+  has_valid_credentials?: boolean;
   has_active_token?: boolean;
   last_seen: string | null;
   last_product_sync?: string | null;
+  last_api_error?: string | null;
+  last_api_error_at?: string | null;
   force_full_sync?: boolean;
   force_full_sync_requested_at?: string | null;
   force_full_sync_requested_by?: string | null;
@@ -22,6 +26,16 @@ interface Integration {
     erp_type?: string;
     last_product_sync?: string;
   };
+}
+
+type AgentStatusCode = 'online' | 'online_api' | 'unstable' | 'offline' | 'unconfigured';
+
+interface AgentStatusInfo {
+  code: AgentStatusCode;
+  label: string;
+  color: string;
+  dot: string;
+  icon: React.ReactNode;
 }
 
 interface StatusMonitorProps {
@@ -44,6 +58,11 @@ export const StatusMonitor: React.FC<StatusMonitorProps> = ({ tenantId }) => {
     return erp === 'inovafarma' || machine.includes('inovafarma');
   };
 
+  const hasRealMachineId = (machineId?: string | null): boolean => {
+    const clean = String(machineId || '').trim().toLowerCase();
+    return Boolean(clean && clean !== 'unknown' && clean !== 'servidor local');
+  };
+
   const parseSafeTimestamp = (raw?: string | null): Date | null => {
     if (!raw || !String(raw).trim()) return null;
     let str = String(raw).trim();
@@ -60,15 +79,13 @@ export const StatusMonitor: React.FC<StatusMonitorProps> = ({ tenantId }) => {
   const pickBestNonFutureIso = (candidates: Array<string | null | undefined>): string | null => {
     const nowMs = Date.now();
     const validPastMs: number[] = [];
-    let hadAnyValidDate = false;
 
     for (const c of candidates) {
       const parsed = parseSafeTimestamp(c);
       if (!parsed) continue;
-      hadAnyValidDate = true;
       const ms = parsed.getTime();
-      // Ignora timestamps no futuro (> Date.now() + 60000) para não esconder o heartbeat real
-      if (ms <= nowMs + 60000) {
+      // Ignora timestamps no futuro (> Date.now() + 60000); NUNCA fabrica Date.now() no lugar
+      if (ms > 0 && ms <= nowMs + 60000) {
         validPastMs.push(ms);
       }
     }
@@ -76,18 +93,20 @@ export const StatusMonitor: React.FC<StatusMonitorProps> = ({ tenantId }) => {
     if (validPastMs.length > 0) {
       return new Date(Math.max(...validPastMs)).toISOString();
     }
-    if (hadAnyValidDate) {
-      return new Date(nowMs).toISOString();
-    }
     return null;
   };
 
   const getEffectiveLastSeen = (item: Integration): string | null => {
-    return pickBestNonFutureIso([
-      item.last_seen,
-      item.last_product_sync,
-      item.tenants?.last_product_sync,
-    ]);
+    if (item.agent_configured === false) return null;
+    if (isInovafarmaIntegration(item)) {
+      if (item.has_valid_credentials === false) return null;
+      return pickBestNonFutureIso([
+        item.last_seen,
+        item.last_product_sync,
+        item.tenants?.last_product_sync,
+      ]);
+    }
+    return pickBestNonFutureIso([item.last_seen]);
   };
 
   const formatSaoPauloDateTime = (raw?: string | null): string => {
@@ -180,35 +199,81 @@ export const StatusMonitor: React.FC<StatusMonitorProps> = ({ tenantId }) => {
               processedTenantIds.add(t.id);
               const agentRow = (agentRows || []).find((r: any) => r.tenant_id === t.id);
               const erpType = String(t.erp_type || '').toLowerCase().trim();
+              const rawMachineId = hasRealMachineId(agentRow?.machine_id)
+                ? String(agentRow.machine_id).trim()
+                : null;
               const isInova =
                 erpType === 'inovafarma' ||
-                String(agentRow?.machine_id || '').toLowerCase().includes('inovafarma');
-              const creds = t.smart_banners?._erpCredentials || {};
+                Boolean(rawMachineId && rawMachineId.toLowerCase().includes('inovafarma'));
+              const creds =
+                t.smart_banners?._erpCredentials && typeof t.smart_banners._erpCredentials === 'object'
+                  ? t.smart_banners._erpCredentials
+                  : {};
+              const hasValidCredentials = Boolean(
+                isInova &&
+                  ((creds.erp_login && (creds.has_erp_password || creds.erp_password_enc || creds.erp_password)) ||
+                    creds.has_erp_access_token ||
+                    creds.erp_access_token_enc)
+              );
+              const desktopMachineId =
+                !isInova && rawMachineId && !rawMachineId.toLowerCase().includes('inovafarma')
+                  ? rawMachineId
+                  : null;
+              // Ignora registros fantasmas do cron antigo da meia-noite (sem machine_id, sem activation_token e sem last_ping_at)
+              const hasRealDesktopAgent = Boolean(
+                !isInova &&
+                  (desktopMachineId ||
+                    agentRow?.activation_token ||
+                    t.last_ping_at ||
+                    t.agent_last_seen)
+              );
+
               const lastProdSync = pickBestNonFutureIso([
                 t.last_product_sync,
                 creds.last_product_sync,
               ]);
-              const bestLastSeen = pickBestNonFutureIso([
-                agentRow?.last_seen,
-                t.agent_last_seen,
-                t.last_seen,
-                creds.last_seen,
-                lastProdSync,
-              ]);
+              const bestLastSeen = isInova
+                ? hasValidCredentials
+                  ? pickBestNonFutureIso([
+                      rawMachineId && rawMachineId.toLowerCase().includes('inovafarma')
+                        ? agentRow?.last_seen
+                        : null,
+                      creds.last_seen,
+                      lastProdSync,
+                    ])
+                  : null
+                : hasRealDesktopAgent
+                  ? pickBestNonFutureIso([
+                      agentRow?.last_seen,
+                      t.agent_last_seen,
+                      t.last_ping_at,
+                      t.last_seen,
+                    ])
+                  : null;
+
+              const agentConfigured = isInova
+                ? hasValidCredentials
+                : hasRealDesktopAgent && Boolean(desktopMachineId || bestLastSeen);
 
               fallbackList.push({
                 id: agentRow?.id || t.id,
                 tenant_id: t.id,
                 erp_type: isInova ? 'inovafarma' : erpType || null,
                 machine_id: isInova
-                  ? 'API Cloud (Inovafarma)'
-                  : agentRow?.machine_id || 'Servidor Local',
-                is_active: agentRow?.is_active ?? true,
-                has_active_token: isInova
-                  ? Boolean(creds.erp_login || creds.has_erp_access_token || creds.erp_access_token_enc)
-                  : false,
+                  ? hasValidCredentials
+                    ? 'API Cloud (Inovafarma)'
+                    : null
+                  : desktopMachineId,
+                agent_configured: agentConfigured,
+                is_active: agentConfigured ? (agentRow?.is_active ?? true) : false,
+                has_valid_credentials: hasValidCredentials,
+                has_active_token: Boolean(
+                  isInova && (creds.has_erp_access_token || creds.erp_access_token_enc)
+                ),
                 last_seen: bestLastSeen,
                 last_product_sync: lastProdSync,
+                last_api_error: isInova && creds.last_api_error ? String(creds.last_api_error) : null,
+                last_api_error_at: isInova ? pickBestNonFutureIso([creds.last_api_error_at]) : null,
                 force_full_sync: Boolean(agentRow?.force_full_sync),
                 force_full_sync_requested_at: agentRow?.force_full_sync_requested_at || null,
                 force_full_sync_requested_by: agentRow?.force_full_sync_requested_by || null,
@@ -226,23 +291,35 @@ export const StatusMonitor: React.FC<StatusMonitorProps> = ({ tenantId }) => {
             for (const row of agentRows) {
               if (processedTenantIds.has(row.tenant_id)) continue;
               const t = tenantMap.get(row.tenant_id);
+              const rawMachineId = hasRealMachineId(row.machine_id)
+                ? String(row.machine_id).trim()
+                : null;
               const isInova =
                 String(t?.erp_type || '').toLowerCase().trim() === 'inovafarma' ||
-                String(row.machine_id || '').toLowerCase().includes('inovafarma');
-              const bestRowSeen = pickBestNonFutureIso([
-                row.last_seen,
-                t?.agent_last_seen,
-                t?.last_seen,
-                t?.last_product_sync,
-              ]);
+                Boolean(rawMachineId && rawMachineId.toLowerCase().includes('inovafarma'));
+              const hasRealAgent = Boolean(rawMachineId || row.activation_token);
+              const bestRowSeen = hasRealAgent
+                ? pickBestNonFutureIso([
+                    row.last_seen,
+                    t?.agent_last_seen,
+                    t?.last_ping_at,
+                    t?.last_seen,
+                  ])
+                : null;
+              const agentConfigured = Boolean(rawMachineId || bestRowSeen);
+
               fallbackList.push({
                 id: row.id,
                 tenant_id: row.tenant_id,
                 erp_type: isInova ? 'inovafarma' : t?.erp_type || null,
                 machine_id: isInova
-                  ? 'API Cloud (Inovafarma)'
-                  : row.machine_id || 'Servidor Local',
-                is_active: row.is_active ?? true,
+                  ? agentConfigured
+                    ? 'API Cloud (Inovafarma)'
+                    : null
+                  : rawMachineId,
+                agent_configured: agentConfigured,
+                is_active: agentConfigured ? (row.is_active ?? true) : false,
+                has_valid_credentials: isInova ? agentConfigured : false,
                 last_seen: bestRowSeen,
                 last_product_sync: pickBestNonFutureIso([t?.last_product_sync]),
                 force_full_sync: Boolean(row.force_full_sync),
@@ -348,7 +425,7 @@ export const StatusMonitor: React.FC<StatusMonitorProps> = ({ tenantId }) => {
 
   const formatRelativeTime = (lastSeen: string | null): string => {
     const lastSeenDate = parseSafeTimestamp(lastSeen);
-    if (!lastSeenDate) return 'Sem sinal registrado';
+    if (!lastSeenDate) return 'Nunca conectado';
     const diffMs = Date.now() - lastSeenDate.getTime();
     if (isNaN(diffMs) || diffMs < 0) return 'Agora mesmo';
 
@@ -365,91 +442,191 @@ export const StatusMonitor: React.FC<StatusMonitorProps> = ({ tenantId }) => {
     return `Há ${diffDays}d`;
   };
 
-  const getStatus = (integration: Integration) => {
+  const getStatus = (integration: Integration): AgentStatusInfo => {
     const isInova = isInovafarmaIntegration(integration);
     const effectiveLastSeen = getEffectiveLastSeen(integration);
     const lastSeenDate = parseSafeTimestamp(effectiveLastSeen);
+    const machineConfigured = hasRealMachineId(integration.machine_id);
+    const hasValidCredentials =
+      typeof integration.has_valid_credentials === 'boolean'
+        ? integration.has_valid_credentials
+        : isInova && Boolean(integration.agent_configured ?? machineConfigured);
 
+    const isConfigured =
+      typeof integration.agent_configured === 'boolean'
+        ? integration.agent_configured
+        : isInova
+          ? hasValidCredentials
+          : Boolean(machineConfigured || lastSeenDate);
+
+    // 1. Sem agente configurado (loja nova/teste sem desktop agent ou Inovafarma sem credenciais válidas)
+    if (!isConfigured) {
+      return {
+        code: 'unconfigured',
+        label: 'Sem agente',
+        color: 'bg-gray-100 text-gray-600 border border-gray-200/80',
+        dot: 'bg-gray-400',
+        icon: <Terminal className="w-3.5 h-3.5 text-gray-500" />,
+      };
+    }
+
+    // 2. Integração API Cloud (Inovafarma) com credenciais configuradas
+    // Exige sucesso real de API recente (<= 35 min, ~2 ciclos do cron de 15 min) e sem erro mais recente que o último sucesso
     if (isInova) {
-      if (lastSeenDate) {
-        const diffInMinutes = (Date.now() - lastSeenDate.getTime()) / (1000 * 60);
-        // Lojas Inovafarma (API Cloud): exibe badge verde "Online (API)" se houve sinal nas últimas 2 horas (120 min)
-        if (!isNaN(diffInMinutes) && diffInMinutes <= 120) {
-          return {
-            label: 'Online (API)',
-            color: 'bg-emerald-50 text-emerald-700 border border-emerald-200/60',
-            dot: 'bg-emerald-500 animate-pulse',
-            icon: <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />,
-          };
-        }
+      const lastApiErrorDate = parseSafeTimestamp(integration.last_api_error_at);
+      const hasNewerApiError = Boolean(
+        lastApiErrorDate && (!lastSeenDate || lastApiErrorDate.getTime() > lastSeenDate.getTime())
+      );
+
+      if (!lastSeenDate) {
+        return {
+          code: 'offline',
+          label: 'Offline',
+          color: 'bg-red-50 text-red-700 border border-red-200/60',
+          dot: 'bg-red-500',
+          icon: <ShieldAlert className="w-3.5 h-3.5 text-red-600" />,
+        };
       }
 
-      if (integration.has_active_token) {
+      const diffInMinutes = (Date.now() - lastSeenDate.getTime()) / (1000 * 60);
+
+      if (hasNewerApiError) {
+        if (!isNaN(diffInMinutes) && diffInMinutes < 60) {
+          return {
+            code: 'unstable',
+            label: 'Instável',
+            color: 'bg-amber-50 text-amber-700 border border-amber-200/60',
+            dot: 'bg-amber-500',
+            icon: <Clock className="w-3.5 h-3.5 text-amber-600" />,
+          };
+        }
         return {
+          code: 'offline',
+          label: 'Offline',
+          color: 'bg-red-50 text-red-700 border border-red-200/60',
+          dot: 'bg-red-500',
+          icon: <ShieldAlert className="w-3.5 h-3.5 text-red-600" />,
+        };
+      }
+
+      if (!isNaN(diffInMinutes) && diffInMinutes <= 35) {
+        return {
+          code: 'online_api',
           label: 'Online (API)',
           color: 'bg-emerald-50 text-emerald-700 border border-emerald-200/60',
           dot: 'bg-emerald-500 animate-pulse',
           icon: <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />,
         };
       }
-    }
 
-    if (!lastSeenDate) {
-      return { 
-        label: 'Desconectado', 
-        color: 'bg-gray-100 text-gray-600', 
-        dot: 'bg-gray-400',
-        icon: <Terminal className="w-3.5 h-3.5" /> 
+      if (!isNaN(diffInMinutes) && diffInMinutes < 90) {
+        return {
+          code: 'unstable',
+          label: 'Instável',
+          color: 'bg-amber-50 text-amber-700 border border-amber-200/60',
+          dot: 'bg-amber-500',
+          icon: <Clock className="w-3.5 h-3.5 text-amber-600" />,
+        };
+      }
+
+      return {
+        code: 'offline',
+        label: 'Offline',
+        color: 'bg-red-50 text-red-700 border border-red-200/60',
+        dot: 'bg-red-500',
+        icon: <ShieldAlert className="w-3.5 h-3.5 text-red-600" />,
       };
     }
-    
+
+    // 3. Agente Desktop instalado/configurado
+    if (!lastSeenDate) {
+      return {
+        code: 'offline',
+        label: 'Offline',
+        color: 'bg-red-50 text-red-700 border border-red-200/60',
+        dot: 'bg-red-500',
+        icon: <ShieldAlert className="w-3.5 h-3.5 text-red-600" />,
+      };
+    }
+
     const diffInMinutes = (Date.now() - lastSeenDate.getTime()) / (1000 * 60);
 
-    // Online: ping recente em até 5 minutos (intervalo normal do agente local)
-    if (diffInMinutes < 5) {
-      return { 
-        label: isInova ? 'Online (API)' : 'Online', 
-        color: 'bg-emerald-50 text-emerald-700 border border-emerald-200/60', 
+    // Online: heartbeat real em menos de 5 minutos
+    if (!isNaN(diffInMinutes) && diffInMinutes < 5) {
+      return {
+        code: 'online',
+        label: 'Online',
+        color: 'bg-emerald-50 text-emerald-700 border border-emerald-200/60',
         dot: 'bg-emerald-500 animate-pulse',
-        icon: <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" /> 
+        icon: <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />,
       };
     }
 
-    // Instável / Alerta: ping entre 5 e 15 minutos
-    if (diffInMinutes < 15) {
-      return { 
-        label: 'Instável', 
-        color: 'bg-amber-50 text-amber-700 border border-amber-200/60', 
+    // Instável: heartbeat entre 5 e 15 minutos
+    if (!isNaN(diffInMinutes) && diffInMinutes < 15) {
+      return {
+        code: 'unstable',
+        label: 'Instável',
+        color: 'bg-amber-50 text-amber-700 border border-amber-200/60',
         dot: 'bg-amber-500',
-        icon: <Clock className="w-3.5 h-3.5 text-amber-600" /> 
+        icon: <Clock className="w-3.5 h-3.5 text-amber-600" />,
       };
     }
 
-    // Offline: sem sinal há mais de 15 minutos (ou > 2h para API Cloud sem token ativo)
-    return { 
-      label: 'Offline', 
-      color: 'bg-red-50 text-red-700 border border-red-200/60', 
+    // Offline: sem sinal real há 15 minutos ou mais
+    return {
+      code: 'offline',
+      label: 'Offline',
+      color: 'bg-red-50 text-red-700 border border-red-200/60',
       dot: 'bg-red-500',
-      icon: <ShieldAlert className="w-3.5 h-3.5 text-red-600" /> 
+      icon: <ShieldAlert className="w-3.5 h-3.5 text-red-600" />,
     };
   };
 
-  const filteredIntegrations = integrations.filter(item => {
+  // Classificação unificada usada tanto pelos contadores do cabeçalho quanto pelos badges de cada linha
+  const classifiedIntegrations = integrations.map((item) => ({
+    item,
+    status: getStatus(item),
+  }));
+
+  const filteredIntegrations = classifiedIntegrations.filter(({ item, status }) => {
     if (!searchTerm.trim()) return true;
     const term = searchTerm.toLowerCase();
     const name = (item.tenants?.name || '').toLowerCase();
     const slug = (item.tenants?.slug || '').toLowerCase();
-    const machine = (isInovafarmaIntegration(item) ? 'api cloud (inovafarma)' : (item.machine_id || '')).toLowerCase();
+    const machine = (
+      status.code === 'unconfigured'
+        ? 'não configurado'
+        : isInovafarmaIntegration(item)
+          ? 'api cloud (inovafarma)'
+          : (item.machine_id || '')
+    ).toLowerCase();
+    const statusLabel = status.label.toLowerCase();
     const tenantIdStr = (item.tenant_id || '').toLowerCase();
-    return name.includes(term) || slug.includes(term) || machine.includes(term) || tenantIdStr.includes(term);
+    return (
+      name.includes(term) ||
+      slug.includes(term) ||
+      machine.includes(term) ||
+      statusLabel.includes(term) ||
+      tenantIdStr.includes(term)
+    );
   });
 
-  const onlineCount = integrations.filter(i => {
-    const st = getStatus(i);
-    return st.label.startsWith('Online');
-  }).length;
-
-  const offlineCount = integrations.length - onlineCount;
+  const statusCounts = classifiedIntegrations.reduce(
+    (acc, { status }) => {
+      if (status.code === 'online' || status.code === 'online_api') {
+        acc.online += 1;
+      } else if (status.code === 'unstable') {
+        acc.unstable += 1;
+      } else if (status.code === 'offline') {
+        acc.offline += 1;
+      } else {
+        acc.unconfigured += 1;
+      }
+      return acc;
+    },
+    { online: 0, unstable: 0, offline: 0, unconfigured: 0 }
+  );
 
   if (loading) {
     return (
@@ -461,8 +638,9 @@ export const StatusMonitor: React.FC<StatusMonitorProps> = ({ tenantId }) => {
   }
 
   const confirmTargetStatus = confirmTarget ? getStatus(confirmTarget) : null;
-  const isConfirmTargetOffline =
-    confirmTargetStatus ? !confirmTargetStatus.label.startsWith('Online') : false;
+  const isConfirmTargetOffline = confirmTargetStatus
+    ? confirmTargetStatus.code !== 'online' && confirmTargetStatus.code !== 'online_api'
+    : false;
 
   return (
     <div className="bg-white rounded-3xl p-6 sm:p-8 border border-gray-100 shadow-sm space-y-6">
@@ -481,17 +659,35 @@ export const StatusMonitor: React.FC<StatusMonitorProps> = ({ tenantId }) => {
         </div>
 
         <div className="flex items-center gap-3 self-start sm:self-auto flex-wrap">
-          {/* Quick Metrics */}
-          <div className="flex items-center gap-2 bg-gray-50 px-3 py-1.5 rounded-xl border border-gray-100 text-xs font-bold">
+          {/* Quick Metrics — exatamente sincronizados com o status de cada linha */}
+          <div className="flex items-center flex-wrap gap-2 bg-gray-50 px-3 py-1.5 rounded-xl border border-gray-100 text-xs font-bold">
             <span className="flex items-center gap-1 text-emerald-700">
               <span className="w-2 h-2 rounded-full bg-emerald-500"></span>
-              {onlineCount} Online
+              {statusCounts.online} Online
             </span>
+            {statusCounts.unstable > 0 && (
+              <>
+                <span className="text-gray-300">|</span>
+                <span className="flex items-center gap-1 text-amber-700">
+                  <span className="w-2 h-2 rounded-full bg-amber-500"></span>
+                  {statusCounts.unstable} Instável
+                </span>
+              </>
+            )}
             <span className="text-gray-300">|</span>
-            <span className="flex items-center gap-1 text-gray-600">
-              <span className="w-2 h-2 rounded-full bg-red-400"></span>
-              {offlineCount} Offline
+            <span className="flex items-center gap-1 text-red-700">
+              <span className="w-2 h-2 rounded-full bg-red-500"></span>
+              {statusCounts.offline} Offline
             </span>
+            {statusCounts.unconfigured > 0 && (
+              <>
+                <span className="text-gray-300">|</span>
+                <span className="flex items-center gap-1 text-gray-500">
+                  <span className="w-2 h-2 rounded-full bg-gray-400"></span>
+                  {statusCounts.unconfigured} Sem agente
+                </span>
+              </>
+            )}
           </div>
 
           {/* Refresh button */}
@@ -534,7 +730,7 @@ export const StatusMonitor: React.FC<StatusMonitorProps> = ({ tenantId }) => {
         <div className="flex items-center gap-2">
           <input
             type="text"
-            placeholder="Buscar por nome da farmácia, @slug ou machine id..."
+            placeholder="Buscar por nome da farmácia, @slug, machine id ou status..."
             value={searchTerm}
             onChange={(e) => setSearchTerm(e.target.value)}
             className="w-full bg-gray-50 border border-gray-200 rounded-xl px-3.5 py-2 text-xs font-medium text-gray-800 placeholder-gray-400 focus:bg-white focus:border-emerald-500 focus:outline-none transition-colors"
@@ -571,15 +767,28 @@ export const StatusMonitor: React.FC<StatusMonitorProps> = ({ tenantId }) => {
                 </td>
               </tr>
             ) : (
-              filteredIntegrations.map((integration) => {
+              filteredIntegrations.map(({ item: integration, status }) => {
                 const isInova = isInovafarmaIntegration(integration);
+                const isUnconfigured = status.code === 'unconfigured';
                 const effectiveLastSeen = getEffectiveLastSeen(integration);
-                const status = getStatus(integration);
+                const lastSeenDate = parseSafeTimestamp(effectiveLastSeen);
+                const lastApiErrorDate = parseSafeTimestamp(integration.last_api_error_at);
+                const showApiError = Boolean(
+                  isInova &&
+                    !isUnconfigured &&
+                    integration.last_api_error &&
+                    (!lastSeenDate ||
+                      (lastApiErrorDate && lastApiErrorDate.getTime() > lastSeenDate.getTime()))
+                );
                 const relativeTime = formatRelativeTime(effectiveLastSeen);
                 const fullDate = formatSaoPauloDateTime(effectiveLastSeen);
-                const displayMachineId = isInova
-                  ? 'API Cloud (Inovafarma)'
-                  : (integration.machine_id || 'Servidor Local');
+                const displayMachineId = isUnconfigured
+                  ? 'Não configurado'
+                  : isInova
+                    ? 'API Cloud (Inovafarma)'
+                    : hasRealMachineId(integration.machine_id)
+                      ? String(integration.machine_id).trim()
+                      : 'Não configurado';
                 const isForceRequested = Boolean(integration.force_full_sync);
                 const requestedAtText = formatSaoPauloShort(integration.force_full_sync_requested_at);
                 const completedAtText = formatSaoPauloShort(integration.force_full_sync_completed_at);
@@ -598,9 +807,11 @@ export const StatusMonitor: React.FC<StatusMonitorProps> = ({ tenantId }) => {
                     <td className="py-4 px-4">
                       <span
                         className={`inline-flex items-center px-2.5 py-1 rounded-md text-xs font-mono ${
-                          isInova
-                            ? 'bg-emerald-50 text-emerald-800 border border-emerald-200 font-semibold'
-                            : 'bg-gray-100 text-gray-700'
+                          isUnconfigured || displayMachineId === 'Não configurado'
+                            ? 'bg-gray-50 text-gray-400 border border-gray-200/70 italic font-sans'
+                            : isInova
+                              ? 'bg-emerald-50 text-emerald-800 border border-emerald-200 font-semibold'
+                              : 'bg-gray-100 text-gray-700'
                         }`}
                       >
                         {displayMachineId}
@@ -614,11 +825,33 @@ export const StatusMonitor: React.FC<StatusMonitorProps> = ({ tenantId }) => {
                             <span>{relativeTime}</span>
                           </div>
                           <span className="text-[11px] text-gray-400">{fullDate}</span>
+                          {showApiError && (
+                            <span
+                              className="text-[11px] text-red-600 font-medium max-w-xs truncate"
+                              title={integration.last_api_error || undefined}
+                            >
+                              Última tentativa falhou: {integration.last_api_error}
+                            </span>
+                          )}
                         </div>
                       ) : (
-                        <span className="text-xs font-medium text-gray-400">
-                          {isInova ? 'Sincronização Automática Ativa (a cada 15 min)' : 'Aguardando 1º sinal'}
-                        </span>
+                        <div className="flex flex-col gap-0.5">
+                          <span className="text-xs font-medium text-gray-400">
+                            {isUnconfigured
+                              ? 'Nunca conectado'
+                              : isInova
+                                ? 'Nunca sincronizou'
+                                : 'Nunca conectado'}
+                          </span>
+                          {showApiError && (
+                            <span
+                              className="text-[11px] text-red-600 font-medium max-w-xs truncate"
+                              title={integration.last_api_error || undefined}
+                            >
+                              Erro API: {integration.last_api_error}
+                            </span>
+                          )}
+                        </div>
                       )}
                     </td>
                     <td className="py-4 px-4 text-right">
@@ -632,17 +865,19 @@ export const StatusMonitor: React.FC<StatusMonitorProps> = ({ tenantId }) => {
 
                           <button
                             type="button"
-                            disabled={isForceRequested || isBusy}
+                            disabled={isForceRequested || isBusy || isUnconfigured}
                             onClick={() => setConfirmTarget(integration)}
                             className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-[11px] font-bold border transition-colors ${
-                              isForceRequested || isBusy
+                              isForceRequested || isBusy || isUnconfigured
                                 ? 'bg-gray-50 text-gray-400 border-gray-200 cursor-not-allowed'
                                 : 'bg-white hover:bg-gray-50 text-gray-700 border-gray-200 cursor-pointer shadow-xs'
                             }`}
                             title={
-                              isForceRequested
-                                ? 'Carga completa já solicitada. Aguardando conclusão pelo agente.'
-                                : 'Limpar cache local e reenviar todos os produtos e preços do ERP no próximo heartbeat'
+                              isUnconfigured
+                                ? 'Configure e conecte o agente desta loja antes de solicitar carga completa.'
+                                : isForceRequested
+                                  ? 'Carga completa já solicitada. Aguardando conclusão pelo agente.'
+                                  : 'Limpar cache local e reenviar todos os produtos e preços do ERP no próximo heartbeat'
                             }
                           >
                             {isBusy ? (

@@ -1067,10 +1067,12 @@ export async function saveTenantInovafarmaState(
     erpApiKey: string;
     erp_access_token: string;
     erp_token_expiration: string;
-    last_product_sync: string;
-    last_customer_sync: string;
-    last_seen: string;
-    agent_last_seen: string;
+    last_product_sync: string | null;
+    last_customer_sync: string | null;
+    last_seen: string | null;
+    agent_last_seen: string | null;
+    last_api_error: string | null;
+    last_api_error_at: string | null;
   }>,
 ): Promise<void> {
   if (!tenantId) return;
@@ -1162,17 +1164,19 @@ export async function saveTenantInovafarmaState(
       topLevelUpdates.erp_token_expiration = stateUpdates.erp_token_expiration || null;
     }
 
-    // Se last_product_sync foi enviado OU se o valor atual no banco está no futuro, sobrescreve com UTC real (new Date().toISOString())
-    if (
-      stateUpdates.last_product_sync !== undefined ||
+    // Só atualiza last_product_sync quando informado explicitamente; se houver timestamp futuro legado, limpa para null sem fabricar heartbeat falso
+    if (stateUpdates.last_product_sync !== undefined) {
+      const safeProdSync = stateUpdates.last_product_sync
+        ? ensureRealUtcIsoTimestamp(stateUpdates.last_product_sync)
+        : null;
+      existingCreds.last_product_sync = safeProdSync;
+      topLevelUpdates.last_product_sync = safeProdSync;
+    } else if (
       isTimestampInFuture(existingCreds.last_product_sync) ||
       isTimestampInFuture(currentTenant?.last_product_sync)
     ) {
-      const safeProdSync = stateUpdates.last_product_sync
-        ? ensureRealUtcIsoTimestamp(stateUpdates.last_product_sync)
-        : nowUtcIso;
-      existingCreds.last_product_sync = safeProdSync;
-      topLevelUpdates.last_product_sync = safeProdSync;
+      existingCreds.last_product_sync = null;
+      topLevelUpdates.last_product_sync = null;
     }
 
     if (stateUpdates.last_customer_sync !== undefined) {
@@ -1183,20 +1187,33 @@ export async function saveTenantInovafarmaState(
       topLevelUpdates.last_customer_sync = safeCustSync;
     }
 
-    // Se last_seen / agent_last_seen foi enviado OU se o valor atual no banco está no futuro, sobrescreve com UTC real (new Date().toISOString())
+    // Só atualiza last_seen / agent_last_seen quando informado explicitamente por uma chamada HTTP 200/204 real; nunca fabrica nowUtcIso em salvamentos comuns
     if (
       stateUpdates.last_seen !== undefined ||
-      stateUpdates.agent_last_seen !== undefined ||
+      stateUpdates.agent_last_seen !== undefined
+    ) {
+      const rawSeen = stateUpdates.last_seen ?? stateUpdates.agent_last_seen;
+      const seenIso = rawSeen ? ensureRealUtcIsoTimestamp(rawSeen) : null;
+      existingCreds.last_seen = seenIso;
+      topLevelUpdates.last_seen = seenIso;
+      topLevelUpdates.agent_last_seen = seenIso;
+    } else if (
       isTimestampInFuture(existingCreds.last_seen) ||
       isTimestampInFuture(currentTenant?.last_seen) ||
       isTimestampInFuture(currentTenant?.agent_last_seen)
     ) {
-      const seenIso = ensureRealUtcIsoTimestamp(
-        stateUpdates.last_seen || stateUpdates.agent_last_seen || nowUtcIso,
-      );
-      existingCreds.last_seen = seenIso;
-      topLevelUpdates.last_seen = seenIso;
-      topLevelUpdates.agent_last_seen = seenIso;
+      existingCreds.last_seen = null;
+      topLevelUpdates.last_seen = null;
+      topLevelUpdates.agent_last_seen = null;
+    }
+
+    if (stateUpdates.last_api_error !== undefined) {
+      existingCreds.last_api_error = stateUpdates.last_api_error
+        ? String(stateUpdates.last_api_error).slice(0, 400)
+        : null;
+    }
+    if (stateUpdates.last_api_error_at !== undefined) {
+      existingCreds.last_api_error_at = stateUpdates.last_api_error_at || null;
     }
 
     existingCreds.updated_at = nowUtcIso;
@@ -1282,6 +1299,8 @@ export async function touchInovafarmaHeartbeat(
     await saveTenantInovafarmaState(supabaseClient, cleanTenantId, {
       last_seen: nowIso,
       agent_last_seen: nowIso,
+      last_api_error: null,
+      last_api_error_at: null,
       ...(options?.lastProductSync !== undefined
         ? { last_product_sync: nowIso }
         : {}),
@@ -1291,6 +1310,28 @@ export async function touchInovafarmaHeartbeat(
   }
 
   return nowIso;
+}
+
+/**
+ * Registra falha recente da API Cloud (Inovafarma) em smart_banners._erpCredentials
+ * SEM gravar last_seen / heartbeat falso, para o Monitor exibir o erro/offline corretamente.
+ */
+export async function recordInovafarmaApiError(
+  supabaseClient?: SupabaseClient,
+  tenantId?: string,
+  errorMessage?: string,
+): Promise<void> {
+  if (!supabaseClient || !tenantId) return;
+  const cleanTenantId = String(tenantId).trim();
+  if (!cleanTenantId) return;
+  try {
+    await saveTenantInovafarmaState(supabaseClient, cleanTenantId, {
+      last_api_error: String(errorMessage || "Falha de comunicação com a API Inovafarma").slice(0, 400),
+      last_api_error_at: new Date().toISOString(),
+    });
+  } catch (e) {
+    console.warn("[Inovafarma Heartbeat] Aviso ao registrar erro de API:", e);
+  }
 }
 
 /**
@@ -5725,7 +5766,19 @@ export async function reconcilePendingInovafarmaOrders(
     summaryParts.push(`Erros reportados pela API: ${sendErrors.join(" | ")}`);
   }
 
-  await touchInovafarmaHeartbeat(supabaseClient, tenantId);
+  // Só registra heartbeat real se houve pelo menos uma chamada bem-sucedida à API externa; em caso de falha total, registra erro
+  if (
+    ordersToReconcile.length > 0 &&
+    (sentPendingCount > 0 || reconciledCount > 0 || cancelledInErpCount > 0)
+  ) {
+    await touchInovafarmaHeartbeat(supabaseClient, tenantId);
+  } else if (
+    sendErrors.length > 0 &&
+    sentPendingCount === 0 &&
+    reconciledCount === 0
+  ) {
+    await recordInovafarmaApiError(supabaseClient, tenantId, sendErrors[0]);
+  }
 
   return {
     success: true,
