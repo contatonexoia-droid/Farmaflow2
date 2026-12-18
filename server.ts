@@ -116,6 +116,7 @@ import {
   categorizePass0Batch,
   categorizeProductsBatchWithAi,
   getOpenAiCategorizerHealth,
+  applySelectedCategoriesBatch,
 } from "./services/productCategorizerService.js";
 import {
   checkAiProvidersHealth,
@@ -33329,7 +33330,7 @@ app.post(
   aiRoutesLimiter,
   async (req: any, res) => {
     try {
-      const { products, tenantId, departments, persist, onlyDeterministic } = req.body || {};
+      const { products, tenantId, departments, persist, onlyDeterministic, reorgMode } = req.body || {};
       const resolvedTenantId = String(req.resolvedTenantId || tenantId || "").trim();
 
       if (!resolvedTenantId) {
@@ -33353,6 +33354,7 @@ app.post(
         departments: Array.isArray(departments) ? departments : undefined,
         persist: persist !== false,
         onlyDeterministic: Boolean(onlyDeterministic),
+        reorgMode: reorgMode === "full" ? "full" : "safe",
       });
 
       return res.json({
@@ -33379,7 +33381,7 @@ app.post(
   aiRoutesLimiter,
   async (req: any, res) => {
     try {
-      const { products, tenantId, departments, persist, aiEnginePreference } = req.body || {};
+      const { products, tenantId, departments, persist, aiEnginePreference, reorgMode } = req.body || {};
       const resolvedTenantId = String(req.resolvedTenantId || tenantId || "").trim();
 
       if (!resolvedTenantId) {
@@ -33406,6 +33408,7 @@ app.post(
         departments: Array.isArray(departments) ? departments : undefined,
         persist: persist !== false,
         aiEnginePreference: normalizedEngine,
+        reorgMode: reorgMode === "full" ? "full" : "safe",
       });
 
       return res.json({
@@ -33495,6 +33498,50 @@ app.post(
       console.error("[API /api/v1/products/revert-categories Error]:", err?.message || err);
       return res.status(500).json({
         error: err?.message || "Erro ao restaurar categoria anterior dos produtos.",
+      });
+    }
+  }
+);
+
+// Etapa 2 (Aplicação Seletiva): aplica no banco EXCLUSIVAMENTE os itens aprovados pelo gestor após a simulação (Dry-run)
+app.post(
+  ["/api/ai/apply-categories", "/api/v1/products/apply-categories"],
+  requireProductAiAuth,
+  async (req: any, res) => {
+    try {
+      const { tenantId: bodyTenantId, items } = req.body || {};
+      const resolvedTenantId = String(
+        req.resolvedTenantId || req.aiTenantId || bodyTenantId || ""
+      ).trim();
+
+      if (!resolvedTenantId) {
+        return res.status(400).json({
+          error: "Loja (tenantId) não identificada para aplicar categorias selecionadas.",
+        });
+      }
+
+      if (!Array.isArray(items) || items.length === 0) {
+        return res.status(400).json({
+          error: "Selecione ao menos um produto para aplicar a categoria.",
+        });
+      }
+
+      const result = await applySelectedCategoriesBatch({
+        tenantId: resolvedTenantId,
+        items,
+      });
+
+      return res.json({
+        success: true,
+        appliedCount: result.appliedCount,
+        appliedItems: result.appliedItems,
+        failedCount: result.failedIds.length,
+        failedIds: result.failedIds,
+      });
+    } catch (err: any) {
+      console.error("[API /api/ai/apply-categories Error]:", err?.message || err);
+      return res.status(500).json({
+        error: err?.message || "Erro ao aplicar categorias selecionadas.",
       });
     }
   }

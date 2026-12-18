@@ -45,11 +45,14 @@ export interface ProductCategorizeInput {
   requires_prescription?: boolean;
 }
 
+export type CategorizeReorgMode = "safe" | "full";
+
 export interface CategorizeBatchOptions {
   tenantId: string;
   departments?: DepartmentConfig[];
   persist?: boolean;
   aiEnginePreference?: AiEnginePreference | string;
+  reorgMode?: CategorizeReorgMode;
 }
 
 export interface CategorizeItemOutcome {
@@ -501,6 +504,8 @@ export interface CmedTreeMappingResult {
   isSpecificMatch: boolean;
   isVitaminOrSupplement: boolean;
   isDermocosmetic: boolean;
+  hasNonVitaminTherapeuticCmedCode: boolean;
+  compatibleCategories: string[];
 }
 
 /**
@@ -515,8 +520,15 @@ export function resolveCmedCategoryFromTree(params: {
 }): CmedTreeMappingResult {
   const { therapeuticClass, activePrinciple, productName, tree } = params;
   const parsed = parseCmedAtcOrEphmraCode(therapeuticClass);
-  const { letter, groupNum, rawCode, canonicalCode, classNorm } = parsed;
+  const { letter, groupNum, subLetter, suffix, rawCode, canonicalCode, classNorm } = parsed;
   const atcCode = rawCode || canonicalCode;
+
+  const hasValidCmedCode = Boolean(letter && groupNum >= 0);
+  // APENAS A11* e A12* pertencem a Vitaminas e Suplementos na tabela CMED/EphMRA
+  const isVitaminCmedCode = letter === "A" && (groupNum === 11 || groupNum === 12);
+  // Bloqueio de falso positivo: se há código CMED terapêutico fora de A11*/A12* (ex: A4A9 Dramin B6),
+  // NUNCA permitir que palavras como B6, B12, C, D, Zinco ou Piridoxina desviem para Vitaminas e Suplementos.
+  const hasNonVitaminTherapeuticCmedCode = hasValidCmedCode && !isVitaminCmedCode;
 
   const nameNorm = normalizeForCategoryClassifier(productName || "");
   const activeNorm = normalizeForCategoryClassifier(activePrinciple || "");
@@ -572,21 +584,22 @@ export function resolveCmedCategoryFromTree(params: {
     ),
   ];
 
-  // 1. DIABETES (A10* — A10A, A10B, A10C, A10D, A10H, A10J Biguanidas: Metformina/Glifage, A10K, A10L, A10M, A10N, A10P, A10S, A10X)
-  const isDiabetesCmed =
-    (letter === "A" && groupNum === 10) ||
-    /\b(?:DIABET|ANTIDIABET|HIPOGLICEM|BIGUANID|INSULIN|SULFONILURE|GLIPTIN|GLIFLOZIN)\b/i.test(
-      classNorm
-    ) ||
-    /\b(?:METFORMINA|GLIFAGE|GLIBENCLAMIDA|DAONIL|GLICLAZIDA|DIAMICRON|AZUKON|GLIMEPIRIDA|AMARYL|INSULINA|LANTUS|HUMALOG|NOVORAPID|TRESIBA|JARDIANCE|FORXIGA|TRAYENTA|JANUVIA|GALVUS|VILDAGLIPTINA|SITAGLIPTINA|LINAGLIPTINA|ALOGLIPTINA|OZEMPIC|RYBELSUS|SAXENDA|VICTOZA|WEGOVY|MOUNJARO|SEMAGLUTIDA|LIRAGLUTIDA|TIRZEPATIDA|DAPAGLIFLOZINA|EMPAGLIFLOZINA|PIOGLITAZONA|ACARBOSA)\b/.test(
-      nameAndActiveWords
-    );
+  // 1. ANTIEMÉTICOS E ANTINAUSEANTES (A4A / A4A1 / A4A9 — ex: Dramin, Dramin B6, Vonau, Plasil, Meclin)
+  // Avaliado ANTES de Vitaminas e estritamente mapeado para Saúde Digestiva (NUNCA Vitaminas e Suplementos).
+  const isAntiemeticCmed =
+    (letter === "A" && groupNum === 4) ||
+    /\b(?:ANTIEMETIC|ANTINAUSEA)\b/i.test(classNorm);
 
-  if (isDiabetesCmed) {
-    const match = pickAcrossDepts(
-      ["Diabetes", "Antidiabéticos", "Glicemia e Diabetes", "Controle de Diabetes"],
-      medFirstDepts
-    );
+  if (isAntiemeticCmed) {
+    const compatible = [
+      "Saúde Digestiva",
+      "Estômago e Digestão",
+      "Estômago e Digestivo",
+      "Estômago",
+      "Digestão",
+      "Digestivo",
+    ];
+    const match = pickAcrossDepts(compatible, medFirstDepts);
     if (match) {
       return {
         department: match.department,
@@ -596,33 +609,116 @@ export function resolveCmedCategoryFromTree(params: {
         isSpecificMatch: true,
         isVitaminOrSupplement: false,
         isDermocosmetic: false,
+        hasNonVitaminTherapeuticCmedCode: true,
+        compatibleCategories: compatible,
       };
     }
   }
 
-  // 2. VITAMINAS, MINERAIS E ANTIANÊMICOS (A11*, A12*, B3* / B03* — B3A, B3B, B3C, B3X ex: Ácido Fólico / Neo Fólico)
-  const isVitaminMineralOrAntianemic =
-    (letter === "A" && (groupNum === 11 || groupNum === 12)) ||
-    (letter === "B" && groupNum === 3) ||
-    /\b(?:VITAMIN|SUPLEMENTO MINERAL|POLIVITAMIN|MULTIVITAMIN|ANTIANEMIC|PREPARADOS COM FERRO|ACIDO FOLICO)\b/i.test(
+  // 2. ANTIESPASMÓDICOS E ASSOCIAÇÕES COM ANALGÉSICO (A3A / A3D — ex: Buscopan, Buscopan Composto, Neocopan)
+  // Aceita TANTO Dor e Febre QUANTO Saúde Digestiva como categorias válidas/compatíveis.
+  const isAntispasmodicCmed =
+    (letter === "A" && groupNum === 3) ||
+    /\b(?:ANTIESPASMOD|ANTICOLINERGICO GASTRO)\b/i.test(classNorm);
+
+  if (isAntispasmodicCmed) {
+    const hasAnalgesicAssociation =
+      (letter === "A" && groupNum === 3 && subLetter === "D") ||
+      /\b(?:COMPOSTO|ANALGESIC|DIPIRONA|PARACETAMOL|IBUPROFENO|NEOCOPAN|ATROVERAN|TROPINAL)\b/.test(
+        `${classNorm} ${nameAndActiveWords}`
+      );
+    const compatible = [
+      "Dor e Febre",
+      "Saúde Digestiva",
+      "Analgésicos",
+      "Analgésicos e Antitérmicos",
+      "Estômago e Digestão",
+      "Estômago e Digestivo",
+    ];
+    const preferredOrder = hasAnalgesicAssociation
+      ? [
+          "Dor e Febre",
+          "Saúde Digestiva",
+          "Analgésicos",
+          "Estômago e Digestão",
+          "Estômago e Digestivo",
+        ]
+      : [
+          "Saúde Digestiva",
+          "Dor e Febre",
+          "Estômago e Digestão",
+          "Estômago e Digestivo",
+          "Analgésicos",
+        ];
+    const match = pickAcrossDepts(preferredOrder, medFirstDepts);
+    if (match) {
+      return {
+        department: match.department,
+        category: match.category,
+        atcCode,
+        canonicalAtcCode: canonicalCode,
+        isSpecificMatch: true,
+        isVitaminOrSupplement: false,
+        isDermocosmetic: false,
+        hasNonVitaminTherapeuticCmedCode: true,
+        compatibleCategories: compatible,
+      };
+    }
+  }
+
+  // 3. DIABETES (A10* — A10A, A10B, A10C, A10D, A10H, A10J Biguanidas: Metformina/Glifage, etc.)
+  const isDiabetesCmed =
+    (letter === "A" && groupNum === 10) ||
+    /\b(?:DIABET|ANTIDIABET|HIPOGLICEM|BIGUANID|INSULIN|SULFONILURE|GLIPTIN|GLIFLOZIN)\b/i.test(
       classNorm
     ) ||
-    /\b(?:ACIDO FOLICO|NEO FOLICO|NEOFOLICO|FOLACIN|DTN FOL|SULFATO FERROSO|FERRO QUELATO|GLICINATO FERROSO|HIDROXIDO FERRICO|NORIPURUM|COMBIRON|NEUTROFER|COLECALCIFEROL|VITAMINA D|VITAMINA D3|VITAMINA C|VITAMINA B12|VITAMINA B|VITAMINA E|VITAMINA A|CIANOCOBALAMINA|MECOBALAMINA|TIAMINA|PIRIDOXINA|POLIVITAMINICO|MULTIVITAMINICO|LAVITAN|CENTRUM|PHARMATON|SUPRADYN|TARGIFOR|REDOXON|CEWIN|CEBION|CARBONATO DE CALCIO|CITRATO DE CALCIO|CALCITRAN|OS CAL|CLORETO DE MAGNESIO|BIOTINA)\b/.test(
-      nameAndActiveWords
-    );
+    (!hasValidCmedCode &&
+      /\b(?:METFORMINA|GLIFAGE|GLIBENCLAMIDA|DAONIL|GLICLAZIDA|DIAMICRON|AZUKON|GLIMEPIRIDA|AMARYL|INSULINA|LANTUS|HUMALOG|NOVORAPID|TRESIBA|JARDIANCE|FORXIGA|TRAYENTA|JANUVIA|GALVUS|VILDAGLIPTINA|SITAGLIPTINA|LINAGLIPTINA|ALOGLIPTINA|OZEMPIC|RYBELSUS|SAXENDA|VICTOZA|WEGOVY|MOUNJARO|SEMAGLUTIDA|LIRAGLUTIDA|TIRZEPATIDA|DAPAGLIFLOZINA|EMPAGLIFLOZINA|PIOGLITAZONA|ACARBOSA)\b/.test(
+        nameAndActiveWords
+      ));
 
-  if (isVitaminMineralOrAntianemic) {
-    const match = pickAcrossDepts(
-      [
-        "Vitaminas e Suplementos",
-        "Vitaminas e Minerais",
-        "Vitaminas",
-        "Suplementos",
-        "Imunidade",
-        "Antianêmicos",
-      ],
-      wellnessFirstDepts
-    );
+  if (isDiabetesCmed) {
+    const compatible = [
+      "Diabetes",
+      "Antidiabéticos",
+      "Glicemia e Diabetes",
+      "Controle de Diabetes",
+    ];
+    const match = pickAcrossDepts(compatible, medFirstDepts);
+    if (match) {
+      return {
+        department: match.department,
+        category: match.category,
+        atcCode,
+        canonicalAtcCode: canonicalCode,
+        isSpecificMatch: true,
+        isVitaminOrSupplement: false,
+        isDermocosmetic: false,
+        hasNonVitaminTherapeuticCmedCode,
+        compatibleCategories: compatible,
+      };
+    }
+  }
+
+  // 4. VITAMINAS E SUPLEMENTOS MINERAIS (ESTRITAMENTE A11* e A12* na CMED!)
+  // Se houver código CMED terapêutico fora de A11*/A12*, BLOQUEIA totalmente palavras-chave de vitamina/mineral.
+  const isVitaminMineralCmed =
+    isVitaminCmedCode ||
+    (!hasNonVitaminTherapeuticCmedCode &&
+      (/\b(?:VITAMIN|SUPLEMENTO MINERAL|POLIVITAMIN|MULTIVITAMIN)\b/i.test(classNorm) ||
+        /\b(?:COLECALCIFEROL|VITAMINA D|VITAMINA D3|VITAMINA C|VITAMINA B12|VITAMINA B|VITAMINA E|VITAMINA A|POLIVITAMINICO|MULTIVITAMINICO|LAVITAN|CENTRUM|PHARMATON|SUPRADYN|TARGIFOR|REDOXON|CEWIN|CEBION|CARBONATO DE CALCIO|CITRATO DE CALCIO|CALCITRAN|OS CAL|CLORETO DE MAGNESIO|BIOTINA)\b/.test(
+          nameAndActiveWords
+        )));
+
+  if (isVitaminMineralCmed) {
+    const compatible = [
+      "Vitaminas e Suplementos",
+      "Vitaminas e Minerais",
+      "Vitaminas",
+      "Suplementos",
+      "Imunidade",
+    ];
+    const match = pickAcrossDepts(compatible, wellnessFirstDepts);
     if (match) {
       return {
         department: match.department,
@@ -632,11 +728,52 @@ export function resolveCmedCategoryFromTree(params: {
         isSpecificMatch: true,
         isVitaminOrSupplement: true,
         isDermocosmetic: false,
+        hasNonVitaminTherapeuticCmedCode: false,
+        compatibleCategories: compatible,
       };
     }
   }
 
-  // 3. PRESSÃO ALTA / CARDIOVASCULAR / COLESTEROL (C1*–C11* / C01*–C11*)
+  // 5. ANTIANÊMICOS (B3* / B03* — ex: Ácido Fólico, Sulfato Ferroso, Noripurum)
+  // Não força Vitaminas e Suplementos como regra CMED (reservado a A11*/A12*), mas aceita categorias compatíveis.
+  if (letter === "B" && groupNum === 3) {
+    const compatible = [
+      "Antianêmicos",
+      "Vitaminas e Suplementos",
+      "Vitaminas e Minerais",
+      "Saúde da Mulher",
+      "Outros Medicamentos",
+    ];
+    const match = pickAcrossDepts(["Antianêmicos", "Saúde da Mulher"], medFirstDepts);
+    if (match) {
+      return {
+        department: match.department,
+        category: match.category,
+        atcCode,
+        canonicalAtcCode: canonicalCode,
+        isSpecificMatch: true,
+        isVitaminOrSupplement: false,
+        isDermocosmetic: false,
+        hasNonVitaminTherapeuticCmedCode: true,
+        compatibleCategories: compatible,
+      };
+    }
+    return {
+      department: medDepts[0]?.name || "Medicamentos",
+      category:
+        findMatchingCategoryInList(["Outros Medicamentos"], medDepts[0]?.categories || []) ||
+        "Outros Medicamentos",
+      atcCode,
+      canonicalAtcCode: canonicalCode,
+      isSpecificMatch: false,
+      isVitaminOrSupplement: false,
+      isDermocosmetic: false,
+      hasNonVitaminTherapeuticCmedCode: true,
+      compatibleCategories: compatible,
+    };
+  }
+
+  // 6. PRESSÃO ALTA / CARDIOVASCULAR / COLESTEROL (C1*–C11* / C01*–C11*)
   const isCardioCmed =
     (letter === "C" && groupNum >= 1 && groupNum <= 11) ||
     /\b(?:CARDIO|HIPERTENS|ANTI HIPERTENS|ANTIARRITMIC|VASOPROTETOR|DIURETIC|BETABLOQUEADOR|ANGIOTENSINA|COLESTEROL|HIPOLIPEMIANTE|ESTATINA|ANTIVARICOS|ANTI HEMORROID)\b/i.test(
@@ -649,6 +786,17 @@ export function resolveCmedCategoryFromTree(params: {
       /\b(?:COLESTEROL|HIPOLIPEMIANTE|TRIGLICERID|ESTATINA|ROSUVASTATINA|ATORVASTATINA|SINVASTATINA|PITAVASTATINA|PRAVASTATINA|EZETIMIBA|CIPROFIBRATO|FENOFIBRATO)\b/i.test(
         `${classNorm} ${nameAndActiveWords}`
       );
+    const compatible = [
+      "Pressão e Coração",
+      "Pressão Alta",
+      "Hipertensão",
+      "Cardiologia",
+      "Coração e Pressão",
+      "Cardiovascular",
+      "Circulação",
+      "Colesterol",
+      "Colesterol e Triglicérides",
+    ];
     const candidates = isCholesterol
       ? [
           "Colesterol",
@@ -661,16 +809,7 @@ export function resolveCmedCategoryFromTree(params: {
           "Cardiovascular",
           "Circulação",
         ]
-      : [
-          "Pressão e Coração",
-          "Pressão Alta",
-          "Hipertensão",
-          "Cardiologia",
-          "Coração e Pressão",
-          "Cardiovascular",
-          "Circulação",
-          "Colesterol",
-        ];
+      : compatible;
     const match = pickAcrossDepts(candidates, medFirstDepts);
     if (match) {
       return {
@@ -681,11 +820,13 @@ export function resolveCmedCategoryFromTree(params: {
         isSpecificMatch: true,
         isVitaminOrSupplement: false,
         isDermocosmetic: false,
+        hasNonVitaminTherapeuticCmedCode,
+        compatibleCategories: compatible,
       };
     }
   }
 
-  // 4. DOR, FEBRE, ANTI-INFLAMATÓRIOS E RELAXANTES MUSCULARES (N2*/N02*, M1*/M01*, M2*/M02*, M3*/M03*, M4*/M04*)
+  // 7. DOR, FEBRE, ANTI-INFLAMATÓRIOS E RELAXANTES MUSCULARES (N2*/N02*, M1*–M4*)
   const isPainFeverOrMskCmed =
     (letter === "N" && groupNum === 2) ||
     (letter === "M" && groupNum >= 1 && groupNum <= 4) ||
@@ -701,6 +842,14 @@ export function resolveCmedCategoryFromTree(params: {
       (letter === "M" && (groupNum === 1 || groupNum === 2)) ||
       /\b(?:INFLAMATOR|REUMAT)\b/i.test(classNorm);
 
+    const compatible = [
+      "Dor e Febre",
+      "Analgésicos",
+      "Analgésicos e Antitérmicos",
+      "Anti-inflamatórios",
+      "Relaxantes Musculares",
+      "Dores Musculares",
+    ];
     const candidates = isMuscleRelaxant
       ? [
           "Relaxantes Musculares",
@@ -717,14 +866,7 @@ export function resolveCmedCategoryFromTree(params: {
           "Analgésicos",
           "Relaxantes Musculares",
         ]
-      : [
-          "Dor e Febre",
-          "Analgésicos",
-          "Analgésicos e Antitérmicos",
-          "Anti-inflamatórios",
-          "Relaxantes Musculares",
-          "Dores Musculares",
-        ];
+      : compatible;
 
     const match = pickAcrossDepts(candidates, medFirstDepts);
     if (match) {
@@ -736,16 +878,31 @@ export function resolveCmedCategoryFromTree(params: {
         isSpecificMatch: true,
         isVitaminOrSupplement: false,
         isDermocosmetic: false,
+        hasNonVitaminTherapeuticCmedCode,
+        compatibleCategories: compatible,
       };
     }
   }
 
-  // 5. GRIPE, RESFRIADO, TOSSE, ALERGIAS E RESPIRATÓRIO (R1*–R7* / R01*–R07*)
-  const isAllergyCmed =
+  // 8. ALERGIAS: CORTICOSTEROIDES NASAIS TÓPICOS (R1A1 / R01AD), ANTIALÉRGICOS NASAIS (R1A6 / R01AC)
+  //    E ANTI-HISTAMÍNICOS SISTÊMICOS (R6A / R06A)
+  // Avaliado ANTES de Gripe e Resfriado — NUNCA agrupar R1A1/R1A6 em Gripe e Resfriado!
+  const isNasalCorticoidOrAntiallergicCmed =
+    letter === "R" &&
+    groupNum === 1 &&
+    (/^(?:A1|A6|AD|AC)/.test(suffix) ||
+      /\b(?:CORTICOSTEROID|ANTIALERG|ANTI ALERG|BUDESONID|FLUTICASON|MOMETASON|BECLOMETASON|TRIANCINOLON|AVAMYS|BUSONID|NASONEX|NOEX|NASACORT|OMNARIS|AZELASTIN|CROMOGLICAT)\b/i.test(
+        `${classNorm} ${nameAndActiveWords}`
+      ));
+
+  const isSystemicAntihistamineCmed =
     (letter === "R" && groupNum === 6) ||
     /\b(?:ANTI HISTAMIN|ANTIHISTAMIN|ANTIALERG)\b/i.test(classNorm);
 
-  if (isAllergyCmed) {
+  if (isNasalCorticoidOrAntiallergicCmed || isSystemicAntihistamineCmed) {
+    const compatible = isNasalCorticoidOrAntiallergicCmed
+      ? ["Alergias", "Antialérgicos", "Alergia", "Saúde Respiratória"]
+      : ["Alergias", "Antialérgicos", "Alergia"];
     const match = pickAcrossDepts(["Alergias", "Antialérgicos", "Alergia"], medFirstDepts);
     if (match) {
       return {
@@ -756,15 +913,25 @@ export function resolveCmedCategoryFromTree(params: {
         isSpecificMatch: true,
         isVitaminOrSupplement: false,
         isDermocosmetic: false,
+        hasNonVitaminTherapeuticCmedCode,
+        compatibleCategories: compatible,
       };
     }
   }
 
+  // 9. ASMA / BRONCODILATADORES / SAÚDE RESPIRATÓRIA (R3* / R03*)
   const isAsthmaOrRespiratoryCmed =
     (letter === "R" && groupNum === 3) ||
     /\b(?:ASMA|BRONCODILAT|ANTIASMAT)\b/i.test(classNorm);
 
   if (isAsthmaOrRespiratoryCmed) {
+    const compatible = [
+      "Saúde Respiratória",
+      "Asma",
+      "Respiratório",
+      "Broncodilatadores",
+      "Alergias",
+    ];
     const match = pickAcrossDepts(
       [
         "Saúde Respiratória",
@@ -784,18 +951,57 @@ export function resolveCmedCategoryFromTree(params: {
         isSpecificMatch: true,
         isVitaminOrSupplement: false,
         isDermocosmetic: false,
+        hasNonVitaminTherapeuticCmedCode,
+        compatibleCategories: compatible,
       };
     }
   }
 
+  // 10. GRIPE, RESFRIADO, EXPECTORANTES, ANTITUSSÍGENOS E DESCONGESTIONANTES NASAIS
+  //     (R5A / R5C / R5D, R1A7 / R1A9 / R1B / R01AA / R01AB / R01BA, R2*, R4*, R7*)
+  // NÃO engloba R1A1/R1A6 nem qualquer "NASAL" genérico sem ser descongestionante/salino!
+  const isNasalDecongestantCmed =
+    letter === "R" &&
+    groupNum === 1 &&
+    !isNasalCorticoidOrAntiallergicCmed &&
+    (/^(?:A7|A9|B|AA|AB|BA|AX)/.test(suffix) ||
+      /\b(?:DESCONGESTIONANT|SIMPATICOMIMETIC|SOLUCAO SALINA|CLORETO DE SODIO|NAFAZOLIN|OXIMETAZOLIN|XILOMETAZOLIN|NEOSORO|SORINE|RINOSORO|NARIDRIN|AFRIN|ATURGYL|OTRIVINA|MARESIS|SALSEP|NASOAR)\b/i.test(
+        `${classNorm} ${nameAndActiveWords}`
+      ));
+
   const isFluColdCoughCmed =
-    (letter === "R" &&
-      (groupNum === 1 || groupNum === 2 || groupNum === 4 || groupNum === 5 || groupNum === 7)) ||
-    /\b(?:GRIPE|RESFRIADO|ANTIGRIPAL|TOSSE|EXPECTORANT|MUCOLITIC|ANTITUSSIG|DESCONGESTIONANT|NASAL)\b/i.test(
+    isNasalDecongestantCmed ||
+    (letter === "R" && (groupNum === 2 || groupNum === 4 || groupNum === 5 || groupNum === 7)) ||
+    /\b(?:GRIPE|RESFRIADO|ANTIGRIPAL|TOSSE|EXPECTORANT|MUCOLITIC|ANTITUSSIG|DESCONGESTIONANT)\b/i.test(
       classNorm
     );
 
   if (isFluColdCoughCmed) {
+    // R5A (antigripais com analgésico/antitérmico, ex: Tylenol Sinus, Benegrip, Cimegripe, Naldecon)
+    // aceita TANTO Gripe e Resfriado QUANTO Dor e Febre como categorias compatíveis!
+    const isAntigripalWithAnalgesic =
+      (letter === "R" && groupNum === 5 && (subLetter === "A" || !subLetter)) ||
+      /\b(?:PARACETAMOL|DIPIRONA|IBUPROFENO|TYLENOL|BENEGRIP|CIMEGRIPE|CORISTINA|RESFENOL|NALDECON|MULTIGRIP|FLUVIRAL|GRIPINEW|SINUTAB|ANALGES|ANTITERM|ANTIPIRET)\b/.test(
+        `${classNorm} ${nameAndActiveWords}`
+      );
+    const compatible = isAntigripalWithAnalgesic
+      ? [
+          "Gripe e Resfriado",
+          "Gripe, Resfriado e Tosse",
+          "Gripe e Tosse",
+          "Tosse e Resfriado",
+          "Dor e Febre",
+          "Analgésicos",
+          "Saúde Respiratória",
+        ]
+      : [
+          "Gripe e Resfriado",
+          "Gripe, Resfriado e Tosse",
+          "Gripe e Tosse",
+          "Tosse e Resfriado",
+          "Saúde Respiratória",
+          "Respiratório",
+        ];
     const match = pickAcrossDepts(
       [
         "Gripe e Resfriado",
@@ -816,31 +1022,31 @@ export function resolveCmedCategoryFromTree(params: {
         isSpecificMatch: true,
         isVitaminOrSupplement: false,
         isDermocosmetic: false,
+        hasNonVitaminTherapeuticCmedCode,
+        compatibleCategories: compatible,
       };
     }
   }
 
-  // 6. ESTÔMAGO E DIGESTÃO (A2*–A7*, A9* / A02*–A07*, A09*)
+  // 11. ESTÔMAGO E DIGESTÃO (A2*, A5*, A6*, A7*, A9* / A02*, A05*, A06*, A07*, A09*)
   const isDigestiveCmed =
-    (letter === "A" && ((groupNum >= 2 && groupNum <= 7) || groupNum === 9)) ||
-    /\b(?:ANTIULCER|ANTIACID|ANTIESPASMOD|ANTIEMETIC|ANTINAUSEA|LAXANT|ANTIDIARREIC|DIGESTIV|HEPATOPROTETOR|ANTIFLATULENT|GASTRO|COLAGOG|COLERETIC)\b/i.test(
+    (letter === "A" && (groupNum === 2 || (groupNum >= 5 && groupNum <= 7) || groupNum === 9)) ||
+    /\b(?:ANTIULCER|ANTIACID|LAXANT|ANTIDIARREIC|DIGESTIV|HEPATOPROTETOR|ANTIFLATULENT|GASTRO|COLAGOG|COLERETIC)\b/i.test(
       classNorm
     );
 
   if (isDigestiveCmed) {
-    const match = pickAcrossDepts(
-      [
-        "Saúde Digestiva",
-        "Estômago e Digestão",
-        "Estômago e Digestivo",
-        "Estômago",
-        "Digestão",
-        "Digestivo",
-        "Azia",
-        "Intestino",
-      ],
-      medFirstDepts
-    );
+    const compatible = [
+      "Saúde Digestiva",
+      "Estômago e Digestão",
+      "Estômago e Digestivo",
+      "Estômago",
+      "Digestão",
+      "Digestivo",
+      "Azia",
+      "Intestino",
+    ];
+    const match = pickAcrossDepts(compatible, medFirstDepts);
     if (match) {
       return {
         department: match.department,
@@ -850,11 +1056,13 @@ export function resolveCmedCategoryFromTree(params: {
         isSpecificMatch: true,
         isVitaminOrSupplement: false,
         isDermocosmetic: false,
+        hasNonVitaminTherapeuticCmedCode,
+        compatibleCategories: compatible,
       };
     }
   }
 
-  // 7. ANTIBIÓTICOS, ANTIFÚNGICOS E ANTIPARASITÁRIOS (J1*–J5* / J01*–J05*, P1*–P3* / P01*–P03*)
+  // 12. ANTIBIÓTICOS, ANTIFÚNGICOS E ANTIPARASITÁRIOS (J1*–J5* / J01*–J05*, P1*–P3* / P01*–P03*)
   const isAntimicrobialOrAntiparasiticCmed =
     (letter === "J" && groupNum >= 1 && groupNum <= 5) ||
     (letter === "P" && groupNum >= 1 && groupNum <= 3) ||
@@ -905,11 +1113,13 @@ export function resolveCmedCategoryFromTree(params: {
         isSpecificMatch: true,
         isVitaminOrSupplement: false,
         isDermocosmetic: false,
+        hasNonVitaminTherapeuticCmedCode,
+        compatibleCategories: candidates,
       };
     }
   }
 
-  // 8. SAÚDE MENTAL / SISTEMA NERVOSO (N3*–N7* / N03*–N07*)
+  // 13. SAÚDE MENTAL / SISTEMA NERVOSO (N3*–N7* / N03*–N07*)
   const isCnsMentalHealthCmed =
     (letter === "N" && groupNum >= 3 && groupNum <= 7) ||
     /\b(?:ANTIEPILEPTIC|ANTICONVULSIV|ANTIPARKINSON|PSICOLEPTIC|ANSIOLITIC|HIPNOTIC|SEDATIV|ANTIPSICOTIC|ANTIDEPRESSIV|PSICOANALEPTIC|SISTEMA NERVOSO)\b/i.test(
@@ -917,16 +1127,15 @@ export function resolveCmedCategoryFromTree(params: {
     );
 
   if (isCnsMentalHealthCmed) {
-    const match = pickAcrossDepts(
-      [
-        "Sistema Nervoso",
-        "Saúde Mental",
-        "Controlados",
-        "Neurologia",
-        "Calmantes e Sono",
-      ],
-      medFirstDepts
-    );
+    const compatible = [
+      "Sistema Nervoso",
+      "Saúde Mental",
+      "Controlados",
+      "Neurologia",
+      "Calmantes e Sono",
+      "Sono e Relaxamento",
+    ];
+    const match = pickAcrossDepts(compatible, medFirstDepts);
     if (match) {
       return {
         department: match.department,
@@ -936,11 +1145,13 @@ export function resolveCmedCategoryFromTree(params: {
         isSpecificMatch: true,
         isVitaminOrSupplement: false,
         isDermocosmetic: false,
+        hasNonVitaminTherapeuticCmedCode,
+        compatibleCategories: compatible,
       };
     }
   }
 
-  // 9. SAÚDE FEMININA / CONTRACEPTIVOS (G1*–G3* / G01*–G03*) E UROLOGIA / SAÚDE DO HOMEM (G4* / G04*)
+  // 14. SAÚDE FEMININA / CONTRACEPTIVOS (G1*–G3* / G01*–G03*) E UROLOGIA / SAÚDE DO HOMEM (G4* / G04*)
   const isGynecoOrUrologyCmed =
     (letter === "G" && groupNum >= 1 && groupNum <= 4) ||
     /\b(?:GINECOLOG|ANTICONCEP|CONTRACEPTIV|HORMONIO SEXUAL|ESTROGEN|PROGESTOGEN|UROLOG|PROSTAT|DISFUNCAO ERETIL)\b/i.test(
@@ -976,11 +1187,13 @@ export function resolveCmedCategoryFromTree(params: {
         isSpecificMatch: true,
         isVitaminOrSupplement: false,
         isDermocosmetic: false,
+        hasNonVitaminTherapeuticCmedCode,
+        compatibleCategories: candidates,
       };
     }
   }
 
-  // 10. OLHOS E OUVIDOS (S1*–S3* / S01*–S03*)
+  // 15. OLHOS E OUVIDOS (S1*–S3* / S01*–S03*)
   const isEyeOrEarCmed =
     (letter === "S" && groupNum >= 1 && groupNum <= 3) ||
     /\b(?:OFTALMOLOG|OFTALMIC|COLIRIO|OCULAR|GLAUCOMA|OTOLOGIC|OUVIDO)\b/i.test(classNorm);
@@ -1000,11 +1213,13 @@ export function resolveCmedCategoryFromTree(params: {
         isSpecificMatch: true,
         isVitaminOrSupplement: false,
         isDermocosmetic: false,
+        hasNonVitaminTherapeuticCmedCode,
+        compatibleCategories: [...candidates, "Alergias"],
       };
     }
   }
 
-  // 11. PELE E DERMATOLÓGICOS (D1*–D11* / D01*–D11*)
+  // 16. PELE E DERMATOLÓGICOS (D1*–D11* / D01*–D11*)
   const isDermoCmed =
     (letter === "D" && groupNum >= 1 && groupNum <= 11) ||
     /\b(?:DERMATOLOG|ANTIFUNGICO TOPICO|CORTICOSTEROIDE TOPICO|CICATRIZANTE|ANTIACNE|EMOLIENTE)\b/i.test(
@@ -1018,6 +1233,17 @@ export function resolveCmedCategoryFromTree(params: {
       groupNum === 4 ||
       groupNum === 7 ||
       /\b(?:CORTICOSTEROIDE|ANTIPRURIGINOS)\b/i.test(classNorm);
+    const dermoCompatible = [
+      "Dermatológicos",
+      "Dermatológico",
+      "Dermatologia",
+      "Pomadas",
+      "Cuidados com a Pele",
+      "Cuidados com o Corpo",
+      "Cuidados com o Rosto",
+      "Alergias",
+      "Primeiros Socorros",
+    ];
 
     const specificDermoMatch = pickAcrossDepts(
       ["Dermatológicos", "Dermatológico", "Dermatologia", "Pomadas", "Cuidados com a Pele"],
@@ -1032,6 +1258,8 @@ export function resolveCmedCategoryFromTree(params: {
         isSpecificMatch: true,
         isVitaminOrSupplement: false,
         isDermocosmetic: isEmollientOrCosmeticDermo,
+        hasNonVitaminTherapeuticCmedCode,
+        compatibleCategories: dermoCompatible,
       };
     }
 
@@ -1049,6 +1277,8 @@ export function resolveCmedCategoryFromTree(params: {
           isSpecificMatch: true,
           isVitaminOrSupplement: false,
           isDermocosmetic: true,
+          hasNonVitaminTherapeuticCmedCode,
+          compatibleCategories: dermoCompatible,
         };
       }
     }
@@ -1064,13 +1294,22 @@ export function resolveCmedCategoryFromTree(params: {
           isSpecificMatch: true,
           isVitaminOrSupplement: false,
           isDermocosmetic: false,
+          hasNonVitaminTherapeuticCmedCode,
+          compatibleCategories: dermoCompatible,
         };
       }
     }
   }
 
-  // 12. CORTICOSTEROIDES SISTÊMICOS (H2* / H02*) -> Alergias / Anti-inflamatórios
+  // 17. CORTICOSTEROIDES SISTÊMICOS (H2* / H02*) -> Alergias / Anti-inflamatórios
   if (letter === "H" && groupNum === 2) {
+    const compatible = [
+      "Alergias",
+      "Antialérgicos",
+      "Anti-inflamatórios",
+      "Dor e Febre",
+      "Saúde Respiratória",
+    ];
     const match = pickAcrossDepts(
       ["Alergias", "Anti-inflamatórios", "Dor e Febre"],
       medFirstDepts
@@ -1084,20 +1323,30 @@ export function resolveCmedCategoryFromTree(params: {
         isSpecificMatch: true,
         isVitaminOrSupplement: false,
         isDermocosmetic: false,
+        hasNonVitaminTherapeuticCmedCode: true,
+        compatibleCategories: compatible,
       };
     }
   }
 
-  // 13. Fallback Inteligente por Princípio Ativo / Nome (Regras Determinísticas FarmaFlow)
+  // 18. Fallback Inteligente por Princípio Ativo / Nome (Regras Determinísticas FarmaFlow)
+  // Bloqueia desvio para Vitaminas/Suplementos se houver código CMED terapêutico fora de A11*/A12*!
   const det = classifyProductCategory(
     productName,
     "",
     "",
     activePrinciple || "",
     "",
-    isVitaminMineralOrAntianemic ? "Suplemento" : "Referência"
+    isVitaminMineralCmed ? "Suplemento" : "Referência"
   );
-  if (det.subcategory && !isGenericOrFallbackCategory(det.subcategory)) {
+  const detBlockedByCmedVitaminGuard =
+    hasNonVitaminTherapeuticCmedCode && isWellnessOrVitaminDepartmentName(det.department);
+
+  if (
+    !detBlockedByCmedVitaminGuard &&
+    det.subcategory &&
+    !isGenericOrFallbackCategory(det.subcategory)
+  ) {
     const match = pickAcrossDepts(
       [det.subcategory],
       isWellnessOrVitaminDepartmentName(det.department) ? wellnessFirstDepts : medFirstDepts
@@ -1109,8 +1358,11 @@ export function resolveCmedCategoryFromTree(params: {
         atcCode,
         canonicalAtcCode: canonicalCode,
         isSpecificMatch: true,
-        isVitaminOrSupplement: isWellnessOrVitaminDepartmentName(match.department),
+        isVitaminOrSupplement:
+          !hasNonVitaminTherapeuticCmedCode && isWellnessOrVitaminDepartmentName(match.department),
         isDermocosmetic: false,
+        hasNonVitaminTherapeuticCmedCode,
+        compatibleCategories: [match.category],
       };
     }
   }
@@ -1129,8 +1381,10 @@ export function resolveCmedCategoryFromTree(params: {
     atcCode,
     canonicalAtcCode: canonicalCode,
     isSpecificMatch: false,
-    isVitaminOrSupplement: isVitaminMineralOrAntianemic,
+    isVitaminOrSupplement: isVitaminMineralCmed && !hasNonVitaminTherapeuticCmedCode,
     isDermocosmetic: false,
+    hasNonVitaminTherapeuticCmedCode,
+    compatibleCategories: [],
   };
 }
 
@@ -1274,17 +1528,28 @@ interface Pass0EanLookupResult {
   globalPeer: GlobalEanConsensusEntry | null;
 }
 
+interface ResolvedSpecialProductRule {
+  department: string;
+  category: string;
+  compatibleCategories: string[];
+  label: string;
+}
+
 interface PreparedCategorizeContext {
   prod: ProductCategorizeInput;
   cleanEan: string;
   oldCategory: string;
   oldDepartment: string;
+  oldCategoryInStoreTree: boolean;
   anvisa: AnvisaMatchInfo;
   globalPeer: GlobalEanConsensusEntry | null;
   mustBeMedication: boolean;
   forbiddenInMedication: boolean;
   hasPharmaHint: boolean;
   cmedMapping: CmedTreeMappingResult | null;
+  specialRule: ResolvedSpecialProductRule | null;
+  compatibleCategories: string[];
+  isClearDepartmentMismatch: boolean;
   atcHint: { suggestedSubcategory: string; atcCode: string } | null;
 }
 
@@ -2042,12 +2307,312 @@ function classifyHighPrecisionNonMedication(
   return null;
 }
 
+function isCategoryInCompatibleList(category: string, compatibleList: string[]): boolean {
+  const catNorm = normalizeTaxonomyText(category);
+  if (!catNorm || isGenericOrFallbackCategory(category)) return false;
+  for (const cand of compatibleList) {
+    const candNorm = normalizeTaxonomyText(cand);
+    if (!candNorm) continue;
+    if (catNorm === candNorm) return true;
+    if (
+      candNorm.length >= 5 &&
+      catNorm.length >= 5 &&
+      (catNorm.includes(candNorm) || candNorm.includes(catNorm))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function findCategoryInTreeAcrossDepts(
+  candidates: string[],
+  preferredDeptNames: string[],
+  tree: EffectiveDeptTree[]
+): { department: string; category: string } | null {
+  const preferredNorms = preferredDeptNames.map((n) => normalizeTaxonomyText(n));
+  const orderedDepts = [
+    ...tree.filter((d) => preferredNorms.includes(normalizeTaxonomyText(d.name))),
+    ...tree.filter((d) => !preferredNorms.includes(normalizeTaxonomyText(d.name))),
+  ];
+
+  for (const cand of candidates) {
+    const candNorm = normalizeTaxonomyText(cand);
+    if (!candNorm) continue;
+    for (const dept of orderedDepts) {
+      const exact = dept.categories.find((c) => normalizeTaxonomyText(c) === candNorm);
+      if (exact) return { department: dept.name, category: exact };
+    }
+  }
+  for (const cand of candidates) {
+    const candNorm = normalizeTaxonomyText(cand);
+    if (!candNorm || candNorm.length < 4) continue;
+    for (const dept of orderedDepts) {
+      const partial = dept.categories.find((c) => {
+        const cNorm = normalizeTaxonomyText(c);
+        if (!cNorm || isGenericOrFallbackCategory(c)) return false;
+        return cNorm.includes(candNorm) || candNorm.includes(cNorm);
+      });
+      if (partial) return { department: dept.name, category: partial };
+    }
+  }
+  return null;
+}
+
+/**
+ * Regras determinísticas de compatibilidade e classificação para produtos conhecidos
+ * (mesmo sem match CMED — ex.: ByeBye Fever, Eparema, Epocler, Estomazil, Sal de Frutas, Engov,
+ * Buscopan Composto, Neocopan, Tylenol Sinus, Dramin B6, Budesonida nasal).
+ */
+function resolveKnownSpecialProductRule(
+  prod: ProductCategorizeInput,
+  tree: EffectiveDeptTree[]
+): ResolvedSpecialProductRule | null {
+  const nameWords = normalizeForCategoryClassifier(prod.name || "").wordText;
+  const activeWords = normalizeForCategoryClassifier(prod.activePrinciple || "").wordText;
+  const combined = `${nameWords} ${activeWords}`.trim();
+  if (!combined) return null;
+
+  // 1. Compressas / adesivos para febre (ex.: ByeBye Fever)
+  // Compatível com Dor e Febre, Mamãe e Bebê e Primeiros Socorros — se já estiver em Dor e Febre, NÃO mover!
+  if (
+    /\b(?:BYE\s*BYE\s*FEVER|BYEBYE\s*FEVER|BYEBYEFEVER|COMPRESSA\s+(?:PARA|DE|CONTRA)?\s*FEBRE|ADESIVO\s+(?:PARA|DE|CONTRA)?\s*FEBRE|ADESIVO\s+ANTITERMIC|COMPRESSA\s+GEL\s+(?:FEBRE|ANTITERMIC))\b/.test(
+      combined
+    )
+  ) {
+    const compatible = [
+      "Dor e Febre",
+      "Mamãe e Bebê",
+      "Higiene do Bebê",
+      "Cuidados com a Mamãe",
+      "Primeiros Socorros",
+      "Curativos",
+    ];
+    const match = findCategoryInTreeAcrossDepts(
+      ["Dor e Febre", "Primeiros Socorros", "Higiene do Bebê", "Mamãe e Bebê"],
+      ["Medicamentos", "Saúde, Ortopedia e Primeiros Socorros", "Mamãe e Bebê"],
+      tree
+    );
+    if (match) {
+      return {
+        department: match.department,
+        category: match.category,
+        compatibleCategories: compatible,
+        label: "Compressa/Adesivo para Febre",
+      };
+    }
+  }
+
+  // 2. Antieméticos e antinauseantes conhecidos (Dramin, Dramin B6, Vonau, Plasil, Meclin)
+  // Estritamente Saúde Digestiva — NUNCA Vitaminas e Suplementos!
+  if (
+    /\b(?:DRAMIN|DIMENIDRINATO|VONAU|ONDANSETRONA|NAUSEDRON|PLASIL|METOCLOPRAMIDA|MECLIN|MECLIZINA|BROMOPRIDA|DIGESAN)\b/.test(
+      combined
+    )
+  ) {
+    const compatible = [
+      "Saúde Digestiva",
+      "Estômago e Digestão",
+      "Estômago e Digestivo",
+      "Estômago",
+      "Digestão",
+      "Digestivo",
+    ];
+    const match = findCategoryInTreeAcrossDepts(compatible, ["Medicamentos"], tree);
+    if (match) {
+      return {
+        department: match.department,
+        category: match.category,
+        compatibleCategories: compatible,
+        label: "Antiemético / Saúde Digestiva",
+      };
+    }
+  }
+
+  // 3. Digestivos, hepatoprotetores e fitoterápicos conhecidos (mesmo sem match CMED)
+  // Ex.: Eparema, Epocler, Estomazil, Sal de Frutas, Eno, Engov, Sonrisal, Figatil, Xantinon
+  if (
+    /\b(?:EPAREMA|EPOCLER|ESTOMAZIL|SAL\s+DE\s+FRUTAS|ENO\b|ENGOV|SONRISAL|FIGATIL|XANTINON|GASTROL|PEPSAMAR|MYLANTA|GAVISCON|LEITE\s+DE\s+MAGNESIA|BOLDO\s+DO\s+CHILE|ALCACHOFRA\s+COMPOSTA)\b/.test(
+      combined
+    )
+  ) {
+    const compatible = [
+      "Saúde Digestiva",
+      "Estômago e Digestão",
+      "Estômago e Digestivo",
+      "Estômago",
+      "Digestão",
+      "Digestivo",
+      "Azia",
+    ];
+    const match = findCategoryInTreeAcrossDepts(compatible, ["Medicamentos"], tree);
+    if (match) {
+      return {
+        department: match.department,
+        category: match.category,
+        compatibleCategories: compatible,
+        label: "Digestivo / Hepatoprotetor",
+      };
+    }
+  }
+
+  // 4. Antiespasmódicos e associações com analgésico (Buscopan, Buscopan Composto, Neocopan, Tropinal, Atroveran)
+  // Aceita TANTO Dor e Febre QUANTO Saúde Digestiva!
+  if (
+    /\b(?:BUSCOPAN|BUSCOFEM|NEOCOPAN|TROPINAL|ATROVERAN|ESCOPOLAMINA|BUTILBROMETO\s+DE\s+ESCOPOLAMINA|HIOSCINA)\b/.test(
+      combined
+    )
+  ) {
+    const isWithAnalgesic = /\b(?:COMPOSTO|NEOCOPAN|ATROVERAN|TROPINAL|BUSCOFEM|DIPIRONA|PARACETAMOL|IBUPROFENO)\b/.test(
+      combined
+    );
+    const compatible = [
+      "Dor e Febre",
+      "Saúde Digestiva",
+      "Analgésicos",
+      "Analgésicos e Antitérmicos",
+      "Estômago e Digestão",
+      "Estômago e Digestivo",
+    ];
+    const preferredOrder = isWithAnalgesic
+      ? ["Dor e Febre", "Saúde Digestiva", "Analgésicos", "Estômago e Digestão"]
+      : ["Saúde Digestiva", "Dor e Febre", "Estômago e Digestão", "Analgésicos"];
+    const match = findCategoryInTreeAcrossDepts(preferredOrder, ["Medicamentos"], tree);
+    if (match) {
+      return {
+        department: match.department,
+        category: match.category,
+        compatibleCategories: compatible,
+        label: "Antiespasmódico",
+      };
+    }
+  }
+
+  // 5. Corticosteroides e antialérgicos nasais (Budesonida nasal, Avamys, Busonid, Nasonex, Noex, Nasacort)
+  // Estritamente Alergias (e compatível com Saúde Respiratória), NUNCA Gripe e Resfriado!
+  if (
+    /\b(?:AVAMYS|BUSONID|NASONEX|NOEX|NASACORT|OMNARIS)\b/.test(combined) ||
+    (/\b(?:BUDESONIDA|FLUTICASONA|MOMETASONA|TRIANCINOLONA|BECLOMETASONA)\b/.test(combined) &&
+      /\b(?:NASAL|SPRAY|32\s*MCG|50\s*MCG|64\s*MCG|100\s*MCG|27\s*5\s*MCG|AQUOSO|AQUEOUS)\b/.test(
+        combined
+      ))
+  ) {
+    const compatible = ["Alergias", "Antialérgicos", "Alergia", "Saúde Respiratória"];
+    const match = findCategoryInTreeAcrossDepts(
+      ["Alergias", "Antialérgicos", "Alergia"],
+      ["Medicamentos"],
+      tree
+    );
+    if (match) {
+      return {
+        department: match.department,
+        category: match.category,
+        compatibleCategories: compatible,
+        label: "Corticosteroide / Antialérgico Nasal",
+      };
+    }
+  }
+
+  // 6. Antigripais com analgésico/antitérmico (Tylenol Sinus, Benegrip, Cimegripe, Coristina, Resfenol, Naldecon)
+  // Aceita TANTO Gripe e Resfriado QUANTO Dor e Febre!
+  if (
+    /\b(?:TYLENOL\s+SINUS|BENEGRIP|CIMEGRIPE|CORISTINA|RESFENOL|NALDECON|MULTIGRIP|FLUVIRAL|GRIPINEW|SINUTAB)\b/.test(
+      combined
+    )
+  ) {
+    const compatible = [
+      "Gripe e Resfriado",
+      "Gripe, Resfriado e Tosse",
+      "Gripe e Tosse",
+      "Dor e Febre",
+      "Analgésicos",
+    ];
+    const match = findCategoryInTreeAcrossDepts(
+      ["Gripe e Resfriado", "Dor e Febre"],
+      ["Medicamentos"],
+      tree
+    );
+    if (match) {
+      return {
+        department: match.department,
+        category: match.category,
+        compatibleCategories: compatible,
+        label: "Antigripal com Analgésico",
+      };
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Regra de Modo Seguro ("safe" = "Somente erros claros e sem categoria"):
+ * Mantém a categoria atual se o produto já está em uma categoria específica da árvore da loja,
+ * no departamento correto e sem contradição terapêutica clara (CMED/regra específica).
+ */
+function shouldKeepInSafeMode(params: {
+  ctx: PreparedCategorizeContext;
+  proposedDepartment: string;
+  proposedCategory: string;
+  reorgMode: CategorizeReorgMode;
+}): boolean {
+  const { ctx, proposedDepartment, proposedCategory, reorgMode } = params;
+  if (reorgMode !== "safe") return false;
+
+  const {
+    oldCategory,
+    oldDepartment,
+    oldCategoryInStoreTree,
+    compatibleCategories,
+    isClearDepartmentMismatch,
+  } = ctx;
+
+  // 1. Sem categoria / Geral / Outros / fora da árvore oficial da loja -> SEMPRE organizar
+  if (isGenericOrFallbackCategory(oldCategory) || !oldCategoryInStoreTree) {
+    return false;
+  }
+
+  // 2. Se já é a mesma categoria, não precisa intervir
+  if (normalizeTaxonomyText(oldCategory) === normalizeTaxonomyText(proposedCategory)) {
+    return false;
+  }
+
+  // 3. Erro gritante de departamento (ex.: medicamento em Perfumaria/Vitaminas, fralda em Medicamentos) -> SEMPRE corrigir
+  if (
+    isClearDepartmentMismatch ||
+    normalizeTaxonomyText(oldDepartment) !== normalizeTaxonomyText(proposedDepartment)
+  ) {
+    return false;
+  }
+
+  // 4. Contradição terapêutica clara (ex.: Budesonida R1A1 em Gripe e Resfriado, Loratadina R6A em Saúde Digestiva) -> SEMPRE corrigir
+  if (
+    compatibleCategories.length > 0 &&
+    !isCategoryInCompatibleList(oldCategory, compatibleCategories)
+  ) {
+    return false;
+  }
+
+  // 5. Já está em categoria válida no mesmo departamento sem erro claro -> preservar no modo seguro!
+  return true;
+}
+
 function buildPreparedContexts(
   products: ProductCategorizeInput[],
   eanLookupMap: Map<string, Pass0EanLookupResult>,
   effectiveTree: EffectiveDeptTree[],
   effectiveConfigs: DepartmentConfig[]
 ): PreparedCategorizeContext[] {
+  const knownStoreSubcatsNorm = new Set<string>();
+  for (const dept of effectiveTree) {
+    for (const cat of dept.categories) {
+      const norm = normalizeTaxonomyText(cat);
+      if (norm && !isGenericOrFallbackCategory(cat)) {
+        knownStoreSubcatsNorm.add(norm);
+      }
+    }
+  }
+
   return products.map((prod) => {
     const cleanEan = normalizeEanDigits(prod.barcode);
     const eanInfo = cleanEan ? eanLookupMap.get(cleanEan) : undefined;
@@ -2058,6 +2623,11 @@ function buildPreparedContexts(
     const oldDepartment =
       sanitizeTextHint(prod.department, 100) ||
       (prod.category ? getDepartmentForCategory(prod.category, effectiveConfigs) : "Sem Departamento");
+    const oldCatNorm = normalizeTaxonomyText(oldCategory);
+    const oldCategoryInStoreTree =
+      Boolean(oldCatNorm) &&
+      !isGenericOrFallbackCategory(oldCategory) &&
+      knownStoreSubcatsNorm.has(oldCatNorm);
 
     const nameNorm = normalizeForCategoryClassifier(prod.name || "");
     const drugTypeNorm = normalizeTaxonomyText(prod.drugType || "");
@@ -2077,6 +2647,8 @@ function buildPreparedContexts(
           tree: effectiveTree,
         })
       : null;
+
+    const specialRule = resolveKnownSpecialProductRule(prod, effectiveTree);
 
     const isLegitimateWellnessOrDermo = Boolean(
       cmedMapping?.isVitaminOrSupplement || cmedMapping?.isDermocosmetic
@@ -2099,6 +2671,40 @@ function buildPreparedContexts(
         (isCosmeticDrugType || hasPerfumeryTerms)
     );
 
+    const compatibleSet = new Set<string>();
+    if (cmedMapping?.compatibleCategories?.length) {
+      for (const c of cmedMapping.compatibleCategories) compatibleSet.add(c);
+    }
+    if (specialRule?.compatibleCategories?.length) {
+      for (const c of specialRule.compatibleCategories) compatibleSet.add(c);
+    }
+    const compatibleCategories = Array.from(compatibleSet);
+
+    // Erro gritante de departamento:
+    // - Medicamento (não-vitamina) dentro de Perfumaria/Higiene/Conveniência/Mamãe e Bebê
+    // - Medicamento com código CMED fora de A11*/A12* (ex.: A4A9 Dramin B6) dentro de Vitaminas e Suplementos
+    // - Perfumaria/Higiene/Fralda dentro de Medicamentos
+    const isMedInWrongVitaminDept =
+      Boolean(cmedMapping?.hasNonVitaminTherapeuticCmedCode) &&
+      !cmedMapping?.isVitaminOrSupplement &&
+      (isWellnessOrVitaminDepartmentName(oldDepartment) ||
+        oldCatNorm.includes("vitamina") ||
+        oldCatNorm.includes("suplemento"));
+
+    const isMedInNonHealthDept =
+      mustBeMedication &&
+      (INCOMPATIBLE_NON_MED_SUBCATEGORIES_NORM.has(oldCatNorm) ||
+        (isIncompatibleNonHealthDepartmentName(oldDepartment) &&
+          !isMedicationDepartmentName(oldDepartment) &&
+          !isWellnessOrVitaminDepartmentName(oldDepartment)));
+
+    const isNonMedInMedDept =
+      forbiddenInMedication && isMedicationDepartmentName(oldDepartment);
+
+    const isClearDepartmentMismatch = Boolean(
+      isMedInWrongVitaminDept || isMedInNonHealthDept || isNonMedInMedDept
+    );
+
     const atcHint = cmedMapping
       ? {
           suggestedSubcategory: cmedMapping.category,
@@ -2111,12 +2717,16 @@ function buildPreparedContexts(
       cleanEan,
       oldCategory,
       oldDepartment,
+      oldCategoryInStoreTree,
       anvisa,
       globalPeer,
       mustBeMedication,
       forbiddenInMedication,
       hasPharmaHint,
       cmedMapping,
+      specialRule,
+      compatibleCategories,
+      isClearDepartmentMismatch,
       atcHint,
     };
   });
@@ -2127,8 +2737,9 @@ function resolvePass0ForContexts(params: {
   effectiveTree: EffectiveDeptTree[];
   effectiveConfigs: DepartmentConfig[];
   deterministicMode: boolean;
+  reorgMode: CategorizeReorgMode;
 }): Map<string, PendingOutcomeDecision> {
-  const { contexts, effectiveTree, effectiveConfigs, deterministicMode } = params;
+  const { contexts, effectiveTree, effectiveConfigs, deterministicMode, reorgMode } = params;
   const medDeptObj = effectiveTree.find((d) => isMedicationDepartmentName(d.name));
   const preResolvedById = new Map<string, PendingOutcomeDecision>();
 
@@ -2143,10 +2754,54 @@ function resolvePass0ForContexts(params: {
       forbiddenInMedication,
       hasPharmaHint,
       cmedMapping,
+      specialRule,
+      compatibleCategories,
+      isClearDepartmentMismatch,
     } = ctx;
+
+    // 00. REGRA DE OURO CONSERVADORA:
+    // Se a categoria atual do produto JÁ pertence ao conjunto de categorias compatíveis
+    // (não é genérica/vazia e não há erro gritante de departamento), MANTÉM a categoria atual
+    // como "Já correto (mantido)" e NÃO propõe alteração nem envia para Revisão Manual/IA!
+    if (
+      !isGenericOrFallbackCategory(oldCategory) &&
+      !isClearDepartmentMismatch &&
+      compatibleCategories.length > 0 &&
+      isCategoryInCompatibleList(oldCategory, compatibleCategories)
+    ) {
+      preResolvedById.set(prod.id, {
+        ctx,
+        chosenDepartment: oldDepartment,
+        chosenCategory: oldCategory,
+        confidence: "high",
+        reason: `Já correto (mantido — "${oldCategory}" compatível com ${
+          cmedMapping?.atcCode || specialRule?.label || "classe terapêutica"
+        } • 0 tokens)`,
+        resolvedWithoutAi: true,
+      });
+      continue;
+    }
 
     // 0A. ANVISA CMED por EAN + Classe Terapêutica (EphMRA/ATC) mapeada para subcategoria ESPECÍFICA da árvore
     if (anvisa.found && cmedMapping && cmedMapping.isSpecificMatch) {
+      if (
+        shouldKeepInSafeMode({
+          ctx,
+          proposedDepartment: cmedMapping.department,
+          proposedCategory: cmedMapping.category,
+          reorgMode,
+        })
+      ) {
+        preResolvedById.set(prod.id, {
+          ctx,
+          chosenDepartment: oldDepartment,
+          chosenCategory: oldCategory,
+          confidence: "high",
+          reason: `Já correto (mantido — modo seguro: "${oldCategory}" válida • 0 tokens)`,
+          resolvedWithoutAi: true,
+        });
+        continue;
+      }
       if (
         !shouldBlockGenericDowngrade({
           oldCategory,
@@ -2169,7 +2824,48 @@ function resolvePass0ForContexts(params: {
       }
     }
 
-    // 0B. Cache Global por EAN em lote (reaproveita categoria já auditada/validada em outras lojas respeitando anti-mistura)
+    // 0A2. Regra especial determinística para produtos conhecidos (mesmo sem match CMED — ex.: Eparema, Epocler,
+    // Estomazil, Sal de Frutas, Engov, ByeBye Fever, Buscopan Composto, Neocopan, Budesonida nasal, Dramin B6)
+    if (specialRule) {
+      if (
+        shouldKeepInSafeMode({
+          ctx,
+          proposedDepartment: specialRule.department,
+          proposedCategory: specialRule.category,
+          reorgMode,
+        })
+      ) {
+        preResolvedById.set(prod.id, {
+          ctx,
+          chosenDepartment: oldDepartment,
+          chosenCategory: oldCategory,
+          confidence: "high",
+          reason: `Já correto (mantido — modo seguro: "${oldCategory}" preservada • 0 tokens)`,
+          resolvedWithoutAi: true,
+        });
+        continue;
+      }
+      if (
+        !shouldBlockGenericDowngrade({
+          oldCategory,
+          oldDepartment,
+          newCategory: specialRule.category,
+          mustBeMedication,
+        })
+      ) {
+        preResolvedById.set(prod.id, {
+          ctx,
+          chosenDepartment: specialRule.department,
+          chosenCategory: specialRule.category,
+          confidence: "high",
+          reason: `Regra terapêutica conhecida (${specialRule.label} • 0 tokens)`,
+          resolvedWithoutAi: true,
+        });
+        continue;
+      }
+    }
+
+    // 0B. Cache Global por EAN em lote (reaproveita categoria já auditada/validada em outras lojas respeitando anti-mistura e compatibilidade CMED)
     if (globalPeer?.category && !isGenericOrAmbiguousCategoryName(globalPeer.category)) {
       let matchedDept: EffectiveDeptTree | undefined;
       let matchedCat = "";
@@ -2194,6 +2890,15 @@ function resolvePass0ForContexts(params: {
       if (matchedDept && matchedCat) {
         const peerInMedDept = isMedicationDepartmentName(matchedDept.name);
         const peerInPerfumery = isPerfumeryOrHygieneDepartmentName(matchedDept.name);
+        const peerBlockedByVitaminGuard =
+          Boolean(cmedMapping?.hasNonVitaminTherapeuticCmedCode) &&
+          (isWellnessOrVitaminDepartmentName(matchedDept.name) ||
+            normalizeTaxonomyText(matchedCat).includes("vitamina") ||
+            normalizeTaxonomyText(matchedCat).includes("suplemento"));
+        const peerBlockedByCompatibility =
+          compatibleCategories.length > 0 &&
+          !isCategoryInCompatibleList(matchedCat, compatibleCategories);
+
         const peerAllowedForMed =
           !mustBeMedication ||
           peerInMedDept ||
@@ -2203,6 +2908,8 @@ function resolvePass0ForContexts(params: {
           mustBeMedication || (!peerInMedDept && !forbiddenInMedication) || !peerInMedDept;
 
         if (
+          !peerBlockedByVitaminGuard &&
+          !peerBlockedByCompatibility &&
           peerAllowedForMed &&
           peerAllowedForNonMed &&
           !(forbiddenInMedication && peerInMedDept) &&
@@ -2215,6 +2922,24 @@ function resolvePass0ForContexts(params: {
             isDermocosmetic: cmedMapping?.isDermocosmetic,
           })
         ) {
+          if (
+            shouldKeepInSafeMode({
+              ctx,
+              proposedDepartment: matchedDept.name,
+              proposedCategory: matchedCat,
+              reorgMode,
+            })
+          ) {
+            preResolvedById.set(prod.id, {
+              ctx,
+              chosenDepartment: oldDepartment,
+              chosenCategory: oldCategory,
+              confidence: "high",
+              reason: `Já correto (mantido — modo seguro: "${oldCategory}" preservada • 0 tokens)`,
+              resolvedWithoutAi: true,
+            });
+            continue;
+          }
           preResolvedById.set(prod.id, {
             ctx,
             chosenDepartment: matchedDept.name,
@@ -2243,6 +2968,24 @@ function resolvePass0ForContexts(params: {
           isVitaminOrSupplement: isWellnessOrVitaminDepartmentName(highPrec.department),
         })
       ) {
+        if (
+          shouldKeepInSafeMode({
+            ctx,
+            proposedDepartment: highPrec.department,
+            proposedCategory: highPrec.category,
+            reorgMode,
+          })
+        ) {
+          preResolvedById.set(prod.id, {
+            ctx,
+            chosenDepartment: oldDepartment,
+            chosenCategory: oldCategory,
+            confidence: "high",
+            reason: `Já correto (mantido — modo seguro: "${oldCategory}" preservada • 0 tokens)`,
+            resolvedWithoutAi: true,
+          });
+          continue;
+        }
         preResolvedById.set(prod.id, {
           ctx,
           chosenDepartment: highPrec.department,
@@ -2266,7 +3009,11 @@ function resolvePass0ForContexts(params: {
     );
 
     const detIsMed = isMedicationDepartmentName(det.department);
-    if (!mustBeMedication && !detIsMed && !hasPharmaHint) {
+    const detBlockedByVitaminGuard =
+      Boolean(cmedMapping?.hasNonVitaminTherapeuticCmedCode) &&
+      isWellnessOrVitaminDepartmentName(det.department);
+
+    if (!detBlockedByVitaminGuard && !mustBeMedication && !detIsMed && !hasPharmaHint) {
       const targetDept = effectiveTree.find(
         (d) => normalizeTaxonomyText(d.name) === normalizeTaxonomyText(det.department)
       );
@@ -2288,6 +3035,24 @@ function resolvePass0ForContexts(params: {
             isVitaminOrSupplement: isWellnessOrVitaminDepartmentName(targetDept.name),
           })
         ) {
+          if (
+            shouldKeepInSafeMode({
+              ctx,
+              proposedDepartment: targetDept.name,
+              proposedCategory: safeCat,
+              reorgMode,
+            })
+          ) {
+            preResolvedById.set(prod.id, {
+              ctx,
+              chosenDepartment: oldDepartment,
+              chosenCategory: oldCategory,
+              confidence: "high",
+              reason: `Já correto (mantido — modo seguro: "${oldCategory}" preservada • 0 tokens)`,
+              resolvedWithoutAi: true,
+            });
+            continue;
+          }
           preResolvedById.set(prod.id, {
             ctx,
             chosenDepartment: targetDept.name,
@@ -2321,6 +3086,24 @@ function resolvePass0ForContexts(params: {
           mustBeMedication: true,
         })
       ) {
+        if (
+          shouldKeepInSafeMode({
+            ctx,
+            proposedDepartment: medDeptObj.name,
+            proposedCategory: safeMedCat,
+            reorgMode,
+          })
+        ) {
+          preResolvedById.set(prod.id, {
+            ctx,
+            chosenDepartment: oldDepartment,
+            chosenCategory: oldCategory,
+            confidence: "high",
+            reason: `Já correto (mantido — modo seguro: "${oldCategory}" preservada • 0 tokens)`,
+            resolvedWithoutAi: true,
+          });
+          continue;
+        }
         preResolvedById.set(prod.id, {
           ctx,
           chosenDepartment: medDeptObj.name,
@@ -2338,6 +3121,7 @@ function resolvePass0ForContexts(params: {
       deterministicMode &&
       anvisa.found &&
       !isGenericOrFallbackCategory(oldCategory) &&
+      !isClearDepartmentMismatch &&
       shouldBlockGenericDowngrade({
         oldCategory,
         oldDepartment,
@@ -2583,6 +3367,7 @@ export async function categorizePass0Batch(
 
   const shouldPersist = options?.persist !== false;
   const onlyDeterministic = Boolean(options?.onlyDeterministic);
+  const reorgMode: CategorizeReorgMode = options?.reorgMode === "full" ? "full" : "safe";
 
   const dbReadStart = Date.now();
   const [{ tree: effectiveTree, configs: effectiveConfigs }, eanLookupMap] = await Promise.all([
@@ -2601,6 +3386,7 @@ export async function categorizePass0Batch(
     effectiveTree,
     effectiveConfigs,
     deterministicMode: onlyDeterministic,
+    reorgMode,
   });
   const pass0Ms = Date.now() - pass0Start;
 
@@ -2898,6 +3684,7 @@ export async function categorizeProductsBatchWithAi(
   const shouldPersist = options?.persist !== false;
   const rawEnginePref = String(options.aiEnginePreference || "openai").toLowerCase().trim();
   const isDeterministicOnly = rawEnginePref === "deterministic";
+  const reorgMode: CategorizeReorgMode = options?.reorgMode === "full" ? "full" : "safe";
 
   const dbReadStart = Date.now();
   const [{ tree: effectiveTree, configs: effectiveConfigs }, eanLookupMap, openAiRuntime] =
@@ -2921,6 +3708,7 @@ export async function categorizeProductsBatchWithAi(
     effectiveTree,
     effectiveConfigs,
     deterministicMode: isDeterministicOnly,
+    reorgMode,
   });
   const pass0Ms = Date.now() - pass0Start;
 
@@ -3415,6 +4203,57 @@ export async function categorizeProductsBatchWithAi(
       continue;
     }
 
+    // Bloqueio adicional anti-vitamina para resposta da IA quando há código CMED fora de A11*/A12*
+    if (
+      cmedMapping?.hasNonVitaminTherapeuticCmedCode &&
+      (isWellnessOrVitaminDepartmentName(finalDepartment) ||
+        normalizeTaxonomyText(unambiguousCategory).includes("vitamina") ||
+        normalizeTaxonomyText(unambiguousCategory).includes("suplemento"))
+    ) {
+      preparedWrites.push({
+        outcome: {
+          id: prod.id,
+          name: prod.name,
+          barcode: prod.barcode,
+          status: "skipped_low_confidence",
+          oldDepartment,
+          oldCategory,
+          newDepartment: oldDepartment,
+          newCategory: oldCategory,
+          confidence: "low",
+          reason: `Bloqueado: código CMED ${cmedMapping.atcCode || ""} fora de A11*/A12* não pode ir para Vitaminas e Suplementos.`,
+          anvisaMatched: anvisa.found,
+          resolvedWithoutAi: false,
+          updatedFields: [],
+          patch: {},
+        },
+        dbPatch: null,
+      });
+      continue;
+    }
+
+    // Modo Seguro ("Somente erros claros e sem categoria"): preserva categoria válida do mesmo departamento sem contradição clara
+    if (
+      shouldKeepInSafeMode({
+        ctx,
+        proposedDepartment: finalDepartment,
+        proposedCategory: unambiguousCategory,
+        reorgMode,
+      })
+    ) {
+      preparedWrites.push(
+        buildPendingOutcome({
+          ctx,
+          chosenDepartment: oldDepartment,
+          chosenCategory: oldCategory,
+          confidence: "high",
+          reason: `Já correto (mantido — modo seguro: "${oldCategory}" válida sem erro claro)`,
+          resolvedWithoutAi: false,
+        })
+      );
+      continue;
+    }
+
     preparedWrites.push(
       buildPendingOutcome({
         ctx,
@@ -3466,4 +4305,121 @@ export async function categorizeProductsBatchWithAi(
     metrics,
   };
 }
+
+/**
+ * Etapa 2 — Aplicar Selecionados (após pré-visualização / dry-run com checkboxes):
+ * Persiste no Supabase EXCLUSIVAMENTE os itens aprovados pelo gestor, agrupados por patch idêntico via IN (...),
+ * preservando `requires_prescription` e campos controlados intactos.
+ */
+export async function applySelectedCategoriesBatch(params: {
+  tenantId: string;
+  items: Array<{
+    id: string;
+    category: string;
+    drugType?: string;
+    activePrinciple?: string;
+  }>;
+}): Promise<{
+  appliedCount: number;
+  failedIds: string[];
+  appliedItems: Array<{
+    id: string;
+    category: string;
+    drugType?: string;
+    activePrinciple?: string;
+  }>;
+}> {
+  const tenantId = sanitizeTextHint(params?.tenantId, 120);
+  if (!tenantId) {
+    throw createProductAiError("O 'tenantId' da loja é obrigatório para aplicar categorias.", 400);
+  }
+  const rawItems = Array.isArray(params?.items) ? params.items : [];
+  if (rawItems.length === 0) {
+    return { appliedCount: 0, failedIds: [], appliedItems: [] };
+  }
+
+  const supabaseAdmin = getSupabaseAdmin();
+  if (!supabaseAdmin) {
+    throw createProductAiError("Conexão administrativa com o banco indisponível.", 503);
+  }
+
+  const groupedByPatch = new Map<
+    string,
+    {
+      dbPatch: Record<string, any>;
+      entries: Array<{ id: string; category: string; drugType?: string; activePrinciple?: string }>;
+    }
+  >();
+
+  for (const raw of rawItems.slice(0, 2000)) {
+    const id = String(raw?.id || "").trim();
+    const category = sanitizeTextHint(raw?.category, 100);
+    if (!id || !category) continue;
+
+    const dbPatch: Record<string, any> = { category };
+    const cleanDrugType = sanitizeTextHint(raw?.drugType, 60);
+    const cleanActivePrinciple = sanitizeTextHint(raw?.activePrinciple, 160);
+    if (cleanDrugType) dbPatch.drug_type = cleanDrugType;
+    if (cleanActivePrinciple) dbPatch.active_principle = cleanActivePrinciple;
+
+    stripPrescriptionAndControlledFields(dbPatch);
+
+    const sortedKeys = Object.keys(dbPatch).sort();
+    const sig = JSON.stringify(sortedKeys.map((k) => [k, dbPatch[k]]));
+    let grp = groupedByPatch.get(sig);
+    if (!grp) {
+      grp = { dbPatch, entries: [] };
+      groupedByPatch.set(sig, grp);
+    }
+    grp.entries.push({
+      id,
+      category,
+      ...(cleanDrugType ? { drugType: cleanDrugType } : {}),
+      ...(cleanActivePrinciple ? { activePrinciple: cleanActivePrinciple } : {}),
+    });
+  }
+
+  const appliedItems: Array<{
+    id: string;
+    category: string;
+    drugType?: string;
+    activePrinciple?: string;
+  }> = [];
+  const failedIds: string[] = [];
+
+  const tasks: Array<() => Promise<void>> = [];
+  const CHUNK_SIZE = 200;
+
+  for (const grp of groupedByPatch.values()) {
+    for (let i = 0; i < grp.entries.length; i += CHUNK_SIZE) {
+      const slice = grp.entries.slice(i, i + CHUNK_SIZE);
+      const ids = slice.map((e) => e.id);
+      tasks.push(async () => {
+        const { error } = await supabaseAdmin
+          .from("products")
+          .update(grp.dbPatch)
+          .eq("tenant_id", tenantId)
+          .in("id", ids);
+
+        if (error) {
+          for (const e of slice) failedIds.push(e.id);
+        } else {
+          for (const e of slice) appliedItems.push(e);
+        }
+      });
+    }
+  }
+
+  const WRITE_CONCURRENCY = 8;
+  for (let i = 0; i < tasks.length; i += WRITE_CONCURRENCY) {
+    await Promise.all(tasks.slice(i, i + WRITE_CONCURRENCY).map((fn) => fn()));
+  }
+
+  return {
+    appliedCount: appliedItems.length,
+    failedIds,
+    appliedItems,
+  };
+}
+
 

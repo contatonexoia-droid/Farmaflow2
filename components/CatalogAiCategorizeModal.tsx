@@ -19,6 +19,8 @@ import {
   Building2,
   ChevronDown,
   ChevronUp,
+  Eye,
+  Check,
 } from 'lucide-react';
 import { DepartmentConfig, Product } from '../types';
 import {
@@ -80,6 +82,7 @@ interface TemplateCopySummary {
 }
 
 type CategorizeScope = 'suspects' | 'uncategorized' | 'selected' | 'department' | 'all';
+type CategorizeReorgMode = 'safe' | 'full';
 type ModalStage = 'config' | 'running' | 'report';
 
 const QUANTITY_PRESETS = [20, 50, 100, 250, 500];
@@ -93,6 +96,12 @@ const PERFUMERY_SUSPECT_REGEX =
 
 const NASAL_OR_INHALER_EXCEPTION_REGEX =
   /\b(?:NASAL|INALATORIO|OTOLOGICO|OFTALMICO|AEROLIN|SALBUTAMOL|BECLOMETASONA|BUDESONIDA|FLUTICASONA|CLENIL|SERETIDE|SYMBICORT|ATROVENT|BEROTEC)\b/i;
+
+const ANTIEMETIC_NOT_VITAMIN_SUSPECT_REGEX =
+  /\b(?:DRAMIN|DIMENIDRINATO|VONAU|ONDANSETRONA|PLASIL|METOCLOPRAMIDA|MECLIN|MECLIZINA|DOMPERIDONA|BROMOPRIDA)\b/i;
+
+const ALLERGY_MISPLACED_IN_FLU_SUSPECT_REGEX =
+  /\b(?:BUDESONIDA|BUSONID|NOEX|AVAMYS|FLUTICASONA|NASONEX|MOMETASONA|NASACORT|TRIANCINOLONA|LORATADINA|DESLORATADINA|ALLEGRA|FEXOFENADINA|CETIRIZINA|LEVOCETIRIZINA|HISTAMIN|POLARAMINE|DEXCLORFENIRAMINA|BILASTINA|ALEKTOS|EBASTEL|RUPAFIN)\b/i;
 
 const NON_MED_DRUG_TYPES = new Set([
   'cosmetico',
@@ -164,6 +173,7 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
   const [scope, setScope] = useState<CategorizeScope>('suspects');
   const [targetDepartment, setTargetDepartment] = useState<string>(OFFICIAL_DEPARTMENTS[0]);
   const [prioritizeInStock, setPrioritizeInStock] = useState<boolean>(true);
+  const [reorgMode, setReorgMode] = useState<CategorizeReorgMode>('safe');
   const [quantityLimit, setQuantityLimit] = useState<number>(100);
   const [aiEnginePreference, setAiEnginePreference] = useState<'openai' | 'deterministic'>('openai');
 
@@ -340,7 +350,13 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
     };
   }, [isOpen, tenantId]);
 
-  // Estado para reversão de alterações deste lote (Relatório De -> Para)
+  // Estado do fluxo 2 etapas (Etapa 1 Dry-run Preview -> Etapa 2 Aplicar Selecionados) e reversão
+  const [selectedApplyIds, setSelectedApplyIds] = useState<Set<string>>(() => new Set());
+  const [hasAppliedBatch, setHasAppliedBatch] = useState<boolean>(false);
+  const [appliedOutcomeIds, setAppliedOutcomeIds] = useState<Set<string>>(() => new Set());
+  const [isApplyingSelected, setIsApplyingSelected] = useState<boolean>(false);
+  const [applyError, setApplyError] = useState<string | null>(null);
+  const [confidenceFilter, setConfidenceFilter] = useState<'all' | 'high' | 'medium'>('all');
   const [revertedIds, setRevertedIds] = useState<Set<string>>(() => new Set());
   const [revertingIds, setRevertingIds] = useState<Set<string>>(() => new Set());
   const [isRevertingAll, setIsRevertingAll] = useState<boolean>(false);
@@ -417,23 +433,30 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
     const isKnownSubcat = knownSubcategoriesSet.has(normalizeTaxonomyText(p.category || ''));
     const isGenericOrOutros = isGenericCategory(p.category) || catNorm === 'outros medicamentos';
 
-    // Se é Medicamentos, está em subcategoria específica válida (ex: Diabetes, Pressão e Coração) e não tem termos de perfumaria -> NÃO É SUSPEITO
+    // Se é Medicamentos, está em subcategoria específica válida e não tem termos de perfumaria -> checa contradições terapêuticas óbvias (ex.: Budesonida nasal/antialérgico em Gripe e Resfriado)
     if (deptNorm.includes('medicamento')) {
       const hasPerfumeryTerms =
         PERFUMERY_SUSPECT_REGEX.test(nameClean) && !NASAL_OR_INHALER_EXCEPTION_REGEX.test(nameClean);
-      if (hasPerfumeryTerms || isGenericOrOutros || !isKnownSubcat) {
+      const isAllergyMisplacedInFluOrDigest =
+        (catNorm.includes('gripe') || catNorm.includes('resfriado') || catNorm.includes('digest')) &&
+        ALLERGY_MISPLACED_IN_FLU_SUSPECT_REGEX.test(nameClean);
+      if (hasPerfumeryTerms || isAllergyMisplacedInFluOrDigest || isGenericOrOutros || !isKnownSubcat) {
         return true;
       }
       return false;
     }
 
-    // Se está em Vitaminas e Suplementos (Saúde e Bem-Estar), mesmo com registro ANVISA (ex: Neo Fólico B3X, Vitamina C/D A11), não é suspeito se não exigir receita controlada
+    // Se está em Vitaminas e Suplementos (Saúde e Bem-Estar):
+    // Antieméticos (Dramin B6, Vonau, Plasil) presos em Vitaminas SÃO suspeitos; vitaminas/suplementos legítimos sem receita NÃO são suspeitos.
     if (
       !isGenericOrOutros &&
       isKnownSubcat &&
       (catNorm.includes('vitamina') || catNorm.includes('suplemento')) &&
       !p.requires_prescription
     ) {
+      if (ANTIEMETIC_NOT_VITAMIN_SUSPECT_REGEX.test(nameClean)) {
+        return true;
+      }
       return false;
     }
 
@@ -603,6 +626,24 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
   const movedOutcomes = useMemo(
     () => outcomes.filter((o) => o.status === 'updated'),
     [outcomes]
+  );
+
+  const filteredMovedOutcomes = useMemo(() => {
+    if (confidenceFilter === 'all') return movedOutcomes;
+    if (confidenceFilter === 'high') {
+      return movedOutcomes.filter((o) => o.confidence === 'high' || o.anvisaMatched);
+    }
+    return movedOutcomes.filter((o) => o.confidence !== 'high' && !o.anvisaMatched);
+  }, [movedOutcomes, confidenceFilter]);
+
+  const selectedMovedOutcomes = useMemo(
+    () => movedOutcomes.filter((o) => selectedApplyIds.has(o.id)),
+    [movedOutcomes, selectedApplyIds]
+  );
+
+  const appliedMovedOutcomes = useMemo(
+    () => movedOutcomes.filter((o) => appliedOutcomeIds.has(o.id)),
+    [movedOutcomes, appliedOutcomeIds]
   );
 
   const reviewableOutcomes = useMemo(
@@ -847,6 +888,11 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
       setProcessedCount(0);
       setCurrentBatchNames([]);
       setOutcomes([]);
+      setSelectedApplyIds(new Set());
+      setHasAppliedBatch(false);
+      setAppliedOutcomeIds(new Set());
+      setApplyError(null);
+      setConfidenceFilter('all');
       setRevertedIds(new Set());
       setRevertingIds(new Set());
       setActiveProviderLabel('');
@@ -867,64 +913,50 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
     setErrorDiagnostics([]);
     setWasCancelled(false);
     setRevertError(null);
+    setApplyError(null);
     setActiveConcurrency(MAX_OPENAI_CONCURRENCY);
 
     const accumulatedOutcomes: CategorizeOutcomeWithZeroTokenFlag[] = !isResume
       ? []
       : [...outcomes];
 
-    // Snapshot em memória com patches pendentes já aplicados
+    // Snapshot em memória apenas para leitura (Etapa 1 é Dry-run: não altera o catálogo até Etapa 2!)
     const productsById = new Map<string, Product>(
-      productsRef.current.map((p) => {
-        const pendingPatch = pendingMergedProductsRef.current.get(p.id);
-        return [p.id, pendingPatch || p];
-      })
+      productsRef.current.map((p) => [p.id, p])
     );
-    const newConfirmed = new Set<string>(confirmedCorrectIds);
     const effectiveDeterministicOnly =
       isQuickCleanOnly || aiEnginePreference === 'deterministic';
 
     const recordOutcomes = (chunkOutcomes: CategorizeOutcomeWithZeroTokenFlag[]) => {
       if (!Array.isArray(chunkOutcomes) || chunkOutcomes.length === 0) return;
       let added = false;
+      const newlyProposedIds: string[] = [];
       for (const outcome of chunkOutcomes) {
         if (!outcome?.id || processedIdsRef.current.has(outcome.id)) continue;
         processedIdsRef.current.add(outcome.id);
         accumulatedOutcomes.push(outcome);
-        newConfirmed.add(outcome.id);
         added = true;
-
-        if (
-          outcome.status === 'updated' &&
-          outcome.patch &&
-          Object.keys(outcome.patch).length > 0
-        ) {
-          const orig = productsById.get(outcome.id);
-          if (orig) {
-            const {
-              requires_prescription: _ignoredRx,
-              requiresPrescription: _ignoredRxCamel,
-              ...safePatch
-            } = outcome.patch;
-            const updatedProd: Product = {
-              ...orig,
-              ...safePatch,
-            };
-            productsById.set(outcome.id, updatedProd);
-            pendingMergedProductsRef.current.set(outcome.id, updatedProd);
-          }
+        if (outcome.status === 'updated') {
+          newlyProposedIds.push(outcome.id);
         }
       }
       if (added) {
         setOutcomes([...accumulatedOutcomes]);
         setProcessedCount(processedIdsRef.current.size);
+        if (newlyProposedIds.length > 0) {
+          setSelectedApplyIds((prev) => {
+            const next = new Set(prev);
+            for (const id of newlyProposedIds) next.add(id);
+            return next;
+          });
+        }
       }
     };
 
     try {
-      // FASE 1: PASSADA 0 EM MASSA (lotes de 400 itens, 0 tokens: CMED + Cache EAN + Regras)
+      // ETAPA 1 (SIMULAÇÃO / DRY-RUN): PASSADA 0 EM MASSA (lotes de 400 itens, 0 tokens: CMED + Cache EAN + Regras)
       setExecutionPhase('pass0');
-      setActiveProviderLabel('Passada 0 (CMED + Cache EAN + Regras • 0 Tokens)');
+      setActiveProviderLabel('Simulação Passada 0 (CMED + Cache EAN + Regras • 0 Tokens)');
 
       const pendingForOpenAiIds: string[] = [];
 
@@ -953,8 +985,9 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
             tenantId,
             products: mapProductsToBatchPayload(slice),
             departments: effectiveStoreDepartments,
-            persist: true,
+            persist: false,
             onlyDeterministic: effectiveDeterministicOnly,
+            reorgMode,
           },
           abortControllerRef.current.signal
         );
@@ -1036,8 +1069,9 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
                     tenantId,
                     products: mapProductsToBatchPayload(cleanItems),
                     departments: effectiveStoreDepartments,
-                    persist: true,
+                    persist: false,
                     aiEnginePreference: 'openai',
+                    reorgMode,
                   },
                   abortControllerRef.current?.signal
                 );
@@ -1141,8 +1175,8 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
         setFatalError(
           err?.message ||
             (Number(err?.statusCode) === 429
-              ? 'Limite temporário da OpenAI atingido (429). Os lotes concluídos já foram salvos.'
-              : 'Erro durante a organização de categorias.')
+              ? 'Limite temporário da OpenAI atingido (429). Revise a simulação obtida até aqui ou retome.'
+              : 'Erro durante a simulação de categorias.')
         );
       }
     } finally {
@@ -1150,10 +1184,132 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
       setExecutionPhase(null);
       setCurrentBatchNames([]);
       abortControllerRef.current = null;
-      setConfirmedCorrectIds(new Set(newConfirmed));
-      await flushPendingMergedProducts();
       setStage('report');
     }
+  };
+
+  // Etapa 2: aplica no banco EXCLUSIVAMENTE os itens marcados nos checkboxes pelo gestor
+  const handleApplySelectedOutcomes = async () => {
+    if (isApplyingSelected || hasAppliedBatch) return;
+    const toApply = movedOutcomes.filter((o) => selectedApplyIds.has(o.id));
+    if (toApply.length === 0) {
+      setApplyError('Selecione ao menos um produto na tabela acima para aplicar no banco.');
+      return;
+    }
+
+    setIsApplyingSelected(true);
+    setApplyError(null);
+    setRevertError(null);
+
+    try {
+      await ensureFreshAuthSession(false);
+
+      const itemsPayload = toApply.map((o) => ({
+        id: o.id,
+        category: o.newCategory,
+        ...(o.patch?.drugType ? { drugType: o.patch.drugType } : {}),
+        ...(o.patch?.activePrinciple ? { activePrinciple: o.patch.activePrinciple } : {}),
+      }));
+
+      const res = await postCategorizeEndpoint<{
+        success: boolean;
+        appliedCount: number;
+        appliedItems: Array<{
+          id: string;
+          category: string;
+          drugType?: string;
+          activePrinciple?: string;
+        }>;
+        failedCount?: number;
+      }>('/api/ai/apply-categories', {
+        tenantId,
+        items: itemsPayload,
+      });
+
+      const appliedList = Array.isArray(res?.appliedItems) ? res.appliedItems : [];
+      const appliedIdsSet = new Set<string>(appliedList.map((item) => item.id));
+
+      const productsById = new Map<string, Product>(
+        productsRef.current.map((p) => [p.id, p])
+      );
+      const outcomeById = new Map<string, CategorizeOutcomeWithZeroTokenFlag>(
+        toApply.map((o) => [o.id, o])
+      );
+
+      const mergedProducts: Product[] = [];
+      for (const applied of appliedList) {
+        const orig = productsById.get(applied.id);
+        if (!orig) continue;
+        const outcome = outcomeById.get(applied.id);
+        const rawPatch = outcome?.patch || {};
+        const {
+          requires_prescription: _ignoredRx,
+          requiresPrescription: _ignoredRxCamel,
+          ...safePatch
+        } = rawPatch as Record<string, any>;
+
+        mergedProducts.push({
+          ...orig,
+          ...safePatch,
+          category: applied.category || orig.category,
+          ...(applied.drugType ? { drugType: applied.drugType } : {}),
+          ...(applied.activePrinciple ? { activePrinciple: applied.activePrinciple } : {}),
+        });
+      }
+
+      if (mergedProducts.length > 0) {
+        onProductsMerged(mergedProducts);
+        try {
+          await patchCachedProductsForTenant(tenantId, mergedProducts);
+        } catch (_) {}
+      }
+
+      const nextConfirmed = new Set<string>(confirmedCorrectIds);
+      for (const id of appliedIdsSet) nextConfirmed.add(id);
+      for (const o of outcomes) {
+        if (o.status === 'unchanged') nextConfirmed.add(o.id);
+      }
+      setConfirmedCorrectIds(nextConfirmed);
+      setAppliedOutcomeIds(appliedIdsSet);
+      setHasAppliedBatch(true);
+    } catch (err: any) {
+      setApplyError(
+        err?.message || 'Não foi possível aplicar as categorias selecionadas no banco.'
+      );
+    } finally {
+      setIsApplyingSelected(false);
+    }
+  };
+
+  const handleToggleSelectRow = (id: string) => {
+    if (hasAppliedBatch) return;
+    setSelectedApplyIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const handleSelectAllMoved = () => {
+    if (hasAppliedBatch) return;
+    setSelectedApplyIds(new Set(movedOutcomes.map((o) => o.id)));
+  };
+
+  const handleSelectHighConfidenceOnly = () => {
+    if (hasAppliedBatch) return;
+    setSelectedApplyIds(
+      new Set(
+        movedOutcomes
+          .filter((o) => o.confidence === 'high' || o.anvisaMatched)
+          .map((o) => o.id)
+      )
+    );
+  };
+
+  const handleClearSelectionMoved = () => {
+    if (hasAppliedBatch) return;
+    setSelectedApplyIds(new Set());
   };
 
   const handleStart = async () => {
@@ -1331,6 +1487,11 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
   const handleResetToConfig = () => {
     setStage('config');
     setOutcomes([]);
+    setSelectedApplyIds(new Set());
+    setHasAppliedBatch(false);
+    setAppliedOutcomeIds(new Set());
+    setApplyError(null);
+    setConfidenceFilter('all');
     setProcessedCount(0);
     setTotalQueued(0);
     setFatalError(null);
@@ -1719,9 +1880,9 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
 
                 <div className="space-y-2">
                   <label className="text-xs font-black uppercase tracking-widest text-gray-500">
-                    3. Priorização e Segurança
+                    3. Priorização e Modo de Segurança
                   </label>
-                  <label className="flex items-center gap-3 p-3.5 rounded-2xl border border-gray-200 bg-gray-50/70 cursor-pointer hover:bg-gray-100/70 transition-all">
+                  <label className="flex items-center gap-3 p-3 rounded-2xl border border-gray-200 bg-gray-50/70 cursor-pointer hover:bg-gray-100/70 transition-all">
                     <input
                       type="checkbox"
                       checked={prioritizeInStock}
@@ -1733,10 +1894,56 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
                         Priorizar produtos com estoque &gt; 0
                       </span>
                       <span className="block text-[11px] text-gray-500 font-medium">
-                        Organiza primeiro o que já está disponível na vitrine
+                        Analisa primeiro o que já está disponível na vitrine
                       </span>
                     </div>
                   </label>
+
+                  <div className="grid grid-cols-1 gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => setReorgMode('safe')}
+                      className={`p-3 rounded-xl border-2 text-left transition-all cursor-pointer ${
+                        reorgMode === 'safe'
+                          ? 'border-emerald-600 bg-emerald-50/70'
+                          : 'border-gray-200 bg-white hover:border-gray-300'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-black text-gray-900">
+                          Somente erros claros e sem categoria
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[9px] font-black uppercase">
+                          Padrão Seguro
+                        </span>
+                      </div>
+                      <span className="block text-[11px] text-gray-500 font-medium mt-0.5">
+                        Não mexe no que já está em categoria válida/compatível. Corrige apenas sem categoria, Geral/Outros e erros claros de classe/departamento.
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setReorgMode('full')}
+                      className={`p-3 rounded-xl border-2 text-left transition-all cursor-pointer ${
+                        reorgMode === 'full'
+                          ? 'border-indigo-600 bg-indigo-50/70'
+                          : 'border-gray-200 bg-white hover:border-gray-300'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-black text-gray-900">
+                          Reorganização completa
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded bg-gray-100 text-gray-600 text-[9px] font-black uppercase">
+                          Secundário
+                        </span>
+                      </div>
+                      <span className="block text-[11px] text-gray-500 font-medium mt-0.5">
+                        Sugere refinamentos mesmo em categorias válidas (respeitando classes compatíveis e preview obrigatório antes de salvar).
+                      </span>
+                    </button>
+                  </div>
                 </div>
               </div>
 
@@ -1867,11 +2074,11 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
                 )}
               </div>
 
-              {/* Aviso de travas */}
+              {/* Aviso de travas e Preview em 2 Etapas */}
               <div className="flex items-start gap-3 p-4 rounded-2xl bg-teal-50 border border-teal-200 text-xs text-teal-900 font-medium">
                 <ShieldCheck size={18} className="text-teal-700 shrink-0 mt-0.5" />
                 <span>
-                  <strong>Passada 0 em Massa + OpenAI ({activeOpenAiModel}):</strong> CMED por EAN, Cache Global entre lojas e regras de alta precisão processam blocos de até {PASS0_CHUNK_SIZE} itens a 0 tokens antes da fila paralela OpenAI ({OPENAI_BATCH_SIZE} itens/lote, fallback automático em 429). As 3 travas anti-mistura e <code>requires_prescription</code> permanecem protegidos.
+                  <strong>Fluxo Seguro em 2 Etapas (Simulação → Aplicar):</strong> primeiro executamos uma <strong>simulação (dry-run)</strong> sem gravar nada no banco. Você revisa o relatório De → Para, desmarca qualquer item que queira manter como está (<em>Manter assim</em>) e só então confirma a gravação dos selecionados. As travas CMED/ANVISA e <code>requires_prescription</code> permanecem protegidos.
                 </span>
               </div>
 
@@ -1889,10 +2096,10 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
                   disabled={queueToRun.length === 0}
                   onClick={handleQuickCleanOnly}
                   className="px-5 py-3.5 rounded-2xl font-black text-xs uppercase tracking-wide bg-emerald-50 text-emerald-800 border border-emerald-200 hover:bg-emerald-100 disabled:opacity-50 transition-all flex items-center gap-2 cursor-pointer"
-                  title="Executa apenas a Passada 0 determinística CMED/Cache/Regras (0 tokens)"
+                  title="Simula apenas a Passada 0 determinística CMED/Cache/Regras (0 tokens) sem salvar no banco"
                 >
                   <Zap size={16} className="text-emerald-600" />
-                  Limpeza Rápida CMED (0 Tokens)
+                  Simular CMED (0 Tokens)
                 </button>
                 <button
                   type="button"
@@ -1900,8 +2107,8 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
                   onClick={handleStart}
                   className="px-7 py-3.5 rounded-2xl font-black text-xs uppercase tracking-wide bg-indigo-600 text-white shadow-lg hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed transition-all flex items-center gap-2 cursor-pointer"
                 >
-                  <Play size={16} />
-                  Iniciar Auditoria OpenAI ({queueToRun.length} itens)
+                  <Eye size={16} />
+                  Etapa 1: Analisar / Simular ({queueToRun.length} itens)
                 </button>
               </div>
             </div>
@@ -2002,29 +2209,50 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
                 className={`p-5 rounded-3xl border flex items-start gap-3 ${
                   fatalError
                     ? 'bg-red-50 border-red-200 text-red-800'
+                    : hasAppliedBatch
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
                     : wasCancelled
                     ? 'bg-amber-50 border-amber-200 text-amber-900'
+                    : movedOutcomes.length > 0
+                    ? 'bg-indigo-50 border-indigo-200 text-indigo-950'
                     : 'bg-emerald-50 border-emerald-200 text-emerald-900'
                 }`}
               >
                 {fatalError ? (
                   <AlertCircle size={22} className="shrink-0 mt-0.5 text-red-600" />
+                ) : hasAppliedBatch ? (
+                  <CheckCircle2 size={22} className="shrink-0 mt-0.5 text-emerald-600" />
                 ) : wasCancelled ? (
                   <AlertTriangle size={22} className="shrink-0 mt-0.5 text-amber-600" />
+                ) : movedOutcomes.length > 0 ? (
+                  <Eye size={22} className="shrink-0 mt-0.5 text-indigo-600" />
                 ) : (
                   <CheckCircle2 size={22} className="shrink-0 mt-0.5 text-emerald-600" />
                 )}
                 <div className="flex-1 min-w-0">
                   <h4 className="font-black text-base">
                     {fatalError
-                      ? 'Auditoria Interrompida'
+                      ? 'Simulação Interrompida'
+                      : hasAppliedBatch
+                      ? 'Etapa 2 Concluída — Alterações Aplicadas no Banco!'
                       : wasCancelled
-                      ? 'Auditoria Pausada pelo Usuário'
-                      : 'Organização de Categorias Concluída!'}
+                      ? 'Simulação Pausada (Nada foi salvo ainda)'
+                      : movedOutcomes.length > 0
+                      ? 'Etapa 1 Concluída (Simulação / Preview) — Nada foi salvo ainda'
+                      : 'Análise Concluída — Nenhuma alteração necessária!'}
                   </h4>
                   <p className="text-xs font-medium mt-0.5">
-                    {fatalError ||
-                      `${processedCount} de ${totalQueued} produtos avaliados (${summary.resolvedWithoutAi} resolvidos sem IA - 0 tokens • modelo OpenAI: ${activeOpenAiModel}).`}
+                    {fatalError
+                      ? fatalError
+                      : hasAppliedBatch
+                      ? `${appliedOutcomeIds.size} de ${movedOutcomes.length} sugestões aplicadas no catálogo da loja (${
+                          movedOutcomes.length - appliedOutcomeIds.size
+                        } mantidos como estavam). Você ainda pode desfazer qualquer alteração abaixo.`
+                      : movedOutcomes.length > 0
+                      ? `${processedCount} de ${totalQueued} produtos simulados (${summary.resolvedWithoutAi} sem IA - 0 tokens • modo: ${
+                          reorgMode === 'safe' ? 'Seguro' : 'Completo'
+                        }). Revise a lista De → Para abaixo, desmarque o que quiser manter como está e clique em "Aplicar Selecionados".`
+                      : `${processedCount} de ${totalQueued} produtos avaliados (${summary.resolvedWithoutAi} resolvidos sem IA - 0 tokens). Todos os itens válidos foram preservados sem alterações indevidas.`}
                   </p>
                   {fatalError && errorDiagnostics.length > 0 && (
                     <ul className="mt-2.5 space-y-1 bg-white/70 border border-red-200 rounded-xl p-3 text-[11px] font-mono text-red-900">
@@ -2046,9 +2274,11 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
               <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
                 <div className="bg-emerald-50 p-4 rounded-2xl border border-emerald-200">
                   <span className="block text-[10px] font-black uppercase text-emerald-700">
-                    Movidos (De → Para)
+                    {hasAppliedBatch ? 'Aplicados no Banco' : 'Sugeridos (De → Para)'}
                   </span>
-                  <span className="text-2xl font-black text-emerald-900">{summary.updated}</span>
+                  <span className="text-2xl font-black text-emerald-900">
+                    {hasAppliedBatch ? appliedOutcomeIds.size : summary.updated}
+                  </span>
                 </div>
                 <div className="bg-teal-50 p-4 rounded-2xl border border-teal-200">
                   <span className="block text-[10px] font-black uppercase text-teal-700 flex items-center gap-1">
@@ -2077,31 +2307,112 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
               </div>
 
               {movedOutcomes.length > 0 && (
-                <div className="space-y-2">
+                <div className="space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <h4 className="text-xs font-black uppercase tracking-widest text-emerald-700">
-                      Relatório De → Para ({movedOutcomes.length} produtos movidos / corrigidos)
-                    </h4>
-                    <button
-                      type="button"
-                      disabled={
-                        isRevertingAll ||
-                        movedOutcomes.every((o) => revertedIds.has(o.id))
-                      }
-                      onClick={() => handleRevertOutcomes(movedOutcomes, true)}
-                      className="px-3 py-1.5 rounded-xl text-[11px] font-black uppercase tracking-wide bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100 disabled:opacity-50 disabled:cursor-not-allowed transition-all inline-flex items-center gap-1.5 cursor-pointer"
-                      title="Restaurar a categoria anterior de todos os produtos movidos neste lote"
-                    >
-                      {isRevertingAll ? (
-                        <Loader2 size={12} className="animate-spin" />
-                      ) : (
-                        <RotateCcw size={12} />
+                    <div>
+                      <h4 className="text-xs font-black uppercase tracking-widest text-emerald-700">
+                        {hasAppliedBatch
+                          ? `Relatório De → Para (${appliedOutcomeIds.size} aplicados de ${movedOutcomes.length} sugeridos)`
+                          : `Preview De → Para (${selectedMovedOutcomes.length} de ${movedOutcomes.length} marcados para aplicar)`}
+                      </h4>
+                      {!hasAppliedBatch && (
+                        <p className="text-[11px] font-medium text-gray-500 mt-0.5">
+                          Desmarque qualquer produto para clicar em "Manter assim" e não alterar sua categoria atual.
+                        </p>
                       )}
-                      {movedOutcomes.every((o) => revertedIds.has(o.id))
-                        ? 'Alterações deste lote desfeitas ✓'
-                        : 'Desfazer alterações deste lote'}
-                    </button>
+                    </div>
+
+                    {hasAppliedBatch ? (
+                      <button
+                        type="button"
+                        disabled={
+                          isRevertingAll ||
+                          appliedMovedOutcomes.length === 0 ||
+                          appliedMovedOutcomes.every((o) => revertedIds.has(o.id))
+                        }
+                        onClick={() => handleRevertOutcomes(appliedMovedOutcomes, true)}
+                        className="px-3 py-1.5 rounded-xl text-[11px] font-black uppercase tracking-wide bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100 disabled:opacity-50 disabled:cursor-not-allowed transition-all inline-flex items-center gap-1.5 cursor-pointer"
+                        title="Restaurar a categoria anterior de todos os produtos aplicados neste lote"
+                      >
+                        {isRevertingAll ? (
+                          <Loader2 size={12} className="animate-spin" />
+                        ) : (
+                          <RotateCcw size={12} />
+                        )}
+                        {appliedMovedOutcomes.length > 0 &&
+                        appliedMovedOutcomes.every((o) => revertedIds.has(o.id))
+                          ? 'Alterações deste lote desfeitas ✓'
+                          : 'Desfazer alterações deste lote'}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={selectedMovedOutcomes.length === 0 || isApplyingSelected}
+                        onClick={handleApplySelectedOutcomes}
+                        className="px-4 py-2 rounded-xl text-xs font-black uppercase tracking-wide bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed shadow-sm transition-all inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        {isApplyingSelected ? (
+                          <Loader2 size={13} className="animate-spin" />
+                        ) : (
+                          <Check size={14} />
+                        )}
+                        {isApplyingSelected
+                          ? 'Aplicando no banco...'
+                          : `Etapa 2: Aplicar Selecionados (${selectedMovedOutcomes.length})`}
+                      </button>
+                    )}
                   </div>
+
+                  {!hasAppliedBatch && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 bg-gray-50 border border-gray-200 rounded-2xl px-3.5 py-2.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={handleSelectAllMoved}
+                          className="px-2.5 py-1 rounded-lg bg-white border border-gray-200 hover:border-emerald-400 text-[11px] font-black text-gray-700 cursor-pointer"
+                        >
+                          Marcar todos ({movedOutcomes.length})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleSelectHighConfidenceOnly}
+                          className="px-2.5 py-1 rounded-lg bg-white border border-gray-200 hover:border-teal-400 text-[11px] font-black text-teal-800 cursor-pointer"
+                        >
+                          Somente Alta Confiança / CMED
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleClearSelectionMoved}
+                          className="px-2.5 py-1 rounded-lg bg-white border border-gray-200 hover:border-gray-400 text-[11px] font-black text-gray-600 cursor-pointer"
+                        >
+                          Desmarcar todos
+                        </button>
+                      </div>
+                      <div className="flex items-center gap-1 text-[10px] font-black uppercase">
+                        <span className="text-gray-400 mr-1">Filtrar:</span>
+                        {(['all', 'high', 'medium'] as const).map((level) => (
+                          <button
+                            key={level}
+                            type="button"
+                            onClick={() => setConfidenceFilter(level)}
+                            className={`px-2 py-1 rounded-lg border transition-all cursor-pointer ${
+                              confidenceFilter === level
+                                ? 'bg-indigo-600 text-white border-indigo-600'
+                                : 'bg-white text-gray-600 border-gray-200 hover:border-indigo-300'
+                            }`}
+                          >
+                            {level === 'all' ? 'Todas' : level === 'high' ? 'Alta' : 'Média'}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {applyError && (
+                    <div className="p-2.5 rounded-xl bg-red-50 border border-red-200 text-xs font-bold text-red-800">
+                      {applyError}
+                    </div>
+                  )}
 
                   {revertError && (
                     <div className="p-2.5 rounded-xl bg-red-50 border border-red-200 text-xs font-bold text-red-800">
@@ -2109,46 +2420,118 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
                     </div>
                   )}
 
-                  <div className="max-h-64 overflow-y-auto border border-emerald-200 rounded-2xl">
-                    <table className="w-full text-left text-xs">
-                      <thead className="bg-emerald-50 text-[10px] font-black uppercase text-emerald-800 sticky top-0">
+                  <div className="relative max-h-72 overflow-auto border border-emerald-200 rounded-2xl bg-white isolate">
+                    <table className="w-full min-w-[720px] text-left text-xs border-separate border-spacing-0">
+                      <thead className="sticky top-0 z-20 bg-emerald-50 text-[10px] font-black uppercase text-emerald-900">
                         <tr>
-                          <th className="p-3">Produto</th>
-                          <th className="p-3">De (Atual)</th>
-                          <th className="p-3">Para (Novo)</th>
-                          <th className="p-3">Motivo / Base</th>
-                          <th className="p-3 text-right">Ação</th>
+                          {!hasAppliedBatch && (
+                            <th className="sticky top-0 z-20 bg-emerald-50 border-b border-emerald-200 p-3 w-10 text-center whitespace-nowrap">
+                              <input
+                                type="checkbox"
+                                aria-label="Marcar ou desmarcar todos os produtos exibidos"
+                                checked={
+                                  filteredMovedOutcomes.length > 0 &&
+                                  filteredMovedOutcomes.every((o) => selectedApplyIds.has(o.id))
+                                }
+                                onChange={(e) => {
+                                  const checked = e.target.checked;
+                                  setSelectedApplyIds((prev) => {
+                                    const next = new Set(prev);
+                                    for (const o of filteredMovedOutcomes) {
+                                      if (checked) next.add(o.id);
+                                      else next.delete(o.id);
+                                    }
+                                    return next;
+                                  });
+                                }}
+                                className="w-4 h-4 accent-emerald-600 rounded cursor-pointer"
+                              />
+                            </th>
+                          )}
+                          <th className="sticky top-0 z-20 bg-emerald-50 border-b border-emerald-200 p-3 whitespace-nowrap">
+                            Produto
+                          </th>
+                          <th className="sticky top-0 z-20 bg-emerald-50 border-b border-emerald-200 p-3 whitespace-nowrap">
+                            De (Atual)
+                          </th>
+                          <th className="sticky top-0 z-20 bg-emerald-50 border-b border-emerald-200 p-3 whitespace-nowrap">
+                            Para (Novo)
+                          </th>
+                          <th className="sticky top-0 z-20 bg-emerald-50 border-b border-emerald-200 p-3 whitespace-nowrap">
+                            Motivo / Base
+                          </th>
+                          <th className="sticky top-0 z-20 bg-emerald-50 border-b border-emerald-200 p-3 text-right whitespace-nowrap">
+                            Ação
+                          </th>
                         </tr>
                       </thead>
-                      <tbody className="divide-y divide-gray-100">
-                        {movedOutcomes.map((o, idx) => {
+                      <tbody>
+                        {filteredMovedOutcomes.map((o, idx) => {
+                          const isChecked = selectedApplyIds.has(o.id);
+                          const isRowApplied = appliedOutcomeIds.has(o.id);
                           const isRowReverted = revertedIds.has(o.id);
                           const isRowReverting = revertingIds.has(o.id) || isRevertingAll;
+                          const isKeptAsIs = hasAppliedBatch ? !isRowApplied : !isChecked;
+
                           return (
                             <tr
                               key={`${o.id}_${idx}`}
-                              className={isRowReverted ? 'bg-amber-50/40' : 'bg-white'}
+                              className={
+                                isRowReverted
+                                  ? 'bg-amber-50'
+                                  : isKeptAsIs
+                                  ? 'bg-slate-50 opacity-75'
+                                  : 'bg-white'
+                              }
                             >
-                              <td className="p-3 font-bold text-gray-900">
+                              {!hasAppliedBatch && (
+                                <td className="p-3 border-b border-gray-100 text-center align-top">
+                                  <input
+                                    type="checkbox"
+                                    checked={isChecked}
+                                    onChange={() => handleToggleSelectRow(o.id)}
+                                    aria-label={`Aplicar sugestão para ${o.name}`}
+                                    className="w-4 h-4 accent-emerald-600 rounded cursor-pointer mt-0.5"
+                                  />
+                                </td>
+                              )}
+                              <td className="p-3 border-b border-gray-100 font-bold text-gray-900 align-top">
                                 <div>{o.name}</div>
-                                {o.anvisaMatched && (
-                                  <span className="inline-flex items-center gap-1 mt-1 px-2 py-0.5 rounded-md bg-teal-50 border border-teal-200 text-teal-800 text-[9px] font-black uppercase">
-                                    <ShieldCheck size={10} /> ANVISA/CMED
+                                <div className="flex flex-wrap items-center gap-1 mt-1">
+                                  {o.anvisaMatched && (
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-teal-50 border border-teal-200 text-teal-800 text-[9px] font-black uppercase">
+                                      <ShieldCheck size={10} /> ANVISA/CMED
+                                    </span>
+                                  )}
+                                  <span
+                                    className={`inline-flex items-center px-1.5 py-0.5 rounded-md text-[9px] font-black uppercase ${
+                                      o.confidence === 'high'
+                                        ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                        : 'bg-amber-50 text-amber-800 border border-amber-200'
+                                    }`}
+                                  >
+                                    {o.confidence === 'high' ? 'Alta' : 'Média'}
                                   </span>
-                                )}
+                                </div>
                               </td>
-                              <td className="p-3 text-gray-500">
-                                <span className={isRowReverted ? 'font-black text-amber-900' : 'line-through'}>
+                              <td className="p-3 border-b border-gray-100 text-gray-500 align-top">
+                                <span
+                                  className={
+                                    isRowReverted || isKeptAsIs
+                                      ? 'font-black text-gray-900'
+                                      : 'line-through'
+                                  }
+                                >
                                   {o.oldCategory}
                                 </span>
                                 <span className="block text-[10px] text-gray-400">
                                   {o.oldDepartment}
                                 </span>
                               </td>
-                              <td className="p-3 font-black text-emerald-800">
+                              <td className="p-3 border-b border-gray-100 font-black text-emerald-800 align-top">
                                 <span
                                   className={`inline-flex items-center gap-1 ${
-                                    isRowReverted ? 'line-through opacity-50' : ''
+                                    isRowReverted || isKeptAsIs ? 'line-through opacity-50' : ''
                                   }`}
                                 >
                                   <ArrowRight size={12} className="text-emerald-600 shrink-0" />
@@ -2158,9 +2541,32 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
                                   {o.newDepartment}
                                 </span>
                               </td>
-                              <td className="p-3 text-gray-600">{o.reason}</td>
-                              <td className="p-3 text-right whitespace-nowrap">
-                                {isRowReverted ? (
+                              <td className="p-3 border-b border-gray-100 text-gray-600 align-top">
+                                {o.reason}
+                              </td>
+                              <td className="p-3 border-b border-gray-100 text-right whitespace-nowrap align-top">
+                                {!hasAppliedBatch ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleToggleSelectRow(o.id)}
+                                    className={`px-2.5 py-1 rounded-lg text-[10px] font-black uppercase transition-all cursor-pointer ${
+                                      isChecked
+                                        ? 'bg-gray-100 text-gray-700 hover:bg-amber-100 hover:text-amber-900'
+                                        : 'bg-emerald-100 text-emerald-800 hover:bg-emerald-200'
+                                    }`}
+                                    title={
+                                      isChecked
+                                        ? 'Desmarcar este produto para manter a categoria atual'
+                                        : 'Marcar novamente para aplicar a nova categoria'
+                                    }
+                                  >
+                                    {isChecked ? 'Manter assim' : 'Aplicar ✓'}
+                                  </button>
+                                ) : !isRowApplied ? (
+                                  <span className="inline-flex items-center px-2 py-1 rounded-lg bg-slate-200 text-slate-700 text-[10px] font-black uppercase">
+                                    Mantido assim
+                                  </span>
+                                ) : isRowReverted ? (
                                   <span className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-amber-100 text-amber-900 text-[10px] font-black uppercase">
                                     Revertido ✓
                                   </span>
@@ -2195,22 +2601,34 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
                   <h4 className="text-xs font-black uppercase tracking-widest text-gray-500">
                     Itens Mantidos para Revisão Manual ({reviewableOutcomes.length})
                   </h4>
-                  <div className="max-h-56 overflow-y-auto border border-gray-200 rounded-2xl">
-                    <table className="w-full text-left text-xs">
-                      <thead className="bg-gray-50 text-[10px] font-black uppercase text-gray-400 sticky top-0">
+                  <div className="relative max-h-56 overflow-auto border border-gray-200 rounded-2xl bg-white isolate">
+                    <table className="w-full min-w-[600px] text-left text-xs border-separate border-spacing-0">
+                      <thead className="sticky top-0 z-20 bg-gray-100 text-[10px] font-black uppercase text-gray-600">
                         <tr>
-                          <th className="p-3">Produto</th>
-                          <th className="p-3">Categoria Atual</th>
-                          <th className="p-3">Status</th>
-                          <th className="p-3">Motivo da Proteção</th>
+                          <th className="sticky top-0 z-20 bg-gray-100 border-b border-gray-200 p-3 whitespace-nowrap">
+                            Produto
+                          </th>
+                          <th className="sticky top-0 z-20 bg-gray-100 border-b border-gray-200 p-3 whitespace-nowrap">
+                            Categoria Atual
+                          </th>
+                          <th className="sticky top-0 z-20 bg-gray-100 border-b border-gray-200 p-3 whitespace-nowrap">
+                            Status
+                          </th>
+                          <th className="sticky top-0 z-20 bg-gray-100 border-b border-gray-200 p-3 whitespace-nowrap">
+                            Motivo da Proteção
+                          </th>
                         </tr>
                       </thead>
-                      <tbody className="divide-y divide-gray-100">
+                      <tbody>
                         {reviewableOutcomes.map((o, idx) => (
                           <tr key={`${o.id}_rev_${idx}`} className="bg-white">
-                            <td className="p-3 font-bold text-gray-900">{o.name}</td>
-                            <td className="p-3 text-gray-500">{o.oldCategory}</td>
-                            <td className="p-3">
+                            <td className="p-3 border-b border-gray-100 font-bold text-gray-900">
+                              {o.name}
+                            </td>
+                            <td className="p-3 border-b border-gray-100 text-gray-500">
+                              {o.oldCategory}
+                            </td>
+                            <td className="p-3 border-b border-gray-100">
                               <span
                                 className={`px-2 py-1 rounded-md text-[10px] font-black uppercase ${
                                   o.status === 'error'
@@ -2221,7 +2639,9 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
                                 {o.status === 'error' ? 'Erro' : 'Revisão Manual'}
                               </span>
                             </td>
-                            <td className="p-3 text-gray-600">{o.error || o.reason}</td>
+                            <td className="p-3 border-b border-gray-100 text-gray-600">
+                              {o.error || o.reason}
+                            </td>
                           </tr>
                         ))}
                       </tbody>
@@ -2231,31 +2651,49 @@ export const CatalogAiCategorizeModal: React.FC<CatalogAiCategorizeModalProps> =
               )}
 
               <div className="flex flex-wrap items-center justify-end gap-3 pt-2">
-                {processedCount < totalQueued && (
+                {processedCount < totalQueued && !hasAppliedBatch && (
                   <button
                     type="button"
                     onClick={handleResume}
-                    className="px-6 py-3.5 rounded-2xl font-black text-xs uppercase tracking-wide bg-indigo-600 text-white shadow-lg hover:bg-indigo-700 transition-all flex items-center gap-2 cursor-pointer"
+                    className="px-5 py-3.5 rounded-2xl font-black text-xs uppercase tracking-wide bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100 transition-all flex items-center gap-2 cursor-pointer"
                   >
                     <Play size={15} />
-                    Continuar de onde parou ({totalQueued - processedCount} restantes)
+                    Continuar simulação ({totalQueued - processedCount} restantes)
                   </button>
                 )}
                 <button
                   type="button"
                   onClick={handleResetToConfig}
-                  className="px-5 py-3.5 rounded-2xl font-black text-xs uppercase tracking-wide bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100 transition-all flex items-center gap-2 cursor-pointer"
+                  className="px-5 py-3.5 rounded-2xl font-black text-xs uppercase tracking-wide bg-gray-100 text-gray-700 hover:bg-gray-200 transition-all flex items-center gap-2 cursor-pointer"
                 >
                   <RotateCcw size={15} />
-                  Nova Auditoria
+                  Nova Simulação
                 </button>
-                <button
-                  type="button"
-                  onClick={handleSafeClose}
-                  className="px-7 py-3.5 rounded-2xl font-black text-xs uppercase tracking-wide bg-gray-900 text-white hover:bg-gray-800 transition-all cursor-pointer"
-                >
-                  Concluir
-                </button>
+                {!hasAppliedBatch && movedOutcomes.length > 0 ? (
+                  <button
+                    type="button"
+                    disabled={selectedMovedOutcomes.length === 0 || isApplyingSelected}
+                    onClick={handleApplySelectedOutcomes}
+                    className="px-7 py-3.5 rounded-2xl font-black text-xs uppercase tracking-wide bg-emerald-600 text-white shadow-lg hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed transition-all flex items-center gap-2 cursor-pointer"
+                  >
+                    {isApplyingSelected ? (
+                      <Loader2 size={15} className="animate-spin" />
+                    ) : (
+                      <Check size={16} />
+                    )}
+                    {isApplyingSelected
+                      ? 'Aplicando...'
+                      : `Aplicar Selecionados (${selectedMovedOutcomes.length})`}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={handleSafeClose}
+                    className="px-7 py-3.5 rounded-2xl font-black text-xs uppercase tracking-wide bg-gray-900 text-white hover:bg-gray-800 transition-all cursor-pointer"
+                  >
+                    Concluir
+                  </button>
+                )}
               </div>
             </div>
           )}
