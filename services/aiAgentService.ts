@@ -27,6 +27,11 @@ import {
   extractAiErrorDetails,
   resolveGeminiCandidateModels,
 } from "./aiProviderService.js";
+import {
+  findExactLineVariations,
+  findComplementarySuggestions,
+  isEligibleForCrossSell,
+} from "../lib/productRecommendations.js";
 
 export { DEFAULT_MANIPULACAO_FORWARD_MESSAGE };
 
@@ -1625,6 +1630,33 @@ ${chosenMsg}
         const validMatched = (matchedProducts || []).filter((p: any) => Number(p.price) > 0 && Number(p.stock ?? 1) > 0);
         if (validMatched.length > 0) {
           const displayProducts = validMatched.slice(0, 5);
+          const recHints = await this.buildSmartProductRecommendations(
+            tenantIds.length > 0 ? tenantIds : [tenant.id || tenantId],
+            displayProducts[0]
+          );
+
+          let extraRecBlock = "";
+          if (recHints.siblingVariations.length > 0) {
+            extraRecBlock +=
+              "\n\n[OUTROS TAMANHOS / VARIAÇÕES DA MESMA LINHA EM ESTOQUE]:\n" +
+              recHints.siblingVariations
+                .map(
+                  (v: any) =>
+                    `- ${v.sizeLabel}: ${v.product.name} — R$ ${(Number(v.product.price) || 0).toFixed(2)} (Estoque: ${v.product.stock} un)`
+                )
+                .join("\n");
+          }
+          if (recHints.complementaryItems.length > 0) {
+            extraRecBlock +=
+              "\n\n[SUGESTÕES COMPLEMENTARES / IMPULSO PERMITIDAS (NÃO CONTROLADOS)]:\n" +
+              recHints.complementaryItems
+                .map(
+                  (s: any) =>
+                    `- ${s.name} — R$ ${(Number(s.price) || 0).toFixed(2)} [${s._suggestionReason || s.suggestionBadge || "Complementar"}] (Estoque: ${s.stock} un)`
+                )
+                .join("\n");
+          }
+
           catalogContext = "\n\n[CATÁLOGO EM TEMPO REAL - PRODUTOS ENCONTRADOS NO BANCO DE DADOS DA DROGARIA]:\n" +
             displayProducts.map((p, idx) => {
               const preco = (Number(p.price) || 0).toFixed(2);
@@ -1635,13 +1667,15 @@ ${chosenMsg}
               const promoTag = getProductPromotionTag(p);
               return `${idx + 1}. ${label} [Cadastro: ${p.name}] - R$ ${preco}${promoTag} [Estoque: ${statusEstoque} | ${tarja}] (Link: ${linkProd})`;
             }).join("\n") +
+            extraRecBlock +
             `\n\nDIRETRIZ ESTRITA DE CONCISÃO E TOM DE BALCONISTA HUMANO:
 - Respostas no WhatsApp devem ser CURTAS, naturais, empáticas e sem enrolação.
 - Se o cliente disse que "não achou na loja" (ex: "Não achei na loja o medicamento X"), NÃO mande ele voltar para a loja procurar sozinho! Explique com simpatia que às vezes no sistema o nome está abreviado (ex: *${displayProducts[0]?.name || 'PRODUTO'}* - R$ ${(Number(displayProducts[0]?.price) || 0).toFixed(2).replace('.', ',')}), confirme que temos em estoque e já pergunte de forma natural: "Quer que eu já deixe uma caixa separada pra você por aqui mesmo ou vai precisar de mais alguma coisa?".
 - NUNCA pergunte "posso enviar o link da loja?" e NUNCA escreva textos sem URL como "👉 Clique aqui para comprar" ou "👉 Confira aqui na loja".
 - NUNCA repita em todas as mensagens a frase robótica "Se precisar de mais alguma coisa, é só avisar! 😊".
 - PROMOÇÕES E OFERTAS: Quando houver produto com promoção ativa indicada por [OFERTA: ...], DESTAQUE a promoção com entusiasmo na mensagem do WhatsApp.
-- EXIBIÇÃO COMPLETA DO ESTOQUE POR TAMANHO: Liste as opções encontradas acima (até 4 ou 5 opções quando houver variedade do tamanho solicitado, numeradas com 1️⃣, 2️⃣, 3️⃣, 4️⃣, 5️⃣) com Marca/Apresentação em negrito simples do WhatsApp (*Nome*) e R$ Preço, destacando a primeira com ⭐ Mais econômica. NUNCA inclua produtos de tamanho diferente do solicitado (ex: nunca liste tamanho M se o cliente pediu G).
+- EXIBIÇÃO COMPLETA DO ESTOQUE POR TAMANHO: Liste as opções encontradas acima (até 4 ou 5 opções quando houver variedade do tamanho solicitado, numeradas com 1️⃣, 2️⃣, 3️⃣, 4️⃣, 5️⃣) com Marca/Apresentação em negrito simples do WhatsApp (*Nome*) e R$ Preço, destacando a primeira com ⭐ Mais econômica. NUNCA inclua produtos de tamanho diferente do solicitado na lista principal (ex: nunca liste tamanho M se o cliente pediu G). Só mencione os [OUTROS TAMANHOS / VARIAÇÕES DA MESMA LINHA EM ESTOQUE] se o cliente perguntar sobre outros tamanhos ou se o tamanho desejado estiver esgotado/com estoque baixo.
+- CROSS-SELL NATURAL: Quando fizer sentido no fechamento da resposta, você pode sugerir de forma leve e natural 1 ou 2 itens da lista [SUGESTÕES COMPLEMENTARES / IMPULSO PERMITIDAS] (ex: lenço umedecido ou pomada junto com fralda, condicionador junto com shampoo). NUNCA sugira medicamentos controlados.
 - Se o cliente pediu gotas, frascos com 'GTS' ou 'SOL' (10ml, 20ml) como Maxalgina, Germed, Medley SÃO gotas! NUNCA ofereça comprimidos se houver gotas disponíveis.`;
         } else if (searchTerms.length > 0) {
           catalogContext = `\n\n[CATÁLOGO EM TEMPO REAL]:
@@ -3066,7 +3100,7 @@ Esta é a última resposta permitida nesta sessão antes do transbordo para o at
    */
   public async generateCopilotAssistance(
     tenantId: string,
-    action: 'fix' | 'empathy' | 'summarize' | 'expand' | 'custom',
+    action: 'fix' | 'empathy' | 'summarize' | 'expand' | 'cross_sell' | 'custom',
     text: string,
     customInstruction?: string
   ): Promise<{ suggestedText: string; action: string }> {
@@ -3113,6 +3147,44 @@ Esta é a última resposta permitida nesta sessão antes do transbordo para o at
 
     // Definir prompt com base na ação
     let taskInstruction = "";
+    let copilotCatalogContext = "";
+
+    if (action === 'cross_sell' && text && text.trim().length >= 3) {
+      try {
+        const tenantKeys = Array.from(
+          new Set([tenant.id, tenant.slug, tenantId].filter(Boolean).map(String))
+        );
+        const found = await this.searchProductsInDb(tenantKeys, text.trim(), 3);
+        const anchor = (found || []).find((p: any) => Number(p.price) > 0);
+        if (anchor) {
+          const recs = await this.buildSmartProductRecommendations(tenantKeys, anchor);
+          const lines: string[] = [];
+          lines.push(
+            `PRODUTO PRINCIPAL: ${anchor.name} — R$ ${(Number(anchor.price) || 0).toFixed(2).replace('.', ',')} (Estoque: ${anchor.stock} un)`
+          );
+          if (recs.siblingVariations.length > 0) {
+            lines.push("OUTROS TAMANHOS / VARIAÇÕES DA MESMA LINHA EM ESTOQUE:");
+            for (const v of recs.siblingVariations) {
+              lines.push(
+                `- ${v.sizeLabel}: ${v.product.name} — R$ ${(Number(v.product.price) || 0).toFixed(2).replace('.', ',')} (Estoque: ${v.product.stock} un)`
+              );
+            }
+          }
+          if (recs.complementaryItems.length > 0) {
+            lines.push("ITENS COMPLEMENTARES / IMPULSO SUGERIDOS (NÃO CONTROLADOS):");
+            for (const s of recs.complementaryItems) {
+              lines.push(
+                `- ${s.name} — R$ ${(Number(s.price) || 0).toFixed(2).replace('.', ',')} (${s._suggestionReason || s.suggestionBadge || "Complementar"})`
+              );
+            }
+          }
+          copilotCatalogContext = `\n\n[DADOS REAIS DO ESTOQUE DA FARMÁCIA PARA USAR NA RESPOSTA]:\n${lines.join("\n")}`;
+        }
+      } catch (copilotRecErr) {
+        console.warn("[AiCopilot] Falha ao enriquecer cross_sell com catálogo:", copilotRecErr);
+      }
+    }
+
     switch (action) {
       case 'fix':
         taskInstruction = "Sua tarefa é CORRIGIR a ortografia, pontuação, acentuação e concordância gramatical da mensagem abaixo. Mantenha o sentido, o tom original e os termos técnicos farmacêuticos ou nomes comerciais de medicamentos intactos. Retorne APENAS o texto corrigido, sem explicações ou introduções.";
@@ -3125,6 +3197,9 @@ Esta é a última resposta permitida nesta sessão antes do transbordo para o at
         break;
       case 'expand':
         taskInstruction = `Sua tarefa é CRIAR uma mensagem de WhatsApp completa, profissional, educada e pronta para envio pelo atendente da farmácia "${pharmacyName}", a partir das anotações/tópicos soltos fornecidos. Seja atencioso, claro e bem estruturado com quebras de linha confortáveis. Retorne APENAS a mensagem pronta para envio.`;
+        break;
+      case 'cross_sell':
+        taskInstruction = `Sua tarefa é APRIMORAR a mensagem do atendente da farmácia "${pharmacyName}" oferecendo de forma natural, gentil e consultiva (sem parecer robô ou vendedor invasivo) outros tamanhos disponíveis da mesma linha (quando pertinente) e 1 a 2 itens complementares ou de impulso listados nos DADOS REAIS DO ESTOQUE abaixo. NUNCA invente produtos ou preços fora da lista e NUNCA sugira medicamentos controlados. Retorne APENAS a mensagem pronta para envio no WhatsApp.${copilotCatalogContext}`;
         break;
       case 'custom':
         taskInstruction = `Sua tarefa é reescrever ou ajustar a mensagem de atendimento da farmácia "${pharmacyName}" seguindo estritamente esta instrução: "${customInstruction || 'Aprimorar a mensagem'}". Retorne APENAS o texto final pronto para envio.`;
@@ -3154,6 +3229,87 @@ ${taskInstruction}`;
       suggestedText: resultText.replace(/^["']|["']$/g, '').trim(),
       action
     };
+  }
+
+  /**
+   * Consulta leve de variações da mesma linha (tamanhos) + sugestões complementares/impulso
+   * usando o motor compartilhado `lib/productRecommendations.ts` (nunca sugere controlados).
+   */
+  private async buildSmartProductRecommendations(
+    tenantIds: string[],
+    anchorProduct: any
+  ): Promise<{ siblingVariations: any[]; complementaryItems: any[] }> {
+    if (!anchorProduct || !anchorProduct.id || !tenantIds || tenantIds.length === 0) {
+      return { siblingVariations: [], complementaryItems: [] };
+    }
+    try {
+      const supabase = supabaseAdmin;
+      if (!supabase) return { siblingVariations: [], complementaryItems: [] };
+      const selectCols =
+        "id, name, price, stock, category, manufacturer, presentation, active_principle, requires_prescription, is_featured, promotional_price, promotion_type, original_price, image";
+
+      const cleanCat = String(anchorProduct.category || "").replace(/[%_,()*\\'"`]/g, "").trim();
+      const cleanManu = String(anchorProduct.manufacturer || "").replace(/[%_,()*\\'"`]/g, "").trim();
+      const varFilters: string[] = [];
+      if (cleanCat.length >= 3) varFilters.push(`category.ilike.%${cleanCat}%`);
+      if (cleanManu.length >= 3 && cleanManu.toLowerCase() !== "outros") {
+        varFilters.push(`manufacturer.ilike.%${cleanManu}%`);
+      }
+
+      const [varRes, generalRes] = await Promise.all([
+        varFilters.length > 0
+          ? supabase
+              .from("products")
+              .select(selectCols)
+              .in("tenant_id", tenantIds)
+              .neq("id", anchorProduct.id)
+              .gt("stock", 0)
+              .gt("price", 0)
+              .or(varFilters.join(","))
+              .limit(60)
+          : Promise.resolve({ data: [] as any[] }),
+        supabase
+          .from("products")
+          .select(selectCols)
+          .in("tenant_id", tenantIds)
+          .neq("id", anchorProduct.id)
+          .gt("stock", 0)
+          .gt("price", 0)
+          .not("requires_prescription", "is", true)
+          .order("is_featured", { ascending: false })
+          .order("stock", { ascending: false })
+          .limit(80),
+      ]);
+
+      const varPool = Array.isArray(varRes?.data) ? varRes.data : [];
+      const generalPool = Array.isArray(generalRes?.data) ? generalRes.data : [];
+
+      const exactLine = findExactLineVariations(anchorProduct, varPool);
+      const siblingVariations = exactLine.exactSiblings
+        .filter((s) => !s.isCurrent && Number(s.product.stock) > 0)
+        .slice(0, 5);
+
+      const excludeIds = [
+        String(anchorProduct.id),
+        ...siblingVariations.map((s) => String(s.product.id)),
+      ];
+
+      const mergedCrossPool = [...varPool, ...generalPool].filter((p) =>
+        isEligibleForCrossSell(p)
+      );
+
+      const complementaryItems = findComplementarySuggestions(anchorProduct, mergedCrossPool, {
+        limit: 2,
+        shuffleSeed: `${tenantIds[0]}:${anchorProduct.id}:${new Date().toISOString().slice(0, 10)}`,
+        excludeIds,
+        preferBlock1Count: 2,
+      });
+
+      return { siblingVariations, complementaryItems };
+    } catch (err) {
+      console.warn("[AiAgentService] Erro ao gerar recomendações compartilhadas:", err);
+      return { siblingVariations: [], complementaryItems: [] };
+    }
   }
 
   /**
@@ -3682,17 +3838,45 @@ ${taskInstruction}`;
           };
         });
 
+        let outrosTamanhosMesmaLinha: any[] = [];
+        let sugestoesComplementares: any[] = [];
+        if (prods && prods.length > 0) {
+          const recHints = await this.buildSmartProductRecommendations(
+            tenantIds.length > 0 ? tenantIds : [tenant?.id || ''],
+            prods[0]
+          );
+          outrosTamanhosMesmaLinha = recHints.siblingVariations.map((v: any) => ({
+            id: v.product.id,
+            tamanho: v.sizeLabel,
+            nome: v.product.name,
+            preco_formatado: `R$ ${(Number(v.product.price) || 0).toFixed(2)}`,
+            estoque: Number(v.product.stock) || 0,
+            link_produto: `${effectiveStoreLink}?produto=${v.product.id}`
+          }));
+          sugestoesComplementares = recHints.complementaryItems.map((s: any) => ({
+            id: s.id,
+            nome: s.name,
+            preco_formatado: `R$ ${(Number(s.price) || 0).toFixed(2)}`,
+            motivo: s._suggestionReason || s.suggestionBadge || "Complementar",
+            estoque: Number(s.stock) || 0,
+            link_produto: `${effectiveStoreLink}?produto=${s.id}`
+          }));
+        }
+
         return {
           total: items.length,
           termo_buscado: termo,
           produtos: items,
+          outros_tamanhos_mesma_linha: outrosTamanhosMesmaLinha,
+          sugestoes_complementares: sugestoesComplementares,
           link_loja_geral: effectiveStoreLink,
           regras_obrigatorias_atendimento: [
             "1. 'DIPIRONA MONO' (Monoidratada) e 'DIPIRONA SODICA' são rigorosamente o mesmo medicamento (Dipirona).",
             "2. Maxalgina, Dipimed, Novalgina e Nevraldor são nomes comerciais de Dipirona. Frascos de 10ml e 20ml com 'GTS' ou 'SOL' SÃO gotas! NUNCA diga que são '(solução, mas não em gotas)'.",
             "3. Se o cliente pediu gotas e houver produtos com GTS ou SOL (10ml, 20ml) na lista, ELE ESTÁ DISPONÍVEL! Diga imediatamente que temos em gotas e NUNCA ofereça comprimidos.",
-            "4. EXIBIÇÃO COMPLETA DO ESTOQUE POR TAMANHO: Se houver mais de 3 opções válidas na lista (especialmente para um tamanho solicitado como G, M, P, XG, XXG), liste as principais opções encontradas ordenadas por preço ou quantidade (até 4 ou 5 opções numeradas com 1️⃣, 2️⃣, 3️⃣, 4️⃣, 5️⃣, destacando a primeira com ⭐ Mais econômica). NUNCA inclua produtos de tamanho M quando o cliente pedir tamanho G.",
-            "5. PROMOÇÕES ATIVAS: Se o produto tiver promoção ativa (ex: 'Leve 3 Pague 2' ou desconto progressivo), DESTAQUE esta promoção na mensagem para encantar o cliente."
+            "4. EXIBIÇÃO COMPLETA DO ESTOQUE POR TAMANHO: Se houver mais de 3 opções válidas na lista (especialmente para um tamanho solicitado como G, M, P, XG, XXG), liste as principais opções encontradas ordenadas por preço ou quantidade (até 4 ou 5 opções numeradas com 1️⃣, 2️⃣, 3️⃣, 4️⃣, 5️⃣, destacando a primeira com ⭐ Mais econômica). NUNCA inclua produtos de tamanho M quando o cliente pedir tamanho G na lista principal. Use `outros_tamanhos_mesma_linha` se o tamanho pedido estiver esgotado ou se o cliente perguntar sobre outros tamanhos.",
+            "5. PROMOÇÕES ATIVAS: Se o produto tiver promoção ativa (ex: 'Leve 3 Pague 2' ou desconto progressivo), DESTAQUE esta promoção na mensagem para encantar o cliente.",
+            "6. CROSS-SELL NATURAL: Quando fizer sentido, você pode sugerir de forma leve 1 ou 2 itens de `sugestoes_complementares` (todos já validados como não controlados e em estoque)."
           ]
         };
       } catch (e: any) {

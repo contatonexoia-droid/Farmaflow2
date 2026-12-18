@@ -16,7 +16,13 @@ import {
   ChevronDown,
   ChevronUp,
   Sparkles,
+  Layers,
 } from 'lucide-react';
+import {
+  findExactLineVariations,
+  isEligibleForCrossSell,
+  isImageUrlValid,
+} from '../lib/productRecommendations';
 
 export interface ChatCatalogProduct {
   id: string;
@@ -46,6 +52,8 @@ export interface ChatCatalogProduct {
   requires_prescription?: boolean;
   product_url?: string;
   suggestion_reason?: string;
+  variation_label?: string;
+  is_exact_sibling?: boolean;
 }
 
 export interface ChatCartItem {
@@ -69,6 +77,7 @@ interface ChatCatalogTabProps {
 interface ProductRecommendationsState {
   loading: boolean;
   error?: string | null;
+  variations: ChatCatalogProduct[];
   equivalents: ChatCatalogProduct[];
   suggestions: ChatCatalogProduct[];
   loaded: boolean;
@@ -102,10 +111,20 @@ export const ChatCatalogTab: React.FC<ChatCatalogTabProps> = ({
 
   const [expandedMap, setExpandedMap] = useState<Record<string, boolean>>({});
   const [recsMap, setRecsMap] = useState<Record<string, ProductRecommendationsState>>({});
+  const [brokenImgIds, setBrokenImgIds] = useState<Record<string, boolean>>({});
 
   const reqCounterRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
-  const recsCacheRef = useRef<Map<string, { equivalents: ChatCatalogProduct[]; suggestions: ChatCatalogProduct[] }>>(new Map());
+  const recsCacheRef = useRef<
+    Map<
+      string,
+      {
+        variations: ChatCatalogProduct[];
+        equivalents: ChatCatalogProduct[];
+        suggestions: ChatCatalogProduct[];
+      }
+    >
+  >(new Map());
   const inFlightRecsRef = useRef<Set<string>>(new Set());
   const getAuthHeadersRef = useRef(getAuthHeaders);
   getAuthHeadersRef.current = getAuthHeaders;
@@ -143,6 +162,7 @@ export const ChatCatalogTab: React.FC<ChatCatalogTabProps> = ({
             [productId]: {
               loading: false,
               error: null,
+              variations: cached.variations,
               equivalents: cached.equivalents,
               suggestions: cached.suggestions,
               loaded: true,
@@ -160,6 +180,7 @@ export const ChatCatalogTab: React.FC<ChatCatalogTabProps> = ({
         [productId]: {
           loading: true,
           error: null,
+          variations: prev[productId]?.variations || [],
           equivalents: prev[productId]?.equivalents || [],
           suggestions: prev[productId]?.suggestions || [],
           loaded: prev[productId]?.loaded || false,
@@ -187,6 +208,7 @@ export const ChatCatalogTab: React.FC<ChatCatalogTabProps> = ({
             [productId]: {
               loading: false,
               error: 'Identificador da loja indisponível.',
+              variations: [],
               equivalents: [],
               suggestions: [],
               loaded: false,
@@ -211,6 +233,7 @@ export const ChatCatalogTab: React.FC<ChatCatalogTabProps> = ({
             [productId]: {
               loading: false,
               error: json?.error || 'Não foi possível carregar equivalentes.',
+              variations: [],
               equivalents: [],
               suggestions: [],
               loaded: false,
@@ -226,7 +249,37 @@ export const ChatCatalogTab: React.FC<ChatCatalogTabProps> = ({
             item && item.id && item.id !== productId && Number(item.stock) > 0
         );
 
-        // Dupla proteção sanitária no cliente: nunca exibir controlados nas sugestões de ticket médio
+        let safeVariations: ChatCatalogProduct[] = (
+          Array.isArray(json.variations) ? json.variations : []
+        ).filter(
+          (item: ChatCatalogProduct) =>
+            item && item.id && item.id !== productId && Number(item.stock) > 0
+        );
+
+        // Fallback local leve sobre os itens já carregados na busca usando o motor compartilhado
+        if (safeVariations.length === 0 && matchedProd) {
+          const localPool = [...productsRef.current, ...outOfStockProductsRef.current];
+          const localVars = findExactLineVariations(matchedProd, localPool);
+          safeVariations = [
+            ...localVars.exactSiblings
+              .filter((s) => !s.isCurrent && Number(s.product.stock) > 0)
+              .map((s) => ({
+                ...s.product,
+                variation_label: s.variationKind === 'size' ? `Tam. ${s.sizeLabel}` : s.sizeLabel,
+                is_exact_sibling: true,
+              })),
+            ...localVars.relatedLineItems
+              .filter((s) => Number(s.product.stock) > 0)
+              .slice(0, 3)
+              .map((s) => ({
+                ...s.product,
+                variation_label: s.variationKind === 'size' ? `Tam. ${s.sizeLabel}` : s.sizeLabel,
+                is_exact_sibling: false,
+              })),
+          ];
+        }
+
+        // Dupla proteção sanitária no cliente: nunca exibir controlados nas sugestões de ticket médio (MIPs comuns permitidos)
         const safeSuggestions: ChatCatalogProduct[] = (
           Array.isArray(json.suggestions) ? json.suggestions : []
         ).filter(
@@ -234,11 +287,11 @@ export const ChatCatalogTab: React.FC<ChatCatalogTabProps> = ({
             item &&
             item.id &&
             item.id !== productId &&
-            Number(item.stock) > 0 &&
-            !item.requires_prescription
+            isEligibleForCrossSell(item)
         );
 
         recsCacheRef.current.set(productId, {
+          variations: safeVariations,
           equivalents: safeEquivalents,
           suggestions: safeSuggestions,
         });
@@ -248,6 +301,7 @@ export const ChatCatalogTab: React.FC<ChatCatalogTabProps> = ({
           [productId]: {
             loading: false,
             error: null,
+            variations: safeVariations,
             equivalents: safeEquivalents,
             suggestions: safeSuggestions,
             loaded: true,
@@ -259,6 +313,7 @@ export const ChatCatalogTab: React.FC<ChatCatalogTabProps> = ({
           [productId]: {
             loading: false,
             error: 'Erro de conexão ao buscar recomendações.',
+            variations: [],
             equivalents: [],
             suggestions: [],
             loaded: false,
@@ -508,9 +563,11 @@ export const ChatCatalogTab: React.FC<ChatCatalogTabProps> = ({
 
   const renderRecommendationSubCard = (
     item: ChatCatalogProduct,
-    kind: 'equivalent' | 'suggestion'
+    kind: 'equivalent' | 'suggestion' | 'variation'
   ) => {
-    const hasImage = Boolean(item.image && item.image.trim().length > 0);
+    const hasImage = Boolean(
+      item.image && isImageUrlValid(item.image) && !brokenImgIds[item.id]
+    );
     const metaLine = [item.presentation, item.manufacturer].filter(Boolean).join(' • ');
     const stockBadgeClass =
       item.stock <= 5
@@ -534,6 +591,10 @@ export const ChatCatalogTab: React.FC<ChatCatalogTabProps> = ({
                 src={item.image}
                 alt={item.name}
                 loading="lazy"
+                referrerPolicy="no-referrer"
+                onError={() =>
+                  setBrokenImgIds((prev) => ({ ...prev, [item.id]: true }))
+                }
                 className="w-full h-full object-contain"
               />
             </button>
@@ -548,6 +609,11 @@ export const ChatCatalogTab: React.FC<ChatCatalogTabProps> = ({
               <p className="text-[11px] font-bold text-gray-900 leading-tight line-clamp-2 break-words">
                 {item.name}
               </p>
+              {kind === 'variation' && item.variation_label && (
+                <span className="shrink-0 text-[8.5px] font-extrabold uppercase px-1.5 py-0.5 rounded bg-gray-900 text-white">
+                  {item.variation_label}
+                </span>
+              )}
               {kind === 'suggestion' && (item.suggestion_reason || item.promo_badge) && (
                 <span className="shrink-0 text-[8.5px] font-extrabold uppercase px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200">
                   {item.suggestion_reason === 'Oferta' || item.has_active_promo
@@ -603,7 +669,9 @@ export const ChatCatalogTab: React.FC<ChatCatalogTabProps> = ({
   };
 
   const renderProductCard = (prod: ChatCatalogProduct) => {
-    const hasImage = Boolean(prod.image && prod.image.trim().length > 0);
+    const hasImage = Boolean(
+      prod.image && isImageUrlValid(prod.image) && !brokenImgIds[prod.id]
+    );
     const isOutOfStock = Number(prod.stock) <= 0;
     const isExpanded = Boolean(expandedMap[prod.id]);
     const recState = recsMap[prod.id];
@@ -645,6 +713,10 @@ export const ChatCatalogTab: React.FC<ChatCatalogTabProps> = ({
                 src={prod.image}
                 alt={prod.name}
                 loading="lazy"
+                referrerPolicy="no-referrer"
+                onError={() =>
+                  setBrokenImgIds((prev) => ({ ...prev, [prod.id]: true }))
+                }
                 className="w-full h-full object-contain"
               />
             </button>
@@ -788,6 +860,26 @@ export const ChatCatalogTab: React.FC<ChatCatalogTabProps> = ({
               </div>
             ) : (
               <>
+                {/* Bloco 0: Outros tamanhos / variações da mesma linha */}
+                {(recState?.variations || []).length > 0 && (
+                  <div className="space-y-1.5 pb-1.5 border-b border-gray-100 min-w-0">
+                    <div className="flex items-center justify-between gap-1.5">
+                      <span className="text-[10px] font-extrabold uppercase tracking-wide text-indigo-800 flex items-center gap-1 truncate">
+                        <Layers className="w-3 h-3 shrink-0 text-indigo-600" />
+                        Outros tamanhos / variações
+                      </span>
+                      <span className="text-[9.5px] font-bold text-gray-400 shrink-0">
+                        {(recState?.variations || []).length}
+                      </span>
+                    </div>
+                    <div className="space-y-1.5">
+                      {(recState?.variations || []).map((v) =>
+                        renderRecommendationSubCard(v, 'variation')
+                      )}
+                    </div>
+                  </div>
+                )}
+
                 {/* Bloco 1: Equivalentes em estoque */}
                 <div className="space-y-1.5 min-w-0">
                   <div className="flex items-center justify-between gap-1.5">

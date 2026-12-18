@@ -43,6 +43,13 @@ import { Storefront } from "./components/Storefront";
 import { PWAInstallPrompt } from "./components/PWAInstallPrompt";
 import { PushOptInPrompt } from "./components/PushOptInPrompt";
 import { silentSyncPushSubscription } from "./lib/webPushClient";
+import {
+  findExactLineVariations,
+  findComplementarySuggestions,
+  hasValidDisplayImage,
+  isImageUrlValid,
+  VariationItem,
+} from "./lib/productRecommendations";
 
 import { OrderAlert } from "./components/OrderAlert";
 import {
@@ -359,6 +366,11 @@ const SuggestionCard = ({
   activePromoIds = "",
 }: any) => {
   const [isAdding, setIsAdding] = useState(false);
+  const [imgFailed, setImgFailed] = useState(false);
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [p?.id, p?.image]);
 
   // Configuração Dinâmica de Preço Relacionado a Promoções (Idêntico ao ProductCard)
   const hasDiscount = Boolean(
@@ -434,7 +446,7 @@ const SuggestionCard = ({
     : p.price;
 
   const isCorruptedImageUrl = (u?: string | null) => {
-    if (!u) return true;
+    if (!u || !isImageUrlValid(u)) return true;
     const l = String(u).toLowerCase();
     return (
       l.includes("flaticon") ||
@@ -574,13 +586,14 @@ const SuggestionCard = ({
         </div>
       )}
       <div className="aspect-square bg-gray-50 rounded-2xl overflow-hidden mb-3 relative flex items-center justify-center p-2">
-        {suggestionImage ? (
+        {suggestionImage && !imgFailed ? (
           <img
             src={suggestionImage}
             loading="lazy"
             className={`max-w-full max-h-full object-contain transition-transform ${p.stock <= 0 ? "opacity-50 grayscale" : "group-hover:scale-110"}`}
             alt={p.name}
             referrerPolicy="no-referrer"
+            onError={() => setImgFailed(true)}
           />
         ) : (
           <Package size={24} className="text-gray-200" />
@@ -2454,10 +2467,22 @@ const App: React.FC = () => {
     return false;
   };
 
+  const modalSessionSaltRef = useRef<string>(
+    `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`
+  );
+  const modalShuffleSeed = useMemo(() => {
+    if (!selectedProduct?.id) return "";
+    return `${modalSessionSaltRef.current}:${selectedProduct.id}`;
+  }, [selectedProduct?.id]);
+
   const productSuggestions = useMemo(() => {
     if (!selectedProduct || !currentTenant || products.length === 0)
       return {
+        exactSiblings: [] as VariationItem<Product>[],
+        variationKind: null as 'size' | 'volume' | 'fps' | 'shade' | 'variant' | null,
         samePrinciple: [],
+        samePrincipleTitle: "",
+        samePrincipleSubtitle: "",
         otherSuggestions: [],
         selectedInfo: { dosage: "", presentationType: "" },
       };
@@ -2569,8 +2594,9 @@ const App: React.FC = () => {
       selectedProduct.presentation,
     );
 
-    const otherProducts = products.filter(
-      (p) => p.id !== selectedProduct.id && isValidStoreProduct(p),
+    const validCatalogProducts = products.filter((p) => isValidStoreProduct(p));
+    const otherProducts = validCatalogProducts.filter(
+      (p) => p.id !== selectedProduct.id,
     );
 
     const salesCounts: Record<string, number> = {};
@@ -2587,11 +2613,14 @@ const App: React.FC = () => {
         normalize(selectedProduct.activePrinciple),
       );
 
+    // Agrupamento exato de variações/tamanhos da mesma linha (RN, P, M, G, XG, XXG)
+    const variations = findExactLineVariations(selectedProduct, validCatalogProducts);
+    const exactSiblings = variations.exactSiblings;
+
     let samePrinciple: any[] = [];
     let samePrincipleTitle = "Opções com a mesma fórmula";
     let samePrincipleSubtitle = "Mesma fórmula e apresentação";
 
-    // Trava de Categoria (Hard Constraint)
     const categoryRestrictedProducts = otherProducts.filter(
       (p) => p.category === selectedProduct.category,
     );
@@ -2618,8 +2647,8 @@ const App: React.FC = () => {
           return { ...p, suggestionBadge: "Mesma Fórmula", matchScore };
         })
         .sort((a, b) => {
-          const aValidImg = hasValidProductImage(a);
-          const bValidImg = hasValidProductImage(b);
+          const aValidImg = hasValidDisplayImage(a);
+          const bValidImg = hasValidDisplayImage(b);
           if (aValidImg && !bValidImg) return -1;
           if (!aValidImg && bValidImg) return 1;
           if (b.matchScore !== a.matchScore) return b.matchScore - a.matchScore;
@@ -2631,7 +2660,6 @@ const App: React.FC = () => {
           `Opções equivalentes em ${selectedInfo.dosage || ""} ${selectedInfo.presentationType ? selectedInfo.presentationType.charAt(0).toUpperCase() + selectedInfo.presentationType.slice(1) : ""}`.trim();
       }
     } else {
-      // Nova Lógica para Perfumaria, Dermo, Fraldas e Higiene (Priorizando Tipo Comercial)
       const nCatStr = normalize(selectedProduct.category);
       let customVariantWord = "opções";
       if (
@@ -2640,7 +2668,7 @@ const App: React.FC = () => {
         nCatStr.includes("perfume")
       ) {
         customVariantWord = "fragrâncias";
-      } else if (nCatStr.includes("fralda")) {
+      } else if (nCatStr.includes("fralda") || variations.variationKind === "size") {
         customVariantWord = "tamanhos";
       } else if (
         nCatStr.includes("cabelo") ||
@@ -2650,144 +2678,35 @@ const App: React.FC = () => {
         customVariantWord = "variações/cores";
       }
 
-      if (selectedProduct.manufacturer) {
-        // Se as palavras-chave já incluem a marca, evita "fragrâncias de Rexona de Rexona"
+      if (selectedProduct.manufacturer && selectedProduct.manufacturer !== "Outros") {
         samePrincipleTitle = `Mais ${customVariantWord} de ${selectedProduct.manufacturer}`;
       } else {
         samePrincipleTitle = `Outras ${customVariantWord} deste produto`;
       }
 
-      samePrincipleSubtitle = "Variações da mesma linha ou fabricante";
+      samePrincipleSubtitle = "Tamanhos da mesma linha e pacotes relacionados";
 
-      const hasGroupingSlug =
-        selectedProduct.groupingSlug &&
-        selectedProduct.groupingSlug.trim() !== "";
+      // 1º: exactSiblings em ordem natural de tamanho (RN, P, M, G, XG, XXG), excluindo o item atual
+      const exactCards = exactSiblings
+        .filter((s) => !s.isCurrent)
+        .map((s) => ({
+          ...s.product,
+          suggestionBadge:
+            s.variationKind === "size" ? `Tam. ${s.sizeLabel}` : s.sizeLabel,
+        }));
 
-      const getBaseTokens = (name: string) => {
-        let n = normalize(name);
-        n = n.replace(
-          /\b(kit|l\d+p\d+|leve\s*\d+\s*pague|pack|promocional|combo)\b/g,
-          "",
-        );
-        n = n.replace(
-          /\b(\d+(?:[.,]\d+)?\s*(?:g|mg|ml|l|kg|un|unidades?))\b/g,
-          "",
-        );
-        // Remove tamanhos de fralda
-        n = n.replace(/\b(rn|p|m|g|gg|xg|xxg)\b/g, "");
-        return n.split(" ").filter((w) => w.length > 2); // Palavras com mais de 2 letras
-      };
+      // 2º: relatedLineItems ordenados por similaridade de linha e proximidade de preço
+      const relatedCards = variations.relatedLineItems.map((s) => ({
+        ...s.product,
+        suggestionBadge:
+          s.variationKind === "size"
+            ? `Tam. ${s.sizeLabel}`
+            : s.sizeLabel !== "Variação"
+              ? s.sizeLabel
+              : "Mesma Marca",
+      }));
 
-      const getCommercialType = (name: string) => {
-        const n = normalize(name);
-        if (
-          n.includes("kit") ||
-          n.match(/l\d+p\d+/) ||
-          n.match(/leve\s*\d+\s*pague/)
-        )
-          return "kit";
-        return "unit";
-      };
-
-      const extractSizeOrVariant = (name: string, category: string) => {
-        const n = name.toUpperCase();
-        // Evitar conflito com "COM", "OU", etc.
-        if (normalize(category).includes("fralda")) {
-          const match = n.match(/\b(RN|P|M|G|GG|XG|XXG)\b/);
-          if (match) return `Tam. ${match[1]}`;
-        }
-        const sizeMatch = n.match(
-          /\b(\d+(?:[.,]\d+)?\s*(?:G|MG|ML|L|KG|UN|UNIDADES?))\b/,
-        );
-        if (sizeMatch) return sizeMatch[1];
-        return "Variação";
-      };
-
-      const selectedTokens = getBaseTokens(selectedProduct.name);
-      const selectedCT = getCommercialType(selectedProduct.name);
-      const selectedPrice = selectedProduct.price;
-
-      const possibleSuggestions = categoryRestrictedProducts
-        .map((p) => {
-          let score = 0;
-          const isSameBrand =
-            p.manufacturer &&
-            selectedProduct.manufacturer &&
-            p.manufacturer === selectedProduct.manufacturer;
-          const isSamePrice = Math.abs(p.price - selectedPrice) < 0.01;
-          const isSimilarPrice =
-            p.price >= selectedPrice * 0.95 && p.price <= selectedPrice * 1.05;
-
-          // Priority 0: Exact Grouping Slug match
-          if (
-            hasGroupingSlug &&
-            p.groupingSlug === selectedProduct.groupingSlug
-          ) {
-            score += 1000;
-          }
-
-          // Priority 1: Similar Base Name (Size Grid / Line Variation)
-          const pTokens = getBaseTokens(p.name);
-          let tokenMatches = 0;
-          selectedTokens.forEach((t) => {
-            if (pTokens.includes(t)) tokenMatches++;
-          });
-
-          const requiredMatches = Math.min(2, selectedTokens.length);
-          const isSameLine =
-            tokenMatches >= requiredMatches && tokenMatches > 0;
-
-          if (isSameLine) {
-            score += tokenMatches * 10;
-            score += 100; // Base presence bonus
-          }
-
-          // Priority 2: Cross-Selling Same Brand (Already same category because of Category filter)
-          const isCrossSell = isSameBrand && !isSameLine;
-
-          if (!isSameLine && !isCrossSell) {
-            return null; // Don't suggest
-          }
-
-          if (isSameBrand) score += 10;
-
-          // Formato Comercial
-          const pCT = getCommercialType(p.name);
-          if (pCT === selectedCT) {
-            score += 50;
-          }
-
-          // Filtro de Assertividade (Preço idêntico = Mesma oferta de valor)
-          if (isSamePrice) {
-            score += 200; // Prioridade absurda
-          } else if (isSimilarPrice) {
-            score += 50;
-          }
-
-          // Se for cross-sell, precisa ser parecido no preço para não poluir
-          if (!isSameLine && !isSimilarPrice) {
-            return null;
-          }
-
-          let badge = p.variantAttribute;
-          if (!badge) {
-            if (isSameLine) badge = extractSizeOrVariant(p.name, p.category);
-            else if (isCrossSell) badge = "Combinar";
-            else badge = pCT === "kit" ? "Opção em Kit" : "Unidade Genérica";
-          }
-
-          return { ...p, suggestionBadge: badge, matchScore: score };
-        })
-        .filter(Boolean);
-
-      samePrinciple = (possibleSuggestions as any[]).sort((a, b) => {
-        const aValidImg = hasValidProductImage(a);
-        const bValidImg = hasValidProductImage(b);
-        if (aValidImg && !bValidImg) return -1;
-        if (!aValidImg && bValidImg) return 1;
-        if (b.matchScore !== a.matchScore) return b.matchScore - a.matchScore;
-        return a.price - b.price;
-      });
+      samePrinciple = [...exactCards, ...relatedCards];
     }
 
     const fbtCounts: Record<string, number> = {};
@@ -2801,335 +2720,47 @@ const App: React.FC = () => {
       }
     });
 
-    const isPediatric = (name: string, cat: string) => {
-      const n = normalize(name + " " + cat);
-      return (
-        n.includes("infantil") ||
-        n.includes("bebe") ||
-        n.includes("pediatrico") ||
-        n.includes("fralda")
-      );
-    };
-
-    const selectedIsPediatric = isPediatric(
-      selectedProduct.name,
-      selectedProduct.category,
-    );
-
-    const TAG_AFFINITY = [
-      {
-        keywords: [
-          "dipirona",
-          "paracetamol",
-          "dor",
-          "febre",
-          "analgesico",
-          "ibuprofeno",
-        ],
-        affinities: [
-          "vitamina c",
-          "termometro",
-          "antigripal",
-          "gripe",
-          "resfriado",
-        ],
-      },
-      {
-        keywords: [
-          "antiacido",
-          "laxante",
-          "digestao",
-          "estomago",
-          "figado",
-          "epocler",
-          "eno",
-          "digestivo",
-        ],
-        affinities: ["probiotico", "cha", "soro", "reidratante", "flora"],
-      },
-      {
-        keywords: [
-          "pasta",
-          "dente",
-          "creme dental",
-          "higiene oral",
-          "bucal",
-          "colgate",
-          "sorriso",
-        ],
-        affinities: [
-          "fio dental",
-          "enxaguante",
-          "escova",
-          "antisseptico bucal",
-        ],
-      },
-      {
-        keywords: [
-          "absorvente",
-          "intimo",
-          "colica",
-          "feminino",
-          "mulher",
-          "sempre livre",
-          "intimus",
-        ],
-        affinities: [
-          "sabonete intimo",
-          "analgesico",
-          "hidratante",
-          "buscopan",
-          "ponstan",
-        ],
-      },
-      {
-        keywords: [
-          "barbear",
-          "barba",
-          "prestobarba",
-          "gillette",
-          "masculino",
-          "homem",
-        ],
-        affinities: ["pos-barba", "desodorante", "shampoo", "men"],
-      },
-      {
-        keywords: [
-          "curativo",
-          "gaze",
-          "primeiros socorros",
-          "band-aid",
-          "atadura",
-        ],
-        affinities: [
-          "antisseptico",
-          "esparadrapo",
-          "alcool",
-          "merthiolate",
-          "nebacetin",
-        ],
-      },
-      {
-        keywords: [
-          "protetor solar",
-          "dermocosmetico",
-          "solar",
-          "sundown",
-          "nivea sun",
-        ],
-        affinities: [
-          "hidratante facial",
-          "agua micelar",
-          "lip balm",
-          "pos sol",
-          "facial",
-        ],
-      },
-    ];
-
-    const prodNameCat = normalize(
-      selectedProduct.name + " " + selectedProduct.category,
-    );
-    let activeAffinities: string[] = [];
-    for (const mapping of TAG_AFFINITY) {
-      if (mapping.keywords.some((k) => prodNameCat.includes(normalize(k)))) {
-        activeAffinities.push(...mapping.affinities);
-      }
-    }
-
-    let availableForSuggestion = otherProducts.filter(
-      (p) => !samePrinciple.find((s) => s.id === p.id),
-    );
-
-    const isSelectedControlled = isControlledProduct(selectedProduct);
-
-    if (!selectedIsPediatric) {
-      availableForSuggestion = availableForSuggestion.filter(
-        (p) => !isPediatric(p.name, p.category),
-      );
-    }
-
-    if (isSelectedControlled) {
-      availableForSuggestion = availableForSuggestion.filter(
-        (p) => !isControlledProduct(p),
-      );
-    }
-
-    const scoredProducts = availableForSuggestion.map((p) => {
-      let score = 0;
-
-      if (fbtCounts[p.id]) {
-        score += fbtCounts[p.id] * 500; // Prioridade máxima para itens realmente comprados juntos
-      }
-
-      const pNameCat = normalize(p.name + " " + p.category);
-      if (activeAffinities.some((aff) => pNameCat.includes(normalize(aff)))) {
-        score += 100;
-      }
-
-      const affinityCategories =
-        THERAPEUTIC_AFFINITY[selectedProduct.category] ||
-        THERAPEUTIC_AFFINITY["Geral"] ||
-        [];
-
-      if (isSelectedControlled) {
-        if (
-          pNameCat.includes("higiene") ||
-          pNameCat.includes("beleza") ||
-          pNameCat.includes("perfumaria") ||
-          pNameCat.includes("vitamina") ||
-          pNameCat.includes("cuidados")
-        ) {
-          score += 50;
-        }
-      } else {
-        if (p.category === selectedProduct.category) {
-          score += 15;
-        } else if (affinityCategories.includes(p.category)) {
-          score += 25;
-        }
-      }
-
-      const hasDiscount =
-        p.promotionType === "DISCOUNT" &&
-        p.originalPrice &&
-        p.originalPrice > p.price;
-      
-      // Diminuímos o peso genérico de destaque/desconto para evitar que os mesmos produtos sempre vençam
-      if (p.isFeatured) score += 40;
-      if (hasDiscount) score += 30;
-
-      score += (salesCounts[p.id] || 0) * 0.1;
-      score += p.stock * 0.001;
-
-      // Adiciona um fator pseudo-aleatório baseado no produto selecionado e no produto candidato.
-      // Isso garante que a lista de sugestões (quando usa fallback) seja diferente para cada produto,
-      // quebrando a repetição exata dos mesmos 10 produtos em destaque.
-      const hashStr = String(selectedProduct.id) + String(p.id);
-      let hash = 0;
-      for (let i = 0; i < hashStr.length; i++) {
-        hash = (hash << 5) - hash + hashStr.charCodeAt(i);
-        hash |= 0;
-      }
-      const jitter = (Math.abs(hash) % 100) / 100; // 0.00 a 0.99
-      score += jitter * 45; // Até 45 pontos de variabilidade
-
-      return { product: p, score };
-    });
-
-    const sameCatProducts = scoredProducts
-      .filter((sp) => sp.product.category === selectedProduct.category)
-      .sort((a, b) => b.score - a.score);
-    const diffCatProducts = scoredProducts
-      .filter((sp) => sp.product.category !== selectedProduct.category)
-      .sort((a, b) => b.score - a.score);
-
-    const sameCatSuggestions = sameCatProducts.slice(0, 4);
-    const diffCatSuggestions = diffCatProducts.slice(
-      0,
-      10 - sameCatSuggestions.length,
-    );
-
-    let mixedSuggestions = [...sameCatSuggestions, ...diffCatSuggestions].sort(
-      (a, b) => {
-        const hashStrA = String(selectedProduct.id) + String(a.product.id);
-        const hashStrB = String(selectedProduct.id) + String(b.product.id);
-        return hashStrA.localeCompare(hashStrB);
-      },
-    );
-
-    let validSuggestions = mixedSuggestions.map((sp) => {
-      let badge = "Aproveite";
-      const hasDiscount =
-        sp.product.promotionType === "DISCOUNT" &&
-        sp.product.originalPrice &&
-        sp.product.originalPrice > sp.product.price;
-
-      if (sp.product.isFeatured) badge = "Oferta do Dia";
-      else if (hasDiscount) badge = "Melhor Preço";
-      else if (fbtCounts[sp.product.id]) badge = "Comprados Juntos";
-      else if (sp.score >= 100) badge = "Recomendado";
-      else if (salesCounts[sp.product.id] > 0) badge = "Mais Vendidos";
-
-      return { ...sp.product, suggestionBadge: badge };
-    });
-
-    if (isSelectedControlled) {
-      const topGeneral = availableForSuggestion
-        .filter((p) => !validSuggestions.find((v) => v.id === p.id))
-        .map((p) => ({
-          product: p,
-          sales: salesCounts[p.id] || 0,
-          stock: p.stock,
-        }))
-        .sort((a, b) => {
-          const hashStrA = String(selectedProduct.id) + String(a.product.id);
-          const hashStrB = String(selectedProduct.id) + String(b.product.id);
-          return b.sales - a.sales || b.stock - a.stock || hashStrA.localeCompare(hashStrB);
-        })
-        .slice(0, 10)
-        .map((sp) => ({ ...sp.product, suggestionBadge: "Mais Vendidos" }));
-
-      const selectedTop = topGeneral
-        .sort((a, b) => {
-          const hashStrA = String(selectedProduct.id) + String(a.id);
-          const hashStrB = String(selectedProduct.id) + String(b.id);
-          return hashStrA.localeCompare(hashStrB);
-        })
-        .slice(0, 2);
-      validSuggestions = [...selectedTop, ...validSuggestions];
-    }
-
-    if (validSuggestions.length < 10) {
-      const fallbackProducts = availableForSuggestion
-        .filter((p) => !validSuggestions.find((v) => v.id === p.id))
-        .filter((p) => {
-          const nCat = normalize(p.category);
-          return (
-            nCat.includes("higiene") ||
-            nCat.includes("beleza") ||
-            nCat.includes("perfumaria")
-          );
-        })
-        .map((p) => ({
-          product: p,
-          sales: salesCounts[p.id] || 0,
-          stock: p.stock,
-        }))
-        .sort((a, b) => {
-          const hashStrA = String(selectedProduct.id) + String(a.product.id);
-          const hashStrB = String(selectedProduct.id) + String(b.product.id);
-          return b.sales - a.sales || b.stock - a.stock || hashStrA.localeCompare(hashStrB);
-        })
-        .map((sp) => ({ ...sp.product, suggestionBadge: "Mais Vendidos" }));
-
-      validSuggestions.push(...fallbackProducts);
-    }
-
-    const dedupeById = (list: any[]) => {
+    const dedupeKeepOrder = (list: any[]) => {
       const map = new Map<string, any>();
       for (const item of list) {
         if (item && item.id && isValidStoreProduct(item) && !map.has(item.id)) {
           map.set(item.id, item);
         }
       }
-      return Array.from(map.values()).sort((a, b) => {
-        const aValidImg = hasValidProductImage(a);
-        const bValidImg = hasValidProductImage(b);
-        if (aValidImg && !bValidImg) return -1;
-        if (!aValidImg && bValidImg) return 1;
-        return 0;
-      });
+      return Array.from(map.values());
     };
 
+    const finalSamePrinciple = dedupeKeepOrder(samePrinciple).slice(0, 8);
+    const excludeFromCrossSell = [
+      selectedProduct.id,
+      ...exactSiblings.map((s) => s.product.id),
+      ...finalSamePrinciple.map((s) => s.id),
+    ];
+
+    // Motor híbrido: Bloco 1 (Complementares reais) + Bloco 2 (Impulso pseudo-aleatório com seed estável)
+    const hybridSuggestions = findComplementarySuggestions(
+      selectedProduct,
+      validCatalogProducts,
+      {
+        limit: 10,
+        shuffleSeed: modalShuffleSeed,
+        excludeIds: excludeFromCrossSell,
+        preferBlock1Count: 5,
+        fbtCounts,
+        salesCounts,
+      },
+    );
+
     return {
-      samePrinciple: dedupeById(samePrinciple).slice(0, 5),
+      exactSiblings,
+      variationKind: variations.variationKind,
+      samePrinciple: finalSamePrinciple,
       samePrincipleTitle,
       samePrincipleSubtitle,
-      otherSuggestions: dedupeById(validSuggestions).slice(0, 10),
+      otherSuggestions: hybridSuggestions.slice(0, 10),
       selectedInfo,
     };
-  }, [selectedProduct, products, currentTenant, orders]);
+  }, [selectedProduct, products, currentTenant, orders, modalShuffleSeed]);
 
   const licenseDays = useMemo(() => {
     if (!currentTenant?.licenseExpiration) return Infinity;
@@ -6460,6 +6091,8 @@ const App: React.FC = () => {
               promotions={promotions}
               coupons={coupons}
               matrizProducts={matrizProducts}
+              catalogProducts={products}
+              onAddToCart={(product) => addToCart(product, false, false)}
               updateQuantity={updateCartQuantity}
               onRemove={(id) => setCart(cart.filter((i) => i.id !== id))}
               onComplete={async (...args) => {
@@ -6713,6 +6346,64 @@ const App: React.FC = () => {
                         </span>
                       )}
                     </div>
+
+                    {productSuggestions.exactSiblings &&
+                      productSuggestions.exactSiblings.length >= 2 && (
+                        <div className="mb-5 p-3.5 rounded-2xl bg-gray-50/90 border border-gray-200/80">
+                          <div className="flex items-center justify-between gap-2 mb-2.5">
+                            <span className="text-[11px] font-black uppercase tracking-widest text-gray-700 flex items-center gap-1.5">
+                              <Layers size={13} className="text-brand" />
+                              {productSuggestions.variationKind === "size"
+                                ? "Escolha o tamanho"
+                                : productSuggestions.variationKind === "fps"
+                                  ? "Escolha o FPS"
+                                  : productSuggestions.variationKind === "shade"
+                                    ? "Escolha a cor"
+                                    : "Escolha a variação"}
+                            </span>
+                            <span className="text-[10px] font-bold text-gray-400">
+                              {productSuggestions.exactSiblings.length} opções na mesma linha
+                            </span>
+                          </div>
+                          <div className="flex flex-wrap gap-2">
+                            {productSuggestions.exactSiblings.map((sib) => {
+                              const outOfStock = Number(sib.product.stock) <= 0;
+                              return (
+                                <button
+                                  key={sib.product.id}
+                                  type="button"
+                                  onClick={() => {
+                                    if (!sib.isCurrent) {
+                                      handleProductClick(sib.product);
+                                    }
+                                  }}
+                                  className={`px-3 py-1.5 rounded-xl border text-left transition-all cursor-pointer flex flex-col items-center justify-center min-w-[54px] ${
+                                    sib.isCurrent
+                                      ? "bg-gray-900 text-white border-gray-900 shadow-md ring-2 ring-gray-900/15"
+                                      : outOfStock
+                                        ? "bg-white/60 text-gray-400 border-gray-200 line-through opacity-70 hover:opacity-100"
+                                        : "bg-white text-gray-800 border-gray-200 hover:border-gray-900 hover:shadow-sm"
+                                  }`}
+                                  title={`${sib.product.name} — R$ ${Number(sib.product.price).toFixed(2)}`}
+                                >
+                                  <span className="text-xs font-black leading-tight">
+                                    {sib.sizeLabel}
+                                  </span>
+                                  <span
+                                    className={`text-[9.5px] font-bold leading-tight mt-0.5 ${
+                                      sib.isCurrent ? "text-emerald-300" : "text-gray-500"
+                                    }`}
+                                  >
+                                    {sib.packCount
+                                      ? `${sib.packCount}un • R$${Number(sib.product.price).toFixed(2).replace(".", ",")}`
+                                      : `R$${Number(sib.product.price).toFixed(2).replace(".", ",")}`}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
                   </div>
 
                   {variableCombosForSelected.map((comboReq) => (

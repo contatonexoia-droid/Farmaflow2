@@ -25,6 +25,10 @@ import {
 } from "../types";
 import { getStoreOperatingStatus } from "../utils/operatingHours";
 import {
+  findComplementarySuggestions,
+  hasValidDisplayImage,
+} from "../lib/productRecommendations";
+import {
   Search,
   Package,
   ShoppingBag,
@@ -3045,76 +3049,45 @@ export const Storefront: React.FC<StorefrontProps> = ({
     return () => observer.disconnect();
   }, [filteredProducts.length, BATCH_PAGE_SIZE]);
 
+  const storefrontSessionSaltRef = useRef<string>(
+    `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+  );
+
   const crossSellSuggestions = useMemo(() => {
     if (!validStoreProducts || validStoreProducts.length === 0) return [];
 
-    const termNorm = normalizeStr(debouncedSearchTerm);
-    let targetCategories: string[] = [];
+    const currentResultIds = filteredProducts.slice(0, 24).map((p) => p.id);
+    const seedKey = `${storefrontSessionSaltRef.current}:${tenant?.id || "store"}:${normalizeStr(debouncedSearchTerm)}:${selectedCategory}`;
 
-    // 2. Camada de Intencionalidade e Sintomas (Venda Correlacionada)
-    Object.keys(SEARCH_CROSS_SELL_MAP).forEach((key) => {
-      if (termNorm.includes(normalizeStr(key))) {
-        targetCategories = [...targetCategories, ...SEARCH_CROSS_SELL_MAP[key]];
-      }
+    // Fontes de afinidade: itens no carrinho (se houver) ou principais resultados da busca atual
+    const sourceItems: Product[] =
+      cartItems && cartItems.length > 0
+        ? cartItems
+        : debouncedSearchTerm.trim().length >= 2 && filteredProducts.length > 0
+          ? filteredProducts.slice(0, 3)
+          : [];
+
+    const hybrid = findComplementarySuggestions(sourceItems, validStoreProducts, {
+      limit: 12,
+      shuffleSeed: seedKey,
+      excludeIds: currentResultIds,
+      preferBlock1Count: sourceItems.length > 0 ? 5 : 0,
     });
 
-    const mandatoryCheckoutCats = [
-      "Perfumaria",
-      "Higiene",
-      "Infantil",
-      "Doces",
-      "Balas",
-      "Absorvente",
-      "Fralda",
-      "Conveniência",
-    ];
-
-    const currentResultIds = new Set(filteredProducts.map((p) => p.id));
-    const targetCatsNorm = targetCategories.map((c) => normalizeStr(c));
-
-    const list = validStoreProducts
-      .filter((p) => {
-        if (!isValidStoreProduct(p)) return false;
-        const prodCatNorm = normalizeStr(p.category);
-        const prodNameNorm = normalizeStr(p.name);
-
-        const isTarget = targetCatsNorm.some(
-          (tc) => prodCatNorm.includes(tc) || prodNameNorm.includes(tc),
-        );
-        const isMandatory = mandatoryCheckoutCats.some((mc) =>
-          prodCatNorm.includes(normalizeStr(mc)),
-        );
-
-        return (
-          (isTarget || isMandatory) &&
-          !currentResultIds.has(p.id)
-        );
-      })
-      .sort((a, b) => {
-        // Ordenação inteligente: primeiro itens com imagem válida (preenchida e sem imgur.com), depois os demais
-        const aValidImg = hasValidProductImage(a);
-        const bValidImg = hasValidProductImage(b);
-        if (aValidImg && !bValidImg) return -1;
-        if (!aValidImg && bValidImg) return 1;
-
-        if (a.isFeatured && !b.isFeatured) return -1;
-        if (!a.isFeatured && b.isFeatured) return 1;
-        return a.name.localeCompare(b.name);
-      });
-
-    const uniqueMap = new Map<string, Product>();
-    for (const item of list) {
-      if (item && item.id && !uniqueMap.has(item.id)) {
-        uniqueMap.set(item.id, item);
-      }
+    if (hybrid.length > 0) {
+      return hybrid.filter((p) => hasValidDisplayImage(p)).length >= 6
+        ? hybrid
+        : hybrid;
     }
-    return Array.from(uniqueMap.values()).slice(0, 15);
+
+    return [];
   }, [
     validStoreProducts,
     debouncedSearchTerm,
     selectedCategory,
     filteredProducts,
-    activePromotions,
+    cartItems,
+    tenant?.id,
   ]);
 
   useEffect(() => {

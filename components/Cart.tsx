@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef, useMemo } from "react";
 import { PrescriptionUpload } from "./PrescriptionUpload";
 import {
   CartItem,
+  Product,
   CustomerInfo,
   OrderCompletionReceipt,
   calculateItemTotal,
@@ -16,6 +17,11 @@ import {
   VolumePromotionInfo,
 } from "../types";
 import { PushOptInPrompt } from "./PushOptInPrompt";
+import {
+  findComplementarySuggestions,
+  hasValidDisplayImage,
+  isImageUrlValid,
+} from "../lib/productRecommendations";
 import {
   Trash2,
   Plus,
@@ -244,6 +250,8 @@ interface CartProps {
   promotions?: PromotionRule[];
   coupons?: CouponRule[];
   matrizProducts?: any[];
+  catalogProducts?: Product[];
+  onAddToCart?: (product: Product) => void;
   updateQuantity: (id: string, delta: number) => void;
   onRemove: (id: string) => void;
   onComplete: (
@@ -271,6 +279,8 @@ export const Cart: React.FC<CartProps> = ({
   promotions = [],
   coupons = [],
   matrizProducts = [],
+  catalogProducts = [],
+  onAddToCart,
   updateQuantity,
   onRemove,
   onComplete,
@@ -284,6 +294,31 @@ export const Cart: React.FC<CartProps> = ({
   const [completedOrderReceipt, setCompletedOrderReceipt] = useState<OrderCompletionReceipt | null>(null);
   const [hasClickedWhatsapp, setHasClickedWhatsapp] = useState(false);
   const [copiedOrderMessage, setCopiedOrderMessage] = useState(false);
+  const [brokenSuggestionImgIds, setBrokenSuggestionImgIds] = useState<Record<string, boolean>>({});
+
+  const cartSessionSaltRef = useRef<string>(
+    `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+  );
+  const sortedCartIdsKey = useMemo(
+    () =>
+      items
+        .map((i) => i.id)
+        .sort()
+        .join(","),
+    [items],
+  );
+  const cartHybridSuggestions = useMemo(() => {
+    const pool =
+      catalogProducts && catalogProducts.length > 0
+        ? catalogProducts
+        : (matrizProducts as Product[]);
+    if (!pool || pool.length === 0 || items.length === 0) return [];
+    return findComplementarySuggestions(items, pool, {
+      limit: 8,
+      shuffleSeed: `${cartSessionSaltRef.current}:${sortedCartIdsKey}`,
+      preferBlock1Count: 4,
+    });
+  }, [items, catalogProducts, matrizProducts, sortedCartIdsKey]);
 
   useEffect(() => {
     if (items.length > 0 && completedOrderReceipt) {
@@ -2116,6 +2151,79 @@ export const Cart: React.FC<CartProps> = ({
           }
           return null;
         })()}
+
+        {cartHybridSuggestions.length > 0 && onAddToCart && (
+          <div className="bg-white p-6 md:p-8 rounded-[2.5rem] border border-gray-100 shadow-sm space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center shrink-0">
+                  <Sparkles size={18} />
+                </div>
+                <div>
+                  <h4 className="text-base font-black text-gray-900 leading-tight">
+                    O que outros clientes levaram
+                  </h4>
+                  <p className="text-[11px] font-bold text-gray-400 uppercase tracking-wider">
+                    Itens complementares e ofertas para completar seu pedido
+                  </p>
+                </div>
+              </div>
+            </div>
+            <div className="flex gap-3 overflow-x-auto pb-2 custom-scrollbar snap-x">
+              {cartHybridSuggestions.map((sug) => {
+                const rawImg = sug.image && isImageUrlValid(sug.image) ? sug.image : "";
+                const showImg = Boolean(rawImg && !brokenSuggestionImgIds[sug.id] && hasValidDisplayImage(sug));
+                return (
+                  <div
+                    key={sug.id}
+                    className="w-[155px] shrink-0 snap-start bg-gray-50/70 hover:bg-white border border-gray-100 hover:border-emerald-300 rounded-2xl p-3 flex flex-col transition-all"
+                  >
+                    <div className="aspect-square bg-white rounded-xl overflow-hidden mb-2 flex items-center justify-center p-2 relative border border-gray-100">
+                      {sug.suggestionBadge && (
+                        <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded-md text-[8px] font-black uppercase tracking-wider bg-emerald-600 text-white shadow-sm">
+                          {sug.suggestionBadge}
+                        </span>
+                      )}
+                      {showImg ? (
+                        <img
+                          src={rawImg}
+                          alt={sug.name}
+                          loading="lazy"
+                          referrerPolicy="no-referrer"
+                          className="max-w-full max-h-full object-contain"
+                          onError={() =>
+                            setBrokenSuggestionImgIds((prev) => ({
+                              ...prev,
+                              [sug.id]: true,
+                            }))
+                          }
+                        />
+                      ) : (
+                        <Package size={24} className="text-gray-200" />
+                      )}
+                    </div>
+                    <p className="text-[11px] font-black text-gray-900 line-clamp-2 leading-tight mb-2 flex-1">
+                      {sug.name}
+                    </p>
+                    <div className="flex items-center justify-between gap-1.5 mt-auto pt-1">
+                      <span className="text-xs font-black text-emerald-600">
+                        R$ {Number(sug.price).toFixed(2).replace(".", ",")}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => onAddToCart(sug as Product)}
+                        className="p-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white transition-colors cursor-pointer shrink-0"
+                        title={`Adicionar ${sug.name} ao carrinho`}
+                      >
+                        <Plus size={14} strokeWidth={3} />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
       </div>
 

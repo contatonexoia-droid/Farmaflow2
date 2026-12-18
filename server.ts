@@ -19,6 +19,12 @@ import { calculateDeliveryDistance } from "./lib/maps.js";
 import { sanitizeCpf, isValidCpf, formatCpf, DEFAULT_PEC_LOYALTY_NAME } from "./utils/cpf.js";
 import { normalizeOrderOrigin } from "./lib/orderOrigin.js";
 import {
+  findExactLineVariations,
+  findComplementarySuggestions,
+  isEligibleForCrossSell,
+  hasValidDisplayImage,
+} from "./lib/productRecommendations.js";
+import {
   getOrderPixPaymentState,
   isPixPaymentMethod,
   normalizePixPaymentMode,
@@ -30399,15 +30405,90 @@ app.get(
         ];
       })();
 
-      const [equivalents, crossSellRows, promoAndCheckoutRows] = await Promise.all([
+      const variationsQueryPromise = (async () => {
+        const cleanCat = String(baseProduct.category || "").replace(/[%_,()*\\'"`]/g, "").trim();
+        const cleanManu = String(baseProduct.manufacturer || "").replace(/[%_,()*\\'"`]/g, "").trim();
+        const nameTokens = String(baseProduct.name || "")
+          .split(/\s+/)
+          .map((t) => t.replace(/[^a-zA-Z0-9À-ÿ]/g, ""))
+          .filter((t) => t.length >= 4)
+          .slice(0, 2);
+
+        const filters: string[] = [];
+        if (cleanCat && cleanCat.length >= 3) filters.push(`category.ilike.%${cleanCat}%`);
+        if (cleanManu && cleanManu.length >= 3 && cleanManu.toLowerCase() !== "outros") {
+          filters.push(`manufacturer.ilike.%${cleanManu}%`);
+        }
+        for (const tok of nameTokens) {
+          filters.push(`name.ilike.%${tok}%`);
+        }
+        if (filters.length === 0) return [] as any[];
+
+        const { data } = await supabaseAdmin
+          .from("products")
+          .select(lightCols)
+          .in("tenant_id", catalogProductTenantKeys)
+          .neq("id", baseProduct.id)
+          .gt("price", 0)
+          .or(filters.join(","))
+          .order("stock", { ascending: false })
+          .limit(80);
+
+        return Array.isArray(data) ? data : [];
+      })();
+
+      const [equivalents, crossSellRows, promoAndCheckoutRows, variationRows] = await Promise.all([
         equivalentsPromise,
         crossSellQueryPromise,
         promoAndCheckoutQueryPromise,
+        variationsQueryPromise,
       ]);
+
+      // Agrupamento exato de variações/tamanhos da mesma linha via motor compartilhado
+      const variationEvalMap = new Map<string, any>();
+      for (const row of variationRows) {
+        if (!row || !row.id || String(row.id) === String(baseProduct.id)) continue;
+        if (!variationEvalMap.has(String(row.id))) {
+          variationEvalMap.set(
+            String(row.id),
+            sanitizeChatRecommendationProduct(
+              evaluateChatProductForCatalog(row, activePromos, now, tenantRow, req)
+            )
+          );
+        }
+      }
+      const evaluatedBaseForVar = sanitizeChatRecommendationProduct(
+        evaluateChatProductForCatalog(baseProduct, activePromos, now, tenantRow, req)
+      );
+      const exactLineResult = findExactLineVariations(
+        evaluatedBaseForVar,
+        Array.from(variationEvalMap.values())
+      );
+
+      const variations = [
+        ...exactLineResult.exactSiblings
+          .filter((s) => !s.isCurrent && Number(s.product.stock) > 0)
+          .map((s) => ({
+            ...s.product,
+            variation_label: s.variationKind === "size" ? `Tam. ${s.sizeLabel}` : s.sizeLabel,
+            variation_kind: s.variationKind,
+            is_exact_sibling: true,
+          })),
+        ...exactLineResult.relatedLineItems
+          .filter((s) => Number(s.product.stock) > 0)
+          .slice(0, 4)
+          .map((s) => ({
+            ...s.product,
+            variation_label: s.variationKind === "size" ? `Tam. ${s.sizeLabel}` : s.sizeLabel,
+            variation_kind: s.variationKind,
+            is_exact_sibling: false,
+          })),
+      ].slice(0, 8);
 
       const excludedIds = new Set<string>([
         String(baseProduct.id),
         ...equivalents.map((eq) => String(eq.id)),
+        ...variations.map((v) => String(v.id)),
       ]);
 
       const suggestionPoolMap = new Map<string, any>();
@@ -30415,68 +30496,55 @@ app.get(
         if (!row || !row.id) continue;
         const rowId = String(row.id);
         if (excludedIds.has(rowId) || suggestionPoolMap.has(rowId)) continue;
-        // Trava sanitária obrigatória: nunca sugerir medicamento com receita retida/controlado
-        if (row.requires_prescription === true) continue;
-        if (Number(row.stock) <= 0 || Number(row.price) <= 0) continue;
-        // Evita sugerir outro produto com o mesmo princípio ativo como cross-sell
+        // Trava sanitária obrigatória: nunca sugerir medicamento controlado (permite MIPs comuns)
+        if (!isEligibleForCrossSell(row)) continue;
         const rowPrincipleNorm = normalizeChatSearchText(row.active_principle);
         if (basePrincipleNorm && rowPrincipleNorm && rowPrincipleNorm === basePrincipleNorm) {
           continue;
         }
-        suggestionPoolMap.set(rowId, row);
+        const evaluatedBase = evaluateChatProductForCatalog(row, activePromos, now, tenantRow, req);
+        if (!isEligibleForCrossSell(evaluatedBase)) continue;
+        suggestionPoolMap.set(
+          rowId,
+          sanitizeChatRecommendationProduct(evaluatedBase)
+        );
       }
 
-      const scoredSuggestions: Array<{ item: any; score: number }> = [];
-      for (const cand of suggestionPoolMap.values()) {
-        const prodCatNorm = normalizeChatSearchText(cand.category);
-        const prodNameNorm = normalizeChatSearchText(cand.name);
-
-        const isTargetCrossSell = targetTermsNorm.some(
-          (tc) => prodCatNorm.includes(tc) || prodNameNorm.includes(tc)
-        );
-        const isMandatoryCheckout = mandatoryCatsNorm.some(
-          (mc) => prodCatNorm.includes(mc) || prodNameNorm.includes(mc)
-        );
-
-        const evaluatedBase = evaluateChatProductForCatalog(cand, activePromos, now, tenantRow, req);
-        if (evaluatedBase.requires_prescription) continue;
-
-        let score = 0;
-        let reason = "Sugestão";
-        if (isTargetCrossSell) {
-          score += 500;
-          reason = "Complementar";
+      const hybridRaw = findComplementarySuggestions(
+        evaluatedBaseForVar,
+        Array.from(suggestionPoolMap.values()),
+        {
+          limit: 6,
+          shuffleSeed: `${tenantRow?.id || req.params.id}:${baseProduct.id}:${new Date().toISOString().slice(0, 10)}`,
+          excludeIds: Array.from(excludedIds),
+          preferBlock1Count: 4,
         }
-        if (evaluatedBase.has_active_promo) {
-          score += 320;
-          if (!isTargetCrossSell) reason = "Oferta";
-        }
-        if (isMandatoryCheckout) {
-          score += 180;
-          if (!isTargetCrossSell && !evaluatedBase.has_active_promo) reason = "Complementar";
-        }
-        if (cand.is_featured) score += 140;
-        if (evaluatedBase.image && !/^data:/i.test(evaluatedBase.image)) score += 100;
+      );
 
-        // Só entra se for complementar, oferta, destaque ou categoria de conveniência/checkout
-        if (score <= 0) continue;
-
-        scoredSuggestions.push({
-          item: sanitizeChatRecommendationProduct(evaluatedBase, { suggestion_reason: reason }),
-          score,
-        });
-      }
-
-      scoredSuggestions.sort((a, b) => {
-        if (b.score !== a.score) return b.score - a.score;
-        return (b.item.stock || 0) - (a.item.stock || 0);
-      });
-
-      const suggestions = scoredSuggestions.slice(0, 5).map((s) => s.item);
+      const suggestions = hybridRaw
+        .filter((item) => isEligibleForCrossSell(item))
+        .sort((a, b) => {
+          // Mantém Bloco 1 (complementar) antes de Bloco 2 (impulso) e prioriza foto válida
+          if (a._suggestionBlock !== b._suggestionBlock) {
+            return a._suggestionBlock === "complementary" ? -1 : 1;
+          }
+          const aImg = hasValidDisplayImage(a) ? 1 : 0;
+          const bImg = hasValidDisplayImage(b) ? 1 : 0;
+          return bImg - aImg;
+        })
+        .slice(0, 6)
+        .map((item) => ({
+          ...item,
+          suggestion_reason:
+            item._suggestionReason ||
+            item.suggestionBadge ||
+            (item.has_active_promo ? "Oferta" : "Complementar"),
+        }));
 
       return res.json({
         success: true,
         product_id: baseProduct.id,
+        variations,
         equivalents,
         suggestions,
       });

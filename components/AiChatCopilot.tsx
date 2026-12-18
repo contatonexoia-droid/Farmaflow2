@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Sparkles, Check, Copy, Wand2, HeartHandshake, Zap, FileText, Loader2, ArrowRight, X, MessageSquare, AlertCircle } from 'lucide-react';
+import { Sparkles, Check, Copy, Wand2, HeartHandshake, Zap, FileText, Loader2, ArrowRight, X, MessageSquare, AlertCircle, ShoppingBag } from 'lucide-react';
 
 interface AiChatCopilotProps {
   tenantId: string;
@@ -8,7 +8,7 @@ interface AiChatCopilotProps {
   disabled?: boolean;
 }
 
-type CopilotAction = 'fix' | 'empathy' | 'summarize' | 'expand' | 'custom';
+type CopilotAction = 'fix' | 'empathy' | 'summarize' | 'expand' | 'cross_sell' | 'custom';
 
 export const AiChatCopilot: React.FC<AiChatCopilotProps> = ({
   tenantId,
@@ -62,6 +62,15 @@ export const AiChatCopilot: React.FC<AiChatCopilotProps> = ({
       color: 'from-indigo-500 to-blue-600',
       bgLight: 'bg-indigo-50 text-indigo-700 hover:bg-indigo-100/80 border-indigo-200',
       badge: 'Gerar do Zero'
+    },
+    {
+      id: 'cross_sell' as CopilotAction,
+      title: 'Sugerir Tamanhos & Complementares',
+      desc: 'Usa o estoque real da loja para sugerir outros tamanhos da linha e itens complementares (sem controlados).',
+      icon: ShoppingBag,
+      color: 'from-teal-500 to-emerald-600',
+      bgLight: 'bg-teal-50 text-teal-700 hover:bg-teal-100/80 border-teal-200',
+      badge: 'Cross-sell'
     },
   ];
 
