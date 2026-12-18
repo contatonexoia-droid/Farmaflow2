@@ -1688,10 +1688,22 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
     setEanImageCandidates([]);
     setEanEditFeedback({ type: 'info', message: 'Validando foto oficial nas redes farmacêuticas + verificação visual por IA...' });
 
+    const getEanAuthHeaders = async (): Promise<Record<string, string>> => {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      try {
+        const { data: sessionData } = await supabase.auth.getSession();
+        if (sessionData?.session?.access_token) {
+          headers.Authorization = `Bearer ${sessionData.session.access_token}`;
+        }
+      } catch {}
+      return headers;
+    };
+
     try {
+      const authHeaders = await getEanAuthHeaders();
       const response = await fetch('/api/products/search-ean-image', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders,
         body: JSON.stringify({
           ean: cleanEan,
           productName: editingProduct.name,
@@ -1718,7 +1730,7 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
         if (clientFound) {
           const saveRes = await fetch('/api/products/save-external-image', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: await getEanAuthHeaders(),
             body: JSON.stringify({
               ean: cleanEan,
               imageUrl: clientFound,
@@ -1794,9 +1806,16 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
     });
 
     try {
+      const authHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
+      try {
+        const { data: sessionData } = await supabase.auth.getSession();
+        if (sessionData?.session?.access_token) {
+          authHeaders.Authorization = `Bearer ${sessionData.session.access_token}`;
+        }
+      } catch {}
       const response = await fetch('/api/products/report-wrong-image', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders,
         body: JSON.stringify({
           tenantId: tenant.id,
           productId: editingProduct.id,
@@ -1848,9 +1867,16 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
     setEanEditFeedback({ type: 'info', message: 'Baixando e salvando foto selecionada no Supabase Storage...' });
 
     try {
+      const authHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
+      try {
+        const { data: sessionData } = await supabase.auth.getSession();
+        if (sessionData?.session?.access_token) {
+          authHeaders.Authorization = `Bearer ${sessionData.session.access_token}`;
+        }
+      } catch {}
       const response = await fetch('/api/products/approve-ean-image', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders,
         body: JSON.stringify({
           tenantId: tenant.id,
           productId: editingProduct.id,
@@ -1951,9 +1977,16 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
     if (!effectiveIsSuperAdmin || isCleaningCorruptedImages) return;
     setIsCleaningCorruptedImages(true);
     try {
+      const authHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
+      try {
+        const { data: sessionData } = await supabase.auth.getSession();
+        if (sessionData?.session?.access_token) {
+          authHeaders.Authorization = `Bearer ${sessionData.session.access_token}`;
+        }
+      } catch {}
       const res = await fetch('/api/products/cleanup-corrupted-images', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders,
         body: JSON.stringify({ tenantId: tenant.id })
       });
       const data = await res.json();
@@ -2101,9 +2134,16 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
           while (attempt < 2 && !stopBatchSyncRef.current) {
             attempt++;
             try {
+              const authHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
+              try {
+                const { data: sessionData } = await supabase.auth.getSession();
+                if (sessionData?.session?.access_token) {
+                  authHeaders.Authorization = `Bearer ${sessionData.session.access_token}`;
+                }
+              } catch {}
               const response = await fetch('/api/products/sync-ean-images', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: authHeaders,
                 body: JSON.stringify({
                   tenantId: tenant.id,
                   items: chunkItems,
@@ -2174,9 +2214,16 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
                 const clientUrl = await searchImageClientSide(cleanEan);
                 if (clientUrl) {
                   try {
+                    const saveHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
+                    try {
+                      const { data: sessionData } = await supabase.auth.getSession();
+                      if (sessionData?.session?.access_token) {
+                        saveHeaders.Authorization = `Bearer ${sessionData.session.access_token}`;
+                      }
+                    } catch {}
                     const saveRes = await fetch('/api/products/save-external-image', {
                       method: 'POST',
-                      headers: { 'Content-Type': 'application/json' },
+                      headers: saveHeaders,
                       body: JSON.stringify({
                         ean: cleanEan,
                         imageUrl: clientUrl,
@@ -2276,9 +2323,16 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
       });
 
       try {
+        const authHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
+        try {
+          const { data: sessionData } = await supabase.auth.getSession();
+          if (sessionData?.session?.access_token) {
+            authHeaders.Authorization = `Bearer ${sessionData.session.access_token}`;
+          }
+        } catch {}
         const response = await fetch('/api/products/sync-ean-images', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: authHeaders,
           body: JSON.stringify({
             tenantId: tenant.id,
             limit: 40,
@@ -2382,9 +2436,16 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
         while (cursor < toApprove.length) {
           const item = toApprove[cursor++];
           try {
+            const authHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
+            try {
+              const { data: sessionData } = await supabase.auth.getSession();
+              if (sessionData?.session?.access_token) {
+                authHeaders.Authorization = `Bearer ${sessionData.session.access_token}`;
+              }
+            } catch {}
             const response = await fetch('/api/products/approve-ean-image', {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
+              headers: authHeaders,
               body: JSON.stringify({
                 tenantId: tenant.id,
                 productId: item.productId,

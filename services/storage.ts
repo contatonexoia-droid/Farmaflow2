@@ -598,16 +598,37 @@ export const mapDbTenantToApp = (t: any): PharmacyConfig => {
   };
 };
 
+const getSupabaseAuthHeaders = async (
+  extra: Record<string, string> = {},
+): Promise<Record<string, string>> => {
+  const headers: Record<string, string> = { ...extra };
+  try {
+    const { data } = await supabase.auth.getSession();
+    const token = data?.session?.access_token;
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+  } catch {
+    // Segue sem header se a sessão não estiver disponível
+  }
+  return headers;
+};
+
 export const getTenants = async (): Promise<PharmacyConfig[]> => {
   try {
     return await retryRequest(async () => {
       try {
-        // Tentativa de usar API proxy para bypass do RLS (SuperAdmin)
-        const res = await fetch("/api/v1/tenants/admin");
-        if (res.ok) {
-          const json = await res.json();
-          if (!json.error && json.data) {
-            return json.data.map(mapDbTenantToApp);
+        // Tentativa de usar API proxy autenticada para bypass do RLS (SuperAdmin)
+        const authHeaders = await getSupabaseAuthHeaders();
+        if (authHeaders.Authorization) {
+          const res = await fetch("/api/v1/tenants/admin", {
+            headers: authHeaders,
+          });
+          if (res.ok) {
+            const json = await res.json();
+            if (!json.error && json.data) {
+              return json.data.map(mapDbTenantToApp);
+            }
           }
         }
       } catch (proxyError) {
@@ -2052,7 +2073,9 @@ export const getOrdersByTenant = async (
       : undefined;
   try {
     const query = safeLimit ? `?limit=${safeLimit}&t=${Date.now()}` : `?t=${Date.now()}`;
+    const authHeaders = await getSupabaseAuthHeaders();
     const res = await fetch(`/api/v1/tenants/${encodeURIComponent(tenantId)}/orders${query}`, {
+      headers: authHeaders,
       ...(signal ? { signal } : {}),
     });
     if (res.ok) {
@@ -2352,8 +2375,10 @@ export const deleteOrder = async (orderId: string) => {
   if (!isSupabaseConfigured()) return;
   let lockedDeliveredError: Error | null = null;
   try {
+    const authHeaders = await getSupabaseAuthHeaders();
     const res = await fetch(`/api/v1/orders/admin/${encodeURIComponent(orderId)}`, {
       method: "DELETE",
+      headers: authHeaders,
     });
     if (res.ok) return;
     if (res.status === 409) {

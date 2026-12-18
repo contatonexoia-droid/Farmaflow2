@@ -737,8 +737,17 @@ export const AdminOrderManager: React.FC<AdminOrderManagerProps> = ({
     let cancelled = false;
     const timer = setInterval(async () => {
       try {
+        const headers: Record<string, string> = {};
+        try {
+          const { supabase } = await import("../services/supabase");
+          const { data } = await supabase.auth.getSession();
+          if (data?.session?.access_token) {
+            headers.Authorization = `Bearer ${data.session.access_token}`;
+          }
+        } catch {}
         const res = await fetch(
           `/api/v1/tenants/${encodeURIComponent(tenant.id)}/orders?t=${Date.now()}`,
+          { headers },
         );
         if (!res.ok || cancelled) return;
         const freshOrders = await res.json();

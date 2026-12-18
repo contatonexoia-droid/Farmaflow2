@@ -1,4 +1,6 @@
 import crypto from "node:crypto";
+import dns from "node:dns/promises";
+import net from "node:net";
 import { SupabaseClient } from "@supabase/supabase-js";
 import { GoogleGenAI, Type, ThinkingLevel } from "@google/genai";
 import {
@@ -542,6 +544,244 @@ export function isPlaceholderImageUrl(url?: string | null): boolean {
 // UTILITÁRIOS HTTP + PARSE DE DIMENSÕES E ASSINATURA DE IMAGEM
 // ============================================================================
 
+// ============================================================================
+// PROTEÇÃO ANTI-SSRF PARA DOWNLOAD DE IMAGENS EXTERNAS
+// ============================================================================
+
+const MAX_EXTERNAL_IMAGE_REDIRECTS = 2;
+
+function ipv4ToUint32(ip: string): number | null {
+  const parts = ip.split(".");
+  if (parts.length !== 4) return null;
+  let value = 0;
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const num = Number(part);
+    if (!Number.isInteger(num) || num < 0 || num > 255) return null;
+    value = ((value << 8) | num) >>> 0;
+  }
+  return value >>> 0;
+}
+
+function isPrivateOrReservedIpv4(ip: string): boolean {
+  const num = ipv4ToUint32(ip);
+  if (num === null) return true;
+  const inCidr = (baseIp: string, prefixLen: number): boolean => {
+    const base = ipv4ToUint32(baseIp);
+    if (base === null) return false;
+    const mask = prefixLen === 0 ? 0 : (0xffffffff << (32 - prefixLen)) >>> 0;
+    return (num & mask) === (base & mask);
+  };
+
+  return (
+    inCidr("0.0.0.0", 8) ||       // Current network
+    inCidr("10.0.0.0", 8) ||      // RFC 1918 private
+    inCidr("100.64.0.0", 10) ||   // CGNAT / Shared Address Space (RFC 6598)
+    inCidr("127.0.0.0", 8) ||     // Loopback
+    inCidr("169.254.0.0", 16) ||  // Link-local / Cloud Metadata (169.254.169.254)
+    inCidr("172.16.0.0", 12) ||   // RFC 1918 private
+    inCidr("192.0.0.0", 24) ||    // IETF Protocol Assignments
+    inCidr("192.0.2.0", 24) ||    // TEST-NET-1
+    inCidr("192.168.0.0", 16) ||  // RFC 1918 private
+    inCidr("198.18.0.0", 15) ||   // Benchmarking
+    inCidr("198.51.100.0", 24) || // TEST-NET-2
+    inCidr("203.0.113.0", 24) ||  // TEST-NET-3
+    inCidr("224.0.0.0", 4) ||     // Multicast
+    inCidr("240.0.0.0", 4)        // Reserved / Broadcast (255.255.255.255)
+  );
+}
+
+function expandIpv6ToGroups(rawIp: string): number[] | null {
+  const clean = rawIp.split("%")[0].replace(/^\[|\]$/g, "").toLowerCase();
+  if (!clean) return null;
+
+  // Handle dotted IPv4 tail (e.g. ::ffff:127.0.0.1 or ::127.0.0.1)
+  let normalized = clean;
+  const lastColon = normalized.lastIndexOf(":");
+  if (lastColon !== -1 && normalized.slice(lastColon + 1).includes(".")) {
+    const ipv4Tail = normalized.slice(lastColon + 1);
+    const v4 = ipv4ToUint32(ipv4Tail);
+    if (v4 === null) return null;
+    const hi = ((v4 >>> 16) & 0xffff).toString(16);
+    const lo = (v4 & 0xffff).toString(16);
+    normalized = `${normalized.slice(0, lastColon)}:${hi}:${lo}`;
+  }
+
+  const doubleColonParts = normalized.split("::");
+  if (doubleColonParts.length > 2) return null;
+
+  const left = doubleColonParts[0] ? doubleColonParts[0].split(":").filter(Boolean) : [];
+  const right =
+    doubleColonParts.length === 2 && doubleColonParts[1]
+      ? doubleColonParts[1].split(":").filter(Boolean)
+      : [];
+
+  let groupsStr: string[];
+  if (doubleColonParts.length === 2) {
+    const missing = 8 - (left.length + right.length);
+    if (missing < 1) return null;
+    groupsStr = [...left, ...Array(missing).fill("0"), ...right];
+  } else {
+    if (left.length !== 8) return null;
+    groupsStr = left;
+  }
+
+  const groups: number[] = [];
+  for (const g of groupsStr) {
+    if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
+    groups.push(parseInt(g, 16));
+  }
+  return groups.length === 8 ? groups : null;
+}
+
+export function isPrivateOrReservedIp(rawIp: string): boolean {
+  const clean = String(rawIp || "").trim().replace(/^\[|\]$/g, "").split("%")[0];
+  const ipVersion = net.isIP(clean);
+  if (ipVersion === 4) {
+    return isPrivateOrReservedIpv4(clean);
+  }
+  if (ipVersion === 6) {
+    const groups = expandIpv6ToGroups(clean);
+    if (!groups) return true;
+
+    const allZero = groups.every((g) => g === 0);
+    if (allZero) return true; // :: (unspecified)
+
+    const isLoopback =
+      groups[0] === 0 &&
+      groups[1] === 0 &&
+      groups[2] === 0 &&
+      groups[3] === 0 &&
+      groups[4] === 0 &&
+      groups[5] === 0 &&
+      groups[6] === 0 &&
+      groups[7] === 1;
+    if (isLoopback) return true; // ::1
+
+    // IPv4-mapped IPv6 (::ffff:0:0/96) ou IPv4-compatible (::/96)
+    const isIpv4Mapped =
+      groups[0] === 0 &&
+      groups[1] === 0 &&
+      groups[2] === 0 &&
+      groups[3] === 0 &&
+      groups[4] === 0 &&
+      (groups[5] === 0xffff || groups[5] === 0);
+    // NAT64 well-known prefix (64:ff9b::/96)
+    const isNat64 =
+      groups[0] === 0x0064 &&
+      groups[1] === 0xff9b &&
+      groups[2] === 0 &&
+      groups[3] === 0 &&
+      groups[4] === 0 &&
+      groups[5] === 0;
+    if (isIpv4Mapped || isNat64) {
+      const a = (groups[6] >>> 8) & 0xff;
+      const b = groups[6] & 0xff;
+      const c = (groups[7] >>> 8) & 0xff;
+      const d = groups[7] & 0xff;
+      return isPrivateOrReservedIpv4(`${a}.${b}.${c}.${d}`);
+    }
+
+    // fc00::/7 (Unique Local Address fc00:: - fdff::)
+    if ((groups[0] & 0xfe00) === 0xfc00) return true;
+    // fe80::/10 (Link-local)
+    if ((groups[0] & 0xffc0) === 0xfe80) return true;
+    // fec0::/10 (Deprecated site-local)
+    if ((groups[0] & 0xffc0) === 0xfec0) return true;
+    // ff00::/8 (Multicast)
+    if ((groups[0] & 0xff00) === 0xff00) return true;
+    // 2001:db8::/32 (Documentation)
+    if (groups[0] === 0x2001 && groups[1] === 0x0db8) return true;
+    // 100::/64 (Discard-Only)
+    if (groups[0] === 0x0100 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0) return true;
+
+    return false;
+  }
+  return true;
+}
+
+export interface ExternalUrlValidationResult {
+  ok: boolean;
+  url?: URL;
+  reason?: string;
+}
+
+export async function validateSafeExternalUrl(
+  rawUrl: string
+): Promise<ExternalUrlValidationResult> {
+  const trimmed = String(rawUrl || "").trim();
+  if (!trimmed) {
+    return { ok: false, reason: "URL externa ausente." };
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, reason: "URL externa inválida." };
+  }
+
+  if (parsed.protocol !== "https:") {
+    return { ok: false, reason: "Protocolo não permitido. Utilize exclusivamente URLs HTTPS." };
+  }
+
+  if (parsed.username || parsed.password) {
+    return { ok: false, reason: "Credenciais embutidas na URL não são permitidas." };
+  }
+
+  if (parsed.port && parsed.port !== "443") {
+    return { ok: false, reason: "Porta não permitida. Apenas a porta padrão HTTPS (443) é aceita." };
+  }
+
+  const rawHost = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase().replace(/\.+$/, "");
+  if (!rawHost) {
+    return { ok: false, reason: "Hostname inválido na URL externa." };
+  }
+
+  if (
+    rawHost === "localhost" ||
+    rawHost.endsWith(".localhost") ||
+    rawHost.endsWith(".local") ||
+    rawHost.endsWith(".internal") ||
+    rawHost === "metadata" ||
+    rawHost === "metadata.google.internal" ||
+    rawHost === "instance-data"
+  ) {
+    return { ok: false, reason: "Destino local ou interno bloqueado por segurança." };
+  }
+
+  const literalIpVersion = net.isIP(rawHost);
+  if (literalIpVersion !== 0) {
+    if (isPrivateOrReservedIp(rawHost)) {
+      return { ok: false, reason: "Endereço IP privado ou reservado bloqueado por segurança." };
+    }
+    return { ok: true, url: parsed };
+  }
+
+  if (!rawHost.includes(".")) {
+    return { ok: false, reason: "Hostname interno ou incompleto bloqueado por segurança." };
+  }
+
+  let records: Array<{ address: string; family: number }>;
+  try {
+    records = await dns.lookup(rawHost, { all: true, verbatim: true });
+  } catch {
+    return { ok: false, reason: "Não foi possível resolver o domínio da URL externa." };
+  }
+
+  if (!Array.isArray(records) || records.length === 0) {
+    return { ok: false, reason: "Domínio da URL externa não retornou endereço válido." };
+  }
+
+  for (const rec of records) {
+    if (!rec?.address || isPrivateOrReservedIp(rec.address)) {
+      return { ok: false, reason: "O domínio informado resolve para um endereço IP privado ou reservado." };
+    }
+  }
+
+  return { ok: true, url: parsed };
+}
+
 async function fetchWithTimeout(
   url: string,
   options: RequestInit = {},
@@ -675,7 +915,7 @@ async function downloadAndValidateImageTechnical(
   imageUrl: string,
   rejectedHashes?: Set<string>
 ): Promise<{ ok: boolean; data?: DownloadedImageInfo; reason?: string }> {
-  if (!imageUrl || !/^https?:\/\//i.test(imageUrl)) {
+  if (!imageUrl) {
     return { ok: false, reason: "URL de imagem inválida" };
   }
   if (isPlaceholderImageUrl(imageUrl)) {
@@ -683,15 +923,52 @@ async function downloadAndValidateImageTechnical(
   }
 
   try {
-    const res = await fetchWithTimeout(
-      imageUrl,
-      {
-        headers: {
-          Accept: "image/jpeg,image/png,image/webp;q=0.9,*/*;q=0.1",
+    let currentUrl = imageUrl.trim();
+    let res: Response | null = null;
+
+    for (let redirectCount = 0; redirectCount <= MAX_EXTERNAL_IMAGE_REDIRECTS; redirectCount++) {
+      const safeCheck = await validateSafeExternalUrl(currentUrl);
+      if (!safeCheck.ok) {
+        return { ok: false, reason: safeCheck.reason };
+      }
+
+      const attemptRes = await fetchWithTimeout(
+        safeCheck.url.toString(),
+        {
+          redirect: "manual",
+          headers: {
+            Accept: "image/jpeg,image/png,image/webp;q=0.9,*/*;q=0.1",
+          },
         },
-      },
-      9000
-    );
+        9000
+      );
+
+      if ([301, 302, 303, 307, 308].includes(attemptRes.status)) {
+        if (redirectCount >= MAX_EXTERNAL_IMAGE_REDIRECTS) {
+          return {
+            ok: false,
+            reason: `Número máximo de redirecionamentos excedido (máx. ${MAX_EXTERNAL_IMAGE_REDIRECTS})`,
+          };
+        }
+        const location = attemptRes.headers.get("location");
+        if (!location) {
+          return { ok: false, reason: "Redirecionamento sem cabeçalho Location" };
+        }
+        try {
+          currentUrl = new URL(location, safeCheck.url).toString();
+        } catch {
+          return { ok: false, reason: "URL de redirecionamento inválida" };
+        }
+        continue;
+      }
+
+      res = attemptRes;
+      break;
+    }
+
+    if (!res) {
+      return { ok: false, reason: "Não foi possível completar o download seguro da imagem" };
+    }
 
     if (!res.ok) {
       return { ok: false, reason: `HTTP ${res.status} ao baixar imagem` };
@@ -1496,8 +1773,8 @@ async function collectAndRankCandidates(
   let hadVtexExactBeforeFilter = false;
 
   // Se o chamador passou uma URL externa explícita (ex: /api/products/save-external-image),
-  // ainda assim passa pelo funil técnico + lexical + Gemini Vision!
-  if (context.externalUrl && /^https?:\/\//i.test(context.externalUrl)) {
+  // ainda assim passa pela proteção anti-SSRF + funil técnico + lexical + Gemini Vision!
+  if (context.externalUrl && /^https:\/\//i.test(context.externalUrl.trim())) {
     allRaw.push({
       id: `ext_${crypto.createHash("md5").update(context.externalUrl).digest("hex").slice(0, 8)}`,
       url: context.externalUrl.trim(),
@@ -2811,16 +3088,17 @@ export async function approveSelectedEanCandidate(
   }
 ): Promise<EanImageResult> {
   const cleanUrl = String(params.candidateUrl || "").trim();
-  if (!cleanUrl || !/^https?:\/\//i.test(cleanUrl)) {
+  const safeCheck = await validateSafeExternalUrl(cleanUrl);
+  if (!safeCheck.ok) {
     return {
       success: false,
       status: "error",
-      reason: "URL do candidato inválida",
-      error: "URL do candidato inválida",
+      reason: safeCheck.reason,
+      error: safeCheck.reason,
     };
   }
 
-  const dl = await downloadAndValidateImageTechnical(cleanUrl);
+  const dl = await downloadAndValidateImageTechnical(safeCheck.url.toString());
   if (!dl.ok) {
     return {
       success: false,

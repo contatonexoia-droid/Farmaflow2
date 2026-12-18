@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { Copy, CheckCircle, KeyRound, Loader2, Download, MessageSquare } from 'lucide-react';
+import { supabase } from '../services/supabase';
 
 interface Tenant {
   id: string;
@@ -86,7 +87,14 @@ export const ActivationTokenManager: React.FC = () => {
       setFetching(true);
       const res = await fetch('/api/v1/resolve-tenant');
       if (!res.ok) {
-        const adminRes = await fetch('/api/v1/tenants/admin');
+        const headers: Record<string, string> = {};
+        try {
+          const { data: sessionData } = await supabase.auth.getSession();
+          if (sessionData?.session?.access_token) {
+            headers.Authorization = `Bearer ${sessionData.session.access_token}`;
+          }
+        } catch {}
+        const adminRes = await fetch('/api/v1/tenants/admin', { headers });
         if (adminRes.ok) {
           const data = await adminRes.json();
           if (data.data) {

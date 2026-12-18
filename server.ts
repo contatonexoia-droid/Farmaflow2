@@ -1,7 +1,7 @@
 import express from "express";
 import compression from "compression";
 import cors from "cors";
-import rateLimit from "express-rate-limit";
+import rateLimit, { ipKeyGenerator } from "express-rate-limit";
 import cron from "node-cron";
 import { createClient } from "@supabase/supabase-js";
 import fs from "fs";
@@ -143,6 +143,7 @@ import {
   approveSelectedEanCandidate,
   reportWrongProductImage,
   resolveVerifiedEanImagesBatch,
+  validateSafeExternalUrl,
 } from "./services/eanImageService.js";
 import {
   syncInovafarmaProductsToSupabase,
@@ -207,6 +208,8 @@ if (typeof process !== "undefined" && !process.env.NODE_TLS_REJECT_UNAUTHORIZED)
 }
 
 const app = express();
+// Confia no primeiro salto de proxy reverso (Easypanel/Nginx/Traefik) para req.ip real no express-rate-limit
+app.set("trust proxy", 1);
 const PORT =
   Number(process.env.PORT) && Number(process.env.PORT) !== Number(process.env.NGINX_PORT)
     ? Number(process.env.PORT)
@@ -245,24 +248,66 @@ app.use(
 );
 app.use(cors());
 
-// Parser dedicado com limite de 50mb para o webhook da Evolution API (mídias com webhookBase64: true)
+// Parsers dedicados com limites maiores APENAS para rotas que legitimamente recebem payloads grandes
 const CHAT_WEBHOOK_PATH = "/api/v1/chat/webhook";
 const isChatWebhookPath = (p: string): boolean =>
   p === CHAT_WEBHOOK_PATH || p.startsWith(`${CHAT_WEBHOOK_PATH}/`);
 
+const LARGE_50MB_EXACT_PATHS = new Set<string>([
+  "/api/super-admin/anvisa-cmed/import",
+  "/api/v1/integration",
+  "/api/v1/desktop-agent/sync",
+  "/api/desktop-agent/sync",
+  "/api/v1/products/sync-erp",
+  "/api/v1/agent/sync",
+  "/api/v1/sync",
+  "/api/sync",
+  "/api/v1/sync/inventory",
+  "/api/sync/inventory",
+  "/api/v1/desktop-agent/inventory",
+  "/api/v1/matrix/bulk-featured-products",
+]);
+
+const MEDIUM_25MB_EXACT_PATHS = new Set<string>([
+  "/api/v1/chat/send",
+  "/api/v1/stories/publish",
+  "/api/v1/stories/schedule",
+  "/api/checkout/orders",
+  "/api/orders",
+  "/api/v1/tenants/admin",
+]);
+
+const isLarge50mbJsonPath = (p: string): boolean =>
+  LARGE_50MB_EXACT_PATHS.has(p) ||
+  /^\/api\/v1\/tenants\/[^/]+\/products\/bulk$/.test(p) ||
+  /^\/api\/backups\/restore\/[^/]+$/.test(p);
+
+const isMedium25mbJsonPath = (p: string): boolean =>
+  MEDIUM_25MB_EXACT_PATHS.has(p) ||
+  /^\/api\/v1\/tenants\/[^/]+\/orders$/.test(p);
+
 app.use(CHAT_WEBHOOK_PATH, express.json({ limit: "50mb" }));
 app.use(CHAT_WEBHOOK_PATH, express.urlencoded({ limit: "50mb", extended: true }));
 
-// Parsers globais preservando integralmente o limite atual ("50mb") nas demais rotas da API
-const globalJsonParser = express.json({ limit: "50mb" });
-const globalUrlencodedParser = express.urlencoded({ limit: "50mb", extended: true });
+const large50mbJsonParser = express.json({ limit: "50mb" });
+const large50mbUrlencodedParser = express.urlencoded({ limit: "50mb", extended: true });
+const medium25mbJsonParser = express.json({ limit: "25mb" });
+const medium25mbUrlencodedParser = express.urlencoded({ limit: "25mb", extended: true });
+
+// Limite global endurecido (50mb -> 2mb) para todas as demais rotas JSON/urlencoded da API
+const globalJsonParser = express.json({ limit: "2mb" });
+const globalUrlencodedParser = express.urlencoded({ limit: "2mb", extended: true });
 
 app.use((req, res, next) => {
   if (isChatWebhookPath(req.path)) return next();
+  if (isLarge50mbJsonPath(req.path)) return large50mbJsonParser(req, res, next);
+  if (isMedium25mbJsonPath(req.path)) return medium25mbJsonParser(req, res, next);
   return globalJsonParser(req, res, next);
 });
 app.use((req, res, next) => {
   if (isChatWebhookPath(req.path)) return next();
+  if (isLarge50mbJsonPath(req.path)) return large50mbUrlencodedParser(req, res, next);
+  if (isMedium25mbJsonPath(req.path)) return medium25mbUrlencodedParser(req, res, next);
   return globalUrlencodedParser(req, res, next);
 });
 
@@ -280,6 +325,396 @@ app.use((err: any, req: express.Request, res: express.Response, next: express.Ne
     return res.status(413).json({ error: "Payload muito grande" });
   }
   return next(err);
+});
+
+// ============================================================================
+// BLINDAGEM FASE 2A: AUTENTICAÇÃO JWT + PAPEL/TENANT E RATE LIMIT SEGURO
+// ============================================================================
+const STRICT_SUPER_ADMIN_EMAILS = new Set(["contato.nexoia@gmail.com", "admin@drogaria.com"]);
+const STRICT_ADMIN_ROLES = new Set([
+  "admin",
+  "owner",
+  "gerente",
+  "matriz",
+  "admin_matriz",
+  "network_admin",
+  "super_admin",
+  "pharmacy_admin",
+  "master",
+]);
+const STRICT_RESTRICTED_NON_ADMIN_ROLES = new Set([
+  "chat_only",
+  "chat_agent",
+  "atendente_chat",
+  "atendente de chat",
+  "atendente",
+  "balconista",
+  "operador",
+  "vendedor",
+  "caixa",
+  "courier",
+  "entregador",
+  "delivery_manager",
+]);
+
+interface VerifiedAuthContext {
+  user: any;
+  userEmail: string;
+  metaRole: string;
+  metaTenantId: string;
+  tenantUserRows: Array<{ role?: string | null; tenant_id?: string | null; is_active?: boolean | null }>;
+  isSuperAdmin: boolean;
+}
+
+interface AuthJwtResult {
+  ok: boolean;
+  ctx?: VerifiedAuthContext;
+  status?: number;
+  error?: string;
+}
+
+interface TenantPermissionResult {
+  ok: boolean;
+  resolvedRole?: string;
+  status?: number;
+  error?: string;
+}
+
+async function authenticateSupabaseJwt(
+  req: express.Request
+): Promise<AuthJwtResult> {
+  try {
+    const authHeader = req.headers.authorization as string | undefined;
+    const token =
+      authHeader && authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+
+    if (!token || token === "undefined" || token === "null") {
+      return {
+        ok: false,
+        status: 401,
+        error: "Sessão ausente ou expirada. Faça login novamente.",
+      };
+    }
+
+    const {
+      data: { user },
+      error,
+    } = await supabaseAdmin.auth.getUser(token);
+    if (error || !user) {
+      return {
+        ok: false,
+        status: 401,
+        error: "Token de autenticação inválido ou expirado. Faça login novamente.",
+      };
+    }
+
+    const userEmail = String(user.email || "").toLowerCase().trim();
+    const metaRole = String(user.user_metadata?.role || user.app_metadata?.role || "")
+      .toLowerCase()
+      .trim();
+    const metaTenantId = String(
+      user.user_metadata?.tenant_id || user.user_metadata?.store_id || ""
+    ).trim();
+
+    let tenantUserRows: Array<{
+      role?: string | null;
+      tenant_id?: string | null;
+      is_active?: boolean | null;
+    }> = [];
+
+    try {
+      const { data: tuRows } = await supabaseAdmin
+        .from("tenant_users")
+        .select("role, tenant_id, is_active")
+        .or(`id.eq.${user.id},supabase_user_id.eq.${user.id}`);
+
+      if (Array.isArray(tuRows)) {
+        tenantUserRows = tuRows.filter((r: any) => r?.is_active !== false);
+      }
+    } catch {
+      // Continua usando metadados e tabela tenants se tenant_users não responder
+    }
+
+    const hasSuperAdminRow = tenantUserRows.some(
+      (r) => String(r.role || "").toLowerCase().trim() === "super_admin"
+    );
+
+    const isSuperAdmin = Boolean(
+      (userEmail && STRICT_SUPER_ADMIN_EMAILS.has(userEmail)) ||
+        metaRole === "super_admin" ||
+        String(user.app_metadata?.role || "").toLowerCase().trim() === "super_admin" ||
+        hasSuperAdminRow
+    );
+
+    return {
+      ok: true,
+      ctx: {
+        user,
+        userEmail,
+        metaRole,
+        metaTenantId,
+        tenantUserRows,
+        isSuperAdmin,
+      },
+    };
+  } catch (err: any) {
+    console.warn("[AuthJWT] Erro ao validar sessão:", err?.message || err);
+    return {
+      ok: false,
+      status: 401,
+      error: "Não foi possível validar sua sessão. Faça login novamente.",
+    };
+  }
+}
+
+async function verifyTenantPermission(
+  ctx: VerifiedAuthContext,
+  targetTenantId: string,
+  options: { requireAdminRole: boolean }
+): Promise<TenantPermissionResult> {
+  const cleanTargetId = String(targetTenantId || "").trim();
+  if (ctx.isSuperAdmin) {
+    return { ok: true, resolvedRole: "super_admin" };
+  }
+  if (!cleanTargetId) {
+    return {
+      ok: false,
+      status: 403,
+      error: "Acesso negado: loja (tenant) não informada ou acesso restrito ao Super Admin.",
+    };
+  }
+
+  const matchedTuRow = ctx.tenantUserRows.find(
+    (r) => String(r.tenant_id || "").trim() === cleanTargetId
+  );
+  const firstActiveTuRow = ctx.tenantUserRows[0];
+  const resolvedRole = String(
+    matchedTuRow?.role || ctx.metaRole || firstActiveTuRow?.role || ""
+  )
+    .toLowerCase()
+    .trim();
+
+  let belongsToTenant = Boolean(
+    matchedTuRow ||
+      (ctx.metaTenantId && ctx.metaTenantId === cleanTargetId) ||
+      ctx.user.id === cleanTargetId
+  );
+  let isTenantAdminEmail = false;
+
+  if (!belongsToTenant || (options.requireAdminRole && !STRICT_ADMIN_ROLES.has(resolvedRole))) {
+    try {
+      const { data: targetStore } = await supabaseAdmin
+        .from("tenants")
+        .select("id, admin_email, network_id")
+        .eq("id", cleanTargetId)
+        .maybeSingle();
+
+      if (targetStore) {
+        if (
+          targetStore.admin_email &&
+          ctx.userEmail &&
+          String(targetStore.admin_email).toLowerCase().trim() === ctx.userEmail
+        ) {
+          belongsToTenant = true;
+          isTenantAdminEmail = true;
+        } else if (!belongsToTenant) {
+          // Verifica acesso de Administrador de Matriz/Rede para filiais da mesma rede
+          const userLookupTenantId =
+            ctx.metaTenantId || String(firstActiveTuRow?.tenant_id || "").trim();
+          let userStore: any = null;
+          if (userLookupTenantId) {
+            const { data } = await supabaseAdmin
+              .from("tenants")
+              .select("id, is_network_master, network_id")
+              .eq("id", userLookupTenantId)
+              .maybeSingle();
+            userStore = data;
+          } else if (ctx.userEmail) {
+            const { data } = await supabaseAdmin
+              .from("tenants")
+              .select("id, is_network_master, network_id")
+              .eq("admin_email", ctx.userEmail)
+              .maybeSingle();
+            userStore = data;
+          }
+
+          const isMatrixRole = ["matriz", "admin_matriz", "network_admin", "owner", "master"].includes(
+            resolvedRole
+          );
+          if (
+            userStore &&
+            (userStore.is_network_master || isMatrixRole) &&
+            (targetStore.network_id === userStore.id ||
+              targetStore.id === userStore.id ||
+              (userStore.network_id && targetStore.network_id === userStore.network_id))
+          ) {
+            belongsToTenant = true;
+          }
+        }
+      }
+    } catch (err: any) {
+      console.warn("[AuthJWT] Erro ao verificar vínculo no tenant:", err?.message || err);
+    }
+  }
+
+  if (!belongsToTenant) {
+    return {
+      ok: false,
+      status: 403,
+      error: "Você não tem permissão para acessar os dados desta loja.",
+    };
+  }
+
+  if (options.requireAdminRole) {
+    const isAdmin =
+      isTenantAdminEmail ||
+      ctx.user.id === cleanTargetId ||
+      (resolvedRole ? STRICT_ADMIN_ROLES.has(resolvedRole) : true);
+    if (!isAdmin || (resolvedRole && STRICT_RESTRICTED_NON_ADMIN_ROLES.has(resolvedRole))) {
+      return {
+        ok: false,
+        status: 403,
+        error: "Acesso restrito a administradores e gerentes desta loja.",
+      };
+    }
+  }
+
+  return { ok: true, resolvedRole: resolvedRole || "admin" };
+}
+
+const requireStrictSuperAdmin = async (
+  req: any,
+  res: express.Response,
+  next: express.NextFunction
+) => {
+  const auth = await authenticateSupabaseJwt(req);
+  if (!auth.ok || !auth.ctx) {
+    return res.status(auth.status || 401).json({ error: auth.error || "Não autorizado." });
+  }
+  if (!auth.ctx.isSuperAdmin) {
+    return res.status(403).json({ error: "Acesso restrito ao Portal Super Admin." });
+  }
+  req.user = auth.ctx.user;
+  req.authCtx = auth.ctx;
+  return next();
+};
+
+const requireTenantMemberParam =
+  (paramName: string) =>
+  async (req: any, res: express.Response, next: express.NextFunction) => {
+    const auth = await authenticateSupabaseJwt(req);
+    if (!auth.ok || !auth.ctx) {
+      return res.status(auth.status || 401).json({ error: auth.error || "Não autorizado." });
+    }
+    const targetTenantId = String(req.params?.[paramName] || "").trim();
+    const perm = await verifyTenantPermission(auth.ctx, targetTenantId, {
+      requireAdminRole: false,
+    });
+    if (!perm.ok) {
+      return res.status(perm.status || 403).json({ error: perm.error || "Acesso negado." });
+    }
+    req.user = auth.ctx.user;
+    req.authCtx = auth.ctx;
+    req.resolvedTenantId = targetTenantId;
+    return next();
+  };
+
+const requireTenantAdminForProductEan = async (
+  req: any,
+  res: express.Response,
+  next: express.NextFunction
+) => {
+  const auth = await authenticateSupabaseJwt(req);
+  if (!auth.ok || !auth.ctx) {
+    return res.status(auth.status || 401).json({ success: false, error: auth.error || "Não autorizado." });
+  }
+
+  let targetTenantId = String(
+    req.body?.tenantId ||
+      req.body?.tenant_id ||
+      req.query?.tenantId ||
+      req.query?.tenant_id ||
+      req.headers["x-tenant-id"] ||
+      ""
+  ).trim();
+
+  // Caso apenas productId seja enviado, resolve o tenant dono do produto diretamente no banco
+  if (!targetTenantId && req.body?.productId) {
+    try {
+      const { data: prod } = await supabaseAdmin
+        .from("products")
+        .select("tenant_id")
+        .eq("id", String(req.body.productId).trim())
+        .maybeSingle();
+      if (prod?.tenant_id) {
+        targetTenantId = String(prod.tenant_id).trim();
+      }
+    } catch {
+      // Ignora erro de lookup — seguirá para verificação estrita
+    }
+  }
+
+  if (!targetTenantId) {
+    if (!auth.ctx.isSuperAdmin) {
+      return res.status(403).json({
+        success: false,
+        error: "Parâmetro 'tenantId' é obrigatório ou operação restrita ao Super Admin.",
+      });
+    }
+  } else {
+    const perm = await verifyTenantPermission(auth.ctx, targetTenantId, {
+      requireAdminRole: true,
+    });
+    if (!perm.ok) {
+      return res.status(perm.status || 403).json({ success: false, error: perm.error || "Acesso negado." });
+    }
+  }
+
+  req.user = auth.ctx.user;
+  req.authCtx = auth.ctx;
+  req.resolvedTenantId = targetTenantId || undefined;
+  return next();
+};
+
+const userOrIpRateLimitKey = (req: any): string => {
+  const uid = req?.user?.id ? String(req.user.id).trim() : "";
+  if (uid) return `user:${uid}`;
+  return ipKeyGenerator(req.ip || "0.0.0.0");
+};
+
+// Rate limiters seguros para rotas caras (compatíveis com trust proxy = 1 atrás do Easypanel)
+const aiRoutesLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: userOrIpRateLimitKey,
+  message: {
+    error: "Limite de requisições de IA atingido (máx. 30/min). Aguarde alguns segundos e tente novamente.",
+  },
+});
+
+const eanImagesLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: userOrIpRateLimitKey,
+  message: {
+    success: false,
+    error: "Limite de requisições de imagens EAN atingido (máx. 20/min). Aguarde alguns segundos.",
+  },
+});
+
+const publicOrderCreationLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    success: false,
+    error: "Muitas tentativas de criação de pedido em sequência. Aguarde um instante e tente novamente.",
+  },
 });
 
 // ============================================================================
@@ -637,8 +1072,8 @@ app.get("/api/v1/queue/stats", async (req, res) => {
   res.json(webhookQueue.getStats());
 });
 
-// Admin endpoints for bypassing RLS
-app.get("/api/v1/tenants/:id/orders", async (req, res) => {
+// Admin endpoints for bypassing RLS (autenticação JWT + validação de pertença ao tenant :id ou Super Admin)
+app.get("/api/v1/tenants/:id/orders", requireTenantMemberParam("id"), async (req, res) => {
   try {
     const id = req.params.id;
     const requestedLimit = Number(req.query.limit);
@@ -1440,6 +1875,11 @@ app.patch("/api/v1/tenants/:id/orders/:orderId/pix-mode", async (req, res) => {
 
 app.delete("/api/v1/orders/admin/:orderId", async (req, res) => {
   try {
+    const auth = await authenticateSupabaseJwt(req);
+    if (!auth.ok || !auth.ctx) {
+      return res.status(auth.status || 401).json({ error: auth.error || "Não autorizado." });
+    }
+
     const orderId = String(req.params.orderId || "").trim();
     if (!orderId || orderId.length > 120) {
       return res.status(400).json({ error: "invalid_order_id", message: "ID do pedido inválido." });
@@ -1453,7 +1893,18 @@ app.delete("/api/v1/orders/admin/:orderId", async (req, res) => {
 
     if (fetchError) throw fetchError;
 
-    if (existingOrder && isOrderLockedDelivered(existingOrder)) {
+    if (!existingOrder) {
+      return res.status(404).json({ error: "order_not_found", message: "Pedido não encontrado." });
+    }
+
+    const perm = await verifyTenantPermission(auth.ctx, String(existingOrder.tenant_id || ""), {
+      requireAdminRole: true,
+    });
+    if (!perm.ok) {
+      return res.status(perm.status || 403).json({ error: perm.error || "Acesso negado." });
+    }
+
+    if (isOrderLockedDelivered(existingOrder)) {
       return res.status(409).json({
         error: ORDER_LOCKED_DELIVERED_ERROR,
         message: ORDER_LOCKED_DELIVERED_DELETE_MESSAGE,
@@ -1472,7 +1923,7 @@ app.delete("/api/v1/orders/admin/:orderId", async (req, res) => {
   }
 });
 
-app.get("/api/v1/tenants/admin", async (req, res) => {
+app.get("/api/v1/tenants/admin", requireStrictSuperAdmin, async (req, res) => {
   try {
     res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
     const { data, error } = await supabaseAdmin.from("tenants").select("*");
@@ -8320,7 +8771,7 @@ app.get("/api/products/export", checkTenantAccess, handleProductsExport);
 // ==============================================================================
 // SINCRONIZAÇÃO E ENRIQUECIMENTO DE FOTOS POR CÓDIGO DE BARRAS (EAN)
 // ==============================================================================
-app.post("/api/products/sync-ean-images", async (req, res) => {
+app.post("/api/products/sync-ean-images", requireTenantAdminForProductEan, eanImagesLimiter, async (req, res) => {
   try {
     const {
       productId,
@@ -8337,6 +8788,16 @@ app.post("/api/products/sync-ean-images", async (req, res) => {
       drugType,
       forceRefresh,
     } = req.body || {};
+
+    if (externalImageUrl) {
+      const safeCheck = await validateSafeExternalUrl(String(externalImageUrl));
+      if (!safeCheck.ok) {
+        return res.status(400).json({
+          success: false,
+          error: safeCheck.reason,
+        });
+      }
+    }
 
     // 1. Sincronização de um único produto ou validação/persistência de URL externa
     if (productId || ean || externalImageUrl) {
@@ -8417,7 +8878,7 @@ app.post("/api/products/sync-ean-images", async (req, res) => {
   }
 });
 
-app.post("/api/products/search-ean-image", async (req, res) => {
+app.post("/api/products/search-ean-image", requireTenantAdminForProductEan, eanImagesLimiter, async (req, res) => {
   try {
     const {
       ean,
@@ -8438,6 +8899,16 @@ app.post("/api/products/search-ean-image", async (req, res) => {
         status: "invalid_ean",
         error: "Parâmetro 'ean' é obrigatório.",
       });
+    }
+
+    if (externalImageUrl) {
+      const safeCheck = await validateSafeExternalUrl(String(externalImageUrl));
+      if (!safeCheck.ok) {
+        return res.status(400).json({
+          success: false,
+          error: safeCheck.reason,
+        });
+      }
     }
 
     const result = await fetchAndStoreProductImageByEan(
@@ -8466,8 +8937,8 @@ app.post("/api/products/search-ean-image", async (req, res) => {
   }
 });
 
-// Endpoint para validar e persistir URL externa (exige GTIN válido + filtros técnicos/lexicais + Gemini Vision >= 80)
-app.post("/api/products/save-external-image", async (req, res) => {
+// Endpoint para validar e persistir URL externa (exige auth admin + proteção anti-SSRF + GTIN + Vision >= 80)
+app.post("/api/products/save-external-image", requireTenantAdminForProductEan, eanImagesLimiter, async (req, res) => {
   try {
     const {
       ean,
@@ -8487,12 +8958,20 @@ app.post("/api/products/save-external-image", async (req, res) => {
       });
     }
 
+    const safeUrlCheck = await validateSafeExternalUrl(String(imageUrl));
+    if (!safeUrlCheck.ok) {
+      return res.status(400).json({
+        success: false,
+        error: safeUrlCheck.reason,
+      });
+    }
+
     const result = await fetchAndStoreProductImageByEan(
       supabaseAdmin,
       ean,
       tenantId,
       productId,
-      imageUrl,
+      safeUrlCheck.url.toString(),
       productName,
       {
         manufacturer,
@@ -8512,7 +8991,7 @@ app.post("/api/products/save-external-image", async (req, res) => {
 });
 
 // Endpoint "Foto errada / Refazer busca": remove foto do produto, invalida e bloqueia no cache EAN, e retorna até 3 candidatos novos
-app.post("/api/products/report-wrong-image", async (req, res) => {
+app.post("/api/products/report-wrong-image", requireTenantAdminForProductEan, eanImagesLimiter, async (req, res) => {
   try {
     const {
       tenantId,
@@ -8556,7 +9035,7 @@ app.post("/api/products/report-wrong-image", async (req, res) => {
 });
 
 // Endpoint para listar até 3 candidatos validados visualmente para escolha em 1 clique (sem auto-salvar)
-app.post("/api/products/ean-image-candidates", async (req, res) => {
+app.post("/api/products/ean-image-candidates", requireTenantAdminForProductEan, eanImagesLimiter, async (req, res) => {
   try {
     const { ean, productName, manufacturer, presentation, drugType } = req.body || {};
     if (!ean) {
@@ -8586,7 +9065,7 @@ app.post("/api/products/ean-image-candidates", async (req, res) => {
 });
 
 // Endpoint para aprovar manualmente 1 candidato escolhido pelo gestor e gravar no Supabase Storage como verificado
-app.post("/api/products/approve-ean-image", async (req, res) => {
+app.post("/api/products/approve-ean-image", requireTenantAdminForProductEan, eanImagesLimiter, async (req, res) => {
   try {
     const { tenantId, productId, ean, candidateUrl, source } = req.body || {};
     if (!tenantId || !candidateUrl) {
@@ -8596,11 +9075,19 @@ app.post("/api/products/approve-ean-image", async (req, res) => {
       });
     }
 
+    const safeUrlCheck = await validateSafeExternalUrl(String(candidateUrl));
+    if (!safeUrlCheck.ok) {
+      return res.status(400).json({
+        success: false,
+        error: safeUrlCheck.reason,
+      });
+    }
+
     const result = await approveSelectedEanCandidate(supabaseAdmin, {
       tenantId,
       productId,
       ean,
-      candidateUrl,
+      candidateUrl: safeUrlCheck.url.toString(),
       source,
     });
 
@@ -8615,7 +9102,7 @@ app.post("/api/products/approve-ean-image", async (req, res) => {
 });
 
 // Endpoint para limpar imagens inválidas (banners Meli+, ícones gavel/flaticon e genéricos sobrescritos)
-app.post("/api/products/cleanup-corrupted-images", async (req, res) => {
+app.post("/api/products/cleanup-corrupted-images", requireTenantAdminForProductEan, eanImagesLimiter, async (req, res) => {
   try {
     const tenantId = (req.body?.tenantId || req.body?.tenant_id || req.query?.tenantId || "").toString().trim() || undefined;
     const summary = await cleanupCorruptedEanImages(supabaseAdmin, tenantId);
@@ -8636,6 +9123,7 @@ app.post("/api/products/cleanup-corrupted-images", async (req, res) => {
  */
 app.post(
   ["/api/v1/products/auto-categorize", "/api/products/auto-categorize"],
+  aiRoutesLimiter,
   async (req, res) => {
     try {
       const tenantId = String(
@@ -15170,7 +15658,7 @@ const isMissingOptionalOrderColumnErrorServer = (error: any): boolean => {
 };
 
 // Criação de pedido via checkout com resolução server-side segura de dados mascarados (LGPD)
-app.post(["/api/checkout/orders", "/api/orders"], async (req, res) => {
+app.post(["/api/checkout/orders", "/api/orders"], publicOrderCreationLimiter, async (req, res) => {
   try {
     const { tenantId, order, deliveryFee: incomingDeliveryFee, itemLineTotals } = req.body || {};
     if (!tenantId || !order || !order.id || !order.customer) {
@@ -32266,7 +32754,7 @@ app.patch("/api/v1/tenants/:tenantId/prescriptions/:id/status", checkTenantAcces
 // ==========================================
 
 // Endpoint do Assistente de IA para Atendentes (Copilot de Redação no Chat)
-app.post(["/api/v1/chat/ai-copilot", "/api/v1/ai/copilot"], async (req, res) => {
+app.post(["/api/v1/chat/ai-copilot", "/api/v1/ai/copilot"], aiRoutesLimiter, async (req, res) => {
   try {
     const { tenantId, action, text, customInstruction } = req.body;
     if (!tenantId) {
@@ -32292,7 +32780,7 @@ app.post(["/api/v1/chat/ai-copilot", "/api/v1/ai/copilot"], async (req, res) => 
 });
 
 // Endpoint para testar o agente no playground / simulador de configurações
-app.post("/api/v1/ai/agent/test", async (req, res) => {
+app.post("/api/v1/ai/agent/test", aiRoutesLimiter, async (req, res) => {
   try {
     const { tenantId, message, history, configOverride } = req.body;
     if (!tenantId || !message) {
@@ -32315,7 +32803,7 @@ app.post("/api/v1/ai/agent/test", async (req, res) => {
 });
 
 // Endpoint público/atendimento para responder mensagens de clientes
-app.post("/api/v1/ai/agent/chat", async (req, res) => {
+app.post("/api/v1/ai/agent/chat", aiRoutesLimiter, async (req, res) => {
   try {
     const { tenantId, message, history } = req.body;
     if (!tenantId || !message) {
@@ -32525,7 +33013,7 @@ app.get(
 );
 
 // Enriquecimento individual de produto com IA (Server-Side)
-app.post(["/api/ai/enrich-product", "/api/v1/ai/enrich-product"], requireProductAiAuth, async (req: any, res) => {
+app.post(["/api/ai/enrich-product", "/api/v1/ai/enrich-product"], requireProductAiAuth, aiRoutesLimiter, async (req: any, res) => {
   try {
     const {
       id,
@@ -32630,6 +33118,7 @@ app.get(
 app.post(
   ["/api/ai/enrich-pass0", "/api/v1/ai/enrich-pass0"],
   requireProductAiAuth,
+  aiRoutesLimiter,
   async (req: any, res) => {
     try {
       const {
@@ -32691,6 +33180,7 @@ app.post(
     "/api/v1/ai/enrich-products-batch",
   ],
   requireProductAiAuth,
+  aiRoutesLimiter,
   async (req: any, res) => {
     try {
       const {
@@ -32760,6 +33250,7 @@ app.post(
 app.post(
   ["/api/ai/hydrate-by-ean", "/api/v1/ai/hydrate-by-ean"],
   requireProductAiAuth,
+  aiRoutesLimiter,
   async (req: any, res) => {
     try {
       const resolvedTenantId = String(
@@ -32813,6 +33304,7 @@ app.get(
 app.post(
   ["/api/ai/categorize-pass0", "/api/v1/ai/categorize-pass0"],
   requireProductAiAuth,
+  aiRoutesLimiter,
   async (req: any, res) => {
     try {
       const { products, tenantId, departments, persist, onlyDeterministic } = req.body || {};
@@ -32862,6 +33354,7 @@ app.post(
 app.post(
   ["/api/ai/categorize-batch", "/api/v1/ai/categorize-batch"],
   requireProductAiAuth,
+  aiRoutesLimiter,
   async (req: any, res) => {
     try {
       const { products, tenantId, departments, persist, aiEnginePreference } = req.body || {};
@@ -33642,7 +34135,7 @@ app.post(
 );
 
 // Geração de imagem de produto com IA (Server-Side)
-app.post(["/api/ai/generate-product-image", "/api/v1/ai/generate-product-image"], requireProductAiAuth, async (req: any, res) => {
+app.post(["/api/ai/generate-product-image", "/api/v1/ai/generate-product-image"], requireProductAiAuth, aiRoutesLimiter, async (req: any, res) => {
   try {
     const { name } = req.body || {};
     if (!name || typeof name !== "string" || !name.trim()) {
