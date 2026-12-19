@@ -3677,21 +3677,23 @@ const App: React.FC = () => {
   const handleUpdateProducts = async (newProducts: Product[]) => {
     if (!currentTenant) return;
     try {
+      const savedFromDb = await saveProductsByTenant(currentTenant.id, newProducts, {
+        manualEdit: newProducts.length <= 5,
+      });
+      const authoritativeProducts =
+        Array.isArray(savedFromDb) && savedFromDb.length > 0 ? savedFromDb : newProducts;
+
       setProducts((prev) => {
         const updated = [...prev];
-        newProducts.forEach((newItem) => {
-          const idx = updated.findIndex((p) => p.id === newItem.id);
-          if (idx > -1) updated[idx] = newItem;
-          else updated.push(newItem);
+        authoritativeProducts.forEach((savedItem) => {
+          const idx = updated.findIndex((p) => p.id === savedItem.id);
+          if (idx > -1) updated[idx] = { ...updated[idx], ...savedItem };
+          else updated.push(savedItem);
         });
         return updated;
       });
-
-      await saveProductsByTenant(currentTenant.id, newProducts);
     } catch (error: any) {
       console.error("Erro ao salvar produtos:", error);
-      const reverted = await getProductsByTenant(currentTenant.id);
-      setProducts(reverted);
       throw error;
     }
   };

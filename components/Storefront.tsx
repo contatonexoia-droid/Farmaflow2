@@ -1913,9 +1913,14 @@ const StorefrontComponent: React.FC<StorefrontProps> = ({
   const initialPromoCheck = useRef(false);
 
   const activePromoIdsStr = activePromotions.map((p) => p.id).join(",");
+  const cacheEpochRef = useRef<{ products: Product[]; promos: string; depts: any }>({
+    products,
+    promos: activePromoIdsStr,
+    depts: tenant.departments,
+  });
   useEffect(() => {
     searchCache.current = {};
-  }, [activePromoIdsStr, products]);
+  }, [activePromoIdsStr, products, tenant.departments]);
 
   useEffect(() => {
     const handleToggleDrawer = () => setIsDrawerOpen((prev) => !prev);
@@ -2393,12 +2398,22 @@ const StorefrontComponent: React.FC<StorefrontProps> = ({
     [categoryDeptMap, tenant.departments]
   );
 
+  // Respeita o departamento explicitamente salvo no produto antes do fallback por categoria
+  const getProductDept = useCallback(
+    (p: Product) => {
+      const explicitDept = String((p as any)?.department || "").trim();
+      if (explicitDept) return explicitDept;
+      return getFastDept(p.category);
+    },
+    [getFastDept]
+  );
+
   // Index products by department for O(1) instant filtering
   const productsByDept = useMemo(() => {
     const map = new Map<string, Product[]>();
     for (const p of validStoreProducts) {
       if (!isValidStoreProduct(p)) continue;
-      const dept = getFastDept(p.category);
+      const dept = getProductDept(p);
       let list = map.get(dept);
       if (!list) {
         list = [];
@@ -2407,17 +2422,17 @@ const StorefrontComponent: React.FC<StorefrontProps> = ({
       list.push(p);
     }
     return map;
-  }, [validStoreProducts, getFastDept]);
+  }, [validStoreProducts, getProductDept]);
 
   const deptsWithPromos = useMemo(() => {
     const set = new Set<string>();
     for (const p of validStoreProducts) {
       if (p.promotionType && p.promotionType !== "NONE") {
-        set.add(getFastDept(p.category));
+        set.add(getProductDept(p));
       }
     }
     return set;
-  }, [validStoreProducts, getFastDept]);
+  }, [validStoreProducts, getProductDept]);
 
   const departments = useMemo(() => {
     const sortedDepts = Array.from(productsByDept.keys()).sort((a, b) => {
@@ -2435,7 +2450,7 @@ const StorefrontComponent: React.FC<StorefrontProps> = ({
     const map = new Map<string, string[]>();
     for (const p of validStoreProducts) {
       if (!p.category) continue;
-      const d = getFastDept(p.category);
+      const d = getProductDept(p);
       if (!map.has(d)) {
         map.set(d, []);
       }
@@ -2449,7 +2464,7 @@ const StorefrontComponent: React.FC<StorefrontProps> = ({
       sortedMap.set(dept, cats.sort());
     });
     return sortedMap;
-  }, [validStoreProducts, getFastDept]);
+  }, [validStoreProducts, getProductDept]);
 
   const subCategories = useMemo(() => {
     if (selectedDepartment === "Todos") return [];
@@ -2558,6 +2573,21 @@ const StorefrontComponent: React.FC<StorefrontProps> = ({
   const filteredProducts = useMemo<Product[]>(() => {
     const term = normalizeStr(debouncedSearchTerm);
     const activePromoIds = activePromotions.map((p) => p.id).join(",");
+
+    // Invalida cache sincronamente antes da leitura quando products, promoções ou departamentos mudam
+    if (
+      cacheEpochRef.current.products !== products ||
+      cacheEpochRef.current.promos !== activePromoIds ||
+      cacheEpochRef.current.depts !== tenant.departments
+    ) {
+      searchCache.current = {};
+      cacheEpochRef.current = {
+        products,
+        promos: activePromoIds,
+        depts: tenant.departments,
+      };
+    }
+
     const cacheKey = `${term}_${selectedDepartment}_${selectedCategory}_${selectedPromotion?.id || "none"}_${activeCouponFilter?.id || "none"}_${activePromoIds}_${searchFallback ? "fallback" : "nofallback"}`;
 
     if (searchCache.current[cacheKey]) {
@@ -2747,7 +2777,7 @@ const StorefrontComponent: React.FC<StorefrontProps> = ({
         // 3. Department and Category filter checks (fail fast using Cached O(1) lookup)
         const matchesDepartment =
           selectedDepartment === "Todos" ||
-          getFastDept(p.category) === selectedDepartment;
+          getProductDept(p) === selectedDepartment;
         if (!matchesDepartment) return null;
 
         const matchesCategory =
@@ -3095,7 +3125,8 @@ const StorefrontComponent: React.FC<StorefrontProps> = ({
     activeCouponFilter,
     isProductInRule,
     productsByDept,
-    getFastDept,
+    getProductDept,
+    tenant.departments,
     searchFallback,
     searchIndexedMap,
   ]);

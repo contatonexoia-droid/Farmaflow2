@@ -1243,17 +1243,12 @@ export const deleteTenant = async (id: string) => {
 export const mapDbProductToApp = (p: any): Product => {
   const rawCategory = String(p.category || "").trim();
   const normCategory = rawCategory.toLowerCase();
+  // Nunca sobrescreve categorias oficiais válidas (ex.: Conveniência, Produtos para o Dia a Dia, Alimentos e Bebidas, Snacks, Outros Medicamentos)
   const shouldReclassify =
     !rawCategory ||
     normCategory === "geral" ||
     normCategory === "outros" ||
-    normCategory === "outros medicamentos" ||
-    normCategory === "diversos" ||
-    normCategory === "snacks" ||
-    normCategory === "produtos para o dia a dia" ||
-    normCategory === "alimentos e bebidas" ||
-    normCategory === "conveniencia" ||
-    normCategory === "conveniência";
+    normCategory === "diversos";
 
   const resolvedCategory = shouldReclassify
     ? classifyProductTaxonomy({
@@ -1264,6 +1259,8 @@ export const mapDbProductToApp = (p: any): Product => {
         drugType: p.drug_type || p.drugtype || "",
       }).subcategory || "Outros Medicamentos"
     : rawCategory;
+
+  const rawDepartment = typeof p.department === "string" ? p.department.trim() : "";
 
   const rawSalePrice = Number(p.price ?? p.preco_venda) || 0;
   const rawOriginalPrice = Number(p.original_price ?? p.originalprice ?? p.preco_original ?? p.pmc) || 0;
@@ -1286,6 +1283,7 @@ export const mapDbProductToApp = (p: any): Product => {
     price: resolvedPrice,
     stock: Number(p.stock) || 0,
     category: resolvedCategory,
+    ...(rawDepartment ? ({ department: rawDepartment } as any) : {}),
     groupingSlug: p.grouping_slug || p.groupingslug || "",
     variantAttribute: p.variant_attribute || p.variantattribute || "",
     image: p.image,
@@ -1718,12 +1716,14 @@ export const getAllProducts = async (): Promise<Product[]> => {
 export const saveProductsByTenant = async (
   tenantId: string,
   products: Product[],
-) => {
+  options?: { manualEdit?: boolean },
+): Promise<Product[]> => {
   if (!isSupabaseConfigured()) throw new Error("CONFIG_MISSING");
   try {
     const uniqueProductsMap = new Map<string, Product>();
     products.forEach((p) => uniqueProductsMap.set(p.id, p));
     const uniqueProducts = Array.from(uniqueProductsMap.values());
+    const isManualEdit = Boolean(options?.manualEdit);
 
     const currentByBarcode = new Map<string, string>();
 
@@ -1746,6 +1746,8 @@ export const saveProductsByTenant = async (
       }
     }
 
+    const requestedDepartmentById = new Map<string, string>();
+
     const dbProducts = uniqueProducts.map((p) => {
       const barcode = p.barcode ? p.barcode.trim() : null;
       const internalCode = p.internalCode ? p.internalCode.trim() : null;
@@ -1754,6 +1756,11 @@ export const saveProductsByTenant = async (
       if (barcode && currentByBarcode.has(barcode.toLowerCase())) {
         existingId = currentByBarcode.get(barcode.toLowerCase())!;
         p.id = existingId;
+      }
+
+      const explicitDepartment = String((p as any).department || "").trim();
+      if (explicitDepartment && existingId) {
+        requestedDepartmentById.set(existingId, explicitDepartment);
       }
 
       // Conversão e tratamento estrito de promotional_price:
@@ -1793,6 +1800,7 @@ export const saveProductsByTenant = async (
         promotional_price: validPromotionalPrice,
         stock: Number(p.stock) || 0,
         category: p.category || "Geral",
+        ...(explicitDepartment ? { department: explicitDepartment } : {}),
         grouping_slug: p.groupingSlug || "",
         variant_attribute: p.variantAttribute || "",
         manufacturer: p.manufacturer || "Outros",
@@ -1815,50 +1823,98 @@ export const saveProductsByTenant = async (
       };
     });
 
-    // Use the backend API to bypass RLS issues for product updates in safe chunks
+    // Usa o backend com supabaseAdmin e Bearer token válido (evita bloqueio de RLS e garante validação real)
+    const persistedProducts: Product[] = [];
     const BATCH_SIZE = 250;
     for (let i = 0; i < dbProducts.length; i += BATCH_SIZE) {
       const batch = dbProducts.slice(i, i + BATCH_SIZE);
-      await retryRequest(async () => {
-        const token = (await supabase.auth.getSession()).data.session?.access_token;
-        const res = await fetch(`/api/v1/tenants/${tenantId}/products/bulk`, {
+      const batchSaved = await retryRequest(async () => {
+        let headers = await getAuthHeaders(tenantId);
+        let res = await fetch(`/api/v1/tenants/${encodeURIComponent(tenantId)}/products/bulk`, {
           method: "PUT",
-          headers: {
-            "Content-Type": "application/json",
-            ...(token ? { Authorization: `Bearer ${token}` } : {}),
-          },
-          body: JSON.stringify({ products: batch }),
+          headers,
+          body: JSON.stringify({ products: batch, manualEdit: isManualEdit }),
         });
+
+        // Se o token expirou, tenta renovar a sessão Supabase 1x e reenvia com Bearer atualizado
+        if (res.status === 401) {
+          try {
+            await supabase.auth.refreshSession();
+          } catch (_) {}
+          headers = await getAuthHeaders(tenantId);
+          res = await fetch(`/api/v1/tenants/${encodeURIComponent(tenantId)}/products/bulk`, {
+            method: "PUT",
+            headers,
+            body: JSON.stringify({ products: batch, manualEdit: isManualEdit }),
+          });
+        }
+
+        const data = await res.json().catch(() => ({} as any));
 
         if (!res.ok) {
-          const err = await res.json().catch(() => ({}));
-          throw new Error(err.error || "Falha ao salvar produtos no servidor.");
+          throw new Error(data?.error || "Falha ao salvar produtos no servidor.");
         }
+
+        if (batch.length > 0 && Number(data?.savedCount || 0) === 0) {
+          throw new Error(
+            data?.failedDetails?.[0]?.reason ||
+              data?.error ||
+              "Nenhuma linha foi atualizada no banco de dados. Verifique suas permissões e os dados do produto."
+          );
+        }
+
+        if (isManualEdit && Number(data?.failedCount || 0) > 0) {
+          throw new Error(
+            data?.failedDetails?.[0]?.reason ||
+              data?.error ||
+              "Não foi possível persistir o produto no banco de dados."
+          );
+        }
+
+        const rawSavedRows: any[] = Array.isArray(data?.savedProducts) ? data.savedProducts : [];
+        return rawSavedRows.map((row) => {
+          const mapped = mapDbProductToApp(row);
+          const reqDept = requestedDepartmentById.get(mapped.id);
+          if (reqDept && !(mapped as any).department) {
+            return { ...mapped, department: reqDept } as Product;
+          }
+          return mapped;
+        });
       });
+
+      if (Array.isArray(batchSaved) && batchSaved.length > 0) {
+        persistedProducts.push(...batchSaved);
+      }
     }
 
-    // Sincronização e Invalidação Imediata do Cache IndexedDB / Localforage
-    try {
-      const cacheKey = `products_${tenantId}`;
-      const cached = await localforage.getItem<Product[]>(cacheKey);
-      if (cached && Array.isArray(cached)) {
-        const updatedCache = [...cached];
-        uniqueProducts.forEach((item) => {
-          const idx = updatedCache.findIndex((p) => p.id === item.id);
-          if (idx > -1) {
-            updatedCache[idx] = { ...updatedCache[idx], ...item };
-          } else {
-            updatedCache.push(item);
-          }
-        });
-        await localforage.setItem(cacheKey, updatedCache);
-      } else {
+    const finalSyncedProducts = persistedProducts.length > 0 ? persistedProducts : uniqueProducts;
+
+    // Sincronização imediata dos dois caches locais (vitrine e admin) com os dados reais do banco
+    const cacheKeys = [`products_${tenantId}`, `products_${tenantId}_admin`];
+    for (const cacheKey of cacheKeys) {
+      try {
+        const cached = await localforage.getItem<Product[]>(cacheKey);
+        if (cached && Array.isArray(cached)) {
+          const updatedCache = [...cached];
+          finalSyncedProducts.forEach((item) => {
+            const idx = updatedCache.findIndex((p) => p.id === item.id);
+            if (idx > -1) {
+              updatedCache[idx] = { ...updatedCache[idx], ...item };
+            } else {
+              updatedCache.push(item);
+            }
+          });
+          await localforage.setItem(cacheKey, updatedCache);
+        } else if (cacheKey === `products_${tenantId}`) {
+          await clearProductsCache(tenantId);
+        }
+      } catch (cacheErr) {
+        console.warn("Aviso ao atualizar cache local:", cacheErr);
         await clearProductsCache(tenantId);
       }
-    } catch (cacheErr) {
-      console.warn("Aviso ao atualizar cache local:", cacheErr);
-      await clearProductsCache(tenantId);
     }
+
+    return finalSyncedProducts;
   } catch (e: any) {
     handleNetworkError(e, "Salvar Produtos");
     throw e;

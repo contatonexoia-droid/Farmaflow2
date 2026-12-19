@@ -754,6 +754,7 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
   
   const [editingProduct, setEditingProduct] = useState<Partial<Product> | null>(null);
   const [isSavingProduct, setIsSavingProduct] = useState(false);
+  const [saveProductError, setSaveProductError] = useState<string | null>(null);
   const [selectedDeptForEdit, setSelectedDeptForEdit] = useState<string>('Outros');
   const [selectedProducts, setSelectedProducts] = useState<Set<string>>(new Set());
   const [isManagingLabLogos, setIsManagingLabLogos] = useState(false);
@@ -1205,7 +1206,8 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
     const filtered = baseProducts.filter(p => {
       let matchesDepartment = true;
       if (filterDepartment !== 'Todos') {
-          const prodDept = getDepartmentForCategory(p.category, tenant.departments);
+          const explicitDept = String((p as any).department || '').trim();
+          const prodDept = explicitDept || getDepartmentForCategory(p.category, tenant.departments);
           matchesDepartment = prodDept === filterDepartment;
       }
       
@@ -1286,10 +1288,15 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
   }, [products, physicalSaleSearch]);
 
   const handleEditProduct = (product: Product) => {
+      setSaveProductError(null);
       setCustomCategoryMode(false);
       setCustomDrugTypeMode(false);
       setCustomManufacturerMode(false);
-      setSelectedDeptForEdit(getDepartmentForCategory(product.category, tenant.departments));
+      const explicitDept = String((product as any).department || '').trim();
+      const initialDept = explicitDept && (OFFICIAL_DEPARTMENTS as readonly string[]).includes(explicitDept)
+        ? explicitDept
+        : getDepartmentForCategory(product.category, tenant.departments);
+      setSelectedDeptForEdit(initialDept);
       const rawPromo = product.promotionalPrice !== undefined && product.promotionalPrice !== null
         ? product.promotionalPrice
         : ((product as any).promotional_price !== undefined && (product as any).promotional_price !== null ? (product as any).promotional_price : undefined);
@@ -1444,6 +1451,7 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
         return;
     }
 
+    setSaveProductError(null);
     setIsSavingProduct(true);
     try {
       let finalImage = editingProduct.image;
@@ -1467,6 +1475,11 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
       const numPromo = rawPromo !== '' && rawPromo !== null && rawPromo !== undefined ? Number(rawPromo) : NaN;
       const validPromoPrice = !isNaN(numPromo) && numPromo > 0 ? numPromo : null;
 
+      const resolvedCategory = String(editingProduct.category || 'Geral').trim() || 'Geral';
+      const resolvedDepartment = String(
+        selectedDeptForEdit || (editingProduct as any).department || getDepartmentForCategory(resolvedCategory, tenant.departments)
+      ).trim();
+
       const productToSave: Product = {
           id: editingProduct.id || Math.random().toString(36).substr(2, 9),
           tenantId: editingProduct.tenantId || tenant.id,
@@ -1489,7 +1502,8 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
           promotionalPrice: validPromoPrice !== null ? validPromoPrice : undefined,
           promotional_price: validPromoPrice,
           stock: Number(editingProduct.stock) || 0,
-          category: editingProduct.category || 'Geral',
+          category: resolvedCategory,
+          ...(resolvedDepartment ? { department: resolvedDepartment } : {}),
           groupingSlug: editingProduct.groupingSlug || '',
           variantAttribute: editingProduct.variantAttribute || '',
           isFeatured: Boolean(editingProduct.isFeatured),
@@ -1510,25 +1524,28 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
           discountQtyThreshold: Number(editingProduct.discountQtyThreshold) || 0,
           discountQtyPercentage: Number(editingProduct.discountQtyPercentage) || 0,
           videoUri: editingProduct.videoUri || undefined,
-      };
-      
-      if (productToSave.category && selectedDeptForEdit) {
-          const currentDeptName = getDepartmentForCategory(productToSave.category, tenant.departments);
-          if (currentDeptName !== selectedDeptForEdit) {
-              const depts = [...(tenant.departments || [])];
-              
-              if (currentDeptName) {
-                  const oldDeptIdx = depts.findIndex(d => d.name === currentDeptName);
-                  if (oldDeptIdx !== -1) {
-                      depts[oldDeptIdx] = {
-                          ...depts[oldDeptIdx],
-                          categories: depts[oldDeptIdx].categories.filter(c => c !== productToSave.category)
-                      };
-                  }
-              }
+      } as Product;
 
-              if (selectedDeptForEdit) {
-                  const newDeptIdx = depts.findIndex(d => d.name === selectedDeptForEdit);
+      // Persiste o produto no banco PRIMEIRO; só fecha o modal se confirmado no banco
+      await onProductsUpdate([productToSave]);
+
+      if (productToSave.category && resolvedDepartment) {
+          const currentDeptName = getDepartmentForCategory(productToSave.category, tenant.departments);
+          if (currentDeptName !== resolvedDepartment) {
+              try {
+                  const depts = [...(tenant.departments || [])];
+
+                  if (currentDeptName) {
+                      const oldDeptIdx = depts.findIndex(d => d.name === currentDeptName);
+                      if (oldDeptIdx !== -1) {
+                          depts[oldDeptIdx] = {
+                              ...depts[oldDeptIdx],
+                              categories: depts[oldDeptIdx].categories.filter(c => c !== productToSave.category)
+                          };
+                      }
+                  }
+
+                  const newDeptIdx = depts.findIndex(d => d.name === resolvedDepartment);
                   if (newDeptIdx !== -1) {
                       if (!depts[newDeptIdx].categories.includes(productToSave.category)) {
                           depts[newDeptIdx] = {
@@ -1536,17 +1553,28 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
                               categories: [...depts[newDeptIdx].categories, productToSave.category]
                           };
                       }
+                  } else {
+                      depts.push({
+                          id: `dept_${Date.now()}`,
+                          name: resolvedDepartment,
+                          iconName: 'Package',
+                          priority: depts.length,
+                          categories: [productToSave.category]
+                      });
                   }
+                  await onTenantUpdate({ ...tenant, departments: depts });
+              } catch (deptErr) {
+                  console.warn("Aviso ao sincronizar departamentos da loja:", deptErr);
               }
-              await onTenantUpdate({...tenant, departments: depts});
           }
       }
 
-      await onProductsUpdate([productToSave]);
+      setSaveProductError(null);
       setEditingProduct(null);
     } catch (err: any) {
       console.error("Erro ao salvar produto:", err);
-      alert("Erro ao salvar produto: " + (err.message || "Tente novamente"));
+      const errorMessage = err?.message || "Erro ao salvar produto. Tente novamente.";
+      setSaveProductError(errorMessage);
     } finally {
       setIsSavingProduct(false);
     }
@@ -5369,9 +5397,10 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
                                                const nextDept = e.target.value;
                                                setSelectedDeptForEdit(nextDept);
                                                const availableSubs = OFFICIAL_TAXONOMY[nextDept] || [];
-                                               if (availableSubs.length > 0 && !availableSubs.includes(editingProduct.category || '')) {
-                                                   setEditingProduct({...editingProduct, category: availableSubs[0]});
-                                               }
+                                               const nextCategory = availableSubs.length > 0 && !availableSubs.includes(editingProduct.category || '')
+                                                 ? availableSubs[0]
+                                                 : editingProduct.category;
+                                               setEditingProduct({ ...editingProduct, category: nextCategory, department: nextDept } as any);
                                            }}
                                         >
                                             {OFFICIAL_DEPARTMENTS.map(d => (
@@ -5631,12 +5660,22 @@ export const AdminProductManager: React.FC<AdminProductManagerProps> = ({
                             </div>
                         </div>
                     </div>
-                    <div className="p-6 border-t bg-gray-50 flex justify-end gap-4 sticky bottom-0 z-10">
-                        <button disabled={isSavingProduct} onClick={() => setEditingProduct(null)} className="px-8 py-4 font-black text-gray-500 uppercase text-xs disabled:opacity-50">Cancelar</button>
-                        <button disabled={isSavingProduct} onClick={handleSaveProduct} className="px-10 py-4 bg-brand text-brand-contrast font-black text-sm rounded-2xl shadow-xl hover:brightness-110 transition-all flex items-center justify-center gap-2 disabled:opacity-50">
-                            {isSavingProduct ? <Loader2 size={18} className="animate-spin" /> : <Save size={18} />}
-                            {isSavingProduct ? "Salvando..." : "Salvar Item"}
-                        </button>
+                    <div className="p-6 border-t bg-gray-50 flex flex-col gap-3 sticky bottom-0 z-10">
+                        {saveProductError && (
+                            <div role="alert" className="w-full px-4 py-3 rounded-2xl bg-red-50 border border-red-200 text-red-700 text-xs font-bold flex items-center justify-between gap-3">
+                                <span>Erro ao salvar produto: {saveProductError}</span>
+                                <button type="button" onClick={() => setSaveProductError(null)} className="text-red-500 hover:text-red-700 shrink-0" aria-label="Fechar aviso de erro">
+                                    <X size={16} />
+                                </button>
+                            </div>
+                        )}
+                        <div className="flex justify-end gap-4">
+                            <button disabled={isSavingProduct} onClick={() => { setSaveProductError(null); setEditingProduct(null); }} className="px-8 py-4 font-black text-gray-500 uppercase text-xs disabled:opacity-50">Cancelar</button>
+                            <button disabled={isSavingProduct} onClick={handleSaveProduct} className="px-10 py-4 bg-brand text-brand-contrast font-black text-sm rounded-2xl shadow-xl hover:brightness-110 transition-all flex items-center justify-center gap-2 disabled:opacity-50">
+                                {isSavingProduct ? <Loader2 size={18} className="animate-spin" /> : <Save size={18} />}
+                                {isSavingProduct ? "Salvando..." : "Salvar Item"}
+                            </button>
+                        </div>
                     </div>
                 </div>
             </div>

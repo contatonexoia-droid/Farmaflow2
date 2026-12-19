@@ -7918,17 +7918,303 @@ app.post("/api/v1/matrix/bulk-featured-products", async (req, res) => {
 
 // Cacheable Products Endpoint for Vercel Edge Cache (ISR Pattern)
 
-app.put("/api/v1/tenants/:tenantId/products/bulk", checkTenantAccess, async (req, res) => {
+// Autorização estrita para criação/edição de produtos (sem fallback anônimo):
+// Permite Super Admin (Portal Master), Dono/Admin/Gerente da loja e Admin/Gerente da Matriz em filial vinculada.
+// Bloqueia com 401/403 usuários sem login, clientes da vitrine, entregadores e operadores restritos (chat_only/atendentes).
+const PRODUCT_WRITE_ADMIN_ROLES = new Set([
+  "admin",
+  "owner",
+  "manager",
+  "gerente",
+  "store_admin",
+  "tenant_admin",
+  "pharmacy_admin",
+  "matriz",
+  "admin_matriz",
+  "matrix_admin",
+  "network_admin",
+  "super_admin",
+  "master",
+]);
+
+const PRODUCT_WRITE_RESTRICTED_ROLES = new Set([
+  "chat_only",
+  "chat_agent",
+  "atendente_chat",
+  "atendente de chat",
+  "atendente",
+  "balconista",
+  "operador",
+  "vendedor",
+  "caixa",
+  "courier",
+  "entregador",
+  "delivery_manager",
+  "customer",
+  "cliente",
+]);
+
+const requireTenantAdminForProductWrite = async (
+  req: any,
+  res: express.Response,
+  next: express.NextFunction
+) => {
+  try {
+    const authHeader = req.headers.authorization as string | undefined;
+    const token =
+      authHeader && authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+
+    if (!token || token === "undefined" || token === "null") {
+      return res.status(401).json({
+        error: "Sessão ausente ou expirada. Faça login novamente para salvar produtos.",
+      });
+    }
+
+    const {
+      data: { user },
+      error: authErr,
+    } = await supabaseAdmin.auth.getUser(token);
+
+    if (authErr || !user) {
+      return res.status(401).json({
+        error: "Token de autenticação inválido ou expirado. Faça login novamente.",
+      });
+    }
+
+    const targetTenantId = String(
+      req.params?.tenantId || req.body?.tenantId || req.headers["x-tenant-id"] || ""
+    ).trim();
+
+    if (!targetTenantId) {
+      return res.status(400).json({ error: "Loja (tenantId) não informada." });
+    }
+
+    const userEmail = String(user.email || "").toLowerCase().trim();
+    const metaRole = String(user.user_metadata?.role || user.app_metadata?.role || "")
+      .toLowerCase()
+      .trim();
+    const appMetaRole = String(user.app_metadata?.role || "").toLowerCase().trim();
+    const metaTenantId = String(
+      user.user_metadata?.tenant_id || user.user_metadata?.store_id || ""
+    ).trim();
+
+    // 1. Consulta vínculos em tenant_users (por id, supabase_user_id ou email)
+    let allUserRows: Array<{
+      role?: string | null;
+      tenant_id?: string | null;
+      is_active?: boolean | null;
+      email?: string | null;
+    }> = [];
+    try {
+      const filters = [`id.eq.${user.id}`, `supabase_user_id.eq.${user.id}`];
+      const { data: tuByUid } = await supabaseAdmin
+        .from("tenant_users")
+        .select("role, tenant_id, is_active, email")
+        .or(filters.join(","));
+      if (Array.isArray(tuByUid)) {
+        allUserRows = allUserRows.concat(tuByUid);
+      }
+      if (userEmail) {
+        const { data: tuByEmail } = await supabaseAdmin
+          .from("tenant_users")
+          .select("role, tenant_id, is_active, email")
+          .ilike("email", userEmail);
+        if (Array.isArray(tuByEmail)) {
+          allUserRows = allUserRows.concat(tuByEmail);
+        }
+      }
+    } catch (tuErr: any) {
+      console.warn("[ProductWriteAuth] Erro ao consultar tenant_users:", tuErr?.message || tuErr);
+    }
+
+    const activeTuRows = allUserRows.filter((r) => r?.is_active !== false);
+
+    // 2. Super Admin (Portal Master) — acesso liberado a qualquer loja ativa
+    const isSuperAdmin = Boolean(
+      (userEmail && STRICT_SUPER_ADMIN_EMAILS.has(userEmail)) ||
+        metaRole === "super_admin" ||
+        appMetaRole === "super_admin" ||
+        activeTuRows.some((r) => String(r.role || "").toLowerCase().trim() === "super_admin")
+    );
+
+    if (isSuperAdmin) {
+      req.user = user;
+      req.resolvedTenantId = targetTenantId;
+      req.productWriteRole = "super_admin";
+      return next();
+    }
+
+    // 3. Carrega dados da loja alvo para validar admin_email, rede/matriz e bloqueio
+    let targetStore: any = null;
+    try {
+      const { data } = await supabaseAdmin
+        .from("tenants")
+        .select("id, admin_email, is_network_master, network_id, is_blocked")
+        .eq("id", targetTenantId)
+        .maybeSingle();
+      targetStore = data || null;
+    } catch (tenantErr: any) {
+      console.warn("[ProductWriteAuth] Erro ao buscar tenant alvo:", tenantErr?.message || tenantErr);
+    }
+
+    if (targetStore?.is_blocked) {
+      return res.status(403).json({ error: "Acesso suspenso para esta unidade." });
+    }
+
+    // 4. Verifica se o usuário é Dono / Administrador / Gerente da própria loja alvo
+    const isTargetAdminEmail = Boolean(
+      targetStore?.admin_email &&
+        userEmail &&
+        String(targetStore.admin_email).toLowerCase().trim() === userEmail
+    );
+    const isTargetOwnerByUid = user.id === targetTenantId;
+    const matchedTargetTuRows = activeTuRows.filter(
+      (r) => String(r.tenant_id || "").trim() === targetTenantId
+    );
+    const hasAdminRoleInTargetTu = matchedTargetTuRows.some((r) =>
+      PRODUCT_WRITE_ADMIN_ROLES.has(String(r.role || "").toLowerCase().trim())
+    );
+    const hasRestrictedRoleInTargetTu = matchedTargetTuRows.some((r) =>
+      PRODUCT_WRITE_RESTRICTED_ROLES.has(String(r.role || "").toLowerCase().trim())
+    );
+    const matchesMetaTenant = Boolean(metaTenantId && metaTenantId === targetTenantId);
+
+    // 4A. Dono oficial (admin_email da loja ou user.id === tenantId) — autorizado mesmo se user_metadata.role estiver legado/vazio
+    if (isTargetAdminEmail || isTargetOwnerByUid) {
+      req.user = user;
+      req.resolvedTenantId = targetTenantId;
+      req.productWriteRole = "owner";
+      return next();
+    }
+
+    // 4B. Membro administrativo explícito na tabela tenant_users desta loja
+    if (hasAdminRoleInTargetTu) {
+      req.user = user;
+      req.resolvedTenantId = targetTenantId;
+      req.productWriteRole =
+        matchedTargetTuRows
+          .map((r) => String(r.role || "").toLowerCase().trim())
+          .find((r) => PRODUCT_WRITE_ADMIN_ROLES.has(r)) || "admin";
+      return next();
+    }
+
+    // 4C. Usuário vinculado via metadata da loja com papel administrativo válido (e sem restrição em tenant_users)
+    if (matchesMetaTenant && !hasRestrictedRoleInTargetTu) {
+      if (PRODUCT_WRITE_ADMIN_ROLES.has(metaRole)) {
+        req.user = user;
+        req.resolvedTenantId = targetTenantId;
+        req.productWriteRole = metaRole;
+        return next();
+      }
+      // Contas legadas da loja sem role em metadata e sem registro restrito em tenant_users
+      if (!metaRole && matchedTargetTuRows.length === 0) {
+        req.user = user;
+        req.resolvedTenantId = targetTenantId;
+        req.productWriteRole = "owner";
+        return next();
+      }
+    }
+
+    // 5. Verifica se o usuário é Admin / Gerente / Dono de uma Matriz atuando em filial vinculada
+    if (targetStore) {
+      const candidateMasterStoreIds = new Set<string>();
+      if (
+        metaTenantId &&
+        (!metaRole || PRODUCT_WRITE_ADMIN_ROLES.has(metaRole)) &&
+        !PRODUCT_WRITE_RESTRICTED_ROLES.has(metaRole)
+      ) {
+        candidateMasterStoreIds.add(metaTenantId);
+      }
+      for (const tu of activeTuRows) {
+        const tuRole = String(tu.role || "").toLowerCase().trim();
+        const tuTenant = String(tu.tenant_id || "").trim();
+        if (tuTenant && PRODUCT_WRITE_ADMIN_ROLES.has(tuRole)) {
+          candidateMasterStoreIds.add(tuTenant);
+        }
+      }
+
+      const candidateMasterStores: any[] = [];
+      if (candidateMasterStoreIds.size > 0) {
+        try {
+          const { data: storesById } = await supabaseAdmin
+            .from("tenants")
+            .select("id, is_network_master, network_id, admin_email")
+            .in("id", Array.from(candidateMasterStoreIds));
+          if (Array.isArray(storesById)) candidateMasterStores.push(...storesById);
+        } catch (_) {}
+      }
+      if (userEmail) {
+        try {
+          const { data: storesByEmail } = await supabaseAdmin
+            .from("tenants")
+            .select("id, is_network_master, network_id, admin_email")
+            .ilike("admin_email", userEmail);
+          if (Array.isArray(storesByEmail)) candidateMasterStores.push(...storesByEmail);
+        } catch (_) {}
+      }
+
+      const isMatrixAuthorized = candidateMasterStores.some((userStore) => {
+        if (!userStore?.id) return false;
+        const isOwnerOfMaster = Boolean(
+          userStore.admin_email &&
+            userEmail &&
+            String(userStore.admin_email).toLowerCase().trim() === userEmail
+        );
+        const hasAdminOnMaster =
+          isOwnerOfMaster ||
+          PRODUCT_WRITE_ADMIN_ROLES.has(metaRole) ||
+          activeTuRows.some(
+            (r) =>
+              String(r.tenant_id || "").trim() === String(userStore.id) &&
+              PRODUCT_WRITE_ADMIN_ROLES.has(String(r.role || "").toLowerCase().trim())
+          );
+        if (!hasAdminOnMaster) return false;
+
+        const sameNetwork =
+          String(targetStore.network_id || "").trim() === String(userStore.id) ||
+          (Boolean(userStore.is_network_master) &&
+            Boolean(userStore.network_id) &&
+            String(targetStore.network_id || "").trim() === String(userStore.network_id).trim());
+        return Boolean(sameNetwork && (userStore.is_network_master || isOwnerOfMaster || PRODUCT_WRITE_ADMIN_ROLES.has(metaRole)));
+      });
+
+      if (isMatrixAuthorized) {
+        req.user = user;
+        req.resolvedTenantId = targetTenantId;
+        req.productWriteRole = "matriz";
+        return next();
+      }
+    }
+
+    // 6. Bloqueia com 403 usuários restritos (chat_only, balconista, entregador, cliente) ou sem vínculo
+    const isLinkedToTargetButRestricted =
+      matchedTargetTuRows.length > 0 || matchesMetaTenant || hasRestrictedRoleInTargetTu;
+
+    return res.status(403).json({
+      error: isLinkedToTargetButRestricted
+        ? "Acesso restrito a administradores e gerentes."
+        : "Você não tem permissão para editar produtos desta loja.",
+    });
+  } catch (err: any) {
+    console.error("[ProductWriteAuth] Erro inesperado:", err?.message || err);
+    return res.status(401).json({
+      error: "Não foi possível validar sua sessão. Faça login novamente.",
+    });
+  }
+};
+
+app.put("/api/v1/tenants/:tenantId/products/bulk", requireTenantAdminForProductWrite, async (req, res) => {
   try {
     const { tenantId } = req.params;
-    const { products } = req.body;
+    const { products, manualEdit } = req.body;
+    const isManualEdit = Boolean(manualEdit);
     
     if (!products || !Array.isArray(products)) {
       return res.status(400).json({ error: "Invalid products array" });
     }
 
     if (products.length === 0) {
-      return res.json({ success: true, totalReceived: 0, savedCount: 0, failedCount: 0, failedDetails: [] });
+      return res.json({ success: true, totalReceived: 0, savedCount: 0, failedCount: 0, failedDetails: [], savedProducts: [] });
     }
     
     // 1. Sanitize, validate and deduplicate incoming batch
@@ -8080,6 +8366,12 @@ app.put("/api/v1/tenants/:tenantId/products/bulk", checkTenantAccess, async (req
       const cleanCode = distinctCode || codeCandidates[0] || null;
 
       const rawNameInput = p.name ?? p.nome ?? p.descricao_produto ?? p.descricao;
+      const explicitDepartment =
+        typeof p.department === "string" && p.department.trim().length > 0
+          ? p.department.trim()
+          : (typeof p.departamento === "string" && p.departamento.trim().length > 0
+              ? p.departamento.trim()
+              : null);
       const item: any = {
         ...p,
         id: p.id || Math.random().toString(36).substr(2, 9),
@@ -8094,6 +8386,7 @@ app.put("/api/v1/tenants/:tenantId/products/bulk", checkTenantAccess, async (req
         stock: validStock,
         _isExplicitlyInactive: isExplicitlyInactive,
         category: p.category ? String(p.category).trim() : 'Geral',
+        ...(explicitDepartment ? { department: explicitDepartment } : {}),
         manufacturer: p.manufacturer ? String(p.manufacturer).trim() : 'Outros',
         active_principle: p.active_principle ?? p.activePrinciple ?? '',
         drug_type: p.drug_type ?? p.drugType ?? '',
@@ -8114,6 +8407,7 @@ app.put("/api/v1/tenants/:tenantId/products/bulk", checkTenantAccess, async (req
         video_uri: p.video_uri ?? p.videoUri ?? null,
         is_ai_enriched: Boolean(p.is_ai_enriched ?? p.isAiEnriched)
       };
+      delete item.departamento;
 
       // Unifica produtos com mesmo código de barras (EAN) no mesmo lote (mantém a linha mais recente)
       let mergedIdx: number | undefined = undefined;
@@ -8306,8 +8600,8 @@ app.put("/api/v1/tenants/:tenantId/products/bulk", checkTenantAccess, async (req
         productsToUpdate.push(p);
       } else {
         // Produto NÃO EXISTE no banco (seria um INSERT novo):
-        // Regra de proteção: NUNCA inserir produto novo se estiver com estoque <= 0 ou inativo
-        if (Number(p.stock) <= 0 || isItemInactive) {
+        // Regra de proteção em importações em massa: NUNCA inserir produto novo com estoque <= 0 ou inativo (exceto cadastro manual no modal)
+        if (!isManualEdit && (Number(p.stock) <= 0 || isItemInactive)) {
           ignoredZeroStockNewCount++;
           continue;
         }
@@ -8329,8 +8623,10 @@ app.put("/api/v1/tenants/:tenantId/products/bulk", checkTenantAccess, async (req
       console.log(`[Bulk Products] Tenant ${tenantId}: ${ignoredZeroStockNewCount} produtos novos ignorados por estarem com estoque <= 0 ou inativos.`);
     }
 
-    // 4. Execução do Salvamento com Tratamento Silencioso de Conflitos (23505)
+    // 4. Execução do Salvamento via supabaseAdmin retornando linhas reais (.select()) e com fallback gracioso se a coluna department não existir no schema
     const CHUNK_SIZE = 100;
+    const savedRows: any[] = [];
+    let hasDepartmentColumn = true;
 
     const is23505Error = (err: any) => {
       if (!err) return false;
@@ -8340,79 +8636,162 @@ app.put("/api/v1/tenants/:tenantId/products/bulk", checkTenantAccess, async (req
              String(err.details || '').includes('already exists');
     };
 
-    // 4A. Atualização de Produtos Existentes (UPDATE via Upsert no ID existente)
+    const isMissingDepartmentColumnError = (err: any) => {
+      if (!err) return false;
+      const msg = `${err.message || ''} ${err.details || ''} ${err.hint || ''}`.toLowerCase();
+      return msg.includes('department') && (msg.includes('column') || msg.includes('schema cache') || msg.includes('does not exist'));
+    };
+
+    const stripDepartmentIfUnsupported = (obj: Record<string, any>) => {
+      if (hasDepartmentColumn) return obj;
+      const { department: _ignoredDept, ...rest } = obj;
+      return rest;
+    };
+
+    const recordSavedRows = (rows: any[] | null | undefined, sourceItems: any[]) => {
+      if (!Array.isArray(rows) || rows.length === 0) return 0;
+      const requestedDeptById = new Map<string, string>();
+      for (const s of sourceItems) {
+        if (s?.id && typeof s.department === "string" && s.department.trim()) {
+          requestedDeptById.set(String(s.id), s.department.trim());
+        }
+      }
+      for (const row of rows) {
+        const reqDept = row?.id ? requestedDeptById.get(String(row.id)) : undefined;
+        savedRows.push(
+          reqDept && !row.department ? { ...row, department: reqDept } : row
+        );
+      }
+      return rows.length;
+    };
+
+    // 4A. Atualização de Produtos Existentes (UPDATE explícito em manualEdit ou Upsert em lote)
     for (let i = 0; i < productsToUpdate.length; i += CHUNK_SIZE) {
       const chunk = productsToUpdate.slice(i, i + CHUNK_SIZE);
-      const cleanChunk = chunk.map(({ tenantid, ...rest }) => rest);
-      
-      const { error } = await supabaseAdmin.from("products").upsert(cleanChunk, { onConflict: 'id' });
-      if (!error) {
-        savedCount += cleanChunk.length;
-      } else {
-        // Fallback item a item para produtos existentes
-        for (const item of cleanChunk) {
-          const { id, tenant_id, ...updatePayload } = item;
-          const { error: itemErr } = await supabaseAdmin
-            .from("products")
-            .update(updatePayload)
-            .eq("id", id)
-            .eq("tenant_id", tenantId);
+      const cleanChunk = chunk.map(({ tenantid, ...rest }) => stripDepartmentIfUnsupported(rest));
 
-          if (!itemErr) {
-            savedCount++;
+      // Para edição manual (1 ou poucos itens), faz UPDATE explícito com eq(id) + eq(tenant_id) + .select()
+      if (!isManualEdit && cleanChunk.length > 1) {
+        let upsertRes = await supabaseAdmin
+          .from("products")
+          .upsert(cleanChunk, { onConflict: 'id' })
+          .select("*");
+
+        if (upsertRes.error && hasDepartmentColumn && isMissingDepartmentColumnError(upsertRes.error)) {
+          hasDepartmentColumn = false;
+          const retryChunk = cleanChunk.map(({ department: _d, ...rest }) => rest);
+          upsertRes = await supabaseAdmin
+            .from("products")
+            .upsert(retryChunk, { onConflict: 'id' })
+            .select("*");
+        }
+
+        if (!upsertRes.error && Array.isArray(upsertRes.data) && upsertRes.data.length > 0) {
+          savedCount += recordSavedRows(upsertRes.data, chunk);
+          continue;
+        }
+      }
+
+      // Atualização explícita item a item com retorno real da linha persistida
+      for (let idx = 0; idx < cleanChunk.length; idx++) {
+        const sourceItem = chunk[idx];
+        const item = stripDepartmentIfUnsupported(cleanChunk[idx]);
+        const { id, tenant_id, ...updatePayload } = item;
+
+        let updateRes = await supabaseAdmin
+          .from("products")
+          .update(updatePayload)
+          .eq("id", id)
+          .eq("tenant_id", tenantId)
+          .select("*");
+
+        if (updateRes.error && hasDepartmentColumn && isMissingDepartmentColumnError(updateRes.error)) {
+          hasDepartmentColumn = false;
+          const { department: _d, ...withoutDept } = updatePayload;
+          updateRes = await supabaseAdmin
+            .from("products")
+            .update(withoutDept)
+            .eq("id", id)
+            .eq("tenant_id", tenantId)
+            .select("*");
+        }
+
+        if (!updateRes.error && Array.isArray(updateRes.data) && updateRes.data.length > 0) {
+          savedCount += recordSavedRows(updateRes.data, [sourceItem]);
+          continue;
+        }
+
+        const itemErr = updateRes.error;
+        if (itemErr && is23505Error(itemErr)) {
+          const safeUpdatePayload = { ...stripDepartmentIfUnsupported(updatePayload) };
+          delete safeUpdatePayload.internal_code;
+          delete safeUpdatePayload.barcode;
+
+          const safeRes = await supabaseAdmin
+            .from("products")
+            .update(safeUpdatePayload)
+            .eq("id", id)
+            .eq("tenant_id", tenantId)
+            .select("*");
+
+          if (!safeRes.error && Array.isArray(safeRes.data) && safeRes.data.length > 0) {
+            savedCount += recordSavedRows(safeRes.data, [sourceItem]);
             continue;
           }
-
-          if (is23505Error(itemErr)) {
-            // Conflito de restrição de chave única (ex: internal_code colidiu no banco):
-            // Atualiza silenciosamente os dados mantendo o registro sem alterar os campos que colidiram
-            const safeUpdatePayload = { ...updatePayload };
-            delete safeUpdatePayload.internal_code;
-            delete safeUpdatePayload.barcode;
-
-            const { error: safeErr } = await supabaseAdmin
-              .from("products")
-              .update(safeUpdatePayload)
-              .eq("id", id)
-              .eq("tenant_id", tenantId);
-
-            if (!safeErr) {
-              savedCount++;
-              continue;
-            }
-          }
-
-          failedCount++;
-          failedDetails.push({
-            name: item.name,
-            barcode: item.barcode,
-            code: item.internal_code,
-            reason: itemErr.message || "Erro ao atualizar produto"
-          });
         }
+
+        failedCount++;
+        failedDetails.push({
+          name: sourceItem.name,
+          barcode: sourceItem.barcode,
+          code: sourceItem.internal_code,
+          reason: itemErr?.message || "Nenhuma linha foi atualizada no banco de dados para este produto."
+        });
       }
     }
 
     // 4B. Inserção de Novos Produtos com correspondência estrita por EAN e tratamento de 23505
     for (let i = 0; i < productsToInsert.length; i += CHUNK_SIZE) {
       const chunk = productsToInsert.slice(i, i + CHUNK_SIZE);
-      const cleanChunk = chunk.map(({ tenantid, ...rest }) => rest);
+      const cleanChunk = chunk.map(({ tenantid, ...rest }) => stripDepartmentIfUnsupported(rest));
 
-      const { error } = await supabaseAdmin.from("products").insert(cleanChunk);
-      if (!error) {
-        savedCount += cleanChunk.length;
+      let insertRes = await supabaseAdmin
+        .from("products")
+        .insert(cleanChunk)
+        .select("*");
+
+      if (insertRes.error && hasDepartmentColumn && isMissingDepartmentColumnError(insertRes.error)) {
+        hasDepartmentColumn = false;
+        const retryChunk = cleanChunk.map(({ department: _d, ...rest }) => rest);
+        insertRes = await supabaseAdmin
+          .from("products")
+          .insert(retryChunk)
+          .select("*");
+      }
+
+      if (!insertRes.error && Array.isArray(insertRes.data) && insertRes.data.length > 0) {
+        savedCount += recordSavedRows(insertRes.data, chunk);
       } else {
         // Fallback item por item com verificação estritamente por EAN
-        for (const item of cleanChunk) {
-          const { error: itemErr } = await supabaseAdmin.from("products").insert([item]);
-          if (!itemErr) {
-            savedCount++;
+        for (let idx = 0; idx < cleanChunk.length; idx++) {
+          const sourceItem = chunk[idx];
+          const item = stripDepartmentIfUnsupported(cleanChunk[idx]);
+          let itemInsertRes = await supabaseAdmin.from("products").insert([item]).select("*");
+
+          if (itemInsertRes.error && hasDepartmentColumn && isMissingDepartmentColumnError(itemInsertRes.error)) {
+            hasDepartmentColumn = false;
+            const { department: _d, ...withoutDept } = item;
+            itemInsertRes = await supabaseAdmin.from("products").insert([withoutDept]).select("*");
+          }
+
+          if (!itemInsertRes.error && Array.isArray(itemInsertRes.data) && itemInsertRes.data.length > 0) {
+            savedCount += recordSavedRows(itemInsertRes.data, [sourceItem]);
             continue;
           }
 
-          if (is23505Error(itemErr)) {
+          const itemErr = itemInsertRes.error;
+          if (itemErr && is23505Error(itemErr)) {
             try {
-              // 1. Se o produto tem EAN e ele já existe no banco, atualiza estritamente este produto pelo EAN
               if (item.barcode) {
                 const { data: conflictRows } = await supabaseAdmin
                   .from("products")
@@ -8423,39 +8802,38 @@ app.put("/api/v1/tenants/:tenantId/products/bulk", checkTenantAccess, async (req
 
                 if (conflictRows && conflictRows.length > 0) {
                   const existingTargetId = conflictRows[0].id;
-                  const { id, tenant_id, ...updatePayload } = item;
-                  const { error: updErr } = await supabaseAdmin
+                  const { id, tenant_id, ...updatePayload } = stripDepartmentIfUnsupported(item);
+                  const updRes = await supabaseAdmin
                     .from("products")
                     .update(updatePayload)
                     .eq("id", existingTargetId)
-                    .eq("tenant_id", tenantId);
+                    .eq("tenant_id", tenantId)
+                    .select("*");
 
-                  if (!updErr) {
-                    savedCount++;
+                  if (!updRes.error && Array.isArray(updRes.data) && updRes.data.length > 0) {
+                    savedCount += recordSavedRows(updRes.data, [sourceItem]);
                     continue;
                   }
                 }
               }
 
-              // 2. Se o conflito 23505 decorre de internal_code duplicado de outro produto com EAN diferente:
-              // NUNCA sobrescrevemos outro produto! Liberamos o internal_code e inserimos o produto novo
-              const safeNewItem = { ...item, internal_code: null };
-              const { error: insRetryErr } = await supabaseAdmin.from("products").insert([safeNewItem]);
-              if (!insRetryErr) {
-                savedCount++;
+              const safeNewItem = { ...stripDepartmentIfUnsupported(item), internal_code: null };
+              const insRetryRes = await supabaseAdmin.from("products").insert([safeNewItem]).select("*");
+              if (!insRetryRes.error && Array.isArray(insRetryRes.data) && insRetryRes.data.length > 0) {
+                savedCount += recordSavedRows(insRetryRes.data, [sourceItem]);
                 continue;
               }
             } catch {
-              // Tratado silenciosamente
+              // Tratado abaixo como falha se não persistido
             }
           }
 
           failedCount++;
           failedDetails.push({
-            name: item.name,
-            barcode: item.barcode,
-            code: item.internal_code,
-            reason: itemErr.message || "Erro ao persistir produto"
+            name: sourceItem.name,
+            barcode: sourceItem.barcode,
+            code: sourceItem.internal_code,
+            reason: itemErr?.message || "Erro ao persistir produto no banco de dados."
           });
         }
       }
@@ -8465,13 +8843,29 @@ app.put("/api/v1/tenants/:tenantId/products/bulk", checkTenantAccess, async (req
       invalidateTenantProductSeoCaches(String(tenantId));
     }
 
+    // Impede falha silenciosa quando nenhum item foi persistido no banco
+    if (products.length > 0 && savedCount === 0 && (failedCount > 0 || isManualEdit)) {
+      return res.status(422).json({
+        success: false,
+        error:
+          failedDetails[0]?.reason ||
+          "Nenhuma linha foi atualizada no banco de dados. Verifique os dados do produto.",
+        totalReceived: products.length,
+        savedCount: 0,
+        failedCount: failedCount || products.length,
+        failedDetails,
+        savedProducts: [],
+      });
+    }
+
     res.json({
       success: true,
       totalReceived: products.length,
       savedCount,
       failedCount,
       duplicatesMergedCount: duplicateBarcodesMerged.length,
-      failedDetails
+      failedDetails,
+      savedProducts: savedRows,
     });
   } catch (error: any) {
     console.error("Bulk upsert exception:", error);
