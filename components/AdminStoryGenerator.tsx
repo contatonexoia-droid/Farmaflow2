@@ -31,12 +31,41 @@ import {
   History,
   Play,
   X,
+  Palette,
+  Sparkles,
+  RectangleVertical,
+  Square,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { PharmacyConfig, Product, PromotionRule } from '../types';
 import { buildProductSlug, getStoreUrl } from '../lib/store';
 import { appendOriginParam } from '../lib/orderOrigin';
 import { supabase } from '../services/supabase';
+import {
+  MARKETING_STYLES,
+  MARKETING_STYLE_LIST,
+  MARKETING_ASPECT_RATIOS,
+  MARKETING_GREETING_PRESETS,
+  MARKETING_RIBBON_PRESETS,
+  CATEGORY_BACKDROP_OPTIONS,
+  MARKETING_FONT_FAMILIES,
+  MarketingStyleId,
+  MarketingAspectRatio,
+  MarketingCategoryBackdropId,
+  ResolvedCategoryBackdropId,
+  TenantBrandPalette,
+  TenantFooterInfo,
+  ensureMarketingFontsLoaded,
+  resolveTenantBrandPalette,
+  loadSavedStoryStyle,
+  saveStoryStyle,
+  formatProductTitleForStory,
+  detectCategoryBackdrop,
+  getCategoryBackdropPalette,
+  extractTenantFooterInfo,
+  hexWithAlpha,
+  mixHex,
+} from '../utils/marketingStyles';
 
 interface StoryAutomationSettings {
   id?: string;
@@ -492,6 +521,9 @@ const drawRoundedRect = (
   ctx.closePath();
 };
 
+const stripTrailingPunctuationForEllipsis = (value: string): string =>
+  value.replace(/[\s,\-–—/:;(·]+$/g, '').trimEnd();
+
 const wrapTextLines = (
   ctx: CanvasRenderingContext2D,
   text: string,
@@ -504,6 +536,20 @@ const wrapTextLines = (
     .filter(Boolean);
   if (words.length === 0) return [];
 
+  if (maxLines <= 1) {
+    const full = words.join(' ');
+    if (ctx.measureText(full).width <= maxWidth) return [full];
+    let clipped = full;
+    while (
+      clipped.length > 3 &&
+      ctx.measureText(`${stripTrailingPunctuationForEllipsis(clipped)}…`).width > maxWidth
+    ) {
+      clipped = clipped.slice(0, -1).trimEnd();
+    }
+    const cleanClipped = stripTrailingPunctuationForEllipsis(clipped);
+    return [`${cleanClipped || clipped}…`];
+  }
+
   const lines: string[] = [];
   let current = words[0];
 
@@ -515,13 +561,21 @@ const wrapTextLines = (
       lines.push(current);
       current = words[i];
       if (lines.length === maxLines - 1) {
-        // Agrupa o restante na última linha e aplica reticências se necessário
+        // Agrupa o restante na última linha e aplica reticências sem deixar pontuação solta
         const rest = [current, ...words.slice(i + 1)].join(' ');
+        if (ctx.measureText(rest).width <= maxWidth) {
+          lines.push(rest);
+          return lines;
+        }
         let clipped = rest;
-        while (clipped.length > 3 && ctx.measureText(`${clipped}…`).width > maxWidth) {
+        while (
+          clipped.length > 3 &&
+          ctx.measureText(`${stripTrailingPunctuationForEllipsis(clipped)}…`).width > maxWidth
+        ) {
           clipped = clipped.slice(0, -1).trimEnd();
         }
-        lines.push(clipped === rest ? rest : `${clipped}…`);
+        const cleanClipped = stripTrailingPunctuationForEllipsis(clipped);
+        lines.push(`${cleanClipped || clipped}…`);
         return lines;
       }
     }
@@ -529,10 +583,14 @@ const wrapTextLines = (
 
   let finalLine = current;
   if (ctx.measureText(finalLine).width > maxWidth) {
-    while (finalLine.length > 3 && ctx.measureText(`${finalLine}…`).width > maxWidth) {
+    while (
+      finalLine.length > 3 &&
+      ctx.measureText(`${stripTrailingPunctuationForEllipsis(finalLine)}…`).width > maxWidth
+    ) {
       finalLine = finalLine.slice(0, -1).trimEnd();
     }
-    finalLine = `${finalLine}…`;
+    const cleanFinal = stripTrailingPunctuationForEllipsis(finalLine);
+    finalLine = `${cleanFinal || finalLine}…`;
   }
   lines.push(finalLine);
   return lines.slice(0, maxLines);
@@ -621,6 +679,584 @@ const drawStoreMonogram = (
   ctx.restore();
 };
 
+// ===== Utilitários Vetoriais Canvas 2D para Estilos de Marketing (Varejo Popular, Clean, Relâmpago) =====
+
+const drawStarburstPath = (
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  spikes: number,
+  outerR: number,
+  innerR: number,
+  rotationOffset = -Math.PI / 2
+) => {
+  ctx.beginPath();
+  const totalPoints = spikes * 2;
+  for (let i = 0; i < totalPoints; i++) {
+    const r = i % 2 === 0 ? outerR : innerR;
+    const angle = rotationOffset + (i * Math.PI) / spikes;
+    const x = cx + Math.cos(angle) * r;
+    const y = cy + Math.sin(angle) * r;
+    if (i === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  }
+  ctx.closePath();
+};
+
+const drawCategoryContextualBackdrop = (
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  backdropId: ResolvedCategoryBackdropId,
+  brand: TenantBrandPalette
+) => {
+  const palette = getCategoryBackdropPalette(backdropId, brand);
+
+  const grad = ctx.createLinearGradient(0, 0, w * 0.25, h);
+  grad.addColorStop(0, palette.bgStops[0]);
+  grad.addColorStop(0.48, palette.bgStops[1]);
+  grad.addColorStop(1, palette.bgStops[2]);
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, w, h);
+
+  ctx.save();
+  // Halo suave luminoso central
+  const centerGlow = ctx.createRadialGradient(w * 0.5, h * 0.43, 30, w * 0.5, h * 0.43, w * 0.54);
+  centerGlow.addColorStop(0, '#FFFFFF');
+  centerGlow.addColorStop(0.55, palette.glowColor);
+  centerGlow.addColorStop(1, 'rgba(255, 255, 255, 0)');
+  ctx.fillStyle = centerGlow;
+  ctx.fillRect(0, 0, w, h);
+
+  if (backdropId === 'medicamentos') {
+    // Elementos clínicos sutis (arcos + cruzes minimalistas)
+    ctx.strokeStyle = palette.motifColor;
+    ctx.lineWidth = 24;
+    ctx.beginPath();
+    ctx.arc(w - 60, 220, 220, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(70, h * 0.62, 260, 0, Math.PI * 2);
+    ctx.stroke();
+
+    const drawSubtleCross = (cx: number, cy: number, size: number) => {
+      ctx.fillStyle = palette.motifColor;
+      const thick = size * 0.34;
+      drawRoundedRect(ctx, cx - thick / 2, cy - size / 2, thick, size, thick / 2);
+      ctx.fill();
+      drawRoundedRect(ctx, cx - size / 2, cy - thick / 2, size, thick, thick / 2);
+      ctx.fill();
+    };
+    drawSubtleCross(140, 260, 62);
+    drawSubtleCross(w - 130, h * 0.56, 76);
+    drawSubtleCross(180, h * 0.72, 46);
+  } else if (backdropId === 'beleza') {
+    // Formas orgânicas suaves em tons rosados/lavanda
+    ctx.fillStyle = palette.motifColor;
+    ctx.beginPath();
+    ctx.arc(w - 90, 210, 270, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(85, h * 0.64, 290, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = hexWithAlpha(palette.accentTint, 0.12);
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(w * 0.5, h * 0.44, 380, 0, Math.PI * 2);
+    ctx.stroke();
+  } else if (backdropId === 'infantil') {
+    // Bolhas pastel e estrelinhas suaves
+    ctx.fillStyle = 'rgba(253, 224, 71, 0.18)';
+    ctx.beginPath();
+    ctx.arc(130, 250, 175, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = 'rgba(125, 211, 252, 0.18)';
+    ctx.beginPath();
+    ctx.arc(w - 110, h * 0.56, 220, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = 'rgba(249, 168, 212, 0.15)';
+    ctx.beginPath();
+    ctx.arc(160, h * 0.72, 160, 0, Math.PI * 2);
+    ctx.fill();
+  } else {
+    // Gradiente limpo harmonizado com a marca da farmácia
+    ctx.fillStyle = palette.motifColor;
+    ctx.beginPath();
+    ctx.arc(w - 70, 190, 250, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(90, h * 0.66, 270, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
+};
+
+const drawTiltedPromoRibbon = (
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  rawText: string,
+  ribbonBg: string,
+  accentBorder: string,
+  maxWidth = 820,
+  height = 104
+) => {
+  const label = (rawText.trim() || 'PROMOÇÃO').toUpperCase();
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.rotate(-0.048); // inclinação estilo tabloide varejo
+
+  let fontSize = Math.round(height * 0.72);
+  ctx.font = `900 ${fontSize}px ${MARKETING_FONT_FAMILIES.condensed}`;
+  while (ctx.measureText(label).width > maxWidth - 110 && fontSize > 40) {
+    fontSize -= 3;
+    ctx.font = `900 ${fontSize}px ${MARKETING_FONT_FAMILIES.condensed}`;
+  }
+
+  const textW = ctx.measureText(label).width;
+  const ribbonW = Math.min(maxWidth, Math.max(460, textW + 136));
+  const rx = -ribbonW / 2;
+  const ry = -height / 2;
+
+  // Sombra forte para destaque
+  ctx.save();
+  ctx.shadowColor = 'rgba(15, 23, 42, 0.34)';
+  ctx.shadowBlur = 24;
+  ctx.shadowOffsetX = 0;
+  ctx.shadowOffsetY = 12;
+  drawRoundedRect(ctx, rx, ry, ribbonW, height, 20);
+  ctx.fillStyle = ribbonBg;
+  ctx.fill();
+  ctx.restore();
+
+  // Borda dupla contrastante
+  ctx.save();
+  drawRoundedRect(ctx, rx, ry, ribbonW, height, 20);
+  ctx.lineWidth = 5;
+  ctx.strokeStyle = accentBorder;
+  ctx.stroke();
+
+  // Brilho sutil superior
+  drawRoundedRect(ctx, rx + 8, ry + 7, ribbonW - 16, height * 0.34, 12);
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.14)';
+  ctx.fill();
+
+  // Texto principal com sombra marcada
+  ctx.shadowColor = 'rgba(0, 0, 0, 0.38)';
+  ctx.shadowBlur = 8;
+  ctx.shadowOffsetY = 4;
+  ctx.fillStyle = '#FFFFFF';
+  ctx.font = `900 ${fontSize}px ${MARKETING_FONT_FAMILIES.condensed}`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(label, 0, 3);
+  ctx.restore();
+
+  ctx.restore();
+};
+
+const drawYellowStarburstPriceSeal = (
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  outerRadius: number,
+  pricing: ResolvedPricing,
+  showOldPrice: boolean,
+  brand: TenantBrandPalette
+) => {
+  const { reais, centavos } = splitBRL(pricing.finalPrice);
+  const innerRadius = outerRadius * 0.84;
+
+  // Preço "De R$ XX,XX" riscado com elegância acima do selo quando habilitado
+  if (showOldPrice && pricing.hasDiscount) {
+    const oldLabel = `De R$ ${formatBRL(pricing.originalPrice)}`;
+    ctx.save();
+    const tagFontSize = Math.round(Math.max(24, outerRadius * 0.165));
+    ctx.font = `800 ${tagFontSize}px ${MARKETING_FONT_FAMILIES.body}`;
+    const labelW = ctx.measureText(oldLabel).width;
+    const pillW = labelW + 46;
+    const pillH = Math.round(tagFontSize * 1.68);
+    const pillX = cx - pillW / 2;
+    const pillY = cy - outerRadius - pillH * 0.72;
+
+    ctx.shadowColor = 'rgba(15, 23, 42, 0.18)';
+    ctx.shadowBlur = 14;
+    ctx.shadowOffsetY = 5;
+    drawRoundedRect(ctx, pillX, pillY, pillW, pillH, pillH / 2);
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fill();
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = brand.ribbonRed;
+    ctx.stroke();
+    ctx.shadowColor = 'transparent';
+
+    ctx.fillStyle = '#475569';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(oldLabel, cx, pillY + pillH / 2 + 1);
+
+    // Risco diagonal/horizontal nítido em vermelho
+    ctx.strokeStyle = brand.ribbonRed;
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.moveTo(cx - labelW / 2 - 4, pillY + pillH / 2 + 1);
+    ctx.lineTo(cx + labelW / 2 + 4, pillY + pillH / 2 + 1);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Sombra + borda externa contrastante da estrela
+  ctx.save();
+  ctx.shadowColor = 'rgba(15, 23, 42, 0.34)';
+  ctx.shadowBlur = 32;
+  ctx.shadowOffsetY = 14;
+  drawStarburstPath(ctx, cx, cy, 22, outerRadius + 10, innerRadius + 8);
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fill();
+  ctx.restore();
+
+  ctx.save();
+  drawStarburstPath(ctx, cx, cy, 22, outerRadius + 5, innerRadius + 4);
+  ctx.fillStyle = brand.ribbonRed;
+  ctx.fill();
+
+  // Corpo amarelo vibrante com gradiente radial
+  const starGrad = ctx.createRadialGradient(
+    cx - outerRadius * 0.18,
+    cy - outerRadius * 0.22,
+    outerRadius * 0.1,
+    cx,
+    cy,
+    outerRadius
+  );
+  starGrad.addColorStop(0, '#FEF08A');
+  starGrad.addColorStop(0.55, '#FACC15');
+  starGrad.addColorStop(1, '#EAB308');
+  drawStarburstPath(ctx, cx, cy, 22, outerRadius - 3, innerRadius - 3);
+  ctx.fillStyle = starGrad;
+  ctx.fill();
+
+  // Texto "R$" acima + valor gigante com reais e centavos
+  const valueColor = '#991B1B';
+  ctx.fillStyle = valueColor;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+
+  const rsSize = Math.round(outerRadius * 0.23);
+  ctx.font = `900 ${rsSize}px ${MARKETING_FONT_FAMILIES.condensed}`;
+  ctx.fillText('POR APENAS R$', cx, cy - outerRadius * 0.44);
+
+  const reaisFontSize =
+    reais.length >= 4
+      ? Math.round(outerRadius * 0.66)
+      : reais.length === 3
+      ? Math.round(outerRadius * 0.78)
+      : Math.round(outerRadius * 0.92);
+  const centsFontSize = Math.round(reaisFontSize * 0.52);
+
+  ctx.font = `900 ${reaisFontSize}px ${MARKETING_FONT_FAMILIES.condensed}`;
+  const reaisW = ctx.measureText(reais).width;
+  ctx.font = `900 ${centsFontSize}px ${MARKETING_FONT_FAMILIES.condensed}`;
+  const centsStr = `,${centavos}`;
+  const centsW = ctx.measureText(centsStr).width;
+
+  const totalW = reaisW + centsW + 4;
+  const startX = cx - totalW / 2;
+  const baseLineY = cy + outerRadius * 0.28;
+
+  ctx.save();
+  ctx.shadowColor = 'rgba(255, 255, 255, 0.75)';
+  ctx.shadowBlur = 0;
+  ctx.shadowOffsetX = 3;
+  ctx.shadowOffsetY = 3;
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'alphabetic';
+  ctx.fillStyle = '#7F1D1D';
+
+  ctx.font = `900 ${reaisFontSize}px ${MARKETING_FONT_FAMILIES.condensed}`;
+  ctx.fillText(reais, startX, baseLineY);
+
+  ctx.font = `900 ${centsFontSize}px ${MARKETING_FONT_FAMILIES.condensed}`;
+  ctx.fillText(centsStr, startX + reaisW + 2, baseLineY - reaisFontSize * 0.32);
+  ctx.restore();
+
+  // Mini selo % OFF colado na borda inferior direita da estrela se houver desconto
+  if (showOldPrice && pricing.hasDiscount && pricing.discountPercent >= 3) {
+    const offR = Math.round(outerRadius * 0.28);
+    const offX = cx + outerRadius * 0.68;
+    const offY = cy - outerRadius * 0.62;
+    ctx.save();
+    ctx.shadowColor = 'rgba(0,0,0,0.28)';
+    ctx.shadowBlur = 12;
+    ctx.shadowOffsetY = 4;
+    ctx.beginPath();
+    ctx.arc(offX, offY, offR, 0, Math.PI * 2);
+    ctx.fillStyle = brand.ribbonRed;
+    ctx.fill();
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = '#FFFFFF';
+    ctx.stroke();
+    ctx.shadowColor = 'transparent';
+
+    ctx.fillStyle = '#FFFFFF';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.font = `900 ${Math.round(offR * 0.68)}px ${MARKETING_FONT_FAMILIES.condensed}`;
+    ctx.fillText(`-${pricing.discountPercent}%`, offX, offY - offR * 0.12);
+    ctx.font = `800 ${Math.round(offR * 0.36)}px ${MARKETING_FONT_FAMILIES.body}`;
+    ctx.fillText('OFF', offX, offY + offR * 0.36);
+    ctx.restore();
+  }
+
+  ctx.restore();
+};
+
+const drawFooterMiniIcon = (
+  ctx: CanvasRenderingContext2D,
+  type: 'clock' | 'phone' | 'pin',
+  cx: number,
+  cy: number,
+  r: number,
+  circleBg: string,
+  iconColor: string
+) => {
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(cx, cy, r, 0, Math.PI * 2);
+  ctx.fillStyle = circleBg;
+  ctx.fill();
+
+  ctx.strokeStyle = iconColor;
+  ctx.fillStyle = iconColor;
+  ctx.lineWidth = Math.max(2.2, r * 0.14);
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+
+  if (type === 'clock') {
+    ctx.beginPath();
+    ctx.arc(cx, cy, r * 0.5, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(cx, cy - r * 0.28);
+    ctx.lineTo(cx, cy);
+    ctx.lineTo(cx + r * 0.24, cy + r * 0.12);
+    ctx.stroke();
+  } else if (type === 'phone') {
+    ctx.beginPath();
+    ctx.arc(cx, cy, r * 0.48, 0.35 * Math.PI, 2.05 * Math.PI);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(cx - r * 0.18, cy - r * 0.18);
+    ctx.quadraticCurveTo(cx - r * 0.22, cy + r * 0.22, cx + r * 0.2, cy + r * 0.18);
+    ctx.stroke();
+  } else {
+    // Pin de endereço
+    ctx.beginPath();
+    ctx.arc(cx, cy - r * 0.12, r * 0.28, Math.PI, 0, false);
+    ctx.lineTo(cx, cy + r * 0.48);
+    ctx.closePath();
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(cx, cy - r * 0.12, r * 0.1, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
+};
+
+const drawCurvedInstitutionalFooter = (
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  brand: TenantBrandPalette,
+  logoImg: HTMLImageElement | null,
+  storeName: string,
+  footerInfo: TenantFooterInfo,
+  fallbackFooterText: string,
+  safeBottom: number,
+  showWhatsapp: boolean,
+  variant: 'curved' | 'minimal' = 'curved'
+) => {
+  const isCompact = h <= 1450;
+  const contentBandH = isCompact ? 228 : 258;
+  const footerTopY = h - safeBottom - contentBandH;
+
+  ctx.save();
+
+  if (variant === 'curved') {
+    // Filete superior curvo amarelo/secundário
+    ctx.beginPath();
+    ctx.moveTo(0, footerTopY + 26);
+    ctx.bezierCurveTo(w * 0.28, footerTopY - 38, w * 0.72, footerTopY + 52, w, footerTopY - 12);
+    ctx.lineTo(w, h);
+    ctx.lineTo(0, h);
+    ctx.closePath();
+    ctx.fillStyle = brand.accentYellow;
+    ctx.fill();
+
+    // Onda principal na cor primária da farmácia
+    const waveGrad = ctx.createLinearGradient(0, footerTopY, w, h);
+    waveGrad.addColorStop(0, brand.primary);
+    waveGrad.addColorStop(1, brand.primaryDark);
+    ctx.beginPath();
+    ctx.moveTo(0, footerTopY + 42);
+    ctx.bezierCurveTo(w * 0.28, footerTopY - 22, w * 0.72, footerTopY + 68, w, footerTopY + 6);
+    ctx.lineTo(w, h);
+    ctx.lineTo(0, h);
+    ctx.closePath();
+    ctx.fillStyle = waveGrad;
+    ctx.fill();
+  } else {
+    // Rodapé clean editorial com filete fino superior
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, footerTopY + 14, w, h - (footerTopY + 14));
+    ctx.fillStyle = brand.primary;
+    ctx.fillRect(0, footerTopY + 14, w, 5);
+  }
+
+  const isLightFooter = variant === 'minimal';
+  const mainTextColor = isLightFooter ? '#0F172A' : brand.textOnPrimary;
+  const mutedTextColor = isLightFooter ? '#475569' : hexWithAlpha(brand.textOnPrimary, 0.88);
+  const dividerColor = isLightFooter ? 'rgba(15, 23, 42, 0.14)' : 'rgba(255, 255, 255, 0.34)';
+  const iconBg = isLightFooter ? hexWithAlpha(brand.primary, 0.12) : brand.accentYellow;
+  const iconFg = isLightFooter ? brand.primary : '#0F172A';
+
+  // Zona de conteúdo posicionada acima da margem segura inferior
+  const innerTopY = footerTopY + (variant === 'curved' ? 68 : 42);
+  const innerH = h - safeBottom - innerTopY;
+  const centerY = innerTopY + innerH / 2;
+
+  // Logo da farmácia à esquerda
+  const logoW = isCompact ? 156 : 168;
+  const logoH = isCompact ? 130 : 144;
+  const logoX = 56;
+  const logoY = centerY - logoH / 2;
+
+  if (logoImg) {
+    ctx.save();
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.16)';
+    ctx.shadowBlur = 16;
+    ctx.shadowOffsetY = 6;
+    drawRoundedRect(ctx, logoX, logoY, logoW, logoH, 24);
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fill();
+    ctx.restore();
+
+    ctx.save();
+    drawRoundedRect(ctx, logoX, logoY, logoW, logoH, 24);
+    ctx.clip();
+    drawImageContained(ctx, logoImg, logoX, logoY, logoW, logoH, 12);
+    ctx.restore();
+  } else {
+    drawStoreMonogram(ctx, logoX + 12, centerY - 62, 124, storeName, isLightFooter ? brand.primary : brand.primaryDark);
+  }
+
+  // Divisor vertical elegante
+  const dividerX = logoX + logoW + 30;
+  ctx.strokeStyle = dividerColor;
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(dividerX, centerY - logoH * 0.44);
+  ctx.lineTo(dividerX, centerY + logoH * 0.44);
+  ctx.stroke();
+
+  // Itens institucionais à direita (omite silenciosamente campos vazios e quebra endereços longos em até 2 linhas)
+  const infoItems: Array<{
+    icon: 'clock' | 'phone' | 'pin';
+    text: string;
+    emphasize?: boolean;
+    maxLines: number;
+  }> = [];
+  if (footerInfo.hours) {
+    infoItems.push({ icon: 'clock', text: footerInfo.hours, maxLines: 1 });
+  }
+  if (showWhatsapp && footerInfo.whatsapp) {
+    infoItems.push({
+      icon: 'phone',
+      text: `WhatsApp: ${footerInfo.whatsapp}`,
+      emphasize: true,
+      maxLines: 1,
+    });
+  }
+  if (footerInfo.address) {
+    infoItems.push({ icon: 'pin', text: footerInfo.address, maxLines: 2 });
+  }
+
+  const infoStartX = dividerX + 28;
+  const infoMaxW = w - infoStartX - 44;
+  const textMaxW = Math.max(240, infoMaxW - 48);
+
+  if (infoItems.length > 0) {
+    // Pré-calcula linhas e alturas reais para centralização vertical exata sem corte nem colisão
+    const measuredBlocks = infoItems.map((item) => {
+      const weight = item.emphasize ? 800 : 700;
+      let fontSize = item.emphasize ? (isCompact ? 27 : 29) : (isCompact ? 22 : 24);
+      ctx.font = `${weight} ${fontSize}px ${MARKETING_FONT_FAMILIES.body}`;
+      let lines = wrapTextLines(ctx, item.text, textMaxW, item.maxLines);
+
+      // Para endereços longos, reduz levemente a fonte se ainda houver truncamento em 2 linhas
+      if (item.maxLines === 2 && lines.length === 2 && lines[1].endsWith('…')) {
+        fontSize = isCompact ? 19 : 20;
+        ctx.font = `${weight} ${fontSize}px ${MARKETING_FONT_FAMILIES.body}`;
+        lines = wrapTextLines(ctx, item.text, textMaxW, 2);
+      } else if (item.maxLines === 1 && lines[0]?.endsWith('…')) {
+        fontSize = Math.max(18, fontSize - 3);
+        ctx.font = `${weight} ${fontSize}px ${MARKETING_FONT_FAMILIES.body}`;
+        lines = wrapTextLines(ctx, item.text, textMaxW, 1);
+      }
+
+      const lineHeight = Math.round(fontSize * 1.24);
+      const blockHeight = Math.max(36, lines.length * lineHeight);
+      return { item, weight, fontSize, lineHeight, lines, blockHeight };
+    });
+
+    const totalLines = measuredBlocks.reduce((acc, b) => acc + b.lines.length, 0);
+    const blockGap = totalLines >= 4 ? (isCompact ? 10 : 12) : isCompact ? 14 : 18;
+    const totalStackH =
+      measuredBlocks.reduce((acc, b) => acc + b.blockHeight, 0) +
+      Math.max(0, measuredBlocks.length - 1) * blockGap;
+
+    let cursorY = Math.max(innerTopY + 4, centerY - totalStackH / 2);
+
+    measuredBlocks.forEach((block) => {
+      const iconCenterY = cursorY + Math.min(block.lineHeight * 0.55, block.blockHeight / 2);
+      drawFooterMiniIcon(ctx, block.item.icon, infoStartX + 17, iconCenterY, 17, iconBg, iconFg);
+
+      ctx.fillStyle = block.item.emphasize ? mainTextColor : mutedTextColor;
+      ctx.font = `${block.weight} ${block.fontSize}px ${MARKETING_FONT_FAMILIES.body}`;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'top';
+
+      const textStartY =
+        block.lines.length === 1
+          ? cursorY + Math.max(0, (block.blockHeight - block.fontSize) / 2) - 1
+          : cursorY;
+
+      block.lines.forEach((line, lIdx) => {
+        ctx.fillText(line, infoStartX + 46, textStartY + lIdx * block.lineHeight);
+      });
+
+      cursorY += block.blockHeight + blockGap;
+    });
+  } else {
+    // Fallback elegante se nenhum campo institucional estiver preenchido no cadastro do tenant
+    ctx.fillStyle = mainTextColor;
+    ctx.font = `800 34px ${MARKETING_FONT_FAMILIES.body}`;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    const nameLine = wrapTextLines(ctx, storeName, infoMaxW, 1)[0] || storeName;
+    ctx.fillText(nameLine, infoStartX, centerY - 22);
+
+    ctx.fillStyle = mutedTextColor;
+    ctx.font = `600 24px ${MARKETING_FONT_FAMILIES.body}`;
+    const ctaLine =
+      wrapTextLines(ctx, fallbackFooterText || 'Peça agora com entrega rápida', infoMaxW, 1)[0] ||
+      '';
+    ctx.fillText(ctaLine, infoStartX, centerY + 24);
+  }
+
+  ctx.restore();
+};
+
 export const AdminStoryGenerator: React.FC<AdminStoryGeneratorProps> = ({
   products,
   tenant,
@@ -629,6 +1265,15 @@ export const AdminStoryGenerator: React.FC<AdminStoryGeneratorProps> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   const [mode, setMode] = useState<StoryMode>('single');
+  const [styleId, setStyleId] = useState<MarketingStyleId>(() => loadSavedStoryStyle(tenant?.id));
+  const [aspectRatio, setAspectRatio] = useState<MarketingAspectRatio>('9:16');
+  const [greetingText, setGreetingText] = useState<string>('Bom dia!');
+  const [ribbonText, setRibbonText] = useState<string>('PROMOÇÃO');
+  const [backdropOverride, setBackdropOverride] = useState<MarketingCategoryBackdropId>('auto');
+  const [showOldPrice, setShowOldPrice] = useState<boolean>(true);
+  const [customProductTitle, setCustomProductTitle] = useState<string>('');
+  const [customProductSubtitle, setCustomProductSubtitle] = useState<string>('');
+
   const [themeId, setThemeId] = useState<StoryThemeId>('flash');
   const [headline, setHeadline] = useState<string>('OFERTA DO DIA');
   const [footerText, setFooterText] = useState<string>(
@@ -636,10 +1281,30 @@ export const AdminStoryGenerator: React.FC<AdminStoryGeneratorProps> = ({
   );
   const [showDeliverySeal, setShowDeliverySeal] = useState<boolean>(true);
   const [showWhatsappInFooter, setShowWhatsappInFooter] = useState<boolean>(
-    Boolean(tenant?.whatsapp)
+    Boolean(tenant?.whatsapp || tenant?.telefone_contato || tenant?.phone)
   );
   const [showLinkGuide, setShowLinkGuide] = useState<boolean>(true);
   const [captionText, setCaptionText] = useState<string>('');
+
+  const tenantBrand = useMemo(() => resolveTenantBrandPalette(tenant), [tenant]);
+  const tenantFooterInfo = useMemo(() => extractTenantFooterInfo(tenant), [tenant]);
+  const canvasDims = MARKETING_ASPECT_RATIOS[aspectRatio];
+  const activeStyleMeta = MARKETING_STYLES[styleId];
+
+  // Carrega o estilo favorito salvo em localStorage por filial (tenantId)
+  useEffect(() => {
+    setStyleId(loadSavedStoryStyle(tenant?.id));
+  }, [tenant?.id]);
+
+  // Pré-carrega fontes de marketing (Pacifico + Barlow Condensed) ao abrir o gerador
+  useEffect(() => {
+    void ensureMarketingFontsLoaded();
+  }, []);
+
+  const handleSelectStyle = (nextStyle: MarketingStyleId) => {
+    setStyleId(nextStyle);
+    saveStoryStyle(tenant?.id, nextStyle);
+  };
 
   const [searchTerm, setSearchTerm] = useState<string>('');
   const [catalogFilter, setCatalogFilter] = useState<'all' | 'promo' | 'with_photo'>('all');
@@ -997,7 +1662,30 @@ export const AdminStoryGenerator: React.FC<AdminStoryGeneratorProps> = ({
     setCaptionText(autoShortCaption);
   }, [autoShortCaption]);
 
-  // Motor principal de renderização HTML5 Canvas (1080 x 1920 px)
+  // Limpa automaticamente o nome do ERP e detecta dosagem/quantidade ao selecionar produto principal
+  const primaryProduct = selectedProducts[0] || null;
+  const autoFormattedPrimary = useMemo(
+    () =>
+      primaryProduct
+        ? formatProductTitleForStory(primaryProduct.name, primaryProduct.presentation)
+        : { title: '', subtitle: '', cleanFullName: '' },
+    [primaryProduct?.id, primaryProduct?.name, primaryProduct?.presentation]
+  );
+
+  useEffect(() => {
+    setCustomProductTitle(autoFormattedPrimary.title);
+    setCustomProductSubtitle(autoFormattedPrimary.subtitle);
+  }, [autoFormattedPrimary.title, autoFormattedPrimary.subtitle, primaryProduct?.id]);
+
+  const autoDetectedBackdrop = useMemo(
+    () => detectCategoryBackdrop(primaryProduct),
+    [primaryProduct]
+  );
+
+  const effectiveBackdrop: ResolvedCategoryBackdropId =
+    backdropOverride === 'auto' ? autoDetectedBackdrop : backdropOverride;
+
+  // Motor principal de renderização HTML5 Canvas (1080×1920 para 9:16 | 1080×1350 para 4:5)
   const renderStoryCanvas = useCallback(async () => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -1005,10 +1693,25 @@ export const AdminStoryGenerator: React.FC<AdminStoryGeneratorProps> = ({
     if (!ctx) return;
 
     setIsRendering(true);
+
+    // Garante fontes de marketing carregadas antes de medir ou desenhar no Canvas
+    await ensureMarketingFontsLoaded();
+
+    const W = canvasDims.width;
+    const H = canvasDims.height;
+    const isFeed45 = aspectRatio === '4:5';
+    const safeTop = canvasDims.safeTop;
+    const safeBottom = canvasDims.safeBottom;
+
+    if (canvas.width !== W) canvas.width = W;
+    if (canvas.height !== H) canvas.height = H;
+
     const theme = STORY_THEMES[themeId];
     const storeName = tenant?.name || 'Minha Farmácia';
     const rawLogo = tenant?.logo || tenant?.logo_url || tenant?.logoUrl || '';
-    const formattedPhone = formatPhoneBR(tenant?.whatsapp);
+    const formattedPhone = formatPhoneBR(
+      tenant?.whatsapp || tenant?.telefone_contato || tenant?.phone
+    );
 
     // Pré-carrega logo e imagens dos produtos em paralelo (com fallback seguro CORS)
     const [logoImg, ...productImgs] = await Promise.all([
@@ -1016,88 +1719,1036 @@ export const AdminStoryGenerator: React.FC<AdminStoryGeneratorProps> = ({
       ...selectedProducts.map((p) => loadImageSafe(p.image)),
     ]);
 
-    // Limpa e desenha fundo gradiente 9:16
-    ctx.clearRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
-    const bgGrad = ctx.createLinearGradient(0, 0, CANVAS_WIDTH * 0.4, CANVAS_HEIGHT);
+    ctx.clearRect(0, 0, W, H);
+
+    // =========================================================================
+    // ESTILO 1: VAREJO POPULAR (Tabloide / Status de Drogaria de Alto Impacto)
+    // =========================================================================
+    if (styleId === 'varejo_popular') {
+      drawCategoryContextualBackdrop(ctx, W, H, effectiveBackdrop, tenantBrand);
+
+      // 1. Topo: Saudação cursiva + Faixa inclinada "PROMOÇÃO"
+      const hasGreeting = greetingText.trim().length > 0;
+      let topCursorY = safeTop;
+
+      if (hasGreeting) {
+        ctx.save();
+        const greetSize = isFeed45 ? 64 : 84;
+        ctx.font = `400 ${greetSize}px ${MARKETING_FONT_FAMILIES.script}`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        const greetY = topCursorY + (isFeed45 ? 36 : 48);
+
+        // Contorno branco limpo + sombra para leitura perfeita sobre qualquer fundo
+        ctx.lineWidth = 10;
+        ctx.lineJoin = 'round';
+        ctx.strokeStyle = '#FFFFFF';
+        ctx.strokeText(greetingText.trim(), W / 2, greetY);
+
+        ctx.shadowColor = 'rgba(15, 23, 42, 0.22)';
+        ctx.shadowBlur = 12;
+        ctx.shadowOffsetY = 5;
+        ctx.fillStyle = tenantBrand.primary;
+        ctx.fillText(greetingText.trim(), W / 2, greetY);
+        ctx.restore();
+
+        topCursorY = greetY + (isFeed45 ? 54 : 74);
+      } else {
+        topCursorY += isFeed45 ? 24 : 44;
+      }
+
+      const ribbonH = isFeed45 ? 86 : 108;
+      const ribbonY = topCursorY + ribbonH / 2;
+      drawTiltedPromoRibbon(
+        ctx,
+        W / 2,
+        ribbonY,
+        ribbonText || 'PROMOÇÃO',
+        tenantBrand.ribbonRed,
+        tenantBrand.accentYellow,
+        isFeed45 ? 720 : 840,
+        ribbonH
+      );
+
+      const contentTopY = ribbonY + ribbonH / 2 + (isFeed45 ? 24 : 36);
+      const footerReserveH = (isFeed45 ? 228 : 258) + safeBottom;
+      const contentBottomY = H - footerReserveH - 18;
+      const contentAvailH = Math.max(360, contentBottomY - contentTopY);
+
+      if (selectedProducts.length === 0) {
+        ctx.save();
+        drawRoundedRect(ctx, 84, contentTopY + 40, W - 168, Math.min(540, contentAvailH - 80), 40);
+        ctx.fillStyle = 'rgba(255,255,255,0.92)';
+        ctx.fill();
+        ctx.fillStyle = '#475569';
+        ctx.font = `700 36px ${MARKETING_FONT_FAMILIES.body}`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText('Selecione um produto ao lado', W / 2, contentTopY + contentAvailH * 0.45);
+        ctx.restore();
+      } else if (mode === 'single' || selectedProducts.length === 1) {
+        const product = selectedProducts[0];
+        const productImg = productImgs[0];
+        const pricing = resolveProductPricing(product, promotions);
+        const displayTitle = customProductTitle.trim() || autoFormattedPrimary.title || product.name;
+        const displaySub = customProductSubtitle.trim();
+
+        if (isFeed45) {
+          // Layout 4:5 (1080x1350): Produto em destaque à esquerda + Título/Badge e Estrela de Preço à direita
+          const imgBoxX = 58;
+          const imgBoxY = contentTopY + 12;
+          const imgBoxW = 530;
+          const imgBoxH = contentAvailH - 24;
+
+          // Sombra de piso suave sob a embalagem
+          ctx.save();
+          const shadowGrad = ctx.createRadialGradient(
+            imgBoxX + imgBoxW / 2,
+            imgBoxY + imgBoxH - 36,
+            24,
+            imgBoxX + imgBoxW / 2,
+            imgBoxY + imgBoxH - 36,
+            235
+          );
+          shadowGrad.addColorStop(0, 'rgba(15, 23, 42, 0.24)');
+          shadowGrad.addColorStop(0.6, 'rgba(15, 23, 42, 0.08)');
+          shadowGrad.addColorStop(1, 'rgba(15, 23, 42, 0)');
+          ctx.fillStyle = shadowGrad;
+          ctx.beginPath();
+          ctx.ellipse(imgBoxX + imgBoxW / 2, imgBoxY + imgBoxH - 36, 225, 34, 0, 0, Math.PI * 2);
+          ctx.fill();
+
+          if (productImg) {
+            ctx.shadowColor = 'rgba(15, 23, 42, 0.16)';
+            ctx.shadowBlur = 24;
+            ctx.shadowOffsetY = 12;
+            drawImageContained(ctx, productImg, imgBoxX, imgBoxY, imgBoxW, imgBoxH - 28, 16);
+          } else {
+            drawFallbackProductArt(ctx, imgBoxX + 30, imgBoxY + 40, imgBoxW - 60, imgBoxH - 100, tenantBrand.primary);
+          }
+          ctx.restore();
+
+          // Coluna direita: Título + Pílula Dosagem + Selo Estrela Amarela
+          const rightCx = 808;
+          const rightMaxW = 420;
+
+          ctx.save();
+          ctx.fillStyle = '#0F172A';
+          ctx.font = `800 40px ${MARKETING_FONT_FAMILIES.body}`;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          const titleLines = wrapTextLines(ctx, displayTitle, rightMaxW, 3);
+          const titleStartY = contentTopY + 56;
+          titleLines.forEach((line, i) => {
+            ctx.fillText(line, rightCx, titleStartY + i * 48);
+          });
+
+          let afterTitleY = titleStartY + titleLines.length * 48 + 8;
+          if (displaySub) {
+            ctx.font = `800 24px ${MARKETING_FONT_FAMILIES.body}`;
+            const subText = wrapTextLines(ctx, displaySub, rightMaxW - 32, 1)[0] || displaySub;
+            const badgeW = Math.min(rightMaxW, ctx.measureText(subText).width + 44);
+            const badgeH = 46;
+            drawRoundedRect(ctx, rightCx - badgeW / 2, afterTitleY, badgeW, badgeH, 23);
+            ctx.fillStyle = tenantBrand.primary;
+            ctx.fill();
+            ctx.fillStyle = tenantBrand.textOnPrimary;
+            ctx.fillText(subText, rightCx, afterTitleY + badgeH / 2 + 1);
+            afterTitleY += badgeH + 18;
+          }
+          ctx.restore();
+
+          const starCy = Math.max(afterTitleY + 184, contentBottomY - 178);
+          drawYellowStarburstPriceSeal(
+            ctx,
+            rightCx,
+            starCy,
+            158,
+            pricing,
+            showOldPrice,
+            tenantBrand
+          );
+        } else {
+          // Layout 9:16 (1080x1920): Produto grande centralizado + Título/Dosagem + Selo Estrela Gigante
+          const imgBoxX = 110;
+          const imgBoxY = contentTopY + 4;
+          const imgBoxW = W - 220;
+          const imgBoxH = 580;
+
+          ctx.save();
+          // Base elíptica de profundidade sob o produto
+          const baseGrad = ctx.createRadialGradient(
+            W / 2,
+            imgBoxY + imgBoxH - 26,
+            30,
+            W / 2,
+            imgBoxY + imgBoxH - 26,
+            320
+          );
+          baseGrad.addColorStop(0, 'rgba(15, 23, 42, 0.24)');
+          baseGrad.addColorStop(0.55, 'rgba(15, 23, 42, 0.08)');
+          baseGrad.addColorStop(1, 'rgba(15, 23, 42, 0)');
+          ctx.fillStyle = baseGrad;
+          ctx.beginPath();
+          ctx.ellipse(W / 2, imgBoxY + imgBoxH - 24, 310, 42, 0, 0, Math.PI * 2);
+          ctx.fill();
+
+          if (productImg) {
+            ctx.shadowColor = 'rgba(15, 23, 42, 0.18)';
+            ctx.shadowBlur = 28;
+            ctx.shadowOffsetY = 14;
+            drawImageContained(ctx, productImg, imgBoxX, imgBoxY, imgBoxW, imgBoxH - 26, 18);
+          } else {
+            drawFallbackProductArt(ctx, W / 2 - 220, imgBoxY + 40, 440, 440, tenantBrand.primary);
+          }
+          ctx.restore();
+
+          // Nome limpo do produto + badge opcional de dosagem
+          const textStartY = imgBoxY + imgBoxH + 28;
+          ctx.save();
+          ctx.fillStyle = '#0F172A';
+          ctx.font = `800 48px ${MARKETING_FONT_FAMILIES.body}`;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          const titleLines = wrapTextLines(ctx, displayTitle, W - 150, 2);
+          titleLines.forEach((line, i) => {
+            ctx.fillText(line, W / 2, textStartY + i * 58);
+          });
+
+          let nextY = textStartY + titleLines.length * 58 + 10;
+          if (displaySub) {
+            ctx.font = `800 28px ${MARKETING_FONT_FAMILIES.body}`;
+            const subLabel = wrapTextLines(ctx, displaySub, W - 260, 1)[0] || displaySub;
+            const pillW = Math.min(W - 200, ctx.measureText(subLabel).width + 56);
+            const pillH = 52;
+            drawRoundedRect(ctx, W / 2 - pillW / 2, nextY, pillW, pillH, 26);
+            ctx.fillStyle = tenantBrand.primary;
+            ctx.fill();
+            ctx.fillStyle = tenantBrand.textOnPrimary;
+            ctx.fillText(subLabel, W / 2, nextY + pillH / 2 + 1);
+            nextY += pillH + 18;
+          }
+          ctx.restore();
+
+          // Selo de preço em formato Estrela / Explosão amarela (respeitando folga da pílula "De R$" acima)
+          const hasOldPill = showOldPrice && pricing.hasDiscount;
+          const starRadius = hasOldPill ? 174 : 186;
+          const oldPillClearance = hasOldPill ? 52 : 20;
+          const starCy = Math.min(
+            contentBottomY - starRadius - 6,
+            Math.max(nextY + starRadius + oldPillClearance, contentBottomY - starRadius - 22)
+          );
+          drawYellowStarburstPriceSeal(
+            ctx,
+            W / 2,
+            starCy,
+            starRadius,
+            pricing,
+            showOldPrice,
+            tenantBrand
+          );
+        }
+      } else {
+        // Combo (2 ou 3 produtos) no estilo Varejo Popular
+        const count = selectedProducts.length;
+        const gap = isFeed45 ? 18 : 26;
+        const itemH = Math.min(isFeed45 ? 250 : 340, Math.floor((contentAvailH - gap * (count - 1)) / count));
+        const totalStackH = itemH * count + gap * (count - 1);
+        const startY = contentTopY + Math.floor((contentAvailH - totalStackH) / 2);
+        const cardX = 56;
+        const cardW = W - 112;
+
+        selectedProducts.forEach((product, idx) => {
+          const productImg = productImgs[idx];
+          const pricing = resolveProductPricing(product, promotions);
+          const y = startY + idx * (itemH + gap);
+          const formatted = formatProductTitleForStory(product.name, product.presentation);
+          const itemTitle = idx === 0 && customProductTitle.trim() ? customProductTitle.trim() : formatted.title;
+          const itemSub = idx === 0 && customProductSubtitle.trim() ? customProductSubtitle.trim() : formatted.subtitle;
+
+          ctx.save();
+          ctx.shadowColor = 'rgba(15, 23, 42, 0.14)';
+          ctx.shadowBlur = 24;
+          ctx.shadowOffsetY = 10;
+          drawRoundedRect(ctx, cardX, y, cardW, itemH, 32);
+          ctx.fillStyle = '#FFFFFF';
+          ctx.fill();
+          ctx.restore();
+
+          ctx.save();
+          drawRoundedRect(ctx, cardX, y, cardW, itemH, 32);
+          ctx.lineWidth = 3;
+          ctx.strokeStyle = hexWithAlpha(tenantBrand.primary, 0.22);
+          ctx.stroke();
+          ctx.restore();
+
+          const thumbSize = itemH - 36;
+          const thumbX = cardX + 20;
+          const thumbY = y + 18;
+
+          if (productImg) {
+            drawImageContained(ctx, productImg, thumbX, thumbY, thumbSize, thumbSize, 10);
+          } else {
+            drawFallbackProductArt(ctx, thumbX, thumbY, thumbSize, thumbSize, tenantBrand.primary);
+          }
+
+          const starR = Math.round(Math.min(itemH * 0.44, 118));
+          const starCx = cardX + cardW - starR - 22;
+          const starCy = y + itemH / 2 + (showOldPrice && pricing.hasDiscount ? 10 : 0);
+
+          const infoX = thumbX + thumbSize + 24;
+          const infoW = Math.max(180, starCx - starR - infoX - 20);
+
+          ctx.save();
+          ctx.fillStyle = '#0F172A';
+          const titleSize = isFeed45 ? 30 : 34;
+          ctx.font = `800 ${titleSize}px ${MARKETING_FONT_FAMILIES.body}`;
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'middle';
+          const lines = wrapTextLines(ctx, itemTitle, infoW, 2);
+          const blockCenterY = y + itemH / 2 - (itemSub ? 18 : 0);
+          lines.forEach((line, lIdx) => {
+            const offset = lines.length === 1 ? 0 : (lIdx - 0.5) * (titleSize + 8);
+            ctx.fillText(line, infoX, blockCenterY + offset);
+          });
+
+          if (itemSub) {
+            ctx.font = `700 21px ${MARKETING_FONT_FAMILIES.body}`;
+            const subLine = wrapTextLines(ctx, itemSub, infoW - 24, 1)[0] || itemSub;
+            const subW = Math.min(infoW, ctx.measureText(subLine).width + 30);
+            const subY = blockCenterY + (lines.length === 1 ? 28 : titleSize + 14);
+            drawRoundedRect(ctx, infoX, subY, subW, 38, 19);
+            ctx.fillStyle = tenantBrand.primaryLight;
+            ctx.fill();
+            ctx.fillStyle = tenantBrand.primaryDark;
+            ctx.fillText(subLine, infoX + 15, subY + 20);
+          }
+          ctx.restore();
+
+          drawYellowStarburstPriceSeal(ctx, starCx, starCy, starR, pricing, showOldPrice, tenantBrand);
+        });
+      }
+
+      // Rodapé institucional curvo (onda na cor primária + filete amarelo + logo + horário/WhatsApp/endereço)
+      drawCurvedInstitutionalFooter(
+        ctx,
+        W,
+        H,
+        tenantBrand,
+        logoImg,
+        storeName,
+        tenantFooterInfo,
+        footerText,
+        safeBottom,
+        showWhatsappInFooter,
+        'curved'
+      );
+
+      setIsRendering(false);
+      return;
+    }
+
+    // =========================================================================
+    // ESTILO 2: CLEAN / PERFUMARIA (Minimalista Editorial para Dermocosméticos)
+    // =========================================================================
+    if (styleId === 'clean_perfumaria') {
+      const cleanBackdrop = backdropOverride === 'auto' ? effectiveBackdrop : effectiveBackdrop;
+      drawCategoryContextualBackdrop(ctx, W, H, cleanBackdrop, tenantBrand);
+
+      // Moldura arquitetônica delicada
+      ctx.save();
+      ctx.strokeStyle = hexWithAlpha(tenantBrand.primary, 0.16);
+      ctx.lineWidth = 2;
+      drawRoundedRect(ctx, 36, 36, W - 72, H - 72, 36);
+      ctx.stroke();
+      ctx.restore();
+
+      // Cabeçalho minimalista
+      const kickerText = (headline.trim() || 'SELEÇÃO ESPECIAL').toUpperCase();
+      ctx.save();
+      ctx.fillStyle = tenantBrand.primary;
+      ctx.font = `700 26px ${MARKETING_FONT_FAMILIES.body}`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(kickerText, W / 2, safeTop + 34);
+
+      ctx.fillStyle = hexWithAlpha(tenantBrand.primary, 0.35);
+      ctx.fillRect(W / 2 - 48, safeTop + 62, 96, 3);
+      ctx.restore();
+
+      const contentTopY = safeTop + 90;
+      const footerReserveH = (isFeed45 ? 210 : 244) + safeBottom;
+      const contentBottomY = H - footerReserveH - 20;
+      const contentAvailH = Math.max(360, contentBottomY - contentTopY);
+
+      if (selectedProducts.length === 0) {
+        ctx.save();
+        ctx.fillStyle = '#64748B';
+        ctx.font = `600 34px ${MARKETING_FONT_FAMILIES.body}`;
+        ctx.textAlign = 'center';
+        ctx.fillText('Selecione um produto para visualizar', W / 2, contentTopY + contentAvailH / 2);
+        ctx.restore();
+      } else if (mode === 'single' || selectedProducts.length === 1) {
+        const product = selectedProducts[0];
+        const productImg = productImgs[0];
+        const pricing = resolveProductPricing(product, promotions);
+        const displayTitle = customProductTitle.trim() || autoFormattedPrimary.title || product.name;
+        const displaySub = customProductSubtitle.trim() || product.manufacturer || '';
+
+        // Pré-calcula a altura real do bloco de texto + preço (cursorY explícito com textBaseline = 'top')
+        const hasOldPriceLine = showOldPrice && pricing.hasDiscount;
+        const titleFontSize = isFeed45 ? 40 : 46;
+        const titleLineH = isFeed45 ? 48 : 56;
+        const subFontSize = isFeed45 ? 22 : 24;
+        const oldFontSize = isFeed45 ? 25 : 28;
+        const oldToPriceGap = isFeed45 ? 22 : 32; // folga mínima garantida entre "De R$" e preço principal
+        const mainPriceSize = isFeed45 ? 88 : 108;
+
+        ctx.save();
+        ctx.font = `700 ${titleFontSize}px ${MARKETING_FONT_FAMILIES.display}`;
+        const titleLines = wrapTextLines(ctx, displayTitle, W - 180, 2);
+        ctx.restore();
+
+        const subBlockH = displaySub ? subFontSize + (isFeed45 ? 16 : 20) : 0;
+        const titleBlockH = titleLines.length * titleLineH;
+        const titleToPriceGap = isFeed45 ? 24 : 34;
+        const oldPriceBlockH = hasOldPriceLine ? oldFontSize + oldToPriceGap : 0;
+        const mainPriceBlockH = Math.round(mainPriceSize * 1.04);
+        const totalTextAndPriceH =
+          subBlockH + titleBlockH + titleToPriceGap + oldPriceBlockH + mainPriceBlockH;
+
+        const stageToInfoGap = isFeed45 ? 26 : 38;
+        const maxStageH = Math.max(
+          isFeed45 ? 360 : 560,
+          contentAvailH - totalTextAndPriceH - stageToInfoGap - (isFeed45 ? 16 : 28)
+        );
+        const stageH = Math.min(
+          isFeed45 ? Math.round(contentAvailH * 0.56) : Math.round(contentAvailH * 0.54),
+          maxStageH
+        );
+        const stageTopY = contentTopY + (isFeed45 ? 6 : 14);
+        const podiumCenterY = stageTopY + stageH - (isFeed45 ? 36 : 44);
+
+        // Moldura suave + pódio minimalista com produto bem centralizado (sem espaço branco ocioso no topo)
+        ctx.save();
+        const framePadX = isFeed45 ? 108 : 112;
+        const frameW = W - framePadX * 2;
+        drawRoundedRect(ctx, framePadX, stageTopY, frameW, stageH, 36);
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.72)';
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = hexWithAlpha(tenantBrand.primary, 0.12);
+        ctx.stroke();
+
+        const podGrad = ctx.createLinearGradient(0, podiumCenterY - 26, 0, podiumCenterY + 52);
+        podGrad.addColorStop(0, '#FFFFFF');
+        podGrad.addColorStop(1, mixHex(tenantBrand.primary, '#FFFFFF', 0.86));
+        ctx.shadowColor = 'rgba(15, 23, 42, 0.08)';
+        ctx.shadowBlur = 28;
+        ctx.shadowOffsetY = 12;
+        ctx.beginPath();
+        ctx.ellipse(W / 2, podiumCenterY + 6, isFeed45 ? 270 : 320, 38, 0, 0, Math.PI * 2);
+        ctx.fillStyle = podGrad;
+        ctx.fill();
+        ctx.restore();
+
+        // Foto centralizada dentro da moldura/pódio ocupando toda a área útil
+        ctx.save();
+        const imgPadX = isFeed45 ? 44 : 52;
+        const imgBoxX = framePadX + imgPadX;
+        const imgBoxY = stageTopY + 18;
+        const imgBoxW = frameW - imgPadX * 2;
+        const imgBoxH = Math.max(200, podiumCenterY - imgBoxY + 14);
+        if (productImg) {
+          ctx.shadowColor = 'rgba(15, 23, 42, 0.14)';
+          ctx.shadowBlur = 26;
+          ctx.shadowOffsetY = 14;
+          drawImageContained(ctx, productImg, imgBoxX, imgBoxY, imgBoxW, imgBoxH, 10);
+        } else {
+          drawFallbackProductArt(ctx, W / 2 - 190, imgBoxY + 16, 380, imgBoxH - 32, tenantBrand.primary);
+        }
+        ctx.restore();
+
+        // Selo discreto % OFF se houver desconto
+        if (showOldPrice && pricing.hasDiscount && pricing.discountPercent >= 3) {
+          ctx.save();
+          const bW = 164;
+          const bH = 52;
+          const bX = framePadX + frameW - bW - 22;
+          const bY = stageTopY + 22;
+          drawRoundedRect(ctx, bX, bY, bW, bH, 26);
+          ctx.fillStyle = tenantBrand.primary;
+          ctx.fill();
+          ctx.fillStyle = tenantBrand.textOnPrimary;
+          ctx.font = `800 23px ${MARKETING_FONT_FAMILIES.body}`;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(`-${pricing.discountPercent}% OFF`, bX + bW / 2, bY + bH / 2 + 1);
+          ctx.restore();
+        }
+
+        // === Fluxo vertical explícito (textBaseline = 'top') — ZERO sobreposição entre título, De R$ e Por R$ ===
+        const remainBelowStage = Math.max(totalTextAndPriceH, contentBottomY - (stageTopY + stageH));
+        let cursorY =
+          stageTopY + stageH + Math.max(stageToInfoGap, Math.floor((remainBelowStage - totalTextAndPriceH) / 2));
+
+        ctx.save();
+        ctx.textBaseline = 'top';
+        ctx.textAlign = 'center';
+
+        if (displaySub) {
+          ctx.fillStyle = tenantBrand.primary;
+          ctx.font = `700 ${subFontSize}px ${MARKETING_FONT_FAMILIES.body}`;
+          const cleanSub = wrapTextLines(ctx, displaySub.toUpperCase(), W - 200, 1)[0] || displaySub.toUpperCase();
+          ctx.fillText(cleanSub, W / 2, cursorY);
+          cursorY += subBlockH;
+        }
+
+        ctx.fillStyle = '#0F172A';
+        ctx.font = `700 ${titleFontSize}px ${MARKETING_FONT_FAMILIES.display}`;
+        titleLines.forEach((line, i) => {
+          ctx.fillText(line, W / 2, cursorY + i * titleLineH);
+        });
+        cursorY += titleBlockH + titleToPriceGap;
+
+        // 1. Preço anterior riscado ("De R$ XX,XX") com linha centralizada no texto
+        if (hasOldPriceLine) {
+          const oldTxt = `De R$ ${formatBRL(pricing.originalPrice)}`;
+          ctx.fillStyle = '#94A3B8';
+          ctx.font = `600 ${oldFontSize}px ${MARKETING_FONT_FAMILIES.body}`;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'top';
+          ctx.fillText(oldTxt, W / 2, cursorY);
+
+          const ow = ctx.measureText(oldTxt).width;
+          const strikeY = cursorY + Math.round(oldFontSize * 0.54);
+          ctx.strokeStyle = '#94A3B8';
+          ctx.lineWidth = 2.6;
+          ctx.beginPath();
+          ctx.moveTo(W / 2 - ow / 2 - 6, strikeY);
+          ctx.lineTo(W / 2 + ow / 2 + 6, strikeY);
+          ctx.stroke();
+
+          // Avança cursorY com folga explícita (22px no 4:5 | 32px no 9:16)
+          cursorY += oldFontSize + oldToPriceGap;
+        }
+
+        // 2. Bloco de preço principal ("R$" + reais + centavos) desenhado ABAIXO do cursorY
+        const { reais, centavos } = splitBRL(pricing.finalPrice);
+        ctx.fillStyle = tenantBrand.primaryDark;
+        ctx.textBaseline = 'top';
+        ctx.textAlign = 'left';
+
+        const rsFontSize = isFeed45 ? 36 : 40;
+        const centFontSize = Math.round(mainPriceSize * 0.48);
+
+        ctx.font = `700 ${rsFontSize}px ${MARKETING_FONT_FAMILIES.body}`;
+        const rsW = ctx.measureText('R$ ').width;
+        ctx.font = `800 ${mainPriceSize}px ${MARKETING_FONT_FAMILIES.display}`;
+        const rW = ctx.measureText(reais).width;
+        ctx.font = `800 ${centFontSize}px ${MARKETING_FONT_FAMILIES.display}`;
+        const cW = ctx.measureText(`,${centavos}`).width;
+
+        let px = W / 2 - (rsW + rW + cW) / 2;
+        ctx.font = `700 ${rsFontSize}px ${MARKETING_FONT_FAMILIES.body}`;
+        ctx.fillText('R$ ', px, cursorY + Math.round(mainPriceSize * 0.44));
+        px += rsW;
+        ctx.font = `800 ${mainPriceSize}px ${MARKETING_FONT_FAMILIES.display}`;
+        ctx.fillText(reais, px, cursorY);
+        px += rW;
+        ctx.font = `800 ${centFontSize}px ${MARKETING_FONT_FAMILIES.display}`;
+        ctx.fillText(`,${centavos}`, px, cursorY + Math.round(mainPriceSize * 0.12));
+        ctx.restore();
+      } else {
+        // Combo minimalista (2-3 produtos) com espaçamento explícito sem sobreposição
+        const count = selectedProducts.length;
+        const gap = isFeed45 ? 18 : 26;
+        const itemH = Math.min(isFeed45 ? 250 : 350, Math.floor((contentAvailH - gap * (count - 1)) / count));
+        const totalStackH = itemH * count + gap * (count - 1);
+        const startY = contentTopY + Math.floor((contentAvailH - totalStackH) / 2);
+
+        selectedProducts.forEach((product, idx) => {
+          const productImg = productImgs[idx];
+          const pricing = resolveProductPricing(product, promotions);
+          const y = startY + idx * (itemH + gap);
+          const formatted = formatProductTitleForStory(product.name, product.presentation);
+          const itemTitle = idx === 0 && customProductTitle.trim() ? customProductTitle.trim() : formatted.title;
+
+          ctx.save();
+          drawRoundedRect(ctx, 72, y, W - 144, itemH, 28);
+          ctx.fillStyle = 'rgba(255,255,255,0.92)';
+          ctx.fill();
+          ctx.lineWidth = 2;
+          ctx.strokeStyle = hexWithAlpha(tenantBrand.primary, 0.14);
+          ctx.stroke();
+
+          const thumbSize = itemH - 36;
+          if (productImg) {
+            drawImageContained(ctx, productImg, 92, y + 18, thumbSize, thumbSize, 12);
+          } else {
+            drawFallbackProductArt(ctx, 92, y + 18, thumbSize, thumbSize, tenantBrand.primary);
+          }
+
+          const infoX = 92 + thumbSize + 28;
+          const infoW = W - 92 - infoX - 24;
+          const titleSz = isFeed45 ? 28 : 33;
+          const titleLH = isFeed45 ? 34 : 40;
+          ctx.fillStyle = '#0F172A';
+          ctx.font = `700 ${titleSz}px ${MARKETING_FONT_FAMILIES.display}`;
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'top';
+          const lines = wrapTextLines(ctx, itemTitle, infoW, 2);
+          lines.forEach((line, lIdx) => {
+            ctx.fillText(line, infoX, y + 26 + lIdx * titleLH);
+          });
+
+          const mainSz = isFeed45 ? 46 : 54;
+          const oldSz = isFeed45 ? 21 : 23;
+          const oldGap = isFeed45 ? 10 : 14;
+          const mainPriceY = y + itemH - mainSz - 22;
+
+          if (showOldPrice && pricing.hasDiscount) {
+            const oldY = mainPriceY - oldSz - oldGap;
+            ctx.fillStyle = '#94A3B8';
+            ctx.font = `600 ${oldSz}px ${MARKETING_FONT_FAMILIES.body}`;
+            const oldTxt = `De R$ ${formatBRL(pricing.originalPrice)}`;
+            ctx.fillText(oldTxt, infoX, oldY);
+            const ow = ctx.measureText(oldTxt).width;
+            const sy = oldY + Math.round(oldSz * 0.54);
+            ctx.strokeStyle = '#94A3B8';
+            ctx.lineWidth = 2;
+            ctx.beginPath();
+            ctx.moveTo(infoX - 2, sy);
+            ctx.lineTo(infoX + ow + 2, sy);
+            ctx.stroke();
+          }
+
+          ctx.fillStyle = tenantBrand.primaryDark;
+          ctx.font = `800 ${mainSz}px ${MARKETING_FONT_FAMILIES.display}`;
+          ctx.fillText(`R$ ${formatBRL(pricing.finalPrice)}`, infoX, mainPriceY);
+          ctx.restore();
+        });
+      }
+
+      drawCurvedInstitutionalFooter(
+        ctx,
+        W,
+        H,
+        tenantBrand,
+        logoImg,
+        storeName,
+        tenantFooterInfo,
+        footerText,
+        safeBottom,
+        showWhatsappInFooter,
+        'minimal'
+      );
+
+      setIsRendering(false);
+      return;
+    }
+
+    // =========================================================================
+    // ESTILO 3: OFERTA RELÂMPAGO (Alto Contraste Vibrante + % OFF Gigante)
+    // =========================================================================
+    if (styleId === 'oferta_relampago') {
+      const flashGrad = ctx.createLinearGradient(0, 0, W, H);
+      flashGrad.addColorStop(0, '#7F1D1D');
+      flashGrad.addColorStop(0.45, '#DC2626');
+      flashGrad.addColorStop(1, '#450A0A');
+      ctx.fillStyle = flashGrad;
+      ctx.fillRect(0, 0, W, H);
+
+      // Raios radiais energéticos no fundo
+      ctx.save();
+      ctx.translate(W / 2, H * 0.42);
+      ctx.fillStyle = 'rgba(254, 240, 138, 0.08)';
+      for (let i = 0; i < 16; i++) {
+        const a1 = (i * Math.PI * 2) / 16;
+        const a2 = a1 + Math.PI / 24;
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.lineTo(Math.cos(a1) * 1400, Math.sin(a1) * 1400);
+        ctx.lineTo(Math.cos(a2) * 1400, Math.sin(a2) * 1400);
+        ctx.closePath();
+        ctx.fill();
+      }
+      ctx.restore();
+
+      let topCursorY = safeTop;
+      if (greetingText.trim()) {
+        ctx.save();
+        ctx.font = `400 ${isFeed45 ? 58 : 74}px ${MARKETING_FONT_FAMILIES.script}`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillStyle = '#FEF08A';
+        ctx.shadowColor = 'rgba(0, 0, 0, 0.45)';
+        ctx.shadowBlur = 14;
+        ctx.shadowOffsetY = 5;
+        const gy = topCursorY + (isFeed45 ? 32 : 42);
+        ctx.fillText(greetingText.trim(), W / 2, gy);
+        ctx.restore();
+        topCursorY = gy + (isFeed45 ? 48 : 66);
+      } else {
+        topCursorY += isFeed45 ? 20 : 38;
+      }
+
+      const ribbonH = isFeed45 ? 84 : 104;
+      const ribbonY = topCursorY + ribbonH / 2;
+      drawTiltedPromoRibbon(
+        ctx,
+        W / 2,
+        ribbonY,
+        ribbonText || 'OFERTA RELÂMPAGO',
+        '#111827',
+        '#FACC15',
+        isFeed45 ? 740 : 860,
+        ribbonH
+      );
+
+      const contentTopY = ribbonY + ribbonH / 2 + (isFeed45 ? 24 : 36);
+      const footerReserveH = (isFeed45 ? 228 : 258) + safeBottom;
+      const contentBottomY = H - footerReserveH - 18;
+      const contentAvailH = Math.max(360, contentBottomY - contentTopY);
+
+      if (selectedProducts.length === 0) {
+        ctx.save();
+        ctx.fillStyle = '#FFFFFF';
+        ctx.font = `700 34px ${MARKETING_FONT_FAMILIES.body}`;
+        ctx.textAlign = 'center';
+        ctx.fillText('Selecione um produto ao lado', W / 2, contentTopY + contentAvailH / 2);
+        ctx.restore();
+      } else if (mode === 'single' || selectedProducts.length === 1) {
+        const product = selectedProducts[0];
+        const productImg = productImgs[0];
+        const pricing = resolveProductPricing(product, promotions);
+        const displayTitle = customProductTitle.trim() || autoFormattedPrimary.title || product.name;
+        const displaySub = customProductSubtitle.trim();
+
+        const cardX = 66;
+        const cardW = W - 132;
+        const cardH = Math.min(contentAvailH, isFeed45 ? 710 : 1060);
+        const cardY = contentTopY + Math.floor((contentAvailH - cardH) / 2);
+
+        ctx.save();
+        ctx.shadowColor = 'rgba(0, 0, 0, 0.42)';
+        ctx.shadowBlur = 40;
+        ctx.shadowOffsetY = 18;
+        drawRoundedRect(ctx, cardX, cardY, cardW, cardH, 42);
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fill();
+        ctx.lineWidth = 6;
+        ctx.strokeStyle = '#FACC15';
+        ctx.stroke();
+        ctx.restore();
+
+        // Foto em destaque
+        const imgH = isFeed45 ? Math.round(cardH * 0.48) : Math.round(cardH * 0.52);
+        if (productImg) {
+          drawImageContained(ctx, productImg, cardX + 56, cardY + 28, cardW - 112, imgH - 28, 16);
+        } else {
+          drawFallbackProductArt(ctx, cardX + 56, cardY + 28, cardW - 112, imgH - 28, '#DC2626');
+        }
+
+        // Badge gigante % OFF no canto superior direito
+        const badgeR = isFeed45 ? 86 : 104;
+        const badgeCx = cardX + cardW - badgeR - 14;
+        const badgeCy = cardY + badgeR + 14;
+        ctx.save();
+        ctx.shadowColor = 'rgba(0,0,0,0.34)';
+        ctx.shadowBlur = 20;
+        ctx.shadowOffsetY = 8;
+        drawStarburstPath(ctx, badgeCx, badgeCy, 16, badgeR, badgeR * 0.84);
+        ctx.fillStyle = '#111827';
+        ctx.fill();
+        ctx.lineWidth = 4;
+        ctx.strokeStyle = '#FACC15';
+        ctx.stroke();
+        ctx.shadowColor = 'transparent';
+
+        ctx.fillStyle = '#FACC15';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        if (pricing.hasDiscount && pricing.discountPercent >= 1) {
+          ctx.font = `900 ${Math.round(badgeR * 0.68)}px ${MARKETING_FONT_FAMILIES.condensed}`;
+          ctx.fillText(`-${pricing.discountPercent}%`, badgeCx, badgeCy - badgeR * 0.14);
+          ctx.fillStyle = '#FFFFFF';
+          ctx.font = `900 ${Math.round(badgeR * 0.34)}px ${MARKETING_FONT_FAMILIES.body}`;
+          ctx.fillText('OFF', badgeCx, badgeCy + badgeR * 0.36);
+        } else {
+          ctx.font = `900 ${Math.round(badgeR * 0.42)}px ${MARKETING_FONT_FAMILIES.condensed}`;
+          ctx.fillText('PREÇO', badgeCx, badgeCy - badgeR * 0.16);
+          ctx.fillStyle = '#FFFFFF';
+          ctx.font = `900 ${Math.round(badgeR * 0.44)}px ${MARKETING_FONT_FAMILIES.condensed}`;
+          ctx.fillText('HOJE!', badgeCx, badgeCy + badgeR * 0.26);
+        }
+        ctx.restore();
+
+        // Título + Subtítulo
+        ctx.save();
+        const tY = cardY + imgH + 34;
+        ctx.fillStyle = '#0F172A';
+        ctx.font = `800 ${isFeed45 ? 38 : 44}px ${MARKETING_FONT_FAMILIES.body}`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        const lines = wrapTextLines(ctx, displayTitle, cardW - 96, 2);
+        lines.forEach((line, i) => {
+          ctx.fillText(line, W / 2, tY + i * (isFeed45 ? 44 : 52));
+        });
+        if (displaySub) {
+          ctx.fillStyle = '#475569';
+          ctx.font = `700 24px ${MARKETING_FONT_FAMILIES.body}`;
+          ctx.fillText(
+            wrapTextLines(ctx, displaySub, cardW - 120, 1)[0] || displaySub,
+            W / 2,
+            tY + lines.length * (isFeed45 ? 44 : 52) + 8
+          );
+        }
+        ctx.restore();
+
+        // Faixa de preço gigante preto + amarelo (cursor vertical explícito com textBaseline = 'top')
+        const hasFlashOld = showOldPrice && pricing.hasDiscount;
+        const priceH = isFeed45 ? 184 : 224;
+        const priceY = cardY + cardH - priceH - 24;
+        ctx.save();
+        drawRoundedRect(ctx, cardX + 36, priceY, cardW - 72, priceH, 28);
+        ctx.fillStyle = '#111827';
+        ctx.fill();
+
+        const oldSz = isFeed45 ? 24 : 28;
+        const rSize = isFeed45 ? 102 : 126;
+        const oldGap = isFeed45 ? 16 : 22;
+        const innerContentH = (hasFlashOld ? oldSz + oldGap : 0) + rSize;
+        let priceCursorY = priceY + Math.max(14, Math.floor((priceH - innerContentH) / 2));
+
+        if (hasFlashOld) {
+          const oldTxt = `DE R$ ${formatBRL(pricing.originalPrice)}`;
+          ctx.fillStyle = '#CBD5E1';
+          ctx.font = `700 ${oldSz}px ${MARKETING_FONT_FAMILIES.body}`;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'top';
+          ctx.fillText(oldTxt, W / 2, priceCursorY);
+          const ow = ctx.measureText(oldTxt).width;
+          const strikeY = priceCursorY + Math.round(oldSz * 0.52);
+          ctx.strokeStyle = '#EF4444';
+          ctx.lineWidth = 3.5;
+          ctx.beginPath();
+          ctx.moveTo(W / 2 - ow / 2 - 6, strikeY);
+          ctx.lineTo(W / 2 + ow / 2 + 6, strikeY);
+          ctx.stroke();
+          priceCursorY += oldSz + oldGap;
+        }
+
+        const { reais, centavos } = splitBRL(pricing.finalPrice);
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'top';
+
+        const rsSz = isFeed45 ? 38 : 44;
+        const centSz = Math.round(rSize * 0.52);
+        ctx.font = `800 ${rsSz}px ${MARKETING_FONT_FAMILIES.condensed}`;
+        const rsW = ctx.measureText('POR R$ ').width;
+        ctx.font = `900 ${rSize}px ${MARKETING_FONT_FAMILIES.condensed}`;
+        const rW = ctx.measureText(reais).width;
+        ctx.font = `900 ${centSz}px ${MARKETING_FONT_FAMILIES.condensed}`;
+        const cW = ctx.measureText(`,${centavos}`).width;
+
+        let px = W / 2 - (rsW + rW + cW) / 2;
+        ctx.font = `800 ${rsSz}px ${MARKETING_FONT_FAMILIES.condensed}`;
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillText('POR R$ ', px, priceCursorY + Math.round(rSize * 0.42));
+        px += rsW;
+        ctx.fillStyle = '#FACC15';
+        ctx.font = `900 ${rSize}px ${MARKETING_FONT_FAMILIES.condensed}`;
+        ctx.fillText(reais, px, priceCursorY);
+        px += rW;
+        ctx.font = `900 ${centSz}px ${MARKETING_FONT_FAMILIES.condensed}`;
+        ctx.fillText(`,${centavos}`, px, priceCursorY + Math.round(rSize * 0.08));
+        ctx.restore();
+      } else {
+        // Combo Oferta Relâmpago (2-3 produtos)
+        const count = selectedProducts.length;
+        const gap = isFeed45 ? 18 : 26;
+        const itemH = Math.min(isFeed45 ? 250 : 340, Math.floor((contentAvailH - gap * (count - 1)) / count));
+        const totalStackH = itemH * count + gap * (count - 1);
+        const startY = contentTopY + Math.floor((contentAvailH - totalStackH) / 2);
+
+        selectedProducts.forEach((product, idx) => {
+          const productImg = productImgs[idx];
+          const pricing = resolveProductPricing(product, promotions);
+          const y = startY + idx * (itemH + gap);
+          const formatted = formatProductTitleForStory(product.name, product.presentation);
+          const itemTitle = idx === 0 && customProductTitle.trim() ? customProductTitle.trim() : formatted.title;
+
+          ctx.save();
+          drawRoundedRect(ctx, 64, y, W - 128, itemH, 30);
+          ctx.fillStyle = '#FFFFFF';
+          ctx.fill();
+          ctx.lineWidth = 4;
+          ctx.strokeStyle = '#FACC15';
+          ctx.stroke();
+
+          const thumbSize = itemH - 36;
+          if (productImg) {
+            drawImageContained(ctx, productImg, 84, y + 18, thumbSize, thumbSize, 10);
+          } else {
+            drawFallbackProductArt(ctx, 84, y + 18, thumbSize, thumbSize, '#DC2626');
+          }
+
+          if (pricing.hasDiscount && pricing.discountPercent >= 1) {
+            drawRoundedRect(ctx, 90, y + 24, 128, 42, 12);
+            ctx.fillStyle = '#111827';
+            ctx.fill();
+            ctx.fillStyle = '#FACC15';
+            ctx.font = `900 24px ${MARKETING_FONT_FAMILIES.condensed}`;
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(`-${pricing.discountPercent}% OFF`, 90 + 64, y + 46);
+          }
+
+          const infoX = 84 + thumbSize + 28;
+          const infoW = W - 84 - infoX - 24;
+          ctx.fillStyle = '#0F172A';
+          ctx.font = `800 ${isFeed45 ? 28 : 34}px ${MARKETING_FONT_FAMILIES.body}`;
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'top';
+          const lines = wrapTextLines(ctx, itemTitle, infoW, 2);
+          lines.forEach((line, lIdx) => ctx.fillText(line, infoX, y + 24 + lIdx * (isFeed45 ? 34 : 40)));
+
+          const pillH = isFeed45 ? 70 : 86;
+          const pillY = y + itemH - pillH - 18;
+          if (showOldPrice && pricing.hasDiscount) {
+            const oldSz = isFeed45 ? 20 : 22;
+            const oldY = pillY - oldSz - 10;
+            const oldTxt = `De R$ ${formatBRL(pricing.originalPrice)}`;
+            ctx.fillStyle = '#64748B';
+            ctx.font = `700 ${oldSz}px ${MARKETING_FONT_FAMILIES.body}`;
+            ctx.textBaseline = 'top';
+            ctx.fillText(oldTxt, infoX + 6, oldY);
+            const ow = ctx.measureText(oldTxt).width;
+            const sy = oldY + Math.round(oldSz * 0.54);
+            ctx.strokeStyle = '#EF4444';
+            ctx.lineWidth = 2.4;
+            ctx.beginPath();
+            ctx.moveTo(infoX + 4, sy);
+            ctx.lineTo(infoX + 8 + ow, sy);
+            ctx.stroke();
+          }
+          drawRoundedRect(ctx, infoX, pillY, Math.min(infoW, 360), pillH, 20);
+          ctx.fillStyle = '#111827';
+          ctx.fill();
+          ctx.fillStyle = '#FACC15';
+          ctx.font = `900 ${isFeed45 ? 46 : 56}px ${MARKETING_FONT_FAMILIES.condensed}`;
+          ctx.textBaseline = 'middle';
+          ctx.fillText(`R$ ${formatBRL(pricing.finalPrice)}`, infoX + 24, pillY + pillH / 2 + 2);
+          ctx.restore();
+        });
+      }
+
+      drawCurvedInstitutionalFooter(
+        ctx,
+        W,
+        H,
+        tenantBrand,
+        logoImg,
+        storeName,
+        tenantFooterInfo,
+        footerText,
+        safeBottom,
+        showWhatsappInFooter,
+        'curved'
+      );
+
+      setIsRendering(false);
+      return;
+    }
+
+    // =========================================================================
+    // ESTILO 4: CLÁSSICO FARMAFLOW (Visual original preservado + suporte 4:5)
+    // =========================================================================
+    const scaleY = H / CANVAS_HEIGHT;
+    const yPos = (v: number) => Math.round(v * scaleY);
+
+    // Limpa e desenha fundo gradiente
+    const bgGrad = ctx.createLinearGradient(0, 0, W * 0.4, H);
     bgGrad.addColorStop(0, theme.bgStops[0]);
     bgGrad.addColorStop(0.52, theme.bgStops[1]);
     bgGrad.addColorStop(1, theme.bgStops[2]);
     ctx.fillStyle = bgGrad;
-    ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+    ctx.fillRect(0, 0, W, H);
 
     // Geometria de fundo sob medida para cada tema (vetorial nítido)
     ctx.save();
     if (themeId === 'flash') {
       ctx.fillStyle = theme.patternColor;
-      for (let i = -300; i < CANVAS_WIDTH + 600; i += 240) {
+      for (let i = -300; i < W + 600; i += 240) {
         ctx.beginPath();
         ctx.moveTo(i, 0);
         ctx.lineTo(i + 90, 0);
-        ctx.lineTo(i - 420, CANVAS_HEIGHT);
-        ctx.lineTo(i - 510, CANVAS_HEIGHT);
+        ctx.lineTo(i - 420, H);
+        ctx.lineTo(i - 510, H);
         ctx.closePath();
         ctx.fill();
       }
       // Halo suave central atrás do produto
-      const halo = ctx.createRadialGradient(540, 820, 40, 540, 820, 520);
+      const halo = ctx.createRadialGradient(W / 2, Math.round(H * 0.43), 40, W / 2, Math.round(H * 0.43), 520);
       halo.addColorStop(0, 'rgba(254, 240, 138, 0.22)');
       halo.addColorStop(1, 'rgba(254, 240, 138, 0)');
       ctx.fillStyle = halo;
-      ctx.fillRect(0, 260, CANVAS_WIDTH, 1120);
+      ctx.fillRect(0, Math.round(H * 0.14), W, Math.round(H * 0.6));
     } else if (themeId === 'health') {
       // Arcos suaves clínicos
       ctx.strokeStyle = theme.patternColor;
       ctx.lineWidth = 42;
       ctx.beginPath();
-      ctx.arc(980, 240, 340, 0, Math.PI * 2);
+      ctx.arc(W - 100, 240, 340, 0, Math.PI * 2);
       ctx.stroke();
       ctx.beginPath();
-      ctx.arc(100, 1460, 410, 0, Math.PI * 2);
+      ctx.arc(100, H - 460, 410, 0, Math.PI * 2);
       ctx.stroke();
     } else if (themeId === 'beauty') {
       // Moldura editorial delicada + arcos botânicos suaves
       ctx.fillStyle = theme.patternColor;
       ctx.beginPath();
-      ctx.arc(960, 180, 320, 0, Math.PI * 2);
+      ctx.arc(W - 120, 180, 320, 0, Math.PI * 2);
       ctx.fill();
       ctx.beginPath();
-      ctx.arc(120, 1680, 360, 0, Math.PI * 2);
+      ctx.arc(120, H - 240, 360, 0, Math.PI * 2);
       ctx.fill();
       ctx.strokeStyle = 'rgba(157, 23, 77, 0.14)';
       ctx.lineWidth = 3;
-      drawRoundedRect(ctx, 36, 36, CANVAS_WIDTH - 72, CANVAS_HEIGHT - 72, 42);
+      drawRoundedRect(ctx, 36, 36, W - 72, H - 72, 42);
       ctx.stroke();
     } else if (themeId === 'dark') {
       // Grade sutil + brilho de palco neon
       ctx.strokeStyle = theme.patternColor;
       ctx.lineWidth = 2;
-      for (let gx = 0; gx <= CANVAS_WIDTH; gx += 90) {
+      for (let gx = 0; gx <= W; gx += 90) {
         ctx.beginPath();
         ctx.moveTo(gx, 0);
-        ctx.lineTo(gx, CANVAS_HEIGHT);
+        ctx.lineTo(gx, H);
         ctx.stroke();
       }
-      for (let gy = 0; gy <= CANVAS_HEIGHT; gy += 90) {
+      for (let gy = 0; gy <= H; gy += 90) {
         ctx.beginPath();
         ctx.moveTo(0, gy);
-        ctx.lineTo(CANVAS_WIDTH, gy);
+        ctx.lineTo(W, gy);
         ctx.stroke();
       }
-      const glow = ctx.createRadialGradient(540, 760, 60, 540, 760, 540);
+      const glow = ctx.createRadialGradient(W / 2, Math.round(H * 0.4), 60, W / 2, Math.round(H * 0.4), 540);
       glow.addColorStop(0, 'rgba(253, 224, 71, 0.16)');
       glow.addColorStop(1, 'rgba(253, 224, 71, 0)');
       ctx.fillStyle = glow;
-      ctx.fillRect(0, 200, CANVAS_WIDTH, 1140);
+      ctx.fillRect(0, Math.round(H * 0.1), W, Math.round(H * 0.6));
     }
     ctx.restore();
 
     const fontStack = '"Plus Jakarta Sans", "Inter", system-ui, -apple-system, sans-serif';
 
-    // === 1. CABEÇALHO COM IDENTIDADE DA FARMÁCIA (margem superior segura para Stories: y=72) ===
+    // === 1. CABEÇALHO COM IDENTIDADE DA FARMÁCIA ===
     const headerX = 72;
-    const headerY = 74;
-    const headerW = CANVAS_WIDTH - 144;
-    const headerH = 148;
+    const headerY = isFeed45 ? 44 : 74;
+    const headerW = W - 144;
+    const headerH = isFeed45 ? 120 : 148;
 
     ctx.save();
     drawRoundedRect(ctx, headerX, headerY, headerW, headerH, 34);
@@ -1108,7 +2759,7 @@ export const AdminStoryGenerator: React.FC<AdminStoryGeneratorProps> = ({
     ctx.stroke();
 
     // Logo ou monograma
-    const logoBoxSize = 104;
+    const logoBoxSize = isFeed45 ? 86 : 104;
     const logoX = headerX + 24;
     const logoY = headerY + (headerH - logoBoxSize) / 2;
 
@@ -1131,23 +2782,23 @@ export const AdminStoryGenerator: React.FC<AdminStoryGeneratorProps> = ({
     const maxNameW = headerW - (logoBoxSize + 76) - (showDeliverySeal ? sealW + 18 : 0);
 
     ctx.fillStyle = theme.headerText;
-    ctx.font = `800 36px ${fontStack}`;
+    ctx.font = `800 ${isFeed45 ? 32 : 36}px ${fontStack}`;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
     const nameLines = wrapTextLines(ctx, storeName, maxNameW, 2);
     if (nameLines.length === 1) {
       ctx.fillText(nameLines[0], textStartX, headerY + headerH / 2 - 14);
       ctx.fillStyle = theme.headerSubtext;
-      ctx.font = `600 23px ${fontStack}`;
+      ctx.font = `600 ${isFeed45 ? 21 : 23}px ${fontStack}`;
       const locationText = [tenant?.neighborhood, tenant?.city].filter(Boolean).join(' • ') || 'Farmácia Online';
       ctx.fillText(
         wrapTextLines(ctx, locationText, maxNameW, 1)[0] || '',
         textStartX,
-        headerY + headerH / 2 + 24
+        headerY + headerH / 2 + 22
       );
     } else {
-      ctx.fillText(nameLines[0], textStartX, headerY + headerH / 2 - 22);
-      ctx.fillText(nameLines[1], textStartX, headerY + headerH / 2 + 22);
+      ctx.fillText(nameLines[0], textStartX, headerY + headerH / 2 - 20);
+      ctx.fillText(nameLines[1], textStartX, headerY + headerH / 2 + 20);
     }
 
     // Selo "Entrega Rápida"
@@ -1159,7 +2810,6 @@ export const AdminStoryGenerator: React.FC<AdminStoryGeneratorProps> = ({
       ctx.fillStyle = theme.deliveryBadgeBg;
       ctx.fill();
 
-      // Ícone de raio simples vetorial
       ctx.fillStyle = theme.deliveryBadgeText;
       ctx.beginPath();
       ctx.moveTo(sealX + 34, sealY + 15);
@@ -1181,15 +2831,14 @@ export const AdminStoryGenerator: React.FC<AdminStoryGeneratorProps> = ({
     // === 2. TÍTULO DO TOPO ===
     const displayHeadline = (headline.trim() || 'OFERTA DO DIA').toUpperCase();
     ctx.save();
-    let headlineSize = 76;
+    let headlineSize = isFeed45 ? 60 : 76;
     ctx.font = `900 ${headlineSize}px ${fontStack}`;
-    while (ctx.measureText(displayHeadline).width > CANVAS_WIDTH - 144 && headlineSize > 44) {
+    while (ctx.measureText(displayHeadline).width > W - 144 && headlineSize > 40) {
       headlineSize -= 4;
       ctx.font = `900 ${headlineSize}px ${fontStack}`;
     }
 
-    const headlineY = 294;
-    // Faixa sutil ou sombra para destaque editorial
+    const headlineY = isFeed45 ? 222 : 294;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     if (!theme.isLightTheme) {
@@ -1198,41 +2847,48 @@ export const AdminStoryGenerator: React.FC<AdminStoryGeneratorProps> = ({
       ctx.shadowOffsetY = 6;
     }
     ctx.fillStyle = theme.headlineColor;
-    ctx.fillText(displayHeadline, CANVAS_WIDTH / 2, headlineY);
+    ctx.fillText(displayHeadline, W / 2, headlineY);
     ctx.restore();
 
     // Linha decorativa minimalista abaixo do título
     ctx.save();
-    drawRoundedRect(ctx, CANVAS_WIDTH / 2 - 90, 344, 180, 8, 4);
+    drawRoundedRect(ctx, W / 2 - 90, isFeed45 ? 260 : 344, 180, 8, 4);
     ctx.fillStyle = theme.accentBg;
     ctx.fill();
     ctx.restore();
 
     // === 3. CONTEÚDO CENTRAL (DESTAQUE ÚNICO OU COMBO ATÉ 3 PRODUTOS) ===
+    const classicCardTop = isFeed45 ? 286 : 392;
+    const classicCardH = isFeed45 ? 856 : 1044;
+
     if (selectedProducts.length === 0) {
-      // Estado vazio elegante no canvas
       ctx.save();
-      drawRoundedRect(ctx, 84, 420, CANVAS_WIDTH - 168, 960, 44);
+      drawRoundedRect(ctx, 84, classicCardTop + 20, W - 168, classicCardH - 40, 44);
       ctx.fillStyle = theme.cardBg;
       ctx.fill();
       ctx.fillStyle = theme.cardSubtext;
       ctx.font = `700 38px ${fontStack}`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText('Selecione um produto ao lado', CANVAS_WIDTH / 2, 880);
+      ctx.fillText('Selecione um produto ao lado', W / 2, classicCardTop + classicCardH / 2 - 30);
       ctx.font = `500 28px ${fontStack}`;
-      ctx.fillText('para visualizar sua arte em 9:16', CANVAS_WIDTH / 2, 940);
+      ctx.fillText(`para visualizar sua arte em ${aspectRatio}`, W / 2, classicCardTop + classicCardH / 2 + 30);
       ctx.restore();
     } else if (mode === 'single' || selectedProducts.length === 1) {
       const product = selectedProducts[0];
       const productImg = productImgs[0];
       const pricing = resolveProductPricing(product, promotions);
+      const displayName = customProductTitle.trim() || product.name;
+      const displaySub =
+        customProductSubtitle.trim() ||
+        [product.manufacturer, product.presentation]
+          .filter((v) => v && String(v).trim().length > 0)
+          .join(' · ');
 
-      // Card principal branco centralizado
       const cardX = 76;
-      const cardY = 392;
-      const cardW = CANVAS_WIDTH - 152;
-      const cardH = 1044;
+      const cardY = classicCardTop;
+      const cardW = W - 152;
+      const cardH = classicCardH;
 
       ctx.save();
       ctx.shadowColor = theme.isLightTheme
@@ -1254,16 +2910,15 @@ export const AdminStoryGenerator: React.FC<AdminStoryGeneratorProps> = ({
 
       // Área da foto do produto (grande e limpa)
       const imgAreaX = cardX + 54;
-      const imgAreaY = cardY + 46;
+      const imgAreaY = cardY + (isFeed45 ? 32 : 46);
       const imgAreaW = cardW - 108;
-      const imgAreaH = 510;
+      const imgAreaH = isFeed45 ? 396 : 510;
 
       ctx.save();
       drawRoundedRect(ctx, imgAreaX, imgAreaY, imgAreaW, imgAreaH, 34);
       ctx.fillStyle = '#FFFFFF';
       ctx.fill();
 
-      // Piso radial suave para destacar embalagens brancas
       const floorGrad = ctx.createRadialGradient(
         imgAreaX + imgAreaW / 2,
         imgAreaY + imgAreaH - 36,
@@ -1284,12 +2939,11 @@ export const AdminStoryGenerator: React.FC<AdminStoryGeneratorProps> = ({
       }
       ctx.restore();
 
-      // Selo de Desconto (-XX% OFF) no canto superior direito do palco
-      if (pricing.hasDiscount && pricing.discountPercent >= 1) {
+      if (showOldPrice && pricing.hasDiscount && pricing.discountPercent >= 1) {
         const badgeW = 248;
-        const badgeH = 92;
+        const badgeH = isFeed45 ? 80 : 92;
         const badgeX = cardX + cardW - badgeW - 34;
-        const badgeY = cardY + 34;
+        const badgeY = cardY + 30;
 
         ctx.save();
         ctx.shadowColor = 'rgba(0, 0, 0, 0.24)';
@@ -1302,7 +2956,7 @@ export const AdminStoryGenerator: React.FC<AdminStoryGeneratorProps> = ({
 
         ctx.save();
         ctx.fillStyle = theme.discountBadgeText;
-        ctx.font = `900 40px ${fontStack}`;
+        ctx.font = `900 ${isFeed45 ? 36 : 40}px ${fontStack}`;
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
         ctx.fillText(`-${pricing.discountPercent}% OFF`, badgeX + badgeW / 2, badgeY + badgeH / 2 + 2);
@@ -1310,95 +2964,100 @@ export const AdminStoryGenerator: React.FC<AdminStoryGeneratorProps> = ({
       }
 
       // Divisor sutil entre foto e informações
+      const dividerY = imgAreaY + imgAreaH + 18;
       ctx.save();
       ctx.strokeStyle = 'rgba(15, 23, 42, 0.07)';
       ctx.lineWidth = 2;
       ctx.beginPath();
-      ctx.moveTo(cardX + 64, cardY + 576);
-      ctx.lineTo(cardX + cardW - 64, cardY + 576);
+      ctx.moveTo(cardX + 64, dividerY);
+      ctx.lineTo(cardX + cardW - 64, dividerY);
       ctx.stroke();
       ctx.restore();
 
       // Nome do Produto (até 2 linhas bem ajustadas)
       ctx.save();
       ctx.fillStyle = theme.cardText;
-      ctx.font = `800 44px ${fontStack}`;
+      ctx.font = `800 ${isFeed45 ? 40 : 44}px ${fontStack}`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      const titleLines = wrapTextLines(ctx, product.name, cardW - 110, 2);
-      const titleCenterY = titleLines.length === 1 ? cardY + 640 : cardY + 628;
+      const titleLines = wrapTextLines(ctx, displayName, cardW - 110, 2);
+      const titleCenterY =
+        titleLines.length === 1 ? dividerY + (isFeed45 ? 52 : 64) : dividerY + (isFeed45 ? 44 : 52);
       titleLines.forEach((line, idx) => {
-        ctx.fillText(line, CANVAS_WIDTH / 2, titleCenterY + idx * 54);
+        ctx.fillText(line, W / 2, titleCenterY + idx * (isFeed45 ? 48 : 54));
       });
 
-      // Subtítulo discreto (fabricante ou apresentação)
-      const subtitle = [product.manufacturer, product.presentation]
-        .filter((v) => v && String(v).trim().length > 0)
-        .join(' · ');
-      if (subtitle) {
+      if (displaySub) {
         ctx.fillStyle = theme.cardSubtext;
         ctx.font = `600 26px ${fontStack}`;
-        const subLine = wrapTextLines(ctx, subtitle, cardW - 140, 1)[0] || '';
-        ctx.fillText(subLine, CANVAS_WIDTH / 2, titleLines.length === 1 ? cardY + 694 : cardY + 728);
+        const subLine = wrapTextLines(ctx, displaySub, cardW - 140, 1)[0] || '';
+        ctx.fillText(
+          subLine,
+          W / 2,
+          titleCenterY + (titleLines.length === 1 ? 52 : 96)
+        );
       }
       ctx.restore();
 
       // Bloco de Preço Gigante
       const priceBoxX = cardX + 54;
       const priceBoxW = cardW - 108;
-      const priceBoxH = 228;
-      const priceBoxY = cardY + cardH - priceBoxH - 46;
+      const priceBoxH = isFeed45 ? 198 : 228;
+      const priceBoxY = cardY + cardH - priceBoxH - (isFeed45 ? 34 : 46);
 
       ctx.save();
       drawRoundedRect(ctx, priceBoxX, priceBoxY, priceBoxW, priceBoxH, 34);
       ctx.fillStyle = theme.priceHighlightBg;
       ctx.fill();
 
-      // Preço "De R$ XX,XX" riscado
       const { reais, centavos } = splitBRL(pricing.finalPrice);
-      const priceCenterY = pricing.hasDiscount ? priceBoxY + 144 : priceBoxY + 124;
+      const effectiveShowOld = showOldPrice && pricing.hasDiscount;
+      const priceCenterY = effectiveShowOld
+        ? priceBoxY + (isFeed45 ? 128 : 144)
+        : priceBoxY + (isFeed45 ? 112 : 124);
 
-      if (pricing.hasDiscount) {
+      if (effectiveShowOld) {
         const oldLabel = `De R$ ${formatBRL(pricing.originalPrice)}`;
         ctx.fillStyle = theme.priceHighlightText;
         ctx.globalAlpha = 0.78;
-        ctx.font = `700 32px ${fontStack}`;
+        ctx.font = `700 ${isFeed45 ? 28 : 32}px ${fontStack}`;
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
-        const oldY = priceBoxY + 48;
-        ctx.fillText(oldLabel, CANVAS_WIDTH / 2, oldY);
+        const oldY = priceBoxY + (isFeed45 ? 40 : 48);
+        ctx.fillText(oldLabel, W / 2, oldY);
 
         const oldWidth = ctx.measureText(oldLabel).width;
         ctx.strokeStyle = theme.priceHighlightText;
         ctx.lineWidth = 4;
         ctx.beginPath();
-        ctx.moveTo(CANVAS_WIDTH / 2 - oldWidth / 2 - 8, oldY);
-        ctx.lineTo(CANVAS_WIDTH / 2 + oldWidth / 2 + 8, oldY);
+        ctx.moveTo(W / 2 - oldWidth / 2 - 8, oldY);
+        ctx.lineTo(W / 2 + oldWidth / 2 + 8, oldY);
         ctx.stroke();
         ctx.globalAlpha = 1;
       }
 
-      // "POR R$ XX,XX" em destaque gigante
       ctx.fillStyle = theme.priceHighlightText;
       ctx.textBaseline = 'alphabetic';
 
-      const prefixText = pricing.hasDiscount ? 'POR R$ ' : 'R$ ';
-      ctx.font = `800 44px ${fontStack}`;
+      const prefixText = effectiveShowOld ? 'POR R$ ' : 'R$ ';
+      ctx.font = `800 ${isFeed45 ? 40 : 44}px ${fontStack}`;
       const prefixW = ctx.measureText(prefixText).width;
 
-      const mainFontSize = reais.length >= 4 ? 106 : 124;
+      const mainFontSize = isFeed45
+        ? reais.length >= 4 ? 92 : 108
+        : reais.length >= 4 ? 106 : 124;
       ctx.font = `900 ${mainFontSize}px ${fontStack}`;
       const reaisW = ctx.measureText(reais).width;
 
       const centsText = `,${centavos}`;
-      ctx.font = `900 58px ${fontStack}`;
+      ctx.font = `900 ${isFeed45 ? 50 : 58}px ${fontStack}`;
       const centsW = ctx.measureText(centsText).width;
 
       const totalW = prefixW + reaisW + centsW;
-      let cursorX = CANVAS_WIDTH / 2 - totalW / 2;
+      let cursorX = W / 2 - totalW / 2;
 
       ctx.textAlign = 'left';
-      ctx.font = `800 44px ${fontStack}`;
+      ctx.font = `800 ${isFeed45 ? 40 : 44}px ${fontStack}`;
       ctx.fillText(prefixText, cursorX, priceCenterY - 12);
       cursorX += prefixW;
 
@@ -1406,27 +3065,29 @@ export const AdminStoryGenerator: React.FC<AdminStoryGeneratorProps> = ({
       ctx.fillText(reais, cursorX, priceCenterY + 18);
       cursorX += reaisW;
 
-      ctx.font = `900 58px ${fontStack}`;
+      ctx.font = `900 ${isFeed45 ? 50 : 58}px ${fontStack}`;
       ctx.fillText(centsText, cursorX, priceCenterY - 26);
       ctx.restore();
     } else {
       // === MODO COMBO / MINI-ENCARTE (2 OU 3 PRODUTOS EM CARDS VERTICAIS) ===
       const count = selectedProducts.length;
-      const listStartY = 394;
-      const listAvailableH = 1044;
-      const gap = count === 2 ? 38 : 28;
-      const itemH = count === 2 ? 440 : Math.floor((listAvailableH - gap * (count - 1)) / count);
+      const listStartY = classicCardTop;
+      const listAvailableH = classicCardH;
+      const gap = count === 2 ? (isFeed45 ? 26 : 38) : isFeed45 ? 20 : 28;
+      const itemH =
+        count === 2
+          ? Math.min(440, Math.floor((listAvailableH - gap) / 2))
+          : Math.floor((listAvailableH - gap * (count - 1)) / count);
       const totalStackH = itemH * count + gap * (count - 1);
       const startY = listStartY + Math.floor((listAvailableH - totalStackH) / 2);
       const cardX = 72;
-      const cardW = CANVAS_WIDTH - 144;
+      const cardW = W - 144;
 
       selectedProducts.forEach((product, idx) => {
         const productImg = productImgs[idx];
         const pricing = resolveProductPricing(product, promotions);
         const y = startY + idx * (itemH + gap);
 
-        // Card do item
         ctx.save();
         ctx.shadowColor = theme.isLightTheme
           ? 'rgba(131, 24, 67, 0.1)'
@@ -1445,7 +3106,6 @@ export const AdminStoryGenerator: React.FC<AdminStoryGeneratorProps> = ({
         ctx.stroke();
         ctx.restore();
 
-        // Miniatura quadrada à esquerda
         const thumbSize = itemH - 52;
         const thumbX = cardX + 26;
         const thumbY = y + 26;
@@ -1462,8 +3122,7 @@ export const AdminStoryGenerator: React.FC<AdminStoryGeneratorProps> = ({
         }
         ctx.restore();
 
-        // Selo de desconto na miniatura se houver
-        if (pricing.hasDiscount && pricing.discountPercent >= 1) {
+        if (showOldPrice && pricing.hasDiscount && pricing.discountPercent >= 1) {
           const tagW = 132;
           const tagH = 44;
           ctx.save();
@@ -1478,19 +3137,18 @@ export const AdminStoryGenerator: React.FC<AdminStoryGeneratorProps> = ({
           ctx.restore();
         }
 
-        // Informações à direita
         const infoX = thumbX + thumbSize + 32;
         const infoW = cardX + cardW - infoX - 32;
 
         ctx.save();
         ctx.fillStyle = theme.cardText;
-        const nameFontSize = count === 2 ? 36 : 33;
+        const nameFontSize = count === 2 ? 36 : 31;
         ctx.font = `800 ${nameFontSize}px ${fontStack}`;
         ctx.textAlign = 'left';
         ctx.textBaseline = 'top';
         const lines = wrapTextLines(ctx, product.name, infoW, 2);
         lines.forEach((line, lIdx) => {
-          ctx.fillText(line, infoX, y + 36 + lIdx * (nameFontSize + 8));
+          ctx.fillText(line, infoX, y + 30 + lIdx * (nameFontSize + 8));
         });
 
         const subtitle = product.manufacturer || product.presentation || '';
@@ -1498,19 +3156,18 @@ export const AdminStoryGenerator: React.FC<AdminStoryGeneratorProps> = ({
           ctx.fillStyle = theme.cardSubtext;
           ctx.font = `600 22px ${fontStack}`;
           const sub = wrapTextLines(ctx, subtitle, infoW, 1)[0] || '';
-          ctx.fillText(sub, infoX, y + 36 + lines.length * (nameFontSize + 8) + 8);
+          ctx.fillText(sub, infoX, y + 30 + lines.length * (nameFontSize + 8) + 6);
         }
 
-        // Preço em destaque na base do card
-        const pillH = count === 2 ? 96 : 84;
-        const pillY = y + itemH - pillH - 26;
+        const pillH = count === 2 ? 90 : 76;
+        const pillY = y + itemH - pillH - 22;
 
-        if (pricing.hasDiscount) {
+        if (showOldPrice && pricing.hasDiscount) {
           const oldStr = `De R$ ${formatBRL(pricing.originalPrice)}`;
           ctx.fillStyle = theme.priceOldColor;
-          ctx.font = `700 25px ${fontStack}`;
+          ctx.font = `700 24px ${fontStack}`;
           ctx.textBaseline = 'bottom';
-          const oldY = pillY - 10;
+          const oldY = pillY - 8;
           ctx.fillText(oldStr, infoX + 6, oldY);
           const oldW = ctx.measureText(oldStr).width;
           ctx.strokeStyle = theme.priceOldColor;
@@ -1528,19 +3185,19 @@ export const AdminStoryGenerator: React.FC<AdminStoryGeneratorProps> = ({
 
         ctx.fillStyle = theme.priceHighlightText;
         ctx.textBaseline = 'alphabetic';
-        const baseY = pillY + pillH - (count === 2 ? 22 : 18);
+        const baseY = pillY + pillH - (count === 2 ? 20 : 16);
         let px = infoX + 26;
 
         ctx.font = `800 30px ${fontStack}`;
         ctx.fillText('R$ ', px, baseY - 6);
         px += ctx.measureText('R$ ').width;
 
-        const rSize = count === 2 ? 64 : 56;
+        const rSize = count === 2 ? 60 : 52;
         ctx.font = `900 ${rSize}px ${fontStack}`;
         ctx.fillText(reais, px, baseY);
         px += ctx.measureText(reais).width;
 
-        ctx.font = `900 34px ${fontStack}`;
+        ctx.font = `900 32px ${fontStack}`;
         ctx.fillText(`,${centavos}`, px, baseY - 18);
         ctx.restore();
       });
@@ -1548,9 +3205,9 @@ export const AdminStoryGenerator: React.FC<AdminStoryGeneratorProps> = ({
 
     // === 4. RODAPÉ CURTO + ÁREA LIMPA RESERVADA PARA FIGURINHA DE LINK DO INSTAGRAM ===
     const footerBoxX = 76;
-    const footerBoxY = 1484;
-    const footerBoxW = CANVAS_WIDTH - 152;
-    const footerBoxH = showWhatsappInFooter && formattedPhone ? 156 : 124;
+    const footerBoxY = isFeed45 ? 1164 : 1484;
+    const footerBoxW = W - 152;
+    const footerBoxH = showWhatsappInFooter && formattedPhone ? (isFeed45 ? 142 : 156) : 124;
 
     ctx.save();
     drawRoundedRect(ctx, footerBoxX, footerBoxY, footerBoxW, footerBoxH, 30);
@@ -1558,7 +3215,7 @@ export const AdminStoryGenerator: React.FC<AdminStoryGeneratorProps> = ({
     ctx.fill();
 
     ctx.fillStyle = theme.footerText;
-    ctx.font = `700 30px ${fontStack}`;
+    ctx.font = `700 ${isFeed45 ? 27 : 30}px ${fontStack}`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     const cleanFooter = footerText.trim() || 'Peça agora pelo WhatsApp ou clique no link';
@@ -1566,25 +3223,41 @@ export const AdminStoryGenerator: React.FC<AdminStoryGeneratorProps> = ({
 
     if (showWhatsappInFooter && formattedPhone) {
       if (footerLines.length === 1) {
-        ctx.fillText(footerLines[0], CANVAS_WIDTH / 2, footerBoxY + 48);
+        ctx.fillText(footerLines[0], W / 2, footerBoxY + (isFeed45 ? 42 : 48));
       } else {
-        ctx.fillText(footerLines[0], CANVAS_WIDTH / 2, footerBoxY + 36);
-        ctx.fillText(footerLines[1], CANVAS_WIDTH / 2, footerBoxY + 72);
+        ctx.fillText(footerLines[0], W / 2, footerBoxY + 34);
+        ctx.fillText(footerLines[1], W / 2, footerBoxY + 68);
       }
       ctx.fillStyle = theme.footerSubtext;
-      ctx.font = `800 32px ${fontStack}`;
-      ctx.fillText(`WhatsApp: ${formattedPhone}`, CANVAS_WIDTH / 2, footerBoxY + footerBoxH - 36);
+      ctx.font = `800 ${isFeed45 ? 29 : 32}px ${fontStack}`;
+      ctx.fillText(`WhatsApp: ${formattedPhone}`, W / 2, footerBoxY + footerBoxH - 34);
     } else {
       const startFY = footerLines.length === 1 ? footerBoxY + footerBoxH / 2 : footerBoxY + 42;
       footerLines.forEach((line, i) => {
-        ctx.fillText(line, CANVAS_WIDTH / 2, startFY + i * 38);
+        ctx.fillText(line, W / 2, startFY + i * 38);
       });
     }
     ctx.restore();
 
-    // Área inferior (y = 1668 até 1920 = 252px livres) intencionalmente limpa para o sticker de Link do Instagram
+    // Evita variável não usada em alguns targets TS
+    void yPos;
+
+    // Área inferior em 9:16 (y = 1668 até 1920 = 252px livres) intencionalmente limpa para o sticker de Link do Instagram
     setIsRendering(false);
   }, [
+    styleId,
+    aspectRatio,
+    canvasDims,
+    greetingText,
+    ribbonText,
+    effectiveBackdrop,
+    backdropOverride,
+    showOldPrice,
+    customProductTitle,
+    customProductSubtitle,
+    autoFormattedPrimary.title,
+    tenantBrand,
+    tenantFooterInfo,
     themeId,
     tenant,
     selectedProducts,
@@ -1604,6 +3277,14 @@ export const AdminStoryGenerator: React.FC<AdminStoryGeneratorProps> = ({
   }, [renderStoryCanvas]);
 
   const exportCanvasToBlob = async (): Promise<Blob | null> => {
+    await ensureMarketingFontsLoaded();
+    if (typeof document !== 'undefined' && document.fonts?.ready) {
+      try {
+        await document.fonts.ready;
+      } catch {
+        // segue com fallback
+      }
+    }
     await renderStoryCanvas();
     const canvas = canvasRef.current;
     if (!canvas) return null;
@@ -1625,11 +3306,12 @@ export const AdminStoryGenerator: React.FC<AdminStoryGeneratorProps> = ({
       .replace(/[\u0300-\u036f]/g, '')
       .replace(/[^a-z0-9]+/g, '-')
       .replace(/^-|-$/g, '');
+    const ratioTag = aspectRatio === '4:5' ? 'feed-4x5' : 'story-9x16';
 
     if (selectedProducts.length === 1) {
-      return `story-${buildProductSlug(selectedProducts[0])}.png`;
+      return `${ratioTag}-${buildProductSlug(selectedProducts[0])}.png`;
     }
-    return `story-combo-${storeSlug || 'ofertas'}.png`;
+    return `${ratioTag}-combo-${storeSlug || 'ofertas'}.png`;
   };
 
   const handleDownloadPng = async () => {
@@ -1654,8 +3336,11 @@ export const AdminStoryGenerator: React.FC<AdminStoryGeneratorProps> = ({
       document.body.removeChild(link);
       window.setTimeout(() => URL.revokeObjectURL(url), 1500);
 
-      toast.success('Story 1080×1920 baixado com sucesso!', {
-        description: 'Pronto para publicar no Instagram Stories ou Status do WhatsApp.',
+      toast.success(`Arte ${canvasDims.width}×${canvasDims.height} baixada com sucesso!`, {
+        description:
+          aspectRatio === '9:16'
+            ? 'Pronto para publicar no Instagram Stories ou Status do WhatsApp.'
+            : 'Pronto para publicar no Feed ou enviar em grupos de WhatsApp.',
       });
     } finally {
       setIsExporting(false);
@@ -1739,19 +3424,33 @@ export const AdminStoryGenerator: React.FC<AdminStoryGeneratorProps> = ({
   };
 
   const handleResetTexts = () => {
+    setGreetingText('Bom dia!');
+    setRibbonText('PROMOÇÃO');
+    setBackdropOverride('auto');
+    setShowOldPrice(true);
+    setCustomProductTitle(autoFormattedPrimary.title);
+    setCustomProductSubtitle(autoFormattedPrimary.subtitle);
     setHeadline('OFERTA DO DIA');
     setFooterText('Peça agora pelo WhatsApp ou clique no link');
     setShowDeliverySeal(true);
-    setShowWhatsappInFooter(Boolean(tenant?.whatsapp));
+    setShowWhatsappInFooter(Boolean(tenant?.whatsapp || tenant?.telefone_contato || tenant?.phone));
     setCaptionText(autoShortCaption);
   };
 
   const exportCanvasToJpegDataUrl = async (): Promise<string | null> => {
+    await ensureMarketingFontsLoaded();
+    if (typeof document !== 'undefined' && document.fonts?.ready) {
+      try {
+        await document.fonts.ready;
+      } catch {
+        // segue com fallback
+      }
+    }
     await renderStoryCanvas();
     const canvas = canvasRef.current;
     if (!canvas) return null;
     try {
-      return canvas.toDataURL('image/jpeg', 0.85);
+      return canvas.toDataURL('image/jpeg', 0.9);
     } catch (err) {
       console.error('[StoryGenerator] Erro ao exportar dataURL:', err);
       return null;
@@ -1922,8 +3621,8 @@ export const AdminStoryGenerator: React.FC<AdminStoryGeneratorProps> = ({
         window.setTimeout(() => URL.revokeObjectURL(url), 1500);
 
         setInstagramReadyBanner(true);
-        toast.success('Arte 1080×1920 baixada e link copiado!', {
-          description: 'Abra o Instagram Stories, escolha a arte na galeria e cole o link na figurinha.',
+        toast.success(`Arte ${canvasDims.width}×${canvasDims.height} baixada e link copiado!`, {
+          description: 'Abra o Instagram Stories ou Feed, escolha a arte na galeria e cole o link na figurinha.',
         });
       }
 
@@ -2144,13 +3843,13 @@ export const AdminStoryGenerator: React.FC<AdminStoryGeneratorProps> = ({
         <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4">
           <div>
             <p className="text-xs font-semibold text-gray-500">
-              Divulgação · Status do WhatsApp (Evolution API) e Instagram Stories · 1080×1920 (9:16)
+              Divulgação · Status do WhatsApp (Evolution API) e Instagram · 1080×1920 (9:16) e 1080×1350 (4:5)
             </p>
             <h1 className="text-2xl sm:text-3xl font-black tracking-tight text-gray-900 mt-1">
               Gerador de Stories &amp; Status Automático
             </h1>
             <p className="text-sm text-gray-600 mt-1 max-w-2xl">
-              Crie artes 9:16 com seu estoque, publique direto no Status do WhatsApp, agende ofertas automáticas e compartilhe no Instagram Stories.
+              Crie artes em 9:16 (Stories/Status) ou 4:5 (Feed) com seu estoque, publique direto no Status do WhatsApp, agende ofertas automáticas e compartilhe no Instagram.
             </p>
           </div>
 
@@ -2519,23 +4218,58 @@ export const AdminStoryGenerator: React.FC<AdminStoryGeneratorProps> = ({
             </div>
           </section>
 
-          {/* 2. Temas Visuais Prontos (1 Clique) */}
-          <section className="bg-white border border-gray-200 rounded-2xl p-5 sm:p-6 space-y-4">
-            <div>
-              <h2 className="text-base font-bold text-gray-900">2. Tema Visual</h2>
-              <p className="text-xs text-gray-500 mt-0.5">
-                Escolha o estilo pronto com 1 clique. As cores e contrastes se ajustam automaticamente.
-              </p>
+          {/* 2. Estilo da Arte & Formato (Salvo automaticamente por filial) */}
+          <section className="bg-white border border-gray-200 rounded-2xl p-5 sm:p-6 space-y-5">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h2 className="text-base font-bold text-gray-900 flex items-center gap-2">
+                  <Palette size={16} className="text-gray-700" />
+                  2. Estilo da Arte e Formato
+                </h2>
+                <p className="text-xs text-gray-500 mt-0.5">
+                  Adaptado automaticamente às cores de {tenant?.name || 'sua farmácia'} e salvo para esta unidade.
+                </p>
+              </div>
+
+              {/* Alternância rápida de formato 9:16 vs 4:5 */}
+              <div className="inline-flex p-1 bg-gray-100 rounded-xl shrink-0 self-start sm:self-auto">
+                <button
+                  type="button"
+                  onClick={() => setAspectRatio('9:16')}
+                  className={`flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-bold transition-colors whitespace-nowrap ${
+                    aspectRatio === '9:16'
+                      ? 'bg-white text-gray-900 shadow-xs'
+                      : 'text-gray-600 hover:text-gray-900'
+                  }`}
+                >
+                  <RectangleVertical size={13} />
+                  9:16 Status / Stories
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAspectRatio('4:5')}
+                  className={`flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-bold transition-colors whitespace-nowrap ${
+                    aspectRatio === '4:5'
+                      ? 'bg-white text-gray-900 shadow-xs'
+                      : 'text-gray-600 hover:text-gray-900'
+                  }`}
+                >
+                  <Square size={13} />
+                  4:5 Feed / WhatsApp
+                </button>
+              </div>
             </div>
 
+            {/* Cards do Seletor de Estilo */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              {(Object.values(STORY_THEMES) as StoryThemeConfig[]).map((t) => {
-                const active = themeId === t.id;
+              {MARKETING_STYLE_LIST.map((st) => {
+                const active = styleId === st.id;
+                const swatches = st.getPreviewSwatches(tenantBrand);
                 return (
                   <button
-                    key={t.id}
+                    key={st.id}
                     type="button"
-                    onClick={() => setThemeId(t.id)}
+                    onClick={() => handleSelectStyle(st.id)}
                     className={`flex items-center justify-between gap-3 p-3.5 rounded-xl border text-left transition-all ${
                       active
                         ? 'border-gray-900 bg-gray-50 ring-1 ring-gray-900'
@@ -2543,11 +4277,18 @@ export const AdminStoryGenerator: React.FC<AdminStoryGeneratorProps> = ({
                     }`}
                   >
                     <div className="min-w-0">
-                      <p className="text-sm font-bold text-gray-900 truncate">{t.name}</p>
-                      <p className="text-xs text-gray-500 truncate mt-0.5">{t.subtitle}</p>
+                      <div className="flex items-center gap-1.5">
+                        <p className="text-sm font-bold text-gray-900 truncate">{st.name}</p>
+                        {st.badge && (
+                          <span className="text-[10px] font-bold text-amber-800 bg-amber-100 px-1.5 py-0.5 rounded-md shrink-0">
+                            {st.badge}
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-xs text-gray-500 truncate mt-0.5">{st.subtitle}</p>
                     </div>
                     <div className="flex items-center gap-1 shrink-0">
-                      {t.swatches.map((hex, i) => (
+                      {swatches.map((hex, i) => (
                         <span
                           key={i}
                           className="w-4 h-4 rounded-full border border-black/15"
@@ -2559,81 +4300,299 @@ export const AdminStoryGenerator: React.FC<AdminStoryGeneratorProps> = ({
                 );
               })}
             </div>
+
+            {/* Paleta Clássica (visível somente quando o estilo "Clássico FarmaFlow" estiver ativo) */}
+            {activeStyleMeta.supportsClassicSubthemes && (
+              <div className="border-t border-gray-100 pt-4 space-y-2.5">
+                <span className="block text-xs font-bold text-gray-700">
+                  Paleta do Clássico FarmaFlow
+                </span>
+                <div className="grid grid-cols-2 gap-2.5">
+                  {(Object.values(STORY_THEMES) as StoryThemeConfig[]).map((t) => {
+                    const active = themeId === t.id;
+                    return (
+                      <button
+                        key={t.id}
+                        type="button"
+                        onClick={() => setThemeId(t.id)}
+                        className={`flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl border text-left transition-all ${
+                          active
+                            ? 'border-gray-900 bg-gray-50 ring-1 ring-gray-900'
+                            : 'border-gray-200 bg-white hover:border-gray-300'
+                        }`}
+                      >
+                        <span className="text-xs font-bold text-gray-900 truncate">{t.name}</span>
+                        <div className="flex items-center gap-1 shrink-0">
+                          {t.swatches.map((hex, i) => (
+                            <span
+                              key={i}
+                              className="w-3.5 h-3.5 rounded-full border border-black/15"
+                              style={{ backgroundColor: hex }}
+                            />
+                          ))}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* Fundo Contextual por Categoria (Custo Zero, Instantâneo) */}
+            {activeStyleMeta.supportsCategoryBackdrop && (
+              <div className="border-t border-gray-100 pt-4 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-gray-700 flex items-center gap-1.5">
+                    <Sparkles size={13} className="text-gray-500" />
+                    Fundo Contextual por Categoria
+                  </span>
+                  {backdropOverride === 'auto' && (
+                    <span className="text-[11px] font-medium text-gray-500">
+                      Detectado:{' '}
+                      {CATEGORY_BACKDROP_OPTIONS.find((b) => b.id === autoDetectedBackdrop)?.shortLabel || 'Geral'}
+                    </span>
+                  )}
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {CATEGORY_BACKDROP_OPTIONS.map((opt) => {
+                    const active = backdropOverride === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setBackdropOverride(opt.id)}
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-bold border transition-colors whitespace-nowrap ${
+                          active
+                            ? 'bg-gray-900 text-white border-gray-900'
+                            : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50'
+                        }`}
+                      >
+                        <span
+                          className="w-2.5 h-2.5 rounded-full border border-black/15 shrink-0"
+                          style={{
+                            background: `linear-gradient(135deg, ${opt.swatches[0]} 0%, ${opt.swatches[1]} 100%)`,
+                          }}
+                        />
+                        {opt.shortLabel}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </section>
 
-          {/* 3. Textos e Identidade na Arte */}
+          {/* 3. Textos, Chamada e Edição Rápida do Produto */}
           <section className="bg-white border border-gray-200 rounded-2xl p-5 sm:p-6 space-y-5">
             <div>
-              <h2 className="text-base font-bold text-gray-900">3. Textos e Identidade</h2>
+              <h2 className="text-base font-bold text-gray-900">3. Textos, Chamada e Produto</h2>
               <p className="text-xs text-gray-500 mt-0.5">
-                A logo e o nome de {tenant?.name || 'sua farmácia'} entram automaticamente no topo da arte.
+                Nome do ERP limpo automaticamente. Logo, horário, WhatsApp e endereço de {tenant?.name || 'sua farmácia'} entram sozinhos.
               </p>
             </div>
 
-            <div className="space-y-2.5">
-              <label
-                htmlFor="story-headline-input"
-                className="block text-xs font-bold text-gray-700"
-              >
-                Título do Topo
-              </label>
-              <input
-                id="story-headline-input"
-                type="text"
-                maxLength={32}
-                value={headline}
-                onChange={(e) => setHeadline(e.target.value)}
-                placeholder="Ex: OFERTA DO DIA"
-                className="w-full px-4 py-2.5 text-sm font-bold text-gray-900 bg-gray-50 border border-gray-200 rounded-xl focus:bg-white focus:border-gray-900 focus:outline-none"
-              />
-              <div className="flex flex-wrap gap-1.5 pt-0.5">
-                {TITLE_PRESETS.map((preset) => (
-                  <button
-                    key={preset}
-                    type="button"
-                    onClick={() => setHeadline(preset)}
-                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors whitespace-nowrap ${
-                      headline.toUpperCase() === preset
-                        ? 'bg-gray-900 text-white border-gray-900'
-                        : 'bg-white text-gray-600 border-gray-200 hover:bg-gray-50 hover:text-gray-900'
-                    }`}
-                  >
-                    {preset}
-                  </button>
-                ))}
+            {/* Chamada do Topo (Saudação + Faixa Principal para Varejo Popular e Oferta Relâmpago) */}
+            {activeStyleMeta.supportsGreeting && (
+              <div className="space-y-3 pb-4 border-b border-gray-100">
+                <div className="space-y-2">
+                  <span className="block text-xs font-bold text-gray-700">
+                    Saudação do Topo (1 clique)
+                  </span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {MARKETING_GREETING_PRESETS.map((g) => {
+                      const active = greetingText === g.value;
+                      return (
+                        <button
+                          key={g.id}
+                          type="button"
+                          onClick={() => setGreetingText(g.value)}
+                          className={`px-3 py-1.5 rounded-lg text-xs font-bold border transition-colors whitespace-nowrap ${
+                            active
+                              ? 'bg-gray-900 text-white border-gray-900'
+                              : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50'
+                          }`}
+                        >
+                          {g.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {activeStyleMeta.supportsRibbonText && (
+                  <div className="space-y-2">
+                    <label
+                      htmlFor="story-ribbon-input"
+                      className="block text-xs font-bold text-gray-700"
+                    >
+                      Texto da Faixa Principal
+                    </label>
+                    <input
+                      id="story-ribbon-input"
+                      type="text"
+                      maxLength={24}
+                      value={ribbonText}
+                      onChange={(e) => setRibbonText(e.target.value)}
+                      placeholder="Ex: PROMOÇÃO"
+                      className="w-full px-3.5 py-2 text-sm font-bold text-gray-900 bg-gray-50 border border-gray-200 rounded-xl focus:bg-white focus:border-gray-900 focus:outline-none"
+                    />
+                    <div className="flex flex-wrap gap-1.5">
+                      {MARKETING_RIBBON_PRESETS.map((preset) => (
+                        <button
+                          key={preset}
+                          type="button"
+                          onClick={() => setRibbonText(preset)}
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors whitespace-nowrap ${
+                            ribbonText.toUpperCase() === preset
+                              ? 'bg-gray-900 text-white border-gray-900'
+                              : 'bg-white text-gray-600 border-gray-200 hover:bg-gray-50'
+                          }`}
+                        >
+                          {preset}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
-            </div>
+            )}
 
-            <div className="space-y-2">
-              <label
-                htmlFor="story-footer-input"
-                className="block text-xs font-bold text-gray-700"
-              >
-                Texto Curto de Rodapé
-              </label>
-              <input
-                id="story-footer-input"
-                type="text"
-                maxLength={78}
-                value={footerText}
-                onChange={(e) => setFooterText(e.target.value)}
-                placeholder="Ex: Peça agora pelo WhatsApp ou clique no link"
-                className="w-full px-4 py-2.5 text-sm text-gray-900 bg-gray-50 border border-gray-200 rounded-xl focus:bg-white focus:border-gray-900 focus:outline-none"
-              />
-            </div>
+            {/* Edição Rápida do Título e Subtítulo / Dosagem do Produto */}
+            {primaryProduct && (
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 pb-4 border-b border-gray-100">
+                <div className="sm:col-span-8 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label
+                      htmlFor="story-product-title-input"
+                      className="block text-xs font-bold text-gray-700"
+                    >
+                      Título do Produto na Arte
+                    </label>
+                    {customProductTitle !== autoFormattedPrimary.title && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCustomProductTitle(autoFormattedPrimary.title);
+                          setCustomProductSubtitle(autoFormattedPrimary.subtitle);
+                        }}
+                        className="text-[11px] font-bold text-gray-500 hover:text-gray-900"
+                      >
+                        Restaurar limpo
+                      </button>
+                    )}
+                  </div>
+                  <input
+                    id="story-product-title-input"
+                    type="text"
+                    maxLength={72}
+                    value={customProductTitle}
+                    onChange={(e) => setCustomProductTitle(e.target.value)}
+                    placeholder="Nome limpo do produto..."
+                    className="w-full px-3.5 py-2 text-sm font-semibold text-gray-900 bg-gray-50 border border-gray-200 rounded-xl focus:bg-white focus:border-gray-900 focus:outline-none"
+                  />
+                </div>
+                <div className="sm:col-span-4 space-y-1.5">
+                  <label
+                    htmlFor="story-product-sub-input"
+                    className="block text-xs font-bold text-gray-700"
+                  >
+                    Subtítulo / Dosagem
+                  </label>
+                  <input
+                    id="story-product-sub-input"
+                    type="text"
+                    maxLength={32}
+                    value={customProductSubtitle}
+                    onChange={(e) => setCustomProductSubtitle(e.target.value)}
+                    placeholder="Ex: 750 mg · 12 rolos"
+                    className="w-full px-3.5 py-2 text-sm text-gray-900 bg-gray-50 border border-gray-200 rounded-xl focus:bg-white focus:border-gray-900 focus:outline-none"
+                  />
+                </div>
+              </div>
+            )}
 
+            {/* Título do Topo (usado no Clássico FarmaFlow e Clean / Perfumaria) */}
+            {!activeStyleMeta.supportsGreeting && (
+              <div className="space-y-2.5">
+                <label
+                  htmlFor="story-headline-input"
+                  className="block text-xs font-bold text-gray-700"
+                >
+                  Título do Topo
+                </label>
+                <input
+                  id="story-headline-input"
+                  type="text"
+                  maxLength={32}
+                  value={headline}
+                  onChange={(e) => setHeadline(e.target.value)}
+                  placeholder="Ex: OFERTA DO DIA"
+                  className="w-full px-4 py-2.5 text-sm font-bold text-gray-900 bg-gray-50 border border-gray-200 rounded-xl focus:bg-white focus:border-gray-900 focus:outline-none"
+                />
+                <div className="flex flex-wrap gap-1.5 pt-0.5">
+                  {TITLE_PRESETS.map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => setHeadline(preset)}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors whitespace-nowrap ${
+                        headline.toUpperCase() === preset
+                          ? 'bg-gray-900 text-white border-gray-900'
+                          : 'bg-white text-gray-600 border-gray-200 hover:bg-gray-50 hover:text-gray-900'
+                      }`}
+                    >
+                      {preset}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {styleId === 'padrao' && (
+              <div className="space-y-2">
+                <label
+                  htmlFor="story-footer-input"
+                  className="block text-xs font-bold text-gray-700"
+                >
+                  Texto Curto de Rodapé
+                </label>
+                <input
+                  id="story-footer-input"
+                  type="text"
+                  maxLength={78}
+                  value={footerText}
+                  onChange={(e) => setFooterText(e.target.value)}
+                  placeholder="Ex: Peça agora pelo WhatsApp ou clique no link"
+                  className="w-full px-4 py-2.5 text-sm text-gray-900 bg-gray-50 border border-gray-200 rounded-xl focus:bg-white focus:border-gray-900 focus:outline-none"
+                />
+              </div>
+            )}
+
+            {/* Toggles rápidos (Preço Riscado De/Por, Entrega Rápida, WhatsApp) */}
             <div className="flex flex-wrap items-center gap-x-6 gap-y-3 pt-1 border-t border-gray-100">
               <label className="inline-flex items-center gap-2.5 text-xs font-semibold text-gray-700 cursor-pointer select-none">
                 <input
                   type="checkbox"
-                  checked={showDeliverySeal}
-                  onChange={(e) => setShowDeliverySeal(e.target.checked)}
+                  checked={showOldPrice}
+                  onChange={(e) => setShowOldPrice(e.target.checked)}
                   className="w-4 h-4 rounded border-gray-300 accent-gray-900"
                 />
-                Exibir selo &ldquo;Entrega Rápida&rdquo;
+                Exibir preço riscado (&ldquo;De / Por&rdquo;)
               </label>
 
-              {tenant?.whatsapp && (
+              {styleId === 'padrao' && (
+                <label className="inline-flex items-center gap-2.5 text-xs font-semibold text-gray-700 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={showDeliverySeal}
+                    onChange={(e) => setShowDeliverySeal(e.target.checked)}
+                    className="w-4 h-4 rounded border-gray-300 accent-gray-900"
+                  />
+                  Exibir selo &ldquo;Entrega Rápida&rdquo;
+                </label>
+              )}
+
+              {(tenant?.whatsapp || tenant?.telefone_contato || tenant?.phone) && (
                 <label className="inline-flex items-center gap-2.5 text-xs font-semibold text-gray-700 cursor-pointer select-none">
                   <input
                     type="checkbox"
@@ -2641,7 +4600,7 @@ export const AdminStoryGenerator: React.FC<AdminStoryGeneratorProps> = ({
                     onChange={(e) => setShowWhatsappInFooter(e.target.checked)}
                     className="w-4 h-4 rounded border-gray-300 accent-gray-900"
                   />
-                  Exibir WhatsApp ({formatPhoneBR(tenant.whatsapp)})
+                  Exibir WhatsApp ({formatPhoneBR(tenant.whatsapp || tenant.telefone_contato || tenant.phone)})
                 </label>
               )}
             </div>
@@ -2769,38 +4728,52 @@ export const AdminStoryGenerator: React.FC<AdminStoryGeneratorProps> = ({
           </section>
         </div>
 
-        {/* COLUNA DIREITA: Preview Fiel em Formato Celular (9:16) + Ações de Exportação */}
+        {/* COLUNA DIREITA: Preview Fiel (9:16 ou 4:5) + Ações de Exportação */}
         <div className="lg:col-span-5 lg:sticky lg:top-6 space-y-5">
           <div className="bg-white border border-gray-200 rounded-2xl p-5 flex flex-col items-center">
             <div className="w-full flex items-center justify-between gap-2 mb-4">
               <div className="text-xs text-gray-500 font-medium tabular-nums">
-                Preview ao vivo · 1080×1920px
+                Preview ao vivo · {canvasDims.width}×{canvasDims.height}px ({aspectRatio})
               </div>
-              <button
-                type="button"
-                onClick={() => setShowLinkGuide((v) => !v)}
-                className="inline-flex items-center gap-1.5 text-xs font-semibold text-gray-600 hover:text-gray-900 whitespace-nowrap"
-              >
-                {showLinkGuide ? <Eye size={14} /> : <EyeOff size={14} />}
-                {showLinkGuide ? 'Ocultar guia de Link' : 'Mostrar guia de Link'}
-              </button>
+              {aspectRatio === '9:16' && (
+                <button
+                  type="button"
+                  onClick={() => setShowLinkGuide((v) => !v)}
+                  className="inline-flex items-center gap-1.5 text-xs font-semibold text-gray-600 hover:text-gray-900 whitespace-nowrap"
+                >
+                  {showLinkGuide ? <Eye size={14} /> : <EyeOff size={14} />}
+                  {showLinkGuide ? 'Ocultar guia de Link' : 'Mostrar guia de Link'}
+                </button>
+              )}
             </div>
 
-            {/* Moldura de Smartphone 9:16 */}
-            <div className="relative w-full max-w-[316px] bg-gray-950 rounded-[2.2rem] p-2.5 shadow-xl border border-gray-800">
-              {/* Notch discreto */}
-              <div className="absolute top-4 left-1/2 -translate-x-1/2 w-20 h-4 bg-gray-950 rounded-full z-20 pointer-events-none" />
+            {/* Moldura de Preview Dinâmica (9:16 Smartphone ou 4:5 Card) */}
+            <div
+              className={`relative w-full transition-all ${
+                aspectRatio === '9:16'
+                  ? 'max-w-[316px] bg-gray-950 rounded-[2.2rem] p-2.5 shadow-xl border border-gray-800'
+                  : 'max-w-[348px] bg-gray-100 rounded-2xl p-2 shadow-md border border-gray-200'
+              }`}
+            >
+              {/* Notch discreto apenas no modo 9:16 */}
+              {aspectRatio === '9:16' && (
+                <div className="absolute top-4 left-1/2 -translate-x-1/2 w-20 h-4 bg-gray-950 rounded-full z-20 pointer-events-none" />
+              )}
 
-              <div className="relative w-full aspect-[9/16] rounded-[1.65rem] overflow-hidden bg-gray-900">
+              <div
+                className={`relative w-full ${canvasDims.aspectCss} ${
+                  aspectRatio === '9:16' ? 'rounded-[1.65rem]' : 'rounded-xl'
+                } overflow-hidden bg-gray-900`}
+              >
                 <canvas
                   ref={canvasRef}
-                  width={CANVAS_WIDTH}
-                  height={CANVAS_HEIGHT}
+                  width={canvasDims.width}
+                  height={canvasDims.height}
                   className="w-full h-full block"
                 />
 
-                {/* Guia visual opcional (NÃO é exportada no PNG) da área reservada para o sticker de Link do Instagram */}
-                {showLinkGuide && (
+                {/* Guia visual opcional (NÃO é exportada no PNG) da área segura inferior para o sticker de Link */}
+                {aspectRatio === '9:16' && showLinkGuide && (
                   <div className="absolute inset-x-4 bottom-3 h-[11.5%] rounded-xl border-2 border-dashed border-white/70 bg-black/25 backdrop-blur-[1px] flex flex-col items-center justify-center pointer-events-none px-2 text-center">
                     <span className="text-[10px] font-bold text-white leading-tight">
                       Área livre para figurinha de Link

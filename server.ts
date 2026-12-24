@@ -200,6 +200,10 @@ import {
   sendOrderDispatchedPush,
   isValidRealPushEndpoint,
 } from "./services/webPushService.js";
+import {
+  securityHeadersMiddleware,
+  securityAuditMiddleware,
+} from "./services/securityHardening.js";
 
 
 
@@ -209,8 +213,10 @@ if (typeof process !== "undefined" && !process.env.NODE_TLS_REJECT_UNAUTHORIZED)
 }
 
 const app = express();
+app.disable("x-powered-by");
 // Confia no primeiro salto de proxy reverso (Easypanel/Nginx/Traefik) para req.ip real no express-rate-limit
 app.set("trust proxy", 1);
+app.use(securityHeadersMiddleware);
 const PORT =
   Number(process.env.PORT) && Number(process.env.PORT) !== Number(process.env.NGINX_PORT)
     ? Number(process.env.PORT)
@@ -312,6 +318,9 @@ app.use((req, res, next) => {
   return globalUrlencodedParser(req, res, next);
 });
 
+// Trilha de auditoria de segurança estruturada ([AUDIT]) — não bloqueante
+app.use(securityAuditMiddleware);
+
 // Tratamento enxuto para HTTP 413 (Payload Too Large) sem imprimir o corpo/base64 nos logs
 app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
   if (err?.type === "entity.too.large" || err?.status === 413 || err?.statusCode === 413) {
@@ -379,6 +388,7 @@ interface TenantPermissionResult {
   resolvedRole?: string;
   status?: number;
   error?: string;
+  crossTenant?: boolean;
 }
 
 async function authenticateSupabaseJwt(
@@ -563,6 +573,7 @@ async function verifyTenantPermission(
       ok: false,
       status: 403,
       error: "Você não tem permissão para acessar os dados desta loja.",
+      crossTenant: true,
     };
   }
 
@@ -592,11 +603,11 @@ const requireStrictSuperAdmin = async (
   if (!auth.ok || !auth.ctx) {
     return res.status(auth.status || 401).json({ error: auth.error || "Não autorizado." });
   }
+  req.user = auth.ctx.user;
+  req.authCtx = auth.ctx;
   if (!auth.ctx.isSuperAdmin) {
     return res.status(403).json({ error: "Acesso restrito ao Portal Super Admin." });
   }
-  req.user = auth.ctx.user;
-  req.authCtx = auth.ctx;
   return next();
 };
 
@@ -607,15 +618,16 @@ const requireTenantMemberParam =
     if (!auth.ok || !auth.ctx) {
       return res.status(auth.status || 401).json({ error: auth.error || "Não autorizado." });
     }
+    req.user = auth.ctx.user;
+    req.authCtx = auth.ctx;
     const targetTenantId = String(req.params?.[paramName] || "").trim();
     const perm = await verifyTenantPermission(auth.ctx, targetTenantId, {
       requireAdminRole: false,
     });
     if (!perm.ok) {
+      if (perm.crossTenant) res.locals.auditCrossTenant = true;
       return res.status(perm.status || 403).json({ error: perm.error || "Acesso negado." });
     }
-    req.user = auth.ctx.user;
-    req.authCtx = auth.ctx;
     req.resolvedTenantId = targetTenantId;
     return next();
   };
@@ -629,6 +641,8 @@ const requireTenantAdminForProductEan = async (
   if (!auth.ok || !auth.ctx) {
     return res.status(auth.status || 401).json({ success: false, error: auth.error || "Não autorizado." });
   }
+  req.user = auth.ctx.user;
+  req.authCtx = auth.ctx;
 
   let targetTenantId = String(
     req.body?.tenantId ||
@@ -667,12 +681,11 @@ const requireTenantAdminForProductEan = async (
       requireAdminRole: true,
     });
     if (!perm.ok) {
+      if (perm.crossTenant) res.locals.auditCrossTenant = true;
       return res.status(perm.status || 403).json({ success: false, error: perm.error || "Acesso negado." });
     }
   }
 
-  req.user = auth.ctx.user;
-  req.authCtx = auth.ctx;
   req.resolvedTenantId = targetTenantId || undefined;
   return next();
 };
@@ -1880,6 +1893,8 @@ app.delete("/api/v1/orders/admin/:orderId", async (req, res) => {
     if (!auth.ok || !auth.ctx) {
       return res.status(auth.status || 401).json({ error: auth.error || "Não autorizado." });
     }
+    (req as any).user = auth.ctx.user;
+    (req as any).authCtx = auth.ctx;
 
     const orderId = String(req.params.orderId || "").trim();
     if (!orderId || orderId.length > 120) {
@@ -1898,10 +1913,12 @@ app.delete("/api/v1/orders/admin/:orderId", async (req, res) => {
       return res.status(404).json({ error: "order_not_found", message: "Pedido não encontrado." });
     }
 
+    (req as any).resolvedTenantId = String(existingOrder.tenant_id || "");
     const perm = await verifyTenantPermission(auth.ctx, String(existingOrder.tenant_id || ""), {
       requireAdminRole: true,
     });
     if (!perm.ok) {
+      if (perm.crossTenant) res.locals.auditCrossTenant = true;
       return res.status(perm.status || 403).json({ error: perm.error || "Acesso negado." });
     }
 
