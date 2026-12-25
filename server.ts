@@ -29284,6 +29284,7 @@ app.post("/api/v1/chat/send", requireChatEnabled, async (req, res) => {
       type,
       fileName,
       file_name,
+      quoted,
       sender_type,
       userId,
       role,
@@ -29296,6 +29297,7 @@ app.post("/api/v1/chat/send", requireChatEnabled, async (req, res) => {
     const resolvedFileName = rawFileName
       ? rawFileName.replace(/[/\\:*?"<>|\r\n\t\x00-\x1f]/g, "_").trim().slice(0, 180)
       : undefined;
+    const resolvedQuoted = quoted && typeof quoted === "object" ? quoted : null;
 
     if (!conversation_id || (!content && !resolvedMediaUrl)) {
       return res.status(400).json({ success: false, error: "conversation_id e conteúdo são obrigatórios." });
@@ -29375,7 +29377,12 @@ app.post("/api/v1/chat/send", requireChatEnabled, async (req, res) => {
       resolvedInstance,
       false,
       senderUserId,
-      { strictDelivery: !is_private, senderId: senderUserId || null, fileName: resolvedFileName }
+      {
+        strictDelivery: !is_private,
+        senderId: senderUserId || null,
+        fileName: resolvedFileName,
+        quoted: resolvedQuoted,
+      }
     );
 
     if (!is_private && sender_type !== "BOT" && sender_type !== "SYSTEM") {
@@ -29864,6 +29871,614 @@ app.delete("/api/v1/chat/messages/:messageId", requireChatEnabled, async (req, r
     return res.status(500).json({
       success: false,
       error: error?.message || "Erro interno ao excluir mensagem.",
+    });
+  }
+});
+
+// Helper compartilhado para normalizar telefone manual (padrão Brasil + internacional)
+function normalizeManualWhatsAppPhone(rawInput: string): { ok: boolean; digits?: string; error?: string } {
+  const raw = String(rawInput || "").trim();
+  if (!raw) {
+    return { ok: false, error: "Informe o número de WhatsApp." };
+  }
+  const hasExplicitPlus = raw.startsWith("+");
+  let digits = raw.replace(/\D/g, "");
+  if (digits.startsWith("00")) {
+    digits = digits.slice(2);
+  }
+  if (!hasExplicitPlus) {
+    // Remove zero à esquerda do DDD (ex: 011999998888 -> 11999998888)
+    if (digits.startsWith("0") && (digits.length === 11 || digits.length === 12)) {
+      digits = digits.slice(1);
+    }
+    // 10 ou 11 dígitos no Brasil -> prefixa DDI 55 automaticamente
+    if (digits.length === 10 || digits.length === 11) {
+      digits = `55${digits}`;
+    }
+  }
+  if (digits.length < 10 || digits.length > 15) {
+    return {
+      ok: false,
+      error: "Número inválido. Digite DDD + número (ex.: 11 99999-8888) ou com DDI internacional (+...).",
+    };
+  }
+  return { ok: true, digits };
+}
+
+// Endpoint autenticado para iniciar ou abrir conversa digitando número manualmente
+app.post("/api/v1/chat/conversations/start", requireChatEnabled, async (req, res) => {
+  try {
+    const rawStoreId = String(
+      (req.headers["x-tenant-id"] as string) ||
+        req.body?.tenantId ||
+        req.body?.storeId ||
+        (req.query.tenantId as string) ||
+        ""
+    ).trim();
+
+    const auth = await authenticateChatStoreMember(req, rawStoreId);
+    if ("error" in auth) {
+      return res.status(auth.status).json({ success: false, error: auth.error });
+    }
+
+    const normalized = normalizeManualWhatsAppPhone(String(req.body?.phone || req.body?.phoneNumber || ""));
+    if (!normalized.ok || !normalized.digits) {
+      return res.status(400).json({ success: false, error: normalized.error });
+    }
+
+    const customerName = String(req.body?.name || req.body?.customerName || "").trim().slice(0, 120);
+    const initialMessage = String(req.body?.initialMessage || req.body?.message || "").trim().slice(0, 4000);
+    const inboxId = req.body?.inboxId ? String(req.body.inboxId).trim() : null;
+    const actorName = String(auth.user?.user_metadata?.name || auth.user?.email || "Atendente").trim();
+
+    const { conversation, created } = await chatStore.startOrFindConversation({
+      storeId: auth.tenantRow.id,
+      phone: normalized.digits,
+      customerName: customerName || undefined,
+      assignedUserId: auth.user.id,
+      assignedUserName: actorName,
+      inboxId,
+    });
+
+    if (conversation?.id && auth.user?.id) {
+      setAssignmentOverlay(String(conversation.id), {
+        assigned_user_id: auth.user.id,
+        assigned_user_ids: [auth.user.id, auth.user.email].filter(Boolean) as string[],
+        assigned_user_name: actorName,
+        assigned_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      });
+      conversation.assigned_user_id = conversation.assigned_user_id || auth.user.id;
+      conversation.assigned_user_name = conversation.assigned_user_name || actorName;
+    }
+
+    let initialMsgData: any = null;
+    if (initialMessage && conversation?.id) {
+      const connectedInst = await evolutionApiService.resolveConnectedInstanceForSending({
+        storeId: auth.tenantRow.id,
+        conversationId: conversation.id,
+      });
+      if (!connectedInst) {
+        return res.status(200).json({
+          success: true,
+          created,
+          data: conversation,
+          warning: "Conversa criada, mas nenhuma instância do WhatsApp está conectada para enviar a mensagem inicial.",
+        });
+      }
+      const sendRes = await chatStore.addMessage(
+        auth.tenantRow.id,
+        conversation.id,
+        "USER",
+        initialMessage,
+        false,
+        undefined,
+        "text",
+        connectedInst.instance_name,
+        false,
+        auth.user.id,
+        { strictDelivery: true, senderId: auth.user.id }
+      );
+      initialMsgData = sendRes.message;
+      if (sendRes.conversation) {
+        Object.assign(conversation, sendRes.conversation);
+      }
+      realtimeHub.broadcastToStore(auth.tenantRow.id, "chat_message", {
+        conversationId: conversation.id,
+        message: sendRes.message,
+        conversation,
+      });
+    }
+
+    return res.status(created ? 201 : 200).json({
+      success: true,
+      created,
+      data: conversation,
+      initialMessage: initialMsgData,
+    });
+  } catch (error: any) {
+    console.error("[Chat API] Erro ao iniciar nova conversa:", error);
+    const statusCode = typeof error?.statusCode === "number" ? error.statusCode : 500;
+    return res.status(statusCode).json({
+      success: false,
+      error: error?.message || "Erro interno ao iniciar nova conversa.",
+    });
+  }
+});
+
+// Endpoint autenticado para encaminhar mensagem (texto ou mídia) para até 5 destinos da mesma loja
+app.post("/api/v1/chat/forward", requireChatEnabled, async (req, res) => {
+  try {
+    const rawStoreId = String(
+      (req.headers["x-tenant-id"] as string) ||
+        req.body?.tenantId ||
+        req.body?.storeId ||
+        (req.query.tenantId as string) ||
+        ""
+    ).trim();
+
+    const auth = await authenticateChatStoreMember(req, rawStoreId);
+    if ("error" in auth) {
+      return res.status(auth.status).json({ success: false, error: auth.error });
+    }
+
+    const sourceMessageId = String(req.body?.sourceMessageId || req.body?.messageId || "").trim();
+    const rawTargetConvIds: string[] = Array.isArray(req.body?.targetConversationIds)
+      ? req.body.targetConversationIds.map((v: any) => String(v || "").trim()).filter(Boolean)
+      : [];
+    const rawManualPhones: string[] = Array.isArray(req.body?.manualPhones)
+      ? req.body.manualPhones.map((v: any) => String(v || "").trim()).filter(Boolean)
+      : [];
+
+    const uniqueConvIds = Array.from(new Set(rawTargetConvIds));
+    const uniqueManualPhones = Array.from(new Set(rawManualPhones));
+    const totalTargets = uniqueConvIds.length + uniqueManualPhones.length;
+
+    if (!sourceMessageId) {
+      return res.status(400).json({ success: false, error: "sourceMessageId é obrigatório." });
+    }
+    if (totalTargets === 0) {
+      return res.status(400).json({ success: false, error: "Selecione pelo menos 1 destino para encaminhar." });
+    }
+    if (totalTargets > 5) {
+      return res.status(400).json({ success: false, error: "É permitido encaminhar para no máximo 5 destinos por vez." });
+    }
+
+    // 1. Busca mensagem de origem e valida acesso/tenant
+    const { data: sourceMsg } = await supabaseAdmin
+      .from("chat_messages")
+      .select("*")
+      .eq("id", sourceMessageId)
+      .maybeSingle();
+
+    if (!sourceMsg) {
+      return res.status(404).json({ success: false, error: "Mensagem de origem não encontrada." });
+    }
+    if (sourceMsg.is_deleted === true || sourceMsg.is_private === true) {
+      return res.status(400).json({ success: false, error: "Não é possível encaminhar notas internas ou mensagens apagadas." });
+    }
+
+    const sourceConvId = String(sourceMsg.conversation_id || "").trim();
+    const sourceAccess = await authorizeChatReadOrMessagesAccess(req, sourceConvId, {
+      allowTenantQueueMediaRead: true,
+      requireAuthIdentity: true,
+    });
+    if (!sourceAccess.allowed) {
+      return res.status(sourceAccess.status || 403).json({
+        success: false,
+        error: sourceAccess.error || "Acesso negado à mensagem de origem.",
+      });
+    }
+
+    // 2. Resolve conteúdo e mídia (suportando mídia em banco, URL externa segura ou sob demanda via Evolution API)
+    const rawMediaType = String(sourceMsg.media_type || "text").toLowerCase();
+    const isMediaMessage =
+      rawMediaType !== "text" &&
+      (rawMediaType === "image" ||
+        rawMediaType === "video" ||
+        rawMediaType === "audio" ||
+        rawMediaType === "document" ||
+        rawMediaType === "sticker");
+
+    const forwardType = rawMediaType === "sticker" ? "image" : rawMediaType;
+    const rawContent = String(sourceMsg.content || "").replace(/\s*\(editada\)\s*$/i, "").trim();
+    let forwardMediaUrl: string | undefined = undefined;
+    let forwardFileName: string | undefined = undefined;
+
+    if (forwardType === "document" && rawContent) {
+      const firstLine = rawContent.split(/\r?\n/)[0].trim();
+      if (firstLine && !/^\[(documento|arquivo|pdf)\]$/i.test(firstLine)) {
+        forwardFileName = firstLine.replace(/[/\\:*?"<>|\r\n\t\x00-\x1f]/g, "_").slice(0, 180);
+      }
+    }
+
+    if (isMediaMessage) {
+      const rawUrl = String(sourceMsg.media_url || "").trim();
+      if (rawUrl.startsWith("data:")) {
+        forwardMediaUrl = rawUrl;
+      } else if (
+        (rawUrl.startsWith("https://") || rawUrl.startsWith("http://")) &&
+        !rawUrl.includes("whatsapp.net") &&
+        !rawUrl.includes("whatsapp.com")
+      ) {
+        const isSafe = await isSafeExternalHttpsUrl(rawUrl);
+        if (!isSafe) {
+          return res.status(403).json({ success: false, error: "URL da mídia de origem bloqueada por segurança." });
+        }
+        forwardMediaUrl = rawUrl;
+      } else {
+        // Busca mídia sob demanda da Evolution API (mesmo fluxo seguro do download)
+        const cachedMedia = messageMediaBinaryCache.get(sourceMessageId);
+        if (cachedMedia?.hasMedia && cachedMedia.buffer && cachedMedia.mimeType) {
+          forwardMediaUrl = `data:${cachedMedia.mimeType};base64,${cachedMedia.buffer.toString("base64")}`;
+        } else if (sourceMsg.remote_id) {
+          const { data: srcConv } = await supabaseAdmin
+            .from("chat_conversations")
+            .select("id, store_id, contact_id, inbox_id")
+            .eq("id", sourceConvId)
+            .maybeSingle();
+          let remoteJid = "";
+          if (srcConv?.contact_id) {
+            const { data: srcContact } = await supabaseAdmin
+              .from("chat_contacts")
+              .select("phone_number")
+              .eq("id", srcConv.contact_id)
+              .maybeSingle();
+            const d = String(srcContact?.phone_number || "").replace(/\D/g, "");
+            if (d) remoteJid = `${d}@s.whatsapp.net`;
+          }
+          const srcInst = await evolutionApiService.resolveConnectedInstanceForSending({
+            storeId: auth.tenantRow.id,
+            conversationId: sourceConvId,
+            inboxId: srcConv?.inbox_id || null,
+          });
+          if (srcInst?.instance_name) {
+            const instCfg = await evolutionApiService.getInstanceConfig(srcInst.instance_name);
+            if (instCfg.url && instCfg.key) {
+              const fromMe = String(sourceMsg.sender_type || "").toUpperCase() !== "CUSTOMER";
+              const evoMedia = await evolutionApiService.fetchMediaBase64FromEvolution({
+                evoUrl: instCfg.url,
+                apiKey: instCfg.key,
+                instanceName: srcInst.instance_name,
+                messageId: String(sourceMsg.remote_id).trim(),
+                remoteJid,
+                fromMe,
+                timeoutMs: 20000,
+              });
+              if (evoMedia.ok && evoMedia.base64) {
+                const mime =
+                  evoMedia.mimetype ||
+                  (forwardType === "document"
+                    ? "application/pdf"
+                    : forwardType === "audio"
+                      ? "audio/ogg"
+                      : forwardType === "video"
+                        ? "video/mp4"
+                        : "image/jpeg");
+                forwardMediaUrl = `data:${mime};base64,${evoMedia.base64}`;
+              }
+            }
+          }
+        }
+      }
+
+      if (!forwardMediaUrl) {
+        return res.status(422).json({
+          success: false,
+          error: "Não foi possível obter a mídia original para encaminhamento (arquivo expirado ou indisponível).",
+        });
+      }
+    }
+
+    // 3. Resolve lista final de conversas de destino dentro do mesmo tenant
+    const resolvedTargets: Array<{ conversationId: string; label: string }> = [];
+    for (const targetConvId of uniqueConvIds) {
+      const targetAccess = await authorizeChatReadOrMessagesAccess(req, targetConvId, {
+        allowTenantQueueMediaRead: true,
+        requireAuthIdentity: true,
+      });
+      if (!targetAccess.allowed) {
+        return res.status(targetAccess.status || 403).json({
+          success: false,
+          error: targetAccess.error || "Um dos destinos selecionados pertence a outra loja ou sem permissão.",
+        });
+      }
+      resolvedTargets.push({ conversationId: targetConvId, label: targetConvId });
+    }
+
+    const actorName = String(auth.user?.user_metadata?.name || auth.user?.email || "Atendente").trim();
+    for (const rawPhone of uniqueManualPhones) {
+      const norm = normalizeManualWhatsAppPhone(rawPhone);
+      if (!norm.ok || !norm.digits) {
+        return res.status(400).json({ success: false, error: norm.error || `Telefone inválido: ${rawPhone}` });
+      }
+      const started = await chatStore.startOrFindConversation({
+        storeId: auth.tenantRow.id,
+        phone: norm.digits,
+        assignedUserId: auth.user.id,
+        assignedUserName: actorName,
+      });
+      if (started.conversation?.id) {
+        resolvedTargets.push({ conversationId: started.conversation.id, label: norm.digits });
+      }
+    }
+
+    const results: Array<{ conversationId: string; success: boolean; messageId?: string; error?: string }> = [];
+    let sentCount = 0;
+
+    for (const target of resolvedTargets) {
+      try {
+        const connectedInst = await evolutionApiService.resolveConnectedInstanceForSending({
+          storeId: auth.tenantRow.id,
+          conversationId: target.conversationId,
+        });
+        if (!connectedInst) {
+          results.push({
+            conversationId: target.conversationId,
+            success: false,
+            error: "Nenhuma instância WhatsApp conectada para este destino.",
+          });
+          continue;
+        }
+
+        const dispatched = await chatStore.addMessage(
+          auth.tenantRow.id,
+          target.conversationId,
+          "USER",
+          rawContent || (forwardType === "audio" ? "[Áudio]" : forwardType === "image" ? "[Imagem]" : forwardType === "video" ? "[Vídeo]" : forwardFileName || "[Documento]"),
+          false,
+          forwardMediaUrl,
+          isMediaMessage ? forwardType : "text",
+          connectedInst.instance_name,
+          false,
+          auth.user.id,
+          {
+            strictDelivery: true,
+            senderId: auth.user.id,
+            fileName: forwardFileName,
+          }
+        );
+
+        realtimeHub.broadcastToStore(auth.tenantRow.id, "chat_message", {
+          conversationId: target.conversationId,
+          message: dispatched.message,
+          conversation: dispatched.conversation,
+        });
+
+        sentCount++;
+        results.push({
+          conversationId: target.conversationId,
+          success: true,
+          messageId: dispatched.message?.id,
+        });
+      } catch (targetErr: any) {
+        results.push({
+          conversationId: target.conversationId,
+          success: false,
+          error: targetErr?.message || "Falha ao encaminhar para este destino.",
+        });
+      }
+    }
+
+    return res.status(sentCount > 0 ? 200 : 422).json({
+      success: sentCount > 0,
+      sentCount,
+      totalTargets: resolvedTargets.length,
+      results,
+      ...(sentCount === 0 ? { error: results[0]?.error || "Não foi possível encaminhar a mensagem." } : {}),
+    });
+  } catch (error: any) {
+    console.error("[Chat API] Erro ao encaminhar mensagem:", error);
+    return res.status(500).json({
+      success: false,
+      error: error?.message || "Erro interno ao encaminhar mensagem.",
+    });
+  }
+});
+
+// Endpoint autenticado para editar mensagem de texto enviada recentemente pela loja (janela de 15 minutos)
+app.patch("/api/v1/chat/messages/:messageId", requireChatEnabled, async (req, res) => {
+  try {
+    const messageId = String(req.params.messageId || "").trim();
+    const newTextRaw = String(req.body?.content || req.body?.text || "").trim();
+    if (!messageId) {
+      return res.status(400).json({ success: false, error: "messageId é obrigatório." });
+    }
+    if (!newTextRaw || newTextRaw.length > 4000) {
+      return res.status(400).json({ success: false, error: "Informe o novo texto da mensagem (1 a 4000 caracteres)." });
+    }
+
+    const rawStoreId = String(
+      (req.headers["x-tenant-id"] as string) ||
+        (req.query.tenantId as string) ||
+        (req.body?.tenantId as string) ||
+        (req.body?.storeId as string) ||
+        ""
+    ).trim();
+
+    const auth = await authenticateChatStoreMember(req, rawStoreId);
+    if ("error" in auth) {
+      return res.status(auth.status).json({ success: false, error: auth.error });
+    }
+
+    const { data: msgRow } = await supabaseAdmin
+      .from("chat_messages")
+      .select("*")
+      .eq("id", messageId)
+      .maybeSingle();
+
+    if (!msgRow) {
+      return res.status(404).json({ success: false, error: "Mensagem não encontrada." });
+    }
+
+    const convId = String(msgRow.conversation_id || "").trim();
+    const { data: convData } = await supabaseAdmin
+      .from("chat_conversations")
+      .select("*, contact:chat_contacts(*)")
+      .eq("id", convId)
+      .maybeSingle();
+
+    if (!convData) {
+      return res.status(404).json({ success: false, error: "Conversa da mensagem não encontrada." });
+    }
+
+    // Valida pertencimento da conversa ao tenant autenticado
+    const convStoreRaw = String(convData.store_id || convData.tenant_id || "").trim();
+    if (convStoreRaw && convStoreRaw !== "default") {
+      const storeCandidates = new Set(
+        (await resolveStoreCandidateIds(auth.tenantRow.id)).map((s) => s.toLowerCase())
+      );
+      storeCandidates.add(String(auth.tenantRow.id).toLowerCase());
+      if (auth.tenantRow.slug) storeCandidates.add(String(auth.tenantRow.slug).toLowerCase());
+      const convCandidates = (await resolveStoreCandidateIds(convStoreRaw)).map((s) => s.toLowerCase());
+      const belongsToTenant =
+        storeCandidates.has(convStoreRaw.toLowerCase()) ||
+        convCandidates.some((c) => storeCandidates.has(c));
+      if (!belongsToTenant) {
+        return res.status(403).json({
+          success: false,
+          error: "Acesso negado: mensagem pertence a outra loja.",
+        });
+      }
+    }
+
+    const accessCheck = await verifyOperatorConversationAccess({
+      storeId: auth.tenantRow.id,
+      conversationId: convId,
+      userId: auth.user.id,
+      userRole: auth.role,
+      authHeader: req.headers["authorization"] as string | undefined,
+      headerUserId: req.headers["x-user-id"] as string | undefined,
+      headerUserRole: req.headers["x-user-role"] as string | undefined,
+      deniedErrorMessage: "Permissão negada para editar mensagens nesta conversa.",
+    });
+    if (!accessCheck.allowed) {
+      return res.status(accessCheck.status || 403).json({
+        success: false,
+        error: accessCheck.error || "Permissão negada para editar mensagens nesta conversa.",
+      });
+    }
+
+    // Regras de edição: apenas texto enviado pela própria loja, não apagado, não nota interna, dentro de 15 minutos
+    if (msgRow.is_deleted === true || msgRow.is_private === true) {
+      return res.status(400).json({ success: false, error: "Notas internas ou mensagens apagadas não podem ser editadas." });
+    }
+    const senderUpper = String(msgRow.sender_type || "").toUpperCase();
+    if (senderUpper === "CUSTOMER" || senderUpper === "SYSTEM") {
+      return res.status(403).json({ success: false, error: "Apenas mensagens enviadas pela farmácia podem ser editadas." });
+    }
+    const mediaTypeLower = String(msgRow.media_type || "text").toLowerCase();
+    if (mediaTypeLower !== "text" || Boolean(msgRow.media_url)) {
+      return res.status(400).json({ success: false, error: "A edição é permitida apenas para mensagens de texto." });
+    }
+
+    const createdMs = msgRow.created_at ? new Date(msgRow.created_at).getTime() : 0;
+    const MAX_EDIT_WINDOW_MS = 15 * 60 * 1000;
+    if (!createdMs || !Number.isFinite(createdMs) || Date.now() - createdMs > MAX_EDIT_WINDOW_MS) {
+      return res.status(422).json({
+        success: false,
+        error: "Prazo de edição expirado. O WhatsApp permite editar mensagens apenas até 15 minutos após o envio.",
+      });
+    }
+
+    const externalKeyId = String(msgRow.remote_id || "").trim();
+    if (!externalKeyId) {
+      return res.status(422).json({
+        success: false,
+        error: "Esta mensagem não possui identificador do WhatsApp (remote_id) para edição remota.",
+      });
+    }
+
+    const contactPhone = String(convData.contact?.phone_number || "").trim();
+    const cleanDigits = contactPhone.replace(/\D/g, "");
+    if (!cleanDigits) {
+      return res.status(422).json({ success: false, error: "Número de telefone do contato não encontrado." });
+    }
+
+    const connectedInst = await evolutionApiService.resolveConnectedInstanceForSending({
+      storeId: auth.tenantRow.id,
+      conversationId: convId,
+      inboxId: convData.inbox_id || null,
+    });
+    if (!connectedInst) {
+      return res.status(422).json({
+        success: false,
+        error: "Não foi possível editar no WhatsApp (instância desconectada).",
+      });
+    }
+
+    const cleanNewText = newTextRaw.replace(/\s*\(editada\)\s*$/i, "").trim();
+    const evoEditRes = await evolutionApiService.updateMessage(
+      connectedInst.instance_name,
+      {
+        number: cleanDigits,
+        key: {
+          id: externalKeyId,
+          remoteJid: contactPhone.includes("@") ? contactPhone : `${cleanDigits}@s.whatsapp.net`,
+          fromMe: true,
+        },
+        text: cleanNewText,
+      },
+      8000
+    );
+
+    if (!evoEditRes.success) {
+      return res.status(evoEditRes.status === 504 ? 504 : 422).json({
+        success: false,
+        error:
+          evoEditRes.error ||
+          "Não foi possível editar a mensagem no WhatsApp (tempo expirado ou incompatibilidade da API).",
+      });
+    }
+
+    // Só atualiza no banco após confirmação da Evolution API (nunca corrompe texto original em erro)
+    const editedContentStored = `${cleanNewText} (editada)`;
+    const { data: updatedRow, error: updateErr } = await supabaseAdmin
+      .from("chat_messages")
+      .update({ content: editedContentStored })
+      .eq("id", messageId)
+      .select("*")
+      .maybeSingle();
+
+    if (updateErr) {
+      return res.status(500).json({
+        success: false,
+        error: "Mensagem editada no WhatsApp, mas houve falha ao salvar no banco local.",
+      });
+    }
+
+    // Se era a última mensagem da conversa, atualiza o resumo na lista
+    try {
+      const { data: latestMsg } = await supabaseAdmin
+        .from("chat_messages")
+        .select("id")
+        .eq("conversation_id", convId)
+        .order("created_at", { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      if (latestMsg?.id === messageId) {
+        await supabaseAdmin
+          .from("chat_conversations")
+          .update({ last_message_content: cleanNewText })
+          .eq("id", convId);
+      }
+    } catch (_) {}
+
+    const finalMsg = updatedRow || { ...msgRow, content: editedContentStored };
+    realtimeHub.broadcastToStore(auth.tenantRow.id, "chat_message_updated", {
+      conversationId: convId,
+      message: finalMsg,
+    });
+
+    return res.status(200).json({
+      success: true,
+      data: finalMsg,
+    });
+  } catch (error: any) {
+    console.error("[Chat API] Erro ao editar mensagem:", error);
+    return res.status(500).json({
+      success: false,
+      error: error?.message || "Erro interno ao editar mensagem.",
     });
   }
 });

@@ -36,7 +36,7 @@ const COMPATIBLE_CSP_REPORT_ONLY = [
 // - geolocation=(self): rastreamento GPS do entregador (hooks/useCourierGps.ts)
 // Recursos não utilizados (microfone, pagamento nativo, USB, sensores) são bloqueados.
 const PERMISSIONS_POLICY =
-  "camera=(self), geolocation=(self), microphone=(), payment=(), usb=(), magnetometer=(), gyroscope=(), accelerometer=()";
+  "camera=(self), geolocation=(self), microphone=(self), payment=(), usb=(), magnetometer=(), gyroscope=(), accelerometer=()";
 
 const HSTS_HEADER_VALUE = "max-age=31536000; includeSubDomains";
 

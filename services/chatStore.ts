@@ -2279,7 +2279,24 @@ class ChatStore {
     explicitInstanceName?: string,
     skipWhatsAppDispatch = false,
     assignedUserId?: string,
-    options?: { strictDelivery?: boolean; remoteId?: string | null; senderId?: string | null; fileName?: string | null }
+    options?: {
+      strictDelivery?: boolean;
+      remoteId?: string | null;
+      senderId?: string | null;
+      fileName?: string | null;
+      quoted?: {
+        stanzaId?: string | null;
+        remoteJid?: string | null;
+        fromMe?: boolean;
+        participant?: string | null;
+        quotedType?: string;
+        quotedText?: string | null;
+        quotedCaption?: string | null;
+        quotedAuthor?: string | null;
+        quotedThumbnail?: string | null;
+        quotedImageUrl?: string | null;
+      } | null;
+    }
   ): Promise<{ message: ChatMessage; conversation: ChatConversation; deduplicated?: boolean }> {
     const now = new Date().toISOString();
     const tempUuid = crypto.randomUUID();
@@ -2410,6 +2427,29 @@ class ChatStore {
             }
           }
 
+          let evolutionQuotedPayload: Record<string, any> | undefined = undefined;
+          const rawQuoted = options?.quoted;
+          if (rawQuoted && typeof rawQuoted === "object" && rawQuoted.stanzaId) {
+            const qDigits = String(phoneToSend || "").replace(/\D/g, "");
+            const qRemoteJid =
+              rawQuoted.remoteJid && String(rawQuoted.remoteJid).includes("@")
+                ? String(rawQuoted.remoteJid).trim()
+                : qDigits
+                  ? `${qDigits}@s.whatsapp.net`
+                  : undefined;
+            evolutionQuotedPayload = {
+              key: {
+                id: String(rawQuoted.stanzaId).trim(),
+                ...(qRemoteJid ? { remoteJid: qRemoteJid } : {}),
+                ...(typeof rawQuoted.fromMe === "boolean" ? { fromMe: rawQuoted.fromMe } : {}),
+                ...(rawQuoted.participant ? { participant: String(rawQuoted.participant).trim() } : {}),
+              },
+              ...(rawQuoted.quotedText
+                ? { message: { conversation: String(rawQuoted.quotedText).slice(0, 500) } }
+                : {}),
+            };
+          }
+
           const dispatchPromise =
             actualMediaUrl && (resolvedType === "image" || resolvedType === "audio" || resolvedType === "video" || resolvedType === "document")
               ? evolutionApiService.sendMediaMessage(
@@ -2418,11 +2458,13 @@ class ChatStore {
                   actualMediaUrl,
                   resolvedType as any,
                   mediaCaption,
-                  resolvedFileName
+                  resolvedFileName,
+                  evolutionQuotedPayload ? { quoted: evolutionQuotedPayload } : undefined
                 )
               : evolutionApiService.sendTextMessage(targetInstance, phoneToSend, content, {
                   delay: 1000,
-                  linkPreview: true
+                  linkPreview: true,
+                  ...(evolutionQuotedPayload ? { quoted: evolutionQuotedPayload } : {}),
                 });
 
           if (strictDelivery) {
@@ -2513,9 +2555,39 @@ class ChatStore {
         }
       }
 
+      const normalizedQuoted =
+        options?.quoted && typeof options.quoted === "object"
+          ? {
+              stanzaId: options.quoted.stanzaId ? String(options.quoted.stanzaId).trim() : null,
+              remoteJid: options.quoted.remoteJid ? String(options.quoted.remoteJid).trim() : null,
+              fromMe: typeof options.quoted.fromMe === "boolean" ? options.quoted.fromMe : undefined,
+              participant: options.quoted.participant ? String(options.quoted.participant).trim() : null,
+              quotedType: options.quoted.quotedType ? String(options.quoted.quotedType).trim() : "text",
+              quotedText: options.quoted.quotedText ? String(options.quoted.quotedText).slice(0, 500) : null,
+              quotedCaption: options.quoted.quotedCaption ? String(options.quoted.quotedCaption).slice(0, 500) : null,
+              quotedAuthor: options.quoted.quotedAuthor ? String(options.quoted.quotedAuthor).slice(0, 120) : null,
+              quotedThumbnail: options.quoted.quotedThumbnail || null,
+              quotedImageUrl: options.quoted.quotedImageUrl || null,
+            }
+          : null;
+
+      if (existingRow && normalizedQuoted) {
+        const existingReactionsArr = Array.isArray(existingRow.reactions) ? existingRow.reactions : [];
+        const hasQuotedMarker = existingReactionsArr.some((r: any) => r && r._kind === "__quoted__");
+        if (!hasQuotedMarker) {
+          const updatedReactions = [...existingReactionsArr, { _kind: "__quoted__", quoted: normalizedQuoted }];
+          await this.safeUpdateChatMessage(existingRow.id, { reactions: updatedReactions });
+          existingRow = { ...existingRow, reactions: updatedReactions };
+        }
+      }
+
+      const initialReactionsWithQuoted = normalizedQuoted
+        ? [{ _kind: "__quoted__", quoted: normalizedQuoted }]
+        : undefined;
+
       const newMsg: ChatMessage = existingRow
         ? this.formatDbMessageRow(existingRow)
-        : {
+        : ({
             id: msgUuid,
             conversation_id: conversationId,
             sender_type: senderType,
@@ -2529,8 +2601,15 @@ class ChatStore {
             type: resolvedType,
             remote_id: resolvedRemoteId,
             message_ack: resolvedRemoteId ? "SENT" : undefined,
+            ...(normalizedQuoted
+              ? {
+                  quoted: normalizedQuoted,
+                  reactions: initialReactionsWithQuoted,
+                  metadata: { quoted: normalizedQuoted },
+                }
+              : {}),
             created_at: now
-          };
+          } as any);
 
       if (senderType === "BOT") {
         registerBotSentMessage(msgUuid, conversationId);
@@ -2538,7 +2617,7 @@ class ChatStore {
 
       // Persiste em chat_messages ANTES de atualizar chat_conversations (nunca mascara falha de gravação)
       if (!existingRow) {
-        const insertPayload = {
+        const insertPayload: Record<string, any> = {
           id: msgUuid,
           conversation_id: conversationId,
           sender_type: senderType,
@@ -2549,6 +2628,7 @@ class ChatStore {
           media_type: resolvedType,
           remote_id: resolvedRemoteId,
           message_ack: resolvedRemoteId ? "SENT" : undefined,
+          ...(initialReactionsWithQuoted ? { reactions: initialReactionsWithQuoted } : {}),
           created_at: now
         };
 
@@ -6941,6 +7021,232 @@ class ChatStore {
       totalFound,
       created,
       updated,
+    };
+  }
+
+  /**
+   * Localiza conversa existente para um número de telefone na loja (considerando variantes com/sem 9º dígito no BR)
+   * ou cria contato + conversa prontos para atendimento humano na unidade atual.
+   */
+  public async startOrFindConversation(params: {
+    storeId: string;
+    phone: string;
+    customerName?: string;
+    assignedUserId?: string | null;
+    assignedUserName?: string | null;
+    inboxId?: string | null;
+  }): Promise<{ conversation: any; created: boolean }> {
+    const cleanStoreId = String(params.storeId || "default").trim().replace(/^store_/, "") || "default";
+    const cleanPhone = String(params.phone || "").replace(/\D/g, "");
+    if (!cleanPhone || cleanPhone.length < 10 || cleanPhone.length > 15) {
+      const err: any = new Error("Número de telefone inválido. Informe DDD + número (10 a 15 dígitos).");
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const cleanName = String(params.customerName || "").trim().slice(0, 120);
+    const now = new Date().toISOString();
+
+    // Gera variantes possíveis do número no Brasil (com/sem 9º dígito) para evitar duplicidade
+    const phoneVariants = new Set<string>([cleanPhone]);
+    if (cleanPhone.startsWith("55") && cleanPhone.length === 13 && cleanPhone[4] === "9") {
+      phoneVariants.add(`${cleanPhone.slice(0, 4)}${cleanPhone.slice(5)}`);
+    } else if (cleanPhone.startsWith("55") && cleanPhone.length === 12) {
+      phoneVariants.add(`${cleanPhone.slice(0, 4)}9${cleanPhone.slice(4)}`);
+    }
+    const candidateStoreIds = Array.from(new Set([params.storeId, cleanStoreId].filter(Boolean)));
+    const variantArr = Array.from(phoneVariants);
+
+    // 1. Procura contato existente nessa loja
+    let existingContact: any = null;
+    try {
+      const { data: contacts } = await supabaseAdmin
+        .from("chat_contacts")
+        .select("*")
+        .in("store_id", candidateStoreIds)
+        .in("phone_number", variantArr)
+        .limit(5);
+      if (Array.isArray(contacts) && contacts.length > 0) {
+        existingContact = contacts.find((c: any) => c.phone_number === cleanPhone) || contacts[0];
+      }
+    } catch (_) {}
+
+    // 2. Se encontrou contato, procura conversa existente para esse contato na loja
+    if (existingContact?.id) {
+      try {
+        const { data: existingConvs } = await supabaseAdmin
+          .from("chat_conversations")
+          .select("*, contact:chat_contacts(*)")
+          .in("store_id", candidateStoreIds)
+          .eq("contact_id", existingContact.id)
+          .order("last_message_at", { ascending: false })
+          .limit(1);
+
+        if (Array.isArray(existingConvs) && existingConvs.length > 0) {
+          let conv = existingConvs[0];
+          // Atualiza nome do contato se estava vazio/numérico e um nome legível foi informado
+          if (cleanName && (!existingContact.name || /^\d+$/.test(String(existingContact.name).trim()))) {
+            await supabaseAdmin
+              .from("chat_contacts")
+              .update({ name: cleanName })
+              .eq("id", existingContact.id);
+            if (conv.contact) conv.contact.name = cleanName;
+          }
+
+          // Reabre se estava finalizada e atribui ao atendente atual se livre
+          const stLower = String(conv.status || "").toLowerCase();
+          const ksLower = String(conv.kanban_stage || "").toLowerCase();
+          const isClosed = stLower === "closed" || stLower === "finalizado" || ksLower === "closed" || ksLower === "finalizado";
+          const patch: Record<string, any> = {};
+          if (isClosed) {
+            patch.status = "human_takeover";
+            patch.kanban_stage = "em_atendimento";
+            patch.is_human_controlled = true;
+            patch.is_bot_active = false;
+            patch.updated_at = now;
+          }
+          if (!conv.assigned_user_id && params.assignedUserId && isValidUuid(params.assignedUserId)) {
+            patch.assigned_user_id = params.assignedUserId;
+          }
+          if (Object.keys(patch).length > 0) {
+            await supabaseAdmin.from("chat_conversations").update(patch).eq("id", conv.id);
+            conv = { ...conv, ...patch };
+          }
+          return { conversation: conv, created: false };
+        }
+      } catch (_) {}
+    }
+
+    // 3. Cria contato (se ainda não existir) e conversa determinística compatível com o webhook
+    const contactId = existingContact?.id || stringToUuid(`contact_${cleanPhone}_${cleanStoreId}`);
+    const convId = stringToUuid(`conv_${cleanPhone}_${cleanStoreId}`);
+    const finalName = cleanName || existingContact?.name || cleanPhone;
+
+    if (!existingContact) {
+      const { error: contactErr } = await supabaseAdmin
+        .from("chat_contacts")
+        .upsert(
+          [
+            {
+              id: contactId,
+              store_id: cleanStoreId,
+              phone_number: cleanPhone,
+              name: finalName,
+              created_at: now,
+            },
+          ],
+          { onConflict: "id", ignoreDuplicates: true }
+        );
+      if (contactErr) {
+        console.warn("[ChatStore][startOrFindConversation] Aviso upsert chat_contacts:", contactErr.message);
+      }
+    }
+
+    // Resolve inbox_id padrão da loja
+    let resolvedInboxId: string | null = isValidUuid(params.inboxId) ? String(params.inboxId) : null;
+    if (!resolvedInboxId) {
+      try {
+        const { data: firstInbox } = await supabaseAdmin
+          .from("inboxes")
+          .select("id")
+          .in("store_id", candidateStoreIds)
+          .order("created_at", { ascending: true })
+          .limit(1)
+          .maybeSingle();
+        if (isValidUuid(firstInbox?.id)) {
+          resolvedInboxId = firstInbox.id;
+        }
+      } catch (_) {}
+    }
+
+    // Verifica novamente por convId determinístico antes de inserir
+    const { data: existingById } = await supabaseAdmin
+      .from("chat_conversations")
+      .select("*, contact:chat_contacts(*)")
+      .eq("id", convId)
+      .maybeSingle();
+
+    if (existingById) {
+      return { conversation: existingById, created: false };
+    }
+
+    const insertConv: Record<string, any> = {
+      id: convId,
+      store_id: cleanStoreId,
+      contact_id: contactId,
+      inbox_id: resolvedInboxId,
+      status: "human_takeover",
+      kanban_stage: "em_atendimento",
+      is_human_controlled: true,
+      is_bot_active: false,
+      unread_count: 0,
+      last_message_content: "",
+      last_message_at: now,
+      created_at: now,
+      updated_at: now,
+    };
+    if (params.assignedUserId && isValidUuid(params.assignedUserId)) {
+      insertConv.assigned_user_id = params.assignedUserId;
+    }
+
+    const { data: insertedConv, error: convErr } = await supabaseAdmin
+      .from("chat_conversations")
+      .insert([insertConv])
+      .select("*, contact:chat_contacts(*)")
+      .maybeSingle();
+
+    if (convErr) {
+      // Fallback caso alguma coluna opcional (ex: kanban_stage) difira ou já exista
+      const { data: fallbackConv } = await supabaseAdmin
+        .from("chat_conversations")
+        .select("*, contact:chat_contacts(*)")
+        .eq("id", convId)
+        .maybeSingle();
+      if (fallbackConv) {
+        return { conversation: fallbackConv, created: false };
+      }
+      const minimalInsert: Record<string, any> = {
+        id: convId,
+        store_id: cleanStoreId,
+        contact_id: contactId,
+        inbox_id: resolvedInboxId,
+        status: "human_takeover",
+        is_human_controlled: true,
+        is_bot_active: false,
+        unread_count: 0,
+        last_message_content: "",
+        last_message_at: now,
+        created_at: now,
+        updated_at: now,
+      };
+      if (params.assignedUserId && isValidUuid(params.assignedUserId)) {
+        minimalInsert.assigned_user_id = params.assignedUserId;
+      }
+      const { data: retryConv, error: retryErr } = await supabaseAdmin
+        .from("chat_conversations")
+        .insert([minimalInsert])
+        .select("*, contact:chat_contacts(*)")
+        .maybeSingle();
+      if (retryErr || !retryConv) {
+        const err: any = new Error(retryErr?.message || convErr.message || "Falha ao criar nova conversa.");
+        err.statusCode = 500;
+        throw err;
+      }
+      return { conversation: retryConv, created: true };
+    }
+
+    return {
+      conversation: insertedConv || {
+        ...insertConv,
+        contact: {
+          id: contactId,
+          store_id: cleanStoreId,
+          name: finalName,
+          phone_number: cleanPhone,
+          created_at: now,
+        },
+      },
+      created: true,
     };
   }
 }

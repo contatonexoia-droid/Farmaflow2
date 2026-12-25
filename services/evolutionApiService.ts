@@ -706,6 +706,7 @@ export class EvolutionApiService {
       text: text,
       linkPreview: shouldEnableLinkPreview,
       link_preview: shouldEnableLinkPreview,
+      ...(options?.quoted ? { quoted: options.quoted } : {}),
       options: {
         delay: effectiveDelay,
         presence: options?.presence ?? "composing",
@@ -983,15 +984,16 @@ export class EvolutionApiService {
       ptt?: boolean;
       delay?: number;
       encoding?: boolean;
+      quoted?: any;
     },
     secondParam?: string,
     thirdParam?: string,
-    fourthParam?: { ptt?: boolean; delay?: number; encoding?: boolean }
+    fourthParam?: { ptt?: boolean; delay?: number; encoding?: boolean; quoted?: any }
   ): Promise<{ success: boolean; data?: any; error?: string; status?: number }> {
     let instanceName: string;
     let phoneNumber: string;
     let audio: string;
-    let options: { ptt?: boolean; delay?: number; encoding?: boolean } = {};
+    let options: { ptt?: boolean; delay?: number; encoding?: boolean; quoted?: any } = {};
 
     if (typeof firstParam === "object" && firstParam !== null) {
       instanceName = (firstParam.instanceName || "").trim();
@@ -1000,7 +1002,8 @@ export class EvolutionApiService {
       options = {
         ptt: firstParam.ptt !== false,
         delay: firstParam.delay || 1200,
-        encoding: firstParam.encoding !== false
+        encoding: firstParam.encoding !== false,
+        quoted: firstParam.quoted,
       };
     } else {
       instanceName = (typeof firstParam === "string" ? firstParam : "").trim();
@@ -1009,7 +1012,8 @@ export class EvolutionApiService {
       options = {
         ptt: fourthParam?.ptt !== false,
         delay: fourthParam?.delay || 1200,
-        encoding: fourthParam?.encoding !== false
+        encoding: fourthParam?.encoding !== false,
+        quoted: fourthParam?.quoted,
       };
     }
 
@@ -1024,21 +1028,31 @@ export class EvolutionApiService {
     const cleanInstance = instanceName.trim();
 
     // 1. Limpeza estrita do Base64 (A Evolution API v2 rejeita Data URI com 400! Exige Base64 puro)
-    let cleanBase64 = audio;
-    if (cleanBase64.includes(',')) {
-      cleanBase64 = cleanBase64.split(',')[1];
+    let detectedAudioMime = "audio/ogg";
+    let cleanBase64 = audio.trim();
+    if (cleanBase64.startsWith("data:")) {
+      const mimeMatch = cleanBase64.match(/^data:([^;]+)(?:;[^,]*)?,(.*)$/i);
+      if (mimeMatch) {
+        detectedAudioMime = mimeMatch[1].trim().toLowerCase() || "audio/ogg";
+        cleanBase64 = mimeMatch[2];
+      } else if (cleanBase64.includes(",")) {
+        cleanBase64 = cleanBase64.split(",")[1];
+      }
+    } else if (cleanBase64.includes(",")) {
+      cleanBase64 = cleanBase64.split(",")[1];
     }
-    cleanBase64 = cleanBase64.replace(/\s/g, '');
+    cleanBase64 = cleanBase64.replace(/\s/g, "");
 
     // 2. Payload oficial para /message/sendWhatsAppAudio:
-    const payload = {
+    const payload: Record<string, any> = {
       number: cleanNumber,
       audio: cleanBase64, // APENAS base64 puro!
       delay: options.delay || 1200,
-      encoding: true
+      encoding: true,
+      ...(options.quoted ? { quoted: options.quoted } : {}),
     };
 
-    console.log(`[EvolutionAPI] 🎙️ Disparando sendWhatsAppAudio para ${cleanNumber} via instância "${cleanInstance}" | Tamanho áudio Base64: ${cleanBase64.length} chars`);
+    console.log(`[EvolutionAPI] 🎙️ Disparando sendWhatsAppAudio para ${cleanNumber} via instância "${cleanInstance}" | MIME: ${detectedAudioMime} | Tamanho áudio Base64: ${cleanBase64.length} chars`);
 
     const endpoints = [
       `${url}/message/sendWhatsAppAudio/${cleanInstance}`,
@@ -1082,13 +1096,21 @@ export class EvolutionApiService {
 
     // 3. Fallback inteligente: se retornar erro 400 ou 404, use imediatamente /message/sendMedia
     console.warn(`[EvolutionAPI] ⚠️ Endpoints sendWhatsAppAudio falharam (status ${lastErrorStatus}). Acionando fallback inteligente /message/sendMedia para ${cleanNumber}...`);
-    const mediaFallbackPayload = {
+    const fallbackExt = detectedAudioMime.includes("mp4") || detectedAudioMime.includes("m4a")
+      ? "m4a"
+      : detectedAudioMime.includes("webm")
+        ? "webm"
+        : detectedAudioMime.includes("mpeg") || detectedAudioMime.includes("mp3")
+          ? "mp3"
+          : "ogg";
+    const mediaFallbackPayload: Record<string, any> = {
       number: cleanNumber,
-      mediatype: 'audio',
-      mimetype: 'audio/mp3',
-      caption: '',
+      mediatype: "audio",
+      mimetype: detectedAudioMime || "audio/ogg",
+      caption: "",
       media: cleanBase64,
-      fileName: 'audio.mp3'
+      fileName: `audio.${fallbackExt}`,
+      ...(options.quoted ? { quoted: options.quoted } : {}),
     };
 
     const mediaEndpoints = [
@@ -1141,7 +1163,8 @@ export class EvolutionApiService {
     mediaUrlOrBase64: string,
     mediaType: "image" | "video" | "document" | "audio" = "image",
     caption: string = "",
-    fileName?: string
+    fileName?: string,
+    options?: { quoted?: any }
   ): Promise<{ success: boolean; data?: any; error?: string; status?: number }> {
     const cleanNumber = this.formatRecipientNumber(phoneNumber);
     if (!instanceName || !cleanNumber || !mediaUrlOrBase64) {
@@ -1149,7 +1172,10 @@ export class EvolutionApiService {
     }
 
     if (mediaType === "audio") {
-      return this.sendWhatsAppAudio(instanceName, cleanNumber, mediaUrlOrBase64);
+      return this.sendWhatsAppAudio(instanceName, cleanNumber, mediaUrlOrBase64, {
+        ptt: true,
+        quoted: options?.quoted,
+      });
     }
 
     const { url, key: apiKeyToUse } = await this.getInstanceConfig(instanceName);
@@ -1173,7 +1199,7 @@ export class EvolutionApiService {
       }
     }
 
-    const payload = {
+    const payload: Record<string, any> = {
       number: cleanNumber,
       mediatype: mediaType,
       mimetype: detectedMime,
@@ -1187,6 +1213,7 @@ export class EvolutionApiService {
             ? "video.mp4"
             : "documento.pdf"),
       delay: 1200,
+      ...(options?.quoted ? { quoted: options.quoted } : {}),
     };
 
     const endpoints = [
@@ -1528,6 +1555,125 @@ export class EvolutionApiService {
         }
         lastError = "Erro de comunicação com a Evolution API ao tentar apagar no WhatsApp.";
         console.warn(`[EvolutionAPI] Exceção ao apagar msg ${cleanMsgId} (${attempt.endpoint}):`, err?.message || err);
+      }
+    }
+
+    return { success: false, status: lastStatus, error: lastError };
+  }
+
+  /**
+   * Edita o texto de uma mensagem enviada recentemente no WhatsApp via Evolution API v2
+   * Endpoint oficial: POST /chat/updateMessage/{instance}
+   */
+  public async updateMessage(
+    instanceName: string,
+    params: {
+      number: string;
+      key: { id: string; remoteJid: string; fromMe?: boolean; participant?: string };
+      text: string;
+    },
+    timeoutMs: number = 8000
+  ): Promise<{ success: boolean; data?: any; error?: string; status?: number }> {
+    const cleanInstance = String(instanceName || "").trim();
+    const cleanMsgId = String(params?.key?.id || "").trim();
+    const cleanText = String(params?.text || "").trim();
+    const cleanNumber = this.formatRecipientNumber(params?.number || params?.key?.remoteJid || "");
+
+    if (!cleanInstance || /^[0-9a-f-]{36}$/i.test(cleanInstance)) {
+      return { success: false, status: 400, error: "Instância do WhatsApp inválida ou não conectada." };
+    }
+    if (!cleanMsgId) {
+      return { success: false, status: 400, error: "Identificador externo da mensagem no WhatsApp ausente." };
+    }
+    if (!cleanText) {
+      return { success: false, status: 400, error: "O novo texto da mensagem não pode estar vazio." };
+    }
+
+    const rawJid = String(params?.key?.remoteJid || "").trim();
+    const cleanDigits = rawJid.replace(/@.*$/, "").replace(/\D/g, "") || cleanNumber;
+    const cleanJid = rawJid.includes("@")
+      ? rawJid
+      : cleanDigits
+        ? `${cleanDigits}@s.whatsapp.net`
+        : "";
+
+    if (!cleanJid || !cleanNumber) {
+      return { success: false, status: 400, error: "Destinatário inválido para edição no WhatsApp." };
+    }
+
+    const { url, key: apiKeyToUse } = await this.getInstanceConfig(cleanInstance);
+    const payload: Record<string, any> = {
+      number: cleanNumber,
+      key: {
+        id: cleanMsgId,
+        remoteJid: cleanJid,
+        fromMe: params?.key?.fromMe !== false,
+        ...(params?.key?.participant ? { participant: params.key.participant } : {}),
+      },
+      text: cleanText,
+    };
+
+    const attempts = [
+      `${url}/chat/updateMessage/${cleanInstance}`,
+      `${url}/message/updateMessage/${cleanInstance}`,
+    ];
+
+    let lastStatus = 502;
+    let lastError = "Não foi possível editar a mensagem no WhatsApp (prazo de 15 min expirado ou versão incompatível).";
+
+    for (const endpoint of attempts) {
+      const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+      try {
+        const response = await fetch(endpoint, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "apikey": apiKeyToUse,
+          },
+          body: JSON.stringify(payload),
+          ...(controller ? { signal: controller.signal } : {}),
+        });
+        if (timer) clearTimeout(timer);
+
+        const responseText = await response.text().catch(() => "");
+        let responseJson: any = null;
+        try {
+          responseJson = responseText ? JSON.parse(responseText) : null;
+        } catch (_) {
+          responseJson = { raw: responseText };
+        }
+
+        if (response.ok) {
+          console.log(`[EvolutionAPI] ✏️ Mensagem ${cleanMsgId} editada com sucesso via ${cleanInstance}`);
+          return { success: true, status: response.status, data: responseJson };
+        }
+
+        lastStatus = response.status;
+        const apiErrDetail =
+          responseJson?.response?.message ||
+          responseJson?.message ||
+          responseJson?.error ||
+          "";
+        console.warn(`[EvolutionAPI] Falha ao editar msg ${cleanMsgId} (${endpoint} HTTP ${response.status}):`, responseText);
+
+        if (response.status !== 404 && response.status !== 405) {
+          lastError = apiErrDetail
+            ? `Não foi possível editar no WhatsApp: ${Array.isArray(apiErrDetail) ? apiErrDetail.join(", ") : apiErrDetail}`
+            : lastError;
+          return { success: false, status: lastStatus, error: lastError };
+        }
+      } catch (err: any) {
+        if (timer) clearTimeout(timer);
+        if (err?.name === "AbortError") {
+          return {
+            success: false,
+            status: 504,
+            error: "Tempo limite excedido ao aguardar o WhatsApp editar a mensagem.",
+          };
+        }
+        lastError = "Erro de comunicação com a Evolution API ao tentar editar no WhatsApp.";
+        console.warn(`[EvolutionAPI] Exceção ao editar msg ${cleanMsgId} (${endpoint}):`, err?.message || err);
       }
     }
 

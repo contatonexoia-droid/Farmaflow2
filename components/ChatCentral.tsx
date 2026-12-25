@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
-import { Search, Send, FileText, Image as ImageIcon, Paperclip, User, Users, Clock, ShoppingBag, ShoppingCart, CreditCard, MessageSquare, Lock, AlertCircle, RefreshCw, RotateCcw, Smartphone, ChevronLeft, ChevronDown, ChevronUp, Info, BarChart2, CheckCircle2, UserPlus, Inbox, MoreVertical, Kanban, LayoutList, Columns, QrCode, Pill, Sparkles, Calendar, X, Download, Smile, Trash2, BellRing, Copy, SlidersHorizontal, Sun, Moon, CheckCheck, MapPin, ExternalLink, Eye, Phone, Upload } from 'lucide-react';
+import { Search, Send, FileText, Image as ImageIcon, Paperclip, User, Users, Clock, ShoppingBag, ShoppingCart, CreditCard, MessageSquare, Lock, AlertCircle, RefreshCw, RotateCcw, Smartphone, ChevronLeft, ChevronDown, ChevronUp, Info, BarChart2, CheckCircle2, UserPlus, Inbox, MoreVertical, Kanban, LayoutList, Columns, QrCode, Pill, Sparkles, Calendar, X, Download, Smile, Trash2, BellRing, Copy, SlidersHorizontal, Sun, Moon, CheckCheck, MapPin, ExternalLink, Eye, Phone, Upload, Mic, Reply, Forward, Pencil, Plus, MessageSquarePlus } from 'lucide-react';
 import { toast } from 'sonner';
 import { ChatTransferModal } from './ChatTransferModal';
 import { AiChatCopilot } from './AiChatCopilot';
@@ -17,6 +17,15 @@ import {
   parseChatDocumentDisplay,
   sanitizeChatDownloadFilename,
 } from './ChatMediaControls';
+import {
+  CHAT_EXTENDED_EMOJIS,
+  ChatEditMessageModal,
+  ChatForwardMessageModal,
+  ChatInConversationSearchBar,
+  ChatNewConversationModal,
+  ChatVoiceRecorderBar,
+  RecordedAudioPayload,
+} from './ChatPhase2Controls';
 import { supabase } from '../services/supabase';
 import { calculateItemDepletionForecast, isProductContinuousUse } from '../utils/pharmaContext';
 import { getStoreSlug, getStoreUrl } from '../lib/store';
@@ -557,12 +566,35 @@ interface ChatQuotedInfo {
   quotedType?: 'image' | 'video' | 'document' | 'product' | 'audio' | 'text' | string;
   quotedCaption?: string | null;
   quotedText?: string | null;
+  quotedAuthor?: string | null;
+  fromMe?: boolean;
   stanzaId?: string | null;
   remoteJid?: string | null;
   participant?: string | null;
   quotedThumbnail?: string | null;
   quotedImageUrl?: string | null;
 }
+
+const renderSearchHighlightedText = (text: string, query: string): React.ReactNode => {
+  const cleanQuery = String(query || '').trim();
+  if (!cleanQuery || !text) return text;
+  const escaped = cleanQuery.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const regex = new RegExp(`(${escaped})`, 'gi');
+  const parts = String(text).split(regex);
+  if (parts.length <= 1) return text;
+  return parts.map((part, idx) =>
+    idx % 2 === 1 ? (
+      <mark
+        key={idx}
+        className="bg-amber-300/90 text-gray-900 rounded-xs px-0.5 font-semibold"
+      >
+        {part}
+      </mark>
+    ) : (
+      <React.Fragment key={idx}>{part}</React.Fragment>
+    )
+  );
+};
 
 const splitMsgReactions = (rawReactions: any): { realReactions: any[]; quotedFromReactions: ChatQuotedInfo | null } => {
   let list = rawReactions;
@@ -722,6 +754,20 @@ export const ChatCentral = ({
   } | null>(null);
   const [isDragOverChat, setIsDragOverChat] = useState(false);
   const autoRetriedMediaIdsRef = useRef<Set<string>>(new Set());
+  // Estados da Fase 2 (Áudio PTT, Responder/Citar, Nova Conversa, Encaminhar, Editar, Busca Interna, Emojis)
+  const [isRecordingAudio, setIsRecordingAudio] = useState(false);
+  const [replyingToMessage, setReplyingToMessage] = useState<any | null>(null);
+  const [isNewConversationModalOpen, setIsNewConversationModalOpen] = useState(false);
+  const [isStartingConversation, setIsStartingConversation] = useState(false);
+  const [forwardModalMessage, setForwardModalMessage] = useState<any | null>(null);
+  const [isForwardingMessage, setIsForwardingMessage] = useState(false);
+  const [editingMessage, setEditingMessage] = useState<any | null>(null);
+  const [isSavingEditedMessage, setIsSavingEditedMessage] = useState(false);
+  const [isChatSearchOpen, setIsChatSearchOpen] = useState(false);
+  const [chatSearchQuery, setChatSearchQuery] = useState('');
+  const [chatSearchMatchIndex, setChatSearchMatchIndex] = useState(0);
+  const [expandedEmojiPickerMsgId, setExpandedEmojiPickerMsgId] = useState<string | null>(null);
+  const messageBubbleRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const [filter, setFilter] = useState('todos'); // aguardando, meus, equipe, todos, finalizadas
   const [urgencyFilter, setUrgencyFilter] = useState<'none' | 'sla_breached' | 'abandoned'>('none');
   const [slaSettings, setSlaSettings] = useState<ChatSlaSettings>(DEFAULT_CHAT_SLA_SETTINGS);
@@ -839,7 +885,54 @@ export const ChatCentral = ({
   useEffect(() => {
     setPendingAttachment(null);
     setIsDragOverChat(false);
+    setIsRecordingAudio(false);
+    setReplyingToMessage(null);
+    setIsChatSearchOpen(false);
+    setChatSearchQuery('');
+    setChatSearchMatchIndex(0);
+    setExpandedEmojiPickerMsgId(null);
+    messageBubbleRefs.current = {};
   }, [selectedConversationId]);
+
+  const chatSearchMatches = useMemo<string[]>(() => {
+    const q = chatSearchQuery.trim().toLowerCase();
+    if (!isChatSearchOpen || !q) return [];
+    const matchedIds: string[] = [];
+    for (const m of messages) {
+      if (!m || isMsgDeleted(m)) continue;
+      const mid = String(m.id || '').trim();
+      if (!mid) continue;
+      const bodyText = parseEditedMessageContent(m.content).text.toLowerCase();
+      const fileLabel = String(m.fileName || m.file_name || '').toLowerCase();
+      if (bodyText.includes(q) || (fileLabel && fileLabel.includes(q))) {
+        matchedIds.push(mid);
+      }
+    }
+    return matchedIds;
+  }, [messages, isChatSearchOpen, chatSearchQuery]);
+
+  const activeChatSearchMatchId =
+    chatSearchMatches.length > 0
+      ? chatSearchMatches[Math.min(chatSearchMatchIndex, chatSearchMatches.length - 1)]
+      : null;
+
+  useEffect(() => {
+    if (chatSearchMatches.length === 0) {
+      if (chatSearchMatchIndex !== 0) setChatSearchMatchIndex(0);
+      return;
+    }
+    if (chatSearchMatchIndex >= chatSearchMatches.length) {
+      setChatSearchMatchIndex(chatSearchMatches.length - 1);
+    }
+  }, [chatSearchMatches.length, chatSearchMatchIndex]);
+
+  useEffect(() => {
+    if (!isChatSearchOpen || !activeChatSearchMatchId) return;
+    const node = messageBubbleRefs.current[activeChatSearchMatchId];
+    if (node && typeof node.scrollIntoView === 'function') {
+      node.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  }, [isChatSearchOpen, activeChatSearchMatchId]);
 
   const handleLoadOnDemandMedia = async (msg: any) => {
     const msgId = String(msg?.id || '').trim();
@@ -3685,6 +3778,7 @@ export const ChatCentral = ({
           userId: effectiveUserId || userId,
           role: cleanRole,
           ...(targetMsg.reengage ? { reengage: true } : {}),
+          ...(targetMsg.quoted ? { quoted: targetMsg.quoted } : {}),
           ...(isMedia
             ? {
                 media_url: targetMsg.media_url || targetMsg.mediaUrl,
@@ -3722,9 +3816,14 @@ export const ChatCentral = ({
               fileName: json.data.fileName || json.data.file_name || targetMsg.fileName || targetMsg.file_name,
               file_name: json.data.file_name || json.data.fileName || targetMsg.file_name || targetMsg.fileName,
               fileSize: json.data.fileSize || targetMsg.fileSize,
+              ...(targetMsg.quoted && !json.data.quoted ? { quoted: targetMsg.quoted } : {}),
               localStatus: 'sent'
             }
-          : { ...json.data, localStatus: 'sent' };
+          : {
+              ...json.data,
+              ...(targetMsg.quoted && !json.data.quoted ? { quoted: targetMsg.quoted } : {}),
+              localStatus: 'sent'
+            };
 
         const confirmedExtId = getExternalMsgId(confirmedMsg);
         const cachedMsgs = messagesCacheRef.current.get(convId);
@@ -4129,6 +4228,261 @@ export const ChatCentral = ({
     }
   };
 
+  const buildQuotedPayloadFromMessage = (targetMsg: any): ChatQuotedInfo | null => {
+    if (!targetMsg || isMsgDeleted(targetMsg) || targetMsg.is_private) return null;
+    const rawType = String(targetMsg.media_type || targetMsg.type || 'text').toLowerCase();
+    const cleanedText = parseEditedMessageContent(targetMsg.content).text.trim();
+    const fileLabel = String(targetMsg.fileName || targetMsg.file_name || '').trim();
+    const quotedType: ChatQuotedInfo['quotedType'] =
+      rawType === 'image' || rawType === 'video' || rawType === 'audio' || rawType === 'document'
+        ? rawType
+        : 'text';
+    const fallbackSnippet =
+      quotedType === 'image'
+        ? 'Imagem'
+        : quotedType === 'video'
+          ? 'Vídeo'
+          : quotedType === 'audio'
+            ? 'Áudio'
+            : quotedType === 'document'
+              ? fileLabel || 'Documento'
+              : 'Mensagem';
+    const quotedText = (cleanedText || fileLabel || fallbackSnippet).slice(0, 260);
+    const isCustomerMsg = targetMsg.sender_type === 'CUSTOMER';
+    const contactLabel =
+      String(selectedConversation?.contact?.name || selectedConversation?.contact?.phone_number || 'Cliente').trim() ||
+      'Cliente';
+    const rawContactPhone = String(selectedConversation?.contact?.phone_number || '').replace(/\D/g, '');
+    const remoteJid =
+      selectedConversation?.contact?.whatsapp_jid ||
+      (rawContactPhone ? `${rawContactPhone}@s.whatsapp.net` : null);
+    const rawMedia = String(targetMsg.media_url || targetMsg.mediaUrl || '').trim();
+    const safeThumb =
+      quotedType === 'image' && (rawMedia.startsWith('http://') || rawMedia.startsWith('https://'))
+        ? rawMedia
+        : null;
+
+    return {
+      stanzaId: getExternalMsgId(targetMsg) || targetMsg.remote_id || null,
+      remoteJid,
+      fromMe: !isCustomerMsg,
+      quotedType,
+      quotedText,
+      quotedAuthor: isCustomerMsg ? contactLabel : 'Você',
+      ...(safeThumb ? { quotedImageUrl: safeThumb } : {}),
+    };
+  };
+
+  const canEditMessage = (msg: any): boolean => {
+    if (!msg || isMsgDeleted(msg) || msg.is_private || isTempClientMessage(msg)) return false;
+    if (msg.sender_type === 'CUSTOMER' || msg.sender_type === 'SYSTEM') return false;
+    const rawType = String(msg.media_type || msg.type || 'text').toLowerCase();
+    if (rawType !== 'text' || msg.media_url || msg.mediaUrl) return false;
+    const extId = getExternalMsgId(msg) || msg.remote_id;
+    if (!extId) return false;
+    const createdMs = new Date(msg.created_at).getTime();
+    if (!Number.isFinite(createdMs) || Date.now() - createdMs > 15 * 60 * 1000) return false;
+    return true;
+  };
+
+  const handleSendRecordedAudio = async (payload: RecordedAudioPayload) => {
+    setIsRecordingAudio(false);
+    if (!selectedConversation?.id) return;
+    const convId = selectedConversation.id;
+    const quotedPayload = !isPrivateNote && replyingToMessage ? buildQuotedPayloadFromMessage(replyingToMessage) : null;
+    if (quotedPayload) {
+      setReplyingToMessage(null);
+    }
+
+    const tempAudioMsg = {
+      id: `temp_audio_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      conversation_id: convId,
+      sender_type: 'USER',
+      content: '[Áudio]',
+      type: 'audio',
+      media_type: 'audio',
+      mediaUrl: payload.dataUrl,
+      media_url: payload.dataUrl,
+      fileName: payload.fileName,
+      file_name: payload.fileName,
+      is_private: isPrivateNote,
+      ...(quotedPayload ? { quoted: quotedPayload } : {}),
+      localStatus: 'sending',
+      created_at: new Date().toISOString(),
+    };
+
+    upsertPendingLocalMessage(convId, tempAudioMsg);
+    setMessages((prev) => [...prev, tempAudioMsg]);
+    await dispatchChatSendRequest(tempAudioMsg);
+  };
+
+  const handleStartNewConversation = async (payload: {
+    phone: string;
+    customerName?: string;
+    initialMessage?: string;
+  }) => {
+    const currentTenantId = resolveActiveChatTenantId(selectedConversation);
+    setIsStartingConversation(true);
+    try {
+      const headers = await getAssignmentAuthHeaders(currentTenantId);
+      const res = await fetch('/api/v1/chat/conversations/start', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          storeId: currentTenantId,
+          tenantId: currentTenantId,
+          phone: payload.phone,
+          customerName: payload.customerName,
+          initialMessage: payload.initialMessage,
+          inboxId: selectedInboxId && selectedInboxId !== 'all' ? selectedInboxId : undefined,
+        }),
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.success || !json?.data?.id) {
+        toast.error(json?.error || 'Não foi possível iniciar a conversa.');
+        return;
+      }
+
+      const startedConv = json.data;
+      setIsNewConversationModalOpen(false);
+      setChatDisplayMode('SPLIT');
+      setConversations((prev) => {
+        const exists = prev.some((c) => c.id === startedConv.id);
+        return exists
+          ? prev.map((c) => (c.id === startedConv.id ? { ...c, ...startedConv } : c))
+          : [startedConv, ...prev];
+      });
+      handleSelectConversation(startedConv);
+      void fetchConversationsRef.current({ background: true });
+      void fetchMessagesRef.current(startedConv.id, { background: true });
+
+      if (payload.initialMessage && json.initialMessageError) {
+        toast.warning(
+          `Conversa aberta, mas a mensagem inicial não pôde ser enviada: ${json.initialMessageError}`
+        );
+      } else if (payload.initialMessage) {
+        toast.success('Conversa iniciada e mensagem enviada!');
+      } else {
+        toast.success(json.created ? 'Nova conversa criada!' : 'Conversa existente aberta!');
+      }
+    } catch (err: any) {
+      toast.error(err?.message || 'Erro de conexão ao iniciar conversa.');
+    } finally {
+      setIsStartingConversation(false);
+    }
+  };
+
+  const handleConfirmForwardMessage = async (payload: {
+    targetConversationIds: string[];
+    manualPhones: string[];
+  }) => {
+    if (!forwardModalMessage?.id) return;
+    const currentTenantId = resolveActiveChatTenantId(selectedConversation);
+    setIsForwardingMessage(true);
+    try {
+      const headers = await getAssignmentAuthHeaders(currentTenantId);
+      const res = await fetch('/api/v1/chat/forward', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          storeId: currentTenantId,
+          tenantId: currentTenantId,
+          sourceMessageId: forwardModalMessage.id,
+          targetConversationIds: payload.targetConversationIds,
+          manualPhones: payload.manualPhones,
+        }),
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.success) {
+        toast.error(json?.error || 'Não foi possível encaminhar a mensagem.');
+        return;
+      }
+
+      const sentCount = Number(json.sentCount || 0);
+      const totalTargets = Number(json.totalTargets || sentCount);
+      setForwardModalMessage(null);
+      void fetchConversationsRef.current({ background: true });
+      if (
+        selectedConversation?.id &&
+        payload.targetConversationIds.includes(selectedConversation.id)
+      ) {
+        void fetchMessagesRef.current(selectedConversation.id, { background: true, incremental: true });
+      }
+      if (sentCount === totalTargets) {
+        toast.success(
+          sentCount === 1
+            ? 'Mensagem encaminhada com sucesso!'
+            : `Mensagem encaminhada para ${sentCount} destinos!`
+        );
+      } else {
+        toast.warning(`Encaminhada para ${sentCount} de ${totalTargets} destino(s).`);
+      }
+    } catch (err: any) {
+      toast.error(err?.message || 'Erro de conexão ao encaminhar mensagem.');
+    } finally {
+      setIsForwardingMessage(false);
+    }
+  };
+
+  const handleConfirmEditMessage = async (newText: string) => {
+    if (!editingMessage?.id || !selectedConversation?.id) return;
+    const targetMsg = editingMessage;
+    const convId = selectedConversation.id;
+    const currentTenantId = resolveActiveChatTenantId(selectedConversation);
+    setIsSavingEditedMessage(true);
+    try {
+      const headers = await getAssignmentAuthHeaders(currentTenantId);
+      const res = await fetch(`/api/v1/chat/messages/${encodeURIComponent(targetMsg.id)}`, {
+        method: 'PATCH',
+        headers,
+        body: JSON.stringify({
+          storeId: currentTenantId,
+          tenantId: currentTenantId,
+          conversationId: convId,
+          content: newText,
+        }),
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.success) {
+        toast.error(json?.error || 'Não foi possível editar a mensagem no WhatsApp.');
+        return;
+      }
+
+      const updatedContent = String(json?.message?.content || `${newText} (editada)`);
+      const applyEditPatch = (list: any[]) =>
+        list.map((m) => (m.id === targetMsg.id ? { ...m, content: updatedContent } : m));
+
+      setMessages((prev) => {
+        const next = applyEditPatch(prev);
+        messagesCacheRef.current.set(convId, next);
+        return next;
+      });
+      const cached = messagesCacheRef.current.get(convId);
+      if (cached) {
+        messagesCacheRef.current.set(convId, applyEditPatch(cached));
+      }
+      if (json.last_message_content) {
+        setConversations((prev) =>
+          prev.map((c) =>
+            c.id === convId ? { ...c, last_message_content: json.last_message_content } : c
+          )
+        );
+        setSelectedConversation((prev: any) =>
+          prev && prev.id === convId
+            ? { ...prev, last_message_content: json.last_message_content }
+            : prev
+        );
+      }
+
+      setEditingMessage(null);
+      toast.success('Mensagem editada!');
+    } catch (err: any) {
+      toast.error(err?.message || 'Erro de conexão ao editar a mensagem.');
+    } finally {
+      setIsSavingEditedMessage(false);
+    }
+  };
+
   const handleSendMessage = async () => {
     if (pendingAttachment) {
       await handleSendPendingAttachment();
@@ -4137,7 +4491,14 @@ export const ChatCentral = ({
     if (!messageInput.trim() || !selectedConversation) return;
     const textToSend = messageInput.trim();
     const isReengageSend = !isPrivateNote && pendingReengageConvId === selectedConversation.id;
+    const quotedPayload =
+      !isPrivateNote && replyingToMessage
+        ? buildQuotedPayloadFromMessage(replyingToMessage)
+        : null;
     setMessageInput('');
+    if (quotedPayload) {
+      setReplyingToMessage(null);
+    }
     if (isReengageSend) {
       setPendingReengageConvId(null);
     }
@@ -4149,6 +4510,7 @@ export const ChatCentral = ({
       content: textToSend,
       is_private: isPrivateNote,
       reengage: isReengageSend,
+      ...(quotedPayload ? { quoted: quotedPayload } : {}),
       localStatus: 'sending',
       created_at: new Date().toISOString()
     };
@@ -4430,7 +4792,15 @@ export const ChatCentral = ({
               ? '[Áudio]'
               : '[Vídeo]');
 
+    const quotedPayload =
+      !isPrivateNote && replyingToMessage
+        ? buildQuotedPayloadFromMessage(replyingToMessage)
+        : null;
+
     setPendingAttachment(null);
+    if (quotedPayload) {
+      setReplyingToMessage(null);
+    }
 
     const tempMsg = {
       id: `temp_media_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -4445,6 +4815,7 @@ export const ChatCentral = ({
       file_name: attachment.fileName,
       fileSize: attachment.fileSize,
       is_private: isPrivateNote,
+      ...(quotedPayload ? { quoted: quotedPayload } : {}),
       localStatus: 'sending',
       created_at: new Date().toISOString()
     };
@@ -5521,6 +5892,16 @@ export const ChatCentral = ({
 
           <button
             type="button"
+            onClick={() => setIsNewConversationModalOpen(true)}
+            title="Iniciar nova conversa digitando o número do cliente"
+            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-bold bg-[#00a884] hover:bg-[#008f6f] text-white shadow-xs transition-colors cursor-pointer"
+          >
+            <MessageSquarePlus size={13} />
+            <span className="hidden sm:inline">Nova Conversa</span>
+          </button>
+
+          <button
+            type="button"
             onClick={toggleChatTheme}
             title={isDarkTheme ? 'Alternar para Modo Claro (WhatsApp Web)' : 'Alternar para Modo Escuro (WhatsApp Web Dark)'}
             className={`p-1.5 rounded-lg border transition-colors cursor-pointer ${
@@ -5616,6 +5997,20 @@ export const ChatCentral = ({
                 </div>
 
                 <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setIsNewConversationModalOpen(true)}
+                    title="Iniciar nova conversa manualmente"
+                    className={`flex items-center gap-1 text-[11px] font-bold px-2 py-1 rounded-lg border transition-all cursor-pointer ${
+                      isDarkTheme
+                        ? 'bg-[#00a884] text-white border-[#00a884] hover:bg-[#008f6f]'
+                        : 'bg-[#00a884] text-white border-[#00a884] hover:bg-[#008f6f]'
+                    }`}
+                  >
+                    <MessageSquarePlus className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">Nova</span>
+                  </button>
+
                   {!isOperador && (
                     <button
                       type="button"
@@ -6498,6 +6893,30 @@ export const ChatCentral = ({
                       </button>
                     )}
 
+                    {/* Botão Lupa — Busca dentro da conversa aberta */}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsChatSearchOpen((prev) => {
+                          if (prev) {
+                            setChatSearchQuery('');
+                            setChatSearchMatchIndex(0);
+                          }
+                          return !prev;
+                        });
+                      }}
+                      title="Buscar mensagens nesta conversa"
+                      className={`p-1.5 rounded-lg border transition-colors cursor-pointer shrink-0 ${
+                        isChatSearchOpen
+                          ? 'bg-[#00a884] text-white border-[#00a884]'
+                          : isDarkTheme
+                            ? 'bg-[#111b21] border-[#2a3942] text-[#aebac1] hover:text-white hover:bg-[#2a3942]'
+                            : 'bg-white border-gray-200 text-gray-600 hover:text-gray-900 hover:bg-gray-100'
+                      }`}
+                    >
+                      <Search className="w-3.5 h-3.5" />
+                    </button>
+
                     {/* Separador sutil + Botões de alternância do Painel Direito Retrátil */}
                     <div
                       className={`h-5 w-px mx-0.5 ${
@@ -6575,6 +6994,26 @@ export const ChatCentral = ({
 
                   {/* Mobile Actions */}
                   <div className="flex md:hidden items-center gap-1.5 shrink-0 relative">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsChatSearchOpen((prev) => {
+                          if (prev) {
+                            setChatSearchQuery('');
+                            setChatSearchMatchIndex(0);
+                          }
+                          return !prev;
+                        });
+                      }}
+                      className={`p-2 rounded-xl transition-colors ${
+                        isChatSearchOpen
+                          ? 'bg-[#00a884] text-white'
+                          : 'text-gray-600 bg-gray-100 hover:bg-gray-200'
+                      }`}
+                      title="Buscar nesta conversa"
+                    >
+                      <Search className="w-4 h-4" />
+                    </button>
                     <button
                       type="button"
                       onClick={() => setActiveView('SIDEBAR')}
@@ -6683,6 +7122,38 @@ export const ChatCentral = ({
                     ⚠️ {otherUserViewing} está visualizando/digitando nesta conversa
                   </div>
                 )}
+
+                {/* Barra de Busca Dentro da Conversa Aberta */}
+                <ChatInConversationSearchBar
+                  isOpen={isChatSearchOpen}
+                  query={chatSearchQuery}
+                  matchCount={chatSearchMatches.length}
+                  activeMatchIndex={chatSearchMatchIndex}
+                  isDarkTheme={isDarkTheme}
+                  onQueryChange={(q) => {
+                    setChatSearchQuery(q);
+                    setChatSearchMatchIndex(0);
+                  }}
+                  onPrev={() =>
+                    setChatSearchMatchIndex((prev) =>
+                      chatSearchMatches.length > 0
+                        ? (prev - 1 + chatSearchMatches.length) % chatSearchMatches.length
+                        : 0
+                    )
+                  }
+                  onNext={() =>
+                    setChatSearchMatchIndex((prev) =>
+                      chatSearchMatches.length > 0
+                        ? (prev + 1) % chatSearchMatches.length
+                        : 0
+                    )
+                  }
+                  onClose={() => {
+                    setIsChatSearchOpen(false);
+                    setChatSearchQuery('');
+                    setChatSearchMatchIndex(0);
+                  }}
+                />
 
                 {/* Messages Container: Sem rolagem horizontal, fundo com padrão sutil do WhatsApp Web + Drag & Drop */}
                 <div
@@ -6965,16 +7436,38 @@ export const ChatCentral = ({
                         ? extractSharedContactsDisplay(displayTextContent)
                         : null;
 
+                    const isSearchMatch = Boolean(
+                      isChatSearchOpen &&
+                        chatSearchQuery.trim() &&
+                        msgIdStr &&
+                        chatSearchMatches.includes(msgIdStr)
+                    );
+                    const isActiveSearchMatch = Boolean(
+                      isSearchMatch && activeChatSearchMatchId === msgIdStr
+                    );
+                    const allowEdit = canEditMessage(msg);
+
                     return (
                       <React.Fragment key={`${msg.id || 'msg'}_${index}`}>
                         {dateDividerNode}
                         <div
+                          ref={(el) => {
+                            if (msgIdStr) {
+                              messageBubbleRefs.current[msgIdStr] = el;
+                            }
+                          }}
                           className={`flex ${
                             isCustomer ? 'justify-start' : 'justify-end'
                           } group relative`}
                         >
                         <div
-                          className={`max-w-[85%] md:max-w-[72%] px-3 py-1.5 rounded-lg shadow-xs relative break-words [overflow-wrap:anywhere] ${
+                          className={`max-w-[85%] md:max-w-[72%] px-3 py-1.5 rounded-lg shadow-xs relative break-words [overflow-wrap:anywhere] transition-shadow ${
+                            isActiveSearchMatch
+                              ? 'ring-2 ring-amber-400 shadow-md'
+                              : isSearchMatch
+                                ? 'ring-1 ring-amber-300/70'
+                                : ''
+                          } ${
                             msg.localStatus === 'failed'
                               ? 'bg-red-50 border border-red-300 text-gray-800 rounded-tr-none'
                               : msg.is_private
@@ -7073,7 +7566,7 @@ export const ChatCentral = ({
                                           isDarkTheme ? 'text-[#53bdeb]' : 'text-emerald-700'
                                         }`}
                                       >
-                                        Respondendo a...
+                                        {quotedData.quotedAuthor || 'Respondendo a...'}
                                       </span>
                                     )}
                                   </div>
@@ -7479,7 +7972,9 @@ export const ChatCentral = ({
                             </div>
                           ) : (
                             <p className="text-[13.5px] leading-snug whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
-                              {renderWhatsAppFormattedText(displayTextContent)}
+                              {isChatSearchOpen && chatSearchQuery.trim()
+                                ? renderSearchHighlightedText(displayTextContent, chatSearchQuery)
+                                : renderWhatsAppFormattedText(displayTextContent)}
                             </p>
                           )}
 
@@ -7598,18 +8093,38 @@ export const ChatCentral = ({
                             );
                           })()}
 
-                          {/* Quick Bubble Actions (Reagir / Excluir) coladas ao balão sem gerar overflow horizontal */}
+                          {/* Quick Bubble Actions (Responder / Reagir / Encaminhar / Editar / Excluir) coladas ao balão sem gerar overflow horizontal */}
                           {!deleted && (!msg.is_private || allowDelete) && (
                             <div
                               className={`absolute top-1 ${
                                 isCustomer ? 'right-1' : 'left-1'
                               } opacity-0 group-hover:opacity-100 transition-opacity flex items-center gap-1 z-20`}
                             >
+                              {!msg.is_private && selectedIsAssignedToMe && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setReplyingToMessage(msg);
+                                    setIsPrivateNote(false);
+                                    setTimeout(() => messageTextareaRef.current?.focus(), 30);
+                                  }}
+                                  className={`p-1 rounded-full shadow-xs border transition-all hover:scale-105 cursor-pointer ${
+                                    isDarkTheme
+                                      ? 'bg-[#202c33]/95 text-[#aebac1] hover:text-[#00a884] border-[#2a3942]'
+                                      : 'bg-white/95 text-gray-500 hover:text-emerald-600 border-gray-200'
+                                  }`}
+                                  title="Responder / citar mensagem"
+                                >
+                                  <Reply className="w-3.5 h-3.5" />
+                                </button>
+                              )}
                               {!msg.is_private && (
                                 <button
                                   type="button"
                                   onClick={(e) => {
                                     e.stopPropagation();
+                                    setExpandedEmojiPickerMsgId(null);
                                     setActiveReactionPickerMsgId(
                                       activeReactionPickerMsgId === msg.id ? null : msg.id
                                     );
@@ -7622,6 +8137,40 @@ export const ChatCentral = ({
                                   title="Reagir com emoji"
                                 >
                                   <Smile className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                              {!msg.is_private && !isTempClientMessage(msg) && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setForwardModalMessage(msg);
+                                  }}
+                                  className={`p-1 rounded-full shadow-xs border transition-all hover:scale-105 cursor-pointer ${
+                                    isDarkTheme
+                                      ? 'bg-[#202c33]/95 text-[#aebac1] hover:text-sky-400 border-[#2a3942]'
+                                      : 'bg-white/95 text-gray-500 hover:text-sky-600 border-gray-200'
+                                  }`}
+                                  title="Encaminhar mensagem"
+                                >
+                                  <Forward className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                              {allowEdit && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setEditingMessage(msg);
+                                  }}
+                                  className={`p-1 rounded-full shadow-xs border transition-all hover:scale-105 cursor-pointer ${
+                                    isDarkTheme
+                                      ? 'bg-[#202c33]/95 text-[#aebac1] hover:text-indigo-400 border-[#2a3942]'
+                                      : 'bg-white/95 text-gray-500 hover:text-indigo-600 border-gray-200'
+                                  }`}
+                                  title="Editar mensagem (até 15 min)"
+                                >
+                                  <Pencil className="w-3.5 h-3.5" />
                                 </button>
                               )}
                               {allowDelete && (
@@ -7647,37 +8196,93 @@ export const ChatCentral = ({
                           )}
                         </div>
 
-                        {/* Popup Emoji Reaction Bar */}
+                        {/* Popup Emoji Reaction Bar com expansão rápida (+) para grade de 12 emojis */}
                         {!deleted && activeReactionPickerMsgId === msg.id && (
                           <div
-                            className={`absolute z-30 -top-8 ${
+                            className={`absolute z-30 -top-9 ${
                               isCustomer ? 'left-0' : 'right-0'
-                            } bg-white dark:bg-gray-800 rounded-full shadow-lg border border-gray-200 dark:border-gray-700 px-2 py-1 flex items-center gap-1.5 animate-in zoom-in-95 duration-150`}
+                            } bg-white dark:bg-gray-800 ${
+                              expandedEmojiPickerMsgId === msg.id ? 'rounded-2xl p-2' : 'rounded-full px-2 py-1'
+                            } shadow-lg border border-gray-200 dark:border-gray-700 animate-in zoom-in-95 duration-150`}
                             onClick={(e) => e.stopPropagation()}
                           >
-                            {['👍', '❤️', '😂', '😮', '😢', '🙏'].map((emoji) => (
-                              <button
-                                key={emoji}
-                                type="button"
-                                onClick={() => handleReactToMessage(msg, emoji)}
-                                className={`text-base p-1 hover:scale-125 transition-transform rounded-full ${
-                                  msg.reaction === emoji
-                                    ? 'bg-amber-100 dark:bg-amber-900/40 ring-1 ring-amber-400'
-                                    : 'hover:bg-gray-100 dark:hover:bg-gray-700'
-                                }`}
-                              >
-                                {emoji}
-                              </button>
-                            ))}
-                            {msg.reaction && (
-                              <button
-                                type="button"
-                                onClick={() => handleReactToMessage(msg, '')}
-                                className="text-[10px] text-gray-400 hover:text-red-500 px-1 py-0.5 font-bold hover:bg-red-50 rounded"
-                                title="Remover reação"
-                              >
-                                ✕
-                              </button>
+                            {expandedEmojiPickerMsgId === msg.id ? (
+                              <div className="space-y-1.5">
+                                <div className="grid grid-cols-6 gap-1">
+                                  {CHAT_EXTENDED_EMOJIS.map((emoji) => (
+                                    <button
+                                      key={emoji}
+                                      type="button"
+                                      onClick={() => {
+                                        setExpandedEmojiPickerMsgId(null);
+                                        void handleReactToMessage(msg, emoji);
+                                      }}
+                                      className={`text-base p-1 hover:scale-125 transition-transform rounded-lg cursor-pointer ${
+                                        msg.reaction === emoji
+                                          ? 'bg-amber-100 dark:bg-amber-900/40 ring-1 ring-amber-400'
+                                          : 'hover:bg-gray-100 dark:hover:bg-gray-700'
+                                      }`}
+                                    >
+                                      {emoji}
+                                    </button>
+                                  ))}
+                                </div>
+                                {msg.reaction && (
+                                  <div className="flex justify-end pt-0.5 border-t border-gray-100 dark:border-gray-700">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setExpandedEmojiPickerMsgId(null);
+                                        void handleReactToMessage(msg, '');
+                                      }}
+                                      className="text-[10px] text-gray-500 hover:text-red-500 px-1.5 py-0.5 font-bold hover:bg-red-50 rounded cursor-pointer"
+                                    >
+                                      Remover reação ✕
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            ) : (
+                              <div className="flex items-center gap-1.5">
+                                {['👍', '❤️', '😂', '😮', '😢', '🙏'].map((emoji) => (
+                                  <button
+                                    key={emoji}
+                                    type="button"
+                                    onClick={() => {
+                                      setExpandedEmojiPickerMsgId(null);
+                                      void handleReactToMessage(msg, emoji);
+                                    }}
+                                    className={`text-base p-1 hover:scale-125 transition-transform rounded-full cursor-pointer ${
+                                      msg.reaction === emoji
+                                        ? 'bg-amber-100 dark:bg-amber-900/40 ring-1 ring-amber-400'
+                                        : 'hover:bg-gray-100 dark:hover:bg-gray-700'
+                                    }`}
+                                  >
+                                    {emoji}
+                                  </button>
+                                ))}
+                                <button
+                                  type="button"
+                                  onClick={() => setExpandedEmojiPickerMsgId(msg.id)}
+                                  className="w-6 h-6 rounded-full bg-gray-100 dark:bg-gray-700 text-gray-500 dark:text-gray-300 hover:bg-emerald-100 hover:text-emerald-700 flex items-center justify-center transition-colors cursor-pointer"
+                                  title="Mais emojis"
+                                >
+                                  <Plus className="w-3.5 h-3.5" />
+                                </button>
+                                {msg.reaction && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setExpandedEmojiPickerMsgId(null);
+                                      void handleReactToMessage(msg, '');
+                                    }}
+                                    className="text-[10px] text-gray-400 hover:text-red-500 px-1 py-0.5 font-bold hover:bg-red-50 rounded cursor-pointer"
+                                    title="Remover reação"
+                                  >
+                                    ✕
+                                  </button>
+                                )}
+                              </div>
                             )}
                           </div>
                         )}
@@ -7854,6 +8459,46 @@ export const ChatCentral = ({
                       />
                     </div>
 
+                    {/* Barra de pré-visualização da mensagem citada (Responder / Quote) */}
+                    {replyingToMessage && !isPrivateNote && (() => {
+                      const replyInfo = buildQuotedPayloadFromMessage(replyingToMessage);
+                      if (!replyInfo) return null;
+                      return (
+                        <div
+                          className={`mb-2 px-3 py-2 rounded-xl border-l-[3px] border-[#00a884] flex items-center justify-between gap-2 animate-in fade-in slide-in-from-bottom-1 duration-150 ${
+                            isDarkTheme
+                              ? 'bg-[#111b21] text-[#e9edef]'
+                              : 'bg-white border border-gray-200 text-gray-800 shadow-2xs'
+                          }`}
+                        >
+                          <div className="min-w-0 flex-1">
+                            <p className="text-[11px] font-black text-[#00a884] truncate">
+                              Respondendo a {replyInfo.quotedAuthor || 'Mensagem'}
+                            </p>
+                            <p
+                              className={`text-xs truncate ${
+                                isDarkTheme ? 'text-[#aebac1]' : 'text-gray-600'
+                              }`}
+                            >
+                              {replyInfo.quotedText || 'Mensagem citada'}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setReplyingToMessage(null)}
+                            title="Cancelar resposta"
+                            className={`p-1 rounded-lg transition-colors shrink-0 cursor-pointer ${
+                              isDarkTheme
+                                ? 'text-[#8696a0] hover:bg-[#2a3942] hover:text-white'
+                                : 'text-gray-400 hover:bg-gray-100 hover:text-gray-700'
+                            }`}
+                          >
+                            <X className="w-4 h-4" />
+                          </button>
+                        </div>
+                      );
+                    })()}
+
                     {/* Pré-visualização de anexo pendente (Arquivo, Print Ctrl+V ou Drag & Drop) com legenda */}
                     {pendingAttachment && (
                       <div
@@ -7938,6 +8583,14 @@ export const ChatCentral = ({
                       </div>
                     )}
 
+                    {isRecordingAudio && !otherUserViewing ? (
+                      <ChatVoiceRecorderBar
+                        isDarkTheme={isDarkTheme}
+                        disabled={!!otherUserViewing}
+                        onCancel={() => setIsRecordingAudio(false)}
+                        onAudioReady={handleSendRecordedAudio}
+                      />
+                    ) : (
                     <div className="flex items-end gap-2" onPaste={handleComposerPaste}>
                       <div
                         className={`flex-1 rounded-xl border flex items-end px-1.5 py-1 relative ${
@@ -8082,24 +8735,40 @@ export const ChatCentral = ({
                         />
                       </div>
 
-                      <button
-                        type="button"
-                        onClick={handleSendMessage}
-                        disabled={(!messageInput.trim() && !pendingAttachment) || !!otherUserViewing}
-                        className={`w-10 h-10 rounded-full flex items-center justify-center transition-all shadow-sm shrink-0 cursor-pointer ${
-                          (messageInput.trim() || pendingAttachment) && !otherUserViewing
-                            ? isPrivateNote
+                      {!messageInput.trim() && !pendingAttachment && !otherUserViewing ? (
+                        <button
+                          type="button"
+                          onClick={() => setIsRecordingAudio(true)}
+                          className={`w-10 h-10 rounded-full flex items-center justify-center transition-all shadow-sm shrink-0 cursor-pointer ${
+                            isPrivateNote
                               ? 'bg-amber-500 hover:bg-amber-600 text-white'
                               : 'bg-[#00a884] hover:bg-[#008f6f] text-white'
-                            : isDarkTheme
-                              ? 'bg-[#2a3942] text-[#8696a0] cursor-not-allowed'
-                              : 'bg-gray-200 text-gray-400 cursor-not-allowed'
-                        }`}
-                        title="Enviar mensagem"
-                      >
-                        <Send className="w-4 h-4" />
-                      </button>
+                          }`}
+                          title="Gravar nota de voz (áudio PTT)"
+                        >
+                          <Mic className="w-4 h-4" />
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={handleSendMessage}
+                          disabled={(!messageInput.trim() && !pendingAttachment) || !!otherUserViewing}
+                          className={`w-10 h-10 rounded-full flex items-center justify-center transition-all shadow-sm shrink-0 cursor-pointer ${
+                            (messageInput.trim() || pendingAttachment) && !otherUserViewing
+                              ? isPrivateNote
+                                ? 'bg-amber-500 hover:bg-amber-600 text-white'
+                                : 'bg-[#00a884] hover:bg-[#008f6f] text-white'
+                              : isDarkTheme
+                                ? 'bg-[#2a3942] text-[#8696a0] cursor-not-allowed'
+                                : 'bg-gray-200 text-gray-400 cursor-not-allowed'
+                          }`}
+                          title="Enviar mensagem"
+                        >
+                          <Send className="w-4 h-4" />
+                        </button>
+                      )}
                     </div>
+                    )}
                   </div>
                 ) : selectedIsAssignedToOther ? (
                   <div
@@ -8784,6 +9453,34 @@ export const ChatCentral = ({
             );
           }
         }}
+      />
+
+      {/* Modais Fase 2: Nova Conversa, Encaminhar Mensagem e Editar Mensagem */}
+      <ChatNewConversationModal
+        isOpen={isNewConversationModalOpen}
+        isDarkTheme={isDarkTheme}
+        isSubmitting={isStartingConversation}
+        onClose={() => setIsNewConversationModalOpen(false)}
+        onSubmit={handleStartNewConversation}
+      />
+
+      <ChatForwardMessageModal
+        message={forwardModalMessage}
+        conversations={conversations}
+        currentConversationId={selectedConversation?.id || null}
+        isDarkTheme={isDarkTheme}
+        isSubmitting={isForwardingMessage}
+        onClose={() => setForwardModalMessage(null)}
+        onConfirm={handleConfirmForwardMessage}
+      />
+
+      <ChatEditMessageModal
+        message={editingMessage}
+        initialText={editingMessage ? parseEditedMessageContent(editingMessage.content).text : ''}
+        isDarkTheme={isDarkTheme}
+        isSubmitting={isSavingEditedMessage}
+        onClose={() => setEditingMessage(null)}
+        onConfirm={handleConfirmEditMessage}
       />
       {/* Modal / Bottom Sheet Global de Motivo de Encerramento (Desktop + Mobile) */}
       {finalizeModalConversation && (
