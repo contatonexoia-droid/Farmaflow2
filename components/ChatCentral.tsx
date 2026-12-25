@@ -18,11 +18,14 @@ import {
   sanitizeChatDownloadFilename,
 } from './ChatMediaControls';
 import {
-  CHAT_EXTENDED_EMOJIS,
+  ChatDesktopMessageContextMenu,
   ChatEditMessageModal,
+  ChatFloatingReactionPill,
   ChatForwardMessageModal,
   ChatInConversationSearchBar,
+  ChatMessageCapabilities,
   ChatNewConversationModal,
+  ChatSelectedMessageHeaderBar,
   ChatVoiceRecorderBar,
   RecordedAudioPayload,
 } from './ChatPhase2Controls';
@@ -768,6 +771,16 @@ export const ChatCentral = ({
   const [chatSearchMatchIndex, setChatSearchMatchIndex] = useState(0);
   const [expandedEmojiPickerMsgId, setExpandedEmojiPickerMsgId] = useState<string | null>(null);
   const messageBubbleRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  // Seleção estilo WhatsApp (Long-press mobile + Barra contextual + Menu ⌄ / botão direito desktop)
+  const [selectedMessageId, setSelectedMessageId] = useState<string | null>(null);
+  const [desktopContextMenu, setDesktopContextMenu] = useState<{
+    msgId: string;
+    x: number;
+    y: number;
+  } | null>(null);
+  const longPressTimerRef = useRef<number | null>(null);
+  const longPressTouchOriginRef = useRef<{ x: number; y: number } | null>(null);
+  const suppressNextClickUntilRef = useRef<number>(0);
   const [filter, setFilter] = useState('todos'); // aguardando, meus, equipe, todos, finalizadas
   const [urgencyFilter, setUrgencyFilter] = useState<'none' | 'sla_breached' | 'abandoned'>('none');
   const [slaSettings, setSlaSettings] = useState<ChatSlaSettings>(DEFAULT_CHAT_SLA_SETTINGS);
@@ -891,8 +904,54 @@ export const ChatCentral = ({
     setChatSearchQuery('');
     setChatSearchMatchIndex(0);
     setExpandedEmojiPickerMsgId(null);
+    setSelectedMessageId(null);
+    setDesktopContextMenu(null);
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+    longPressTouchOriginRef.current = null;
     messageBubbleRefs.current = {};
   }, [selectedConversationId]);
+
+  useEffect(() => {
+    return () => {
+      if (longPressTimerRef.current !== null) {
+        window.clearTimeout(longPressTimerRef.current);
+        longPressTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!selectedMessageId && !desktopContextMenu) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setSelectedMessageId(null);
+        setDesktopContextMenu(null);
+        setActiveReactionPickerMsgId(null);
+        setExpandedEmojiPickerMsgId(null);
+      }
+    };
+    const handleOutsidePointer = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (!target) return;
+      if (
+        target.closest('[data-chat-selection-ui="true"]') ||
+        target.closest('[data-chat-selected-bubble="true"]')
+      ) {
+        return;
+      }
+      setSelectedMessageId(null);
+      setDesktopContextMenu(null);
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    document.addEventListener('mousedown', handleOutsidePointer);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      document.removeEventListener('mousedown', handleOutsidePointer);
+    };
+  }, [selectedMessageId, desktopContextMenu]);
 
   const chatSearchMatches = useMemo<string[]>(() => {
     const q = chatSearchQuery.trim().toLowerCase();
@@ -4285,6 +4344,158 @@ export const ChatCentral = ({
     return true;
   };
 
+  const clearMessageSelection = () => {
+    setSelectedMessageId(null);
+    setDesktopContextMenu(null);
+    setActiveReactionPickerMsgId(null);
+    setExpandedEmojiPickerMsgId(null);
+  };
+
+  const cancelLongPressTimer = () => {
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+    longPressTouchOriginRef.current = null;
+  };
+
+  const getMessageCapabilities = (msg: any): ChatMessageCapabilities => {
+    const deleted = isMsgDeleted(msg);
+    const isPrivateNoteMsg = Boolean(msg?.is_private);
+    const parsedText = parseEditedMessageContent(msg?.content).text.trim();
+    const mediaPlaceholderSet = new Set([
+      '[imagem]',
+      '[áudio]',
+      '[audio]',
+      '[vídeo]',
+      '[video]',
+      '[figurinha]',
+      '[documento]',
+    ]);
+    const canCopyText =
+      !deleted &&
+      parsedText.length > 0 &&
+      !mediaPlaceholderSet.has(parsedText.toLowerCase());
+
+    const msgIdStr = String(msg?.id || '').trim();
+    const rawType = String(msg?.media_type || msg?.type || msg?.mediaType || '').toLowerCase();
+    const loadedUrl = msgIdStr ? onDemandMediaUrls[msgIdStr] : undefined;
+    const directUrl = loadedUrl || msg?.mediaUrl || msg?.media_url || msg?.url || msg?.file_url;
+    const hasMediaType =
+      ['image', 'video', 'audio', 'document', 'sticker'].includes(rawType) ||
+      Boolean(directUrl) ||
+      mediaPlaceholderSet.has(parsedText.toLowerCase());
+    const canDownloadMedia =
+      !deleted &&
+      hasMediaType &&
+      (Boolean(directUrl) || (!isTempClientMessage(msg) && Boolean(msgIdStr)));
+
+    return {
+      canReact: !deleted && !isPrivateNoteMsg,
+      canReply: !deleted && !isPrivateNoteMsg,
+      canForward: !deleted && !isPrivateNoteMsg && !isTempClientMessage(msg),
+      canCopyText,
+      copyableText: canCopyText ? parsedText : '',
+      canDownloadMedia,
+      canEdit: canEditMessage(msg),
+      canDelete: canDeleteMessage(msg),
+      isPrivateNote: isPrivateNoteMsg,
+      currentReaction: msg?.reaction || null,
+    };
+  };
+
+  const handleSelectedMsgReply = (msg: any) => {
+    clearMessageSelection();
+    if (!selectedIsAssignedToMe) {
+      toast.info('Assuma a conversa para responder esta mensagem.');
+      return;
+    }
+    setReplyingToMessage(msg);
+    setIsPrivateNote(false);
+    setTimeout(() => messageTextareaRef.current?.focus(), 30);
+  };
+
+  const handleSelectedMsgForward = (msg: any) => {
+    clearMessageSelection();
+    setForwardModalMessage(msg);
+  };
+
+  const handleSelectedMsgEdit = (msg: any) => {
+    clearMessageSelection();
+    setEditingMessage(msg);
+  };
+
+  const handleSelectedMsgDelete = (msg: any) => {
+    clearMessageSelection();
+    handleOpenDeleteConfirm(msg);
+  };
+
+  const handleSelectedMsgReact = (msg: any, emoji: string) => {
+    clearMessageSelection();
+    void handleReactToMessage(msg, emoji);
+  };
+
+  const handleSelectedMsgCopy = async (msg: any) => {
+    const { copyableText } = getMessageCapabilities(msg);
+    clearMessageSelection();
+    if (!copyableText) return;
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(copyableText);
+      } else {
+        const tmp = document.createElement('textarea');
+        tmp.value = copyableText;
+        tmp.style.position = 'fixed';
+        tmp.style.opacity = '0';
+        document.body.appendChild(tmp);
+        tmp.select();
+        document.execCommand('copy');
+        document.body.removeChild(tmp);
+      }
+      toast.success('Mensagem copiada');
+    } catch {
+      toast.error('Não foi possível copiar a mensagem.');
+    }
+  };
+
+  const handleSelectedMsgDownloadMedia = (msg: any) => {
+    const msgIdStr = String(msg?.id || '').trim();
+    const loadedUrl = msgIdStr ? onDemandMediaUrls[msgIdStr] : undefined;
+    const rawUrl = loadedUrl || msg?.mediaUrl || msg?.media_url || msg?.url || msg?.file_url || '';
+    const rawType = String(msg?.media_type || msg?.type || msg?.mediaType || '').toLowerCase();
+    const fallbackName =
+      rawType === 'image'
+        ? 'imagem.jpg'
+        : rawType === 'sticker'
+          ? 'figurinha.webp'
+          : rawType === 'audio'
+            ? 'audio.ogg'
+            : rawType === 'video'
+              ? 'video.mp4'
+              : 'documento.pdf';
+    const fileName = sanitizeChatDownloadFilename(
+      msg?.fileName || msg?.file_name || fallbackName,
+      fallbackName
+    );
+    clearMessageSelection();
+    void handleDownloadChatMedia(msg, rawUrl, fileName);
+  };
+
+  const selectedMessageObj = useMemo(() => {
+    if (!selectedMessageId) return null;
+    const found = messages.find((m) => String(m?.id || '').trim() === selectedMessageId) || null;
+    if (!found || isMsgDeleted(found)) return null;
+    return found;
+  }, [messages, selectedMessageId]);
+
+  const desktopContextMenuMsgObj = useMemo(() => {
+    if (!desktopContextMenu?.msgId) return null;
+    const found =
+      messages.find((m) => String(m?.id || '').trim() === desktopContextMenu.msgId) || null;
+    if (!found || isMsgDeleted(found)) return null;
+    return found;
+  }, [messages, desktopContextMenu?.msgId]);
+
   const handleSendRecordedAudio = async (payload: RecordedAudioPayload) => {
     setIsRecordingAudio(false);
     if (!selectedConversation?.id) return;
@@ -6586,7 +6797,20 @@ export const ChatCentral = ({
           >
             {selectedConversation ? (
               <>
-                {/* Cabeçalho da conversa em 1 única linha compacta (h-14 / ~56px) */}
+                {/* Cabeçalho da conversa: substituído temporariamente pela Barra Contextual quando há mensagem selecionada */}
+                {selectedMessageObj ? (
+                  <ChatSelectedMessageHeaderBar
+                    capabilities={getMessageCapabilities(selectedMessageObj)}
+                    isDarkTheme={isDarkTheme}
+                    onExitSelection={clearMessageSelection}
+                    onReply={() => handleSelectedMsgReply(selectedMessageObj)}
+                    onForward={() => handleSelectedMsgForward(selectedMessageObj)}
+                    onCopy={() => void handleSelectedMsgCopy(selectedMessageObj)}
+                    onDownloadMedia={() => handleSelectedMsgDownloadMedia(selectedMessageObj)}
+                    onEdit={() => handleSelectedMsgEdit(selectedMessageObj)}
+                    onDelete={() => handleSelectedMsgDelete(selectedMessageObj)}
+                  />
+                ) : (
                 <div
                   className={`h-14 px-3 border-b flex items-center justify-between gap-2 z-20 relative flex-shrink-0 ${
                     isDarkTheme
@@ -7114,6 +7338,7 @@ export const ChatCentral = ({
                     )}
                   </div>
                 </div>
+                )}
 
                 {/* Anti-collision Banner */}
                 {otherUserViewing && (
@@ -7198,6 +7423,11 @@ export const ChatCentral = ({
                 <div
                   ref={messagesContainerRef}
                   onScroll={handleMessagesScroll}
+                  onClick={() => {
+                    if (selectedMessageId || desktopContextMenu) {
+                      clearMessageSelection();
+                    }
+                  }}
                   style={{
                     backgroundImage: isDarkTheme
                       ? WA_BG_PATTERN_DARK
@@ -7447,6 +7677,15 @@ export const ChatCentral = ({
                     );
                     const allowEdit = canEditMessage(msg);
 
+                    const isSelectedMsg = Boolean(msgIdStr && selectedMessageId === msgIdStr);
+                    const isContextMenuMsg = Boolean(
+                      msgIdStr && desktopContextMenu?.msgId === msgIdStr
+                    );
+                    const isHighlightedRow = isSelectedMsg || isContextMenuMsg;
+                    const canSelectOrOpenMenu = Boolean(
+                      !deleted && msgIdStr && (!msg.is_private || allowDelete)
+                    );
+
                     return (
                       <React.Fragment key={`${msg.id || 'msg'}_${index}`}>
                         {dateDividerNode}
@@ -7456,12 +7695,95 @@ export const ChatCentral = ({
                               messageBubbleRefs.current[msgIdStr] = el;
                             }
                           }}
+                          data-chat-selected-bubble={isSelectedMsg ? 'true' : undefined}
                           className={`flex ${
                             isCustomer ? 'justify-start' : 'justify-end'
-                          } group relative`}
+                          } group relative transition-colors ${
+                            isHighlightedRow
+                              ? isDarkTheme
+                                ? '-mx-3 md:-mx-6 px-3 md:px-6 py-1 bg-[#00a884]/20 rounded-md'
+                                : '-mx-3 md:-mx-6 px-3 md:px-6 py-1 bg-emerald-500/15 rounded-md'
+                              : ''
+                          }`}
                         >
                         <div
+                          onTouchStart={(e) => {
+                            if (!canSelectOrOpenMenu) return;
+                            const targetEl = e.target as HTMLElement | null;
+                            if (
+                              targetEl?.closest(
+                                'button, a, audio, video, input, textarea, select, [data-chat-interactive="true"]'
+                              )
+                            ) {
+                              return;
+                            }
+                            const touch = e.touches?.[0];
+                            if (!touch) return;
+                            cancelLongPressTimer();
+                            longPressTouchOriginRef.current = {
+                              x: touch.clientX,
+                              y: touch.clientY,
+                            };
+                            longPressTimerRef.current = window.setTimeout(() => {
+                              longPressTimerRef.current = null;
+                              suppressNextClickUntilRef.current = Date.now() + 450;
+                              try {
+                                navigator.vibrate?.(15);
+                              } catch {
+                                // ignore unsupported vibration
+                              }
+                              setDesktopContextMenu(null);
+                              setSelectedMessageId(msgIdStr);
+                            }, 380);
+                          }}
+                          onTouchMove={(e) => {
+                            if (!longPressTouchOriginRef.current) return;
+                            const touch = e.touches?.[0];
+                            if (!touch) return;
+                            const dx = touch.clientX - longPressTouchOriginRef.current.x;
+                            const dy = touch.clientY - longPressTouchOriginRef.current.y;
+                            if (Math.hypot(dx, dy) > 10) {
+                              cancelLongPressTimer();
+                            }
+                          }}
+                          onTouchEnd={cancelLongPressTimer}
+                          onTouchCancel={cancelLongPressTimer}
+                          onClickCapture={(e) => {
+                            if (Date.now() < suppressNextClickUntilRef.current) {
+                              e.preventDefault();
+                              e.stopPropagation();
+                            }
+                          }}
+                          onClick={(e) => {
+                            if (isSelectedMsg) {
+                              e.stopPropagation();
+                            }
+                          }}
+                          onContextMenu={(e) => {
+                            if (!canSelectOrOpenMenu) return;
+                            const targetEl = e.target as HTMLElement | null;
+                            if (targetEl?.closest('input, textarea')) return;
+                            e.preventDefault();
+                            e.stopPropagation();
+                            cancelLongPressTimer();
+                            const isCoarsePointer =
+                              typeof window !== 'undefined' &&
+                              window.matchMedia?.('(pointer: coarse)')?.matches;
+                            if (isCoarsePointer) {
+                              setDesktopContextMenu(null);
+                              setSelectedMessageId(msgIdStr);
+                            } else {
+                              setSelectedMessageId(null);
+                              setDesktopContextMenu({
+                                msgId: msgIdStr,
+                                x: e.clientX,
+                                y: e.clientY,
+                              });
+                            }
+                          }}
                           className={`max-w-[85%] md:max-w-[72%] px-3 py-1.5 rounded-lg shadow-xs relative break-words [overflow-wrap:anywhere] transition-shadow ${
+                            !deleted ? 'select-none [-webkit-touch-callout:none]' : ''
+                          } ${
                             isActiveSearchMatch
                               ? 'ring-2 ring-amber-400 shadow-md'
                               : isSearchMatch
@@ -8064,9 +8386,12 @@ export const ChatCentral = ({
                                 }
                                 onClick={(e) => {
                                   e.stopPropagation();
-                                  setActiveReactionPickerMsgId(
-                                    activeReactionPickerMsgId === msg.id ? null : msg.id
-                                  );
+                                  if (msgIdStr) {
+                                    setDesktopContextMenu(null);
+                                    setSelectedMessageId(
+                                      selectedMessageId === msgIdStr ? null : msgIdStr
+                                    );
+                                  }
                                 }}
                               >
                                 {visibleReactions.length > 0 ? (
@@ -8093,199 +8418,56 @@ export const ChatCentral = ({
                             );
                           })()}
 
-                          {/* Quick Bubble Actions (Responder / Reagir / Encaminhar / Editar / Excluir) coladas ao balão sem gerar overflow horizontal */}
-                          {!deleted && (!msg.is_private || allowDelete) && (
-                            <div
-                              className={`absolute top-1 ${
-                                isCustomer ? 'right-1' : 'left-1'
-                              } opacity-0 group-hover:opacity-100 transition-opacity flex items-center gap-1 z-20`}
+                          {/* Seta discreta ⌄ estilo WhatsApp Web no canto superior direito do balão */}
+                          {canSelectOrOpenMenu && !isSelectedMsg && (
+                            <button
+                              type="button"
+                              data-chat-selection-ui="true"
+                              aria-label="Opções da mensagem"
+                              title="Opções da mensagem"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                const rect = e.currentTarget.getBoundingClientRect();
+                                setSelectedMessageId(null);
+                                setDesktopContextMenu({
+                                  msgId: msgIdStr,
+                                  x: rect.right - 224,
+                                  y: rect.bottom + 4,
+                                });
+                              }}
+                              className={`absolute top-1 right-1 z-20 w-6 h-6 rounded-full flex items-center justify-center transition-opacity cursor-pointer ${
+                                isContextMenuMsg
+                                  ? 'opacity-100'
+                                  : 'opacity-45 md:opacity-0 md:group-hover:opacity-100 focus-visible:opacity-100'
+                              } ${
+                                msg.is_private
+                                  ? isDarkTheme
+                                    ? 'bg-[#3b3216]/90 text-amber-200 hover:bg-[#4c401d]'
+                                    : 'bg-[#fff9c4]/95 text-amber-800 hover:bg-amber-200/80'
+                                  : isCustomer
+                                    ? isDarkTheme
+                                      ? 'bg-[#202c33]/90 text-[#aebac1] hover:bg-[#2a3942] hover:text-white'
+                                      : 'bg-white/95 text-gray-500 hover:bg-gray-100 hover:text-gray-800'
+                                    : isDarkTheme
+                                      ? 'bg-[#005c4b]/90 text-[#d1f4eb] hover:bg-[#00735e]'
+                                      : 'bg-[#d9fdd3]/95 text-emerald-800 hover:bg-emerald-200/80'
+                              }`}
                             >
-                              {!msg.is_private && selectedIsAssignedToMe && (
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    setReplyingToMessage(msg);
-                                    setIsPrivateNote(false);
-                                    setTimeout(() => messageTextareaRef.current?.focus(), 30);
-                                  }}
-                                  className={`p-1 rounded-full shadow-xs border transition-all hover:scale-105 cursor-pointer ${
-                                    isDarkTheme
-                                      ? 'bg-[#202c33]/95 text-[#aebac1] hover:text-[#00a884] border-[#2a3942]'
-                                      : 'bg-white/95 text-gray-500 hover:text-emerald-600 border-gray-200'
-                                  }`}
-                                  title="Responder / citar mensagem"
-                                >
-                                  <Reply className="w-3.5 h-3.5" />
-                                </button>
-                              )}
-                              {!msg.is_private && (
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    setExpandedEmojiPickerMsgId(null);
-                                    setActiveReactionPickerMsgId(
-                                      activeReactionPickerMsgId === msg.id ? null : msg.id
-                                    );
-                                  }}
-                                  className={`p-1 rounded-full shadow-xs border transition-all hover:scale-105 cursor-pointer ${
-                                    isDarkTheme
-                                      ? 'bg-[#202c33]/95 text-[#aebac1] hover:text-amber-400 border-[#2a3942]'
-                                      : 'bg-white/95 text-gray-500 hover:text-amber-500 border-gray-200'
-                                  }`}
-                                  title="Reagir com emoji"
-                                >
-                                  <Smile className="w-3.5 h-3.5" />
-                                </button>
-                              )}
-                              {!msg.is_private && !isTempClientMessage(msg) && (
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    setForwardModalMessage(msg);
-                                  }}
-                                  className={`p-1 rounded-full shadow-xs border transition-all hover:scale-105 cursor-pointer ${
-                                    isDarkTheme
-                                      ? 'bg-[#202c33]/95 text-[#aebac1] hover:text-sky-400 border-[#2a3942]'
-                                      : 'bg-white/95 text-gray-500 hover:text-sky-600 border-gray-200'
-                                  }`}
-                                  title="Encaminhar mensagem"
-                                >
-                                  <Forward className="w-3.5 h-3.5" />
-                                </button>
-                              )}
-                              {allowEdit && (
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    setEditingMessage(msg);
-                                  }}
-                                  className={`p-1 rounded-full shadow-xs border transition-all hover:scale-105 cursor-pointer ${
-                                    isDarkTheme
-                                      ? 'bg-[#202c33]/95 text-[#aebac1] hover:text-indigo-400 border-[#2a3942]'
-                                      : 'bg-white/95 text-gray-500 hover:text-indigo-600 border-gray-200'
-                                  }`}
-                                  title="Editar mensagem (até 15 min)"
-                                >
-                                  <Pencil className="w-3.5 h-3.5" />
-                                </button>
-                              )}
-                              {allowDelete && (
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    handleOpenDeleteConfirm(msg);
-                                  }}
-                                  className={`p-1 rounded-full shadow-xs border transition-all hover:scale-105 cursor-pointer ${
-                                    isDarkTheme
-                                      ? 'bg-[#202c33]/95 text-[#aebac1] hover:text-red-400 border-[#2a3942]'
-                                      : 'bg-white/95 text-gray-500 hover:text-red-600 border-gray-200'
-                                  }`}
-                                  title={
-                                    msg.is_private ? 'Excluir nota interna' : 'Apagar mensagem'
-                                  }
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                </button>
-                              )}
-                            </div>
+                              <ChevronDown className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+
+                          {/* Pílula flutuante de reações ao selecionar a mensagem (ex.: toque longo no mobile) */}
+                          {isSelectedMsg && !msg.is_private && !desktopContextMenu && (
+                            <ChatFloatingReactionPill
+                              align={isCustomer ? 'left' : 'right'}
+                              placeBelow={index === 0}
+                              currentReaction={msg.reaction}
+                              isDarkTheme={isDarkTheme}
+                              onReact={(emoji) => handleSelectedMsgReact(msg, emoji)}
+                            />
                           )}
                         </div>
-
-                        {/* Popup Emoji Reaction Bar com expansão rápida (+) para grade de 12 emojis */}
-                        {!deleted && activeReactionPickerMsgId === msg.id && (
-                          <div
-                            className={`absolute z-30 -top-9 ${
-                              isCustomer ? 'left-0' : 'right-0'
-                            } bg-white dark:bg-gray-800 ${
-                              expandedEmojiPickerMsgId === msg.id ? 'rounded-2xl p-2' : 'rounded-full px-2 py-1'
-                            } shadow-lg border border-gray-200 dark:border-gray-700 animate-in zoom-in-95 duration-150`}
-                            onClick={(e) => e.stopPropagation()}
-                          >
-                            {expandedEmojiPickerMsgId === msg.id ? (
-                              <div className="space-y-1.5">
-                                <div className="grid grid-cols-6 gap-1">
-                                  {CHAT_EXTENDED_EMOJIS.map((emoji) => (
-                                    <button
-                                      key={emoji}
-                                      type="button"
-                                      onClick={() => {
-                                        setExpandedEmojiPickerMsgId(null);
-                                        void handleReactToMessage(msg, emoji);
-                                      }}
-                                      className={`text-base p-1 hover:scale-125 transition-transform rounded-lg cursor-pointer ${
-                                        msg.reaction === emoji
-                                          ? 'bg-amber-100 dark:bg-amber-900/40 ring-1 ring-amber-400'
-                                          : 'hover:bg-gray-100 dark:hover:bg-gray-700'
-                                      }`}
-                                    >
-                                      {emoji}
-                                    </button>
-                                  ))}
-                                </div>
-                                {msg.reaction && (
-                                  <div className="flex justify-end pt-0.5 border-t border-gray-100 dark:border-gray-700">
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        setExpandedEmojiPickerMsgId(null);
-                                        void handleReactToMessage(msg, '');
-                                      }}
-                                      className="text-[10px] text-gray-500 hover:text-red-500 px-1.5 py-0.5 font-bold hover:bg-red-50 rounded cursor-pointer"
-                                    >
-                                      Remover reação ✕
-                                    </button>
-                                  </div>
-                                )}
-                              </div>
-                            ) : (
-                              <div className="flex items-center gap-1.5">
-                                {['👍', '❤️', '😂', '😮', '😢', '🙏'].map((emoji) => (
-                                  <button
-                                    key={emoji}
-                                    type="button"
-                                    onClick={() => {
-                                      setExpandedEmojiPickerMsgId(null);
-                                      void handleReactToMessage(msg, emoji);
-                                    }}
-                                    className={`text-base p-1 hover:scale-125 transition-transform rounded-full cursor-pointer ${
-                                      msg.reaction === emoji
-                                        ? 'bg-amber-100 dark:bg-amber-900/40 ring-1 ring-amber-400'
-                                        : 'hover:bg-gray-100 dark:hover:bg-gray-700'
-                                    }`}
-                                  >
-                                    {emoji}
-                                  </button>
-                                ))}
-                                <button
-                                  type="button"
-                                  onClick={() => setExpandedEmojiPickerMsgId(msg.id)}
-                                  className="w-6 h-6 rounded-full bg-gray-100 dark:bg-gray-700 text-gray-500 dark:text-gray-300 hover:bg-emerald-100 hover:text-emerald-700 flex items-center justify-center transition-colors cursor-pointer"
-                                  title="Mais emojis"
-                                >
-                                  <Plus className="w-3.5 h-3.5" />
-                                </button>
-                                {msg.reaction && (
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setExpandedEmojiPickerMsgId(null);
-                                      void handleReactToMessage(msg, '');
-                                    }}
-                                    className="text-[10px] text-gray-400 hover:text-red-500 px-1 py-0.5 font-bold hover:bg-red-50 rounded cursor-pointer"
-                                    title="Remover reação"
-                                  >
-                                    ✕
-                                  </button>
-                                )}
-                              </div>
-                            )}
-                          </div>
-                        )}
                         </div>
                       </React.Fragment>
                     );
@@ -9482,6 +9664,23 @@ export const ChatCentral = ({
         onClose={() => setEditingMessage(null)}
         onConfirm={handleConfirmEditMessage}
       />
+
+      {/* Menu contextual flutuante estilo WhatsApp Web (aberto pela seta ⌄ ou botão direito no desktop) */}
+      {desktopContextMenu && desktopContextMenuMsgObj && (
+        <ChatDesktopMessageContextMenu
+          position={{ x: desktopContextMenu.x, y: desktopContextMenu.y }}
+          capabilities={getMessageCapabilities(desktopContextMenuMsgObj)}
+          isDarkTheme={isDarkTheme}
+          onClose={clearMessageSelection}
+          onReact={(emoji) => handleSelectedMsgReact(desktopContextMenuMsgObj, emoji)}
+          onReply={() => handleSelectedMsgReply(desktopContextMenuMsgObj)}
+          onForward={() => handleSelectedMsgForward(desktopContextMenuMsgObj)}
+          onCopy={() => void handleSelectedMsgCopy(desktopContextMenuMsgObj)}
+          onDownloadMedia={() => handleSelectedMsgDownloadMedia(desktopContextMenuMsgObj)}
+          onEdit={() => handleSelectedMsgEdit(desktopContextMenuMsgObj)}
+          onDelete={() => handleSelectedMsgDelete(desktopContextMenuMsgObj)}
+        />
+      )}
       {/* Modal / Bottom Sheet Global de Motivo de Encerramento (Desktop + Mobile) */}
       {finalizeModalConversation && (
         <div

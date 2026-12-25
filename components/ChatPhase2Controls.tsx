@@ -1,17 +1,22 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowLeft,
   Check,
   ChevronDown,
   ChevronUp,
+  Copy,
+  Download,
   FileText,
   Forward,
   Image as ImageIcon,
   MessageSquarePlus,
   Mic,
+  MoreVertical,
   Pencil,
   Phone,
   Plus,
   RefreshCw,
+  Reply,
   Search,
   Send,
   Trash2,
@@ -20,6 +25,8 @@ import {
   X,
 } from 'lucide-react';
 import { toast } from 'sonner';
+
+export const CHAT_QUICK_EMOJIS = ['👍', '❤️', '😂', '😮', '😢', '🙏'] as const;
 
 export const CHAT_EXTENDED_EMOJIS = [
   '👍',
@@ -1251,3 +1258,634 @@ export const ChatInConversationSearchBar: React.FC<ChatInConversationSearchBarPr
     </div>
   );
 };
+
+export interface ChatMessageCapabilities {
+  canReact: boolean;
+  canReply: boolean;
+  canForward: boolean;
+  canCopyText: boolean;
+  copyableText: string;
+  canDownloadMedia: boolean;
+  canEdit: boolean;
+  canDelete: boolean;
+  isPrivateNote: boolean;
+  currentReaction?: string | null;
+}
+
+interface ChatSelectedMessageHeaderBarProps {
+  capabilities: ChatMessageCapabilities;
+  isDarkTheme: boolean;
+  onExitSelection: () => void;
+  onReply: () => void;
+  onForward: () => void;
+  onCopy: () => void;
+  onDownloadMedia: () => void;
+  onEdit: () => void;
+  onDelete: () => void;
+}
+
+export const ChatSelectedMessageHeaderBar: React.FC<ChatSelectedMessageHeaderBarProps> = ({
+  capabilities,
+  isDarkTheme,
+  onExitSelection,
+  onReply,
+  onForward,
+  onCopy,
+  onDownloadMedia,
+  onEdit,
+  onDelete,
+}) => {
+  const [isMoreOpen, setIsMoreOpen] = useState(false);
+
+  const hasMoreMenuItems =
+    capabilities.canEdit ||
+    capabilities.canCopyText ||
+    capabilities.canDownloadMedia ||
+    capabilities.canDelete ||
+    capabilities.canReply ||
+    capabilities.canForward;
+
+  const iconBtnCls = `p-2 rounded-full transition-colors cursor-pointer ${
+    isDarkTheme
+      ? 'text-[#e9edef] hover:bg-[#2a3942]'
+      : 'text-gray-700 hover:bg-black/[0.07]'
+  }`;
+
+  return (
+    <div
+      data-chat-selection-ui="true"
+      onClick={(e) => e.stopPropagation()}
+      className={`h-14 px-3 border-b flex items-center justify-between gap-2 z-30 relative flex-shrink-0 animate-in fade-in duration-150 ${
+        isDarkTheme
+          ? 'bg-[#182229] border-[#00a884]/35 text-[#e9edef]'
+          : 'bg-[#e7f7f2] border-emerald-200 text-gray-900'
+      }`}
+    >
+      {/* Esquerda: Voltar / Sair da seleção + contador "1" */}
+      <div className="flex items-center gap-2.5 min-w-0">
+        <button
+          type="button"
+          onClick={onExitSelection}
+          title="Sair da seleção (Esc)"
+          aria-label="Sair da seleção"
+          className={iconBtnCls}
+        >
+          <ArrowLeft className="w-5 h-5" />
+        </button>
+        <span className="text-sm font-black tabular-nums select-none">1</span>
+        <span
+          className={`hidden sm:inline text-xs font-semibold truncate select-none ${
+            isDarkTheme ? 'text-[#8696a0]' : 'text-emerald-800/80'
+          }`}
+        >
+          {capabilities.isPrivateNote ? 'Nota interna selecionada' : 'Mensagem selecionada'}
+        </span>
+      </div>
+
+      {/* Direita: Somente ações válidas para esta mensagem + Menu ⋮ */}
+      <div className="flex items-center gap-0.5 sm:gap-1 shrink-0">
+        {capabilities.canReply && (
+          <button
+            type="button"
+            onClick={onReply}
+            title="Responder mensagem"
+            aria-label="Responder mensagem"
+            className={iconBtnCls}
+          >
+            <Reply className="w-[18px] h-[18px]" />
+          </button>
+        )}
+
+        {capabilities.canForward && (
+          <button
+            type="button"
+            onClick={onForward}
+            title="Encaminhar mensagem"
+            aria-label="Encaminhar mensagem"
+            className={iconBtnCls}
+          >
+            <Forward className="w-[18px] h-[18px]" />
+          </button>
+        )}
+
+        {capabilities.canDownloadMedia && (
+          <button
+            type="button"
+            onClick={onDownloadMedia}
+            title="Baixar mídia"
+            aria-label="Baixar mídia"
+            className={iconBtnCls}
+          >
+            <Download className="w-[18px] h-[18px]" />
+          </button>
+        )}
+
+        {capabilities.canCopyText && (
+          <button
+            type="button"
+            onClick={onCopy}
+            title="Copiar texto"
+            aria-label="Copiar texto"
+            className={iconBtnCls}
+          >
+            <Copy className="w-[18px] h-[18px]" />
+          </button>
+        )}
+
+        {capabilities.canEdit && (
+          <button
+            type="button"
+            onClick={onEdit}
+            title="Editar mensagem (até 15 min)"
+            aria-label="Editar mensagem"
+            className={`hidden sm:inline-flex ${iconBtnCls}`}
+          >
+            <Pencil className="w-[18px] h-[18px]" />
+          </button>
+        )}
+
+        {capabilities.canDelete && (
+          <button
+            type="button"
+            onClick={onDelete}
+            title={capabilities.isPrivateNote ? 'Excluir nota interna' : 'Apagar para todos'}
+            aria-label={capabilities.isPrivateNote ? 'Excluir nota interna' : 'Apagar para todos'}
+            className={`hidden sm:inline-flex p-2 rounded-full transition-colors cursor-pointer ${
+              isDarkTheme
+                ? 'text-red-400 hover:bg-red-500/15'
+                : 'text-red-600 hover:bg-red-500/10'
+            }`}
+          >
+            <Trash2 className="w-[18px] h-[18px]" />
+          </button>
+        )}
+
+        {hasMoreMenuItems && (
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setIsMoreOpen((prev) => !prev)}
+              title="Mais opções"
+              aria-label="Mais opções"
+              className={iconBtnCls}
+            >
+              <MoreVertical className="w-[18px] h-[18px]" />
+            </button>
+
+            {isMoreOpen && (
+              <>
+                <div
+                  className="fixed inset-0 z-40"
+                  onClick={() => setIsMoreOpen(false)}
+                />
+                <div
+                  className={`absolute right-0 top-full mt-1.5 w-52 max-w-[calc(100vw-1.5rem)] rounded-xl border shadow-2xl py-1.5 z-50 animate-in fade-in zoom-in-95 duration-150 ${
+                    isDarkTheme
+                      ? 'bg-[#233138] border-[#2a3942] text-[#e9edef]'
+                      : 'bg-white border-gray-200 text-gray-800'
+                  }`}
+                >
+                  {capabilities.canEdit && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsMoreOpen(false);
+                        onEdit();
+                      }}
+                      className={`w-full text-left px-3.5 py-2.5 text-xs font-semibold flex items-center gap-2.5 transition-colors cursor-pointer ${
+                        isDarkTheme ? 'hover:bg-[#182229]' : 'hover:bg-gray-50'
+                      }`}
+                    >
+                      <Pencil className="w-4 h-4 text-[#00a884] shrink-0" />
+                      <span>Editar mensagem</span>
+                    </button>
+                  )}
+
+                  {capabilities.canCopyText && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsMoreOpen(false);
+                        onCopy();
+                      }}
+                      className={`w-full text-left px-3.5 py-2.5 text-xs font-semibold flex items-center gap-2.5 transition-colors cursor-pointer ${
+                        isDarkTheme ? 'hover:bg-[#182229]' : 'hover:bg-gray-50'
+                      }`}
+                    >
+                      <Copy className="w-4 h-4 opacity-75 shrink-0" />
+                      <span>Copiar texto</span>
+                    </button>
+                  )}
+
+                  {capabilities.canDownloadMedia && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsMoreOpen(false);
+                        onDownloadMedia();
+                      }}
+                      className={`w-full text-left px-3.5 py-2.5 text-xs font-semibold flex items-center gap-2.5 transition-colors cursor-pointer ${
+                        isDarkTheme ? 'hover:bg-[#182229]' : 'hover:bg-gray-50'
+                      }`}
+                    >
+                      <Download className="w-4 h-4 opacity-75 shrink-0" />
+                      <span>Baixar mídia</span>
+                    </button>
+                  )}
+
+                  {capabilities.canForward && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsMoreOpen(false);
+                        onForward();
+                      }}
+                      className={`w-full text-left px-3.5 py-2.5 text-xs font-semibold flex items-center gap-2.5 transition-colors cursor-pointer ${
+                        isDarkTheme ? 'hover:bg-[#182229]' : 'hover:bg-gray-50'
+                      }`}
+                    >
+                      <Forward className="w-4 h-4 opacity-75 shrink-0" />
+                      <span>Encaminhar</span>
+                    </button>
+                  )}
+
+                  {capabilities.canReply && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsMoreOpen(false);
+                        onReply();
+                      }}
+                      className={`w-full text-left px-3.5 py-2.5 text-xs font-semibold flex items-center gap-2.5 transition-colors cursor-pointer ${
+                        isDarkTheme ? 'hover:bg-[#182229]' : 'hover:bg-gray-50'
+                      }`}
+                    >
+                      <Reply className="w-4 h-4 opacity-75 shrink-0" />
+                      <span>Responder</span>
+                    </button>
+                  )}
+
+                  {capabilities.canDelete && (
+                    <>
+                      <div
+                        className={`my-1 border-t ${
+                          isDarkTheme ? 'border-[#2a3942]' : 'border-gray-100'
+                        }`}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsMoreOpen(false);
+                          onDelete();
+                        }}
+                        className={`w-full text-left px-3.5 py-2.5 text-xs font-bold flex items-center gap-2.5 transition-colors cursor-pointer ${
+                          isDarkTheme
+                            ? 'text-red-400 hover:bg-red-500/15'
+                            : 'text-red-600 hover:bg-red-50'
+                        }`}
+                      >
+                        <Trash2 className="w-4 h-4 shrink-0" />
+                        <span>
+                          {capabilities.isPrivateNote
+                            ? 'Excluir nota interna'
+                            : 'Apagar para todos'}
+                        </span>
+                      </button>
+                    </>
+                  )}
+                </div>
+              </>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
+
+interface ChatFloatingReactionPillProps {
+  align: 'left' | 'right';
+  placeBelow?: boolean;
+  currentReaction?: string | null;
+  isDarkTheme: boolean;
+  onReact: (emoji: string) => void;
+}
+
+export const ChatFloatingReactionPill: React.FC<ChatFloatingReactionPillProps> = ({
+  align,
+  placeBelow = false,
+  currentReaction,
+  isDarkTheme,
+  onReact,
+}) => {
+  const [expanded, setExpanded] = useState(false);
+
+  return (
+    <div
+      data-chat-selection-ui="true"
+      onClick={(e) => e.stopPropagation()}
+      onTouchStart={(e) => e.stopPropagation()}
+      className={`absolute z-40 ${
+        placeBelow ? 'top-full mt-1.5' : 'bottom-full mb-1.5'
+      } ${
+        align === 'left' ? 'left-0' : 'right-0'
+      } max-w-[calc(100vw-2rem)] shadow-xl border animate-in zoom-in-95 duration-150 ${
+        expanded ? 'rounded-2xl p-2' : 'rounded-full px-2 py-1'
+      } ${
+        isDarkTheme
+          ? 'bg-[#233138] border-[#2a3942] text-[#e9edef]'
+          : 'bg-white border-gray-200 text-gray-800'
+      }`}
+    >
+      {expanded ? (
+        <div className="space-y-1.5">
+          <div className="grid grid-cols-6 gap-1">
+            {CHAT_EXTENDED_EMOJIS.map((emoji) => (
+              <button
+                key={emoji}
+                type="button"
+                onClick={() => onReact(emoji)}
+                className={`text-lg sm:text-base p-1 hover:scale-125 transition-transform rounded-lg cursor-pointer ${
+                  currentReaction === emoji
+                    ? 'bg-emerald-500/20 ring-1 ring-[#00a884]'
+                    : isDarkTheme
+                      ? 'hover:bg-[#182229]'
+                      : 'hover:bg-gray-100'
+                }`}
+              >
+                {emoji}
+              </button>
+            ))}
+          </div>
+          {currentReaction && (
+            <div
+              className={`flex justify-end pt-1 border-t ${
+                isDarkTheme ? 'border-[#2a3942]' : 'border-gray-100'
+              }`}
+            >
+              <button
+                type="button"
+                onClick={() => onReact('')}
+                className="text-[11px] text-red-500 hover:underline px-1.5 py-0.5 font-bold cursor-pointer"
+              >
+                Remover reação ✕
+              </button>
+            </div>
+          )}
+        </div>
+      ) : (
+        <div className="flex items-center gap-1">
+          {CHAT_QUICK_EMOJIS.map((emoji) => (
+            <button
+              key={emoji}
+              type="button"
+              onClick={() => onReact(emoji)}
+              className={`text-lg sm:text-base p-1 hover:scale-125 transition-transform rounded-full cursor-pointer ${
+                currentReaction === emoji
+                  ? 'bg-emerald-500/20 ring-1 ring-[#00a884]'
+                  : isDarkTheme
+                    ? 'hover:bg-[#182229]'
+                    : 'hover:bg-gray-100'
+              }`}
+            >
+              {emoji}
+            </button>
+          ))}
+          <button
+            type="button"
+            onClick={() => setExpanded(true)}
+            title="Mais emojis"
+            aria-label="Mais emojis"
+            className={`w-7 h-7 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
+              isDarkTheme
+                ? 'bg-[#182229] text-[#aebac1] hover:bg-[#00a884]/25 hover:text-[#00a884]'
+                : 'bg-gray-100 text-gray-600 hover:bg-emerald-100 hover:text-emerald-700'
+            }`}
+          >
+            <Plus className="w-4 h-4" />
+          </button>
+          {currentReaction && (
+            <button
+              type="button"
+              onClick={() => onReact('')}
+              title="Remover reação"
+              aria-label="Remover reação"
+              className="text-[11px] text-gray-400 hover:text-red-500 px-1 py-0.5 font-bold cursor-pointer"
+            >
+              ✕
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+};
+
+interface ChatDesktopMessageContextMenuProps {
+  position: { x: number; y: number } | null;
+  capabilities: ChatMessageCapabilities;
+  isDarkTheme: boolean;
+  onClose: () => void;
+  onReact: (emoji: string) => void;
+  onReply: () => void;
+  onForward: () => void;
+  onCopy: () => void;
+  onDownloadMedia: () => void;
+  onEdit: () => void;
+  onDelete: () => void;
+}
+
+export const ChatDesktopMessageContextMenu: React.FC<ChatDesktopMessageContextMenuProps> = ({
+  position,
+  capabilities,
+  isDarkTheme,
+  onClose,
+  onReact,
+  onReply,
+  onForward,
+  onCopy,
+  onDownloadMedia,
+  onEdit,
+  onDelete,
+}) => {
+  const [expandedEmojis, setExpandedEmojis] = useState(false);
+
+  useEffect(() => {
+    setExpandedEmojis(false);
+  }, [position?.x, position?.y]);
+
+  if (!position) return null;
+
+  const menuWidth = 236;
+  const estimatedHeight = 310;
+  const vw = typeof window !== 'undefined' ? window.innerWidth : 1024;
+  const vh = typeof window !== 'undefined' ? window.innerHeight : 768;
+  const safeLeft = Math.max(12, Math.min(position.x, vw - menuWidth - 12));
+  const safeTop = Math.max(12, Math.min(position.y, vh - estimatedHeight - 12));
+
+  const itemCls = `w-full text-left px-3.5 py-2.5 text-xs font-semibold flex items-center gap-2.5 transition-colors cursor-pointer ${
+    isDarkTheme ? 'hover:bg-[#182229] text-[#e9edef]' : 'hover:bg-gray-50 text-gray-800'
+  }`;
+
+  return (
+    <>
+      <div
+        data-chat-selection-ui="true"
+        className="fixed inset-0 z-[115]"
+        onClick={onClose}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          onClose();
+        }}
+      />
+      <div
+        data-chat-selection-ui="true"
+        onClick={(e) => e.stopPropagation()}
+        style={{ left: safeLeft, top: safeTop, width: menuWidth }}
+        className={`fixed z-[120] rounded-2xl border shadow-2xl overflow-hidden animate-in fade-in zoom-in-95 duration-150 ${
+          isDarkTheme
+            ? 'bg-[#233138] border-[#2a3942] text-[#e9edef]'
+            : 'bg-white border-gray-200 text-gray-800'
+        }`}
+      >
+        {/* Pílula de reações rápidas integrada ao topo do menu */}
+        {capabilities.canReact && (
+          <div
+            className={`px-2.5 py-2 border-b ${
+              isDarkTheme ? 'border-[#2a3942] bg-[#182229]/60' : 'border-gray-100 bg-gray-50/70'
+            }`}
+          >
+            {expandedEmojis ? (
+              <div className="space-y-1.5">
+                <div className="grid grid-cols-6 gap-1">
+                  {CHAT_EXTENDED_EMOJIS.map((emoji) => (
+                    <button
+                      key={emoji}
+                      type="button"
+                      onClick={() => onReact(emoji)}
+                      className={`text-base p-1 hover:scale-125 transition-transform rounded-lg cursor-pointer ${
+                        capabilities.currentReaction === emoji
+                          ? 'bg-emerald-500/20 ring-1 ring-[#00a884]'
+                          : isDarkTheme
+                            ? 'hover:bg-[#233138]'
+                            : 'hover:bg-white'
+                      }`}
+                    >
+                      {emoji}
+                    </button>
+                  ))}
+                </div>
+                {capabilities.currentReaction && (
+                  <div className="flex justify-end">
+                    <button
+                      type="button"
+                      onClick={() => onReact('')}
+                      className="text-[10px] text-red-500 hover:underline font-bold cursor-pointer"
+                    >
+                      Remover reação ✕
+                    </button>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="flex items-center justify-between gap-0.5">
+                {CHAT_QUICK_EMOJIS.map((emoji) => (
+                  <button
+                    key={emoji}
+                    type="button"
+                    onClick={() => onReact(emoji)}
+                    className={`text-base p-1 hover:scale-125 transition-transform rounded-full cursor-pointer ${
+                      capabilities.currentReaction === emoji
+                        ? 'bg-emerald-500/20 ring-1 ring-[#00a884]'
+                        : isDarkTheme
+                          ? 'hover:bg-[#233138]'
+                          : 'hover:bg-white'
+                    }`}
+                  >
+                    {emoji}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  onClick={() => setExpandedEmojis(true)}
+                  title="Mais emojis"
+                  aria-label="Mais emojis"
+                  className={`w-6 h-6 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
+                    isDarkTheme
+                      ? 'bg-[#233138] text-[#aebac1] hover:text-[#00a884]'
+                      : 'bg-white border border-gray-200 text-gray-500 hover:text-emerald-700'
+                  }`}
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Lista de ações válidas */}
+        <div className="py-1">
+          {capabilities.canReply && (
+            <button type="button" onClick={onReply} className={itemCls}>
+              <Reply className="w-4 h-4 text-[#00a884] shrink-0" />
+              <span>Responder</span>
+            </button>
+          )}
+
+          {capabilities.canForward && (
+            <button type="button" onClick={onForward} className={itemCls}>
+              <Forward className="w-4 h-4 opacity-75 shrink-0" />
+              <span>Encaminhar</span>
+            </button>
+          )}
+
+          {capabilities.canCopyText && (
+            <button type="button" onClick={onCopy} className={itemCls}>
+              <Copy className="w-4 h-4 opacity-75 shrink-0" />
+              <span>Copiar texto</span>
+            </button>
+          )}
+
+          {capabilities.canDownloadMedia && (
+            <button type="button" onClick={onDownloadMedia} className={itemCls}>
+              <Download className="w-4 h-4 opacity-75 shrink-0" />
+              <span>Baixar mídia</span>
+            </button>
+          )}
+
+          {capabilities.canEdit && (
+            <button type="button" onClick={onEdit} className={itemCls}>
+              <Pencil className="w-4 h-4 text-indigo-500 shrink-0" />
+              <span>Editar mensagem</span>
+            </button>
+          )}
+
+          {capabilities.canDelete && (
+            <>
+              <div
+                className={`my-1 border-t ${
+                  isDarkTheme ? 'border-[#2a3942]' : 'border-gray-100'
+                }`}
+              />
+              <button
+                type="button"
+                onClick={onDelete}
+                className={`w-full text-left px-3.5 py-2.5 text-xs font-bold flex items-center gap-2.5 transition-colors cursor-pointer ${
+                  isDarkTheme
+                    ? 'text-red-400 hover:bg-red-500/15'
+                    : 'text-red-600 hover:bg-red-50'
+                }`}
+              >
+                <Trash2 className="w-4 h-4 shrink-0" />
+                <span>
+                  {capabilities.isPrivateNote ? 'Excluir nota interna' : 'Apagar para todos'}
+                </span>
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+    </>
+  );
+};
+
