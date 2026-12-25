@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
-import { Search, Send, FileText, Image as ImageIcon, Paperclip, User, Users, Clock, ShoppingBag, ShoppingCart, CreditCard, MessageSquare, Lock, AlertCircle, RefreshCw, RotateCcw, Smartphone, ChevronLeft, ChevronDown, ChevronUp, Info, BarChart2, CheckCircle2, UserPlus, Inbox, MoreVertical, Kanban, LayoutList, Columns, QrCode, Pill, Sparkles, Calendar, X, Download, Smile, Trash2, BellRing, Copy, SlidersHorizontal, Sun, Moon, CheckCheck, MapPin, ExternalLink } from 'lucide-react';
+import { Search, Send, FileText, Image as ImageIcon, Paperclip, User, Users, Clock, ShoppingBag, ShoppingCart, CreditCard, MessageSquare, Lock, AlertCircle, RefreshCw, RotateCcw, Smartphone, ChevronLeft, ChevronDown, ChevronUp, Info, BarChart2, CheckCircle2, UserPlus, Inbox, MoreVertical, Kanban, LayoutList, Columns, QrCode, Pill, Sparkles, Calendar, X, Download, Smile, Trash2, BellRing, Copy, SlidersHorizontal, Sun, Moon, CheckCheck, MapPin, ExternalLink, Eye, Phone, Upload } from 'lucide-react';
 import { toast } from 'sonner';
 import { ChatTransferModal } from './ChatTransferModal';
 import { AiChatCopilot } from './AiChatCopilot';
@@ -7,6 +7,16 @@ import { ChatKanban, isConversationAssignedToIdentifiers, matchesChatVisibilityF
 import { WhatsAppConnectModal } from './WhatsAppConnectModal';
 import { ChatCatalogTab, ChatCatalogProduct } from './ChatCatalogTab';
 import { ChatOrderTab, ChatOrderDraft, createEmptyChatOrderDraft } from './ChatOrderTab';
+import {
+  ChatAudioPlayer,
+  ChatImageLightbox,
+  ChatImageLightboxData,
+  ChatPdfPreviewModal,
+  ChatPdfPreviewData,
+  formatChatFileSize,
+  parseChatDocumentDisplay,
+  sanitizeChatDownloadFilename,
+} from './ChatMediaControls';
 import { supabase } from '../services/supabase';
 import { calculateItemDepletionForecast, isProductContinuousUse } from '../utils/pharmaContext';
 import { getStoreSlug, getStoreUrl } from '../lib/store';
@@ -699,7 +709,19 @@ export const ChatCentral = ({
   const [messages, setMessages] = useState<any[]>([]);
   const [messageInput, setMessageInput] = useState('');
   const [isPrivateNote, setIsPrivateNote] = useState(false);
-  const [selectedImagePreview, setSelectedImagePreview] = useState<string | null>(null);
+  const [selectedImagePreview, setSelectedImagePreview] = useState<ChatImageLightboxData | null>(null);
+  const [pdfPreviewModal, setPdfPreviewModal] = useState<ChatPdfPreviewData | null>(null);
+  const [downloadingMediaIds, setDownloadingMediaIds] = useState<Record<string, boolean>>({});
+  const [pendingAttachment, setPendingAttachment] = useState<{
+    fileName: string;
+    fileSize: number;
+    mimeType: string;
+    mediaType: 'image' | 'video' | 'audio' | 'document';
+    dataUrl: string;
+    caption: string;
+  } | null>(null);
+  const [isDragOverChat, setIsDragOverChat] = useState(false);
+  const autoRetriedMediaIdsRef = useRef<Set<string>>(new Set());
   const [filter, setFilter] = useState('todos'); // aguardando, meus, equipe, todos, finalizadas
   const [urgencyFilter, setUrgencyFilter] = useState<'none' | 'sla_breached' | 'abandoned'>('none');
   const [slaSettings, setSlaSettings] = useState<ChatSlaSettings>(DEFAULT_CHAT_SLA_SETTINGS);
@@ -814,6 +836,11 @@ export const ChatCentral = ({
     };
   }, []);
 
+  useEffect(() => {
+    setPendingAttachment(null);
+    setIsDragOverChat(false);
+  }, [selectedConversationId]);
+
   const handleLoadOnDemandMedia = async (msg: any) => {
     const msgId = String(msg?.id || '').trim();
     if (!msgId || loadingMediaIds[msgId]) return;
@@ -851,6 +878,14 @@ export const ChatCentral = ({
         );
       }
 
+      const contentType = String(res.headers.get('content-type') || '').toLowerCase();
+      if (contentType.includes('application/json') || contentType.includes('text/html')) {
+        const errPayload = await res.json().catch(() => null);
+        throw new Error(
+          errPayload?.error || 'O servidor retornou uma resposta inválida em vez da mídia.'
+        );
+      }
+
       const blob = await res.blob();
       if (!blob || blob.size === 0) {
         throw new Error('Arquivo de mídia vazio ou indisponível.');
@@ -877,6 +912,200 @@ export const ChatCentral = ({
         return next;
       });
     }
+  };
+
+  const extractFilenameFromDisposition = (headerValue: string | null): string | null => {
+    if (!headerValue) return null;
+    const utf8Match = headerValue.match(/filename\*\s*=\s*UTF-8''([^;]+)/i);
+    if (utf8Match?.[1]) {
+      try {
+        return decodeURIComponent(utf8Match[1].trim().replace(/^["']|["']$/g, ''));
+      } catch (_) {}
+    }
+    const asciiMatch = headerValue.match(/filename\s*=\s*"([^"]+)"|filename\s*=\s*([^;]+)/i);
+    const raw = asciiMatch?.[1] || asciiMatch?.[2];
+    return raw ? raw.trim().replace(/^["']|["']$/g, '') : null;
+  };
+
+  const fetchChatMediaBlobAuthenticated = async (
+    msg: any,
+    opts?: { download?: boolean; inline?: boolean; directUrl?: string; fallbackName?: string }
+  ): Promise<{ blob: Blob; fileName: string; contentType: string }> => {
+    const msgId = String(msg?.id || '').trim();
+    const rawDirect = String(opts?.directUrl || '').trim();
+    const fallbackName = sanitizeChatDownloadFilename(
+      opts?.fallbackName || msg?.fileName || msg?.file_name || msg?.content,
+      'arquivo'
+    );
+
+    // Mídia já disponível localmente em data: ou blob:
+    if (rawDirect.startsWith('data:') || rawDirect.startsWith('blob:')) {
+      const localRes = await fetch(rawDirect);
+      const blob = await localRes.blob();
+      if (!blob || blob.size === 0) {
+        throw new Error('Arquivo de mídia vazio.');
+      }
+      return {
+        blob,
+        fileName: fallbackName,
+        contentType: blob.type || 'application/octet-stream',
+      };
+    }
+
+    const currentTenantId =
+      tenantId ||
+      localUser?.tenant_id ||
+      currentUser?.tenant_id ||
+      localStorage.getItem('ff_tenant_id') ||
+      localStorage.getItem('farmaflow_current_tenant_id') ||
+      'default';
+    const headers = await getAssignmentAuthHeaders(currentTenantId);
+
+    // Sempre prioriza o endpoint autenticado /api/v1/chat/messages/:id/media quando há msgId real
+    let targetUrl = rawDirect;
+    if (msgId && !msgId.startsWith('temp_')) {
+      const query = new URLSearchParams();
+      if (currentTenantId) query.set('tenantId', currentTenantId);
+      if (effectiveUserId || userId) query.set('userId', effectiveUserId || userId);
+      if (cleanRole) query.set('role', cleanRole);
+      if (opts?.download) query.set('download', '1');
+      if (opts?.inline) query.set('inline', '1');
+      targetUrl = `/api/v1/chat/messages/${encodeURIComponent(msgId)}/media?${query.toString()}`;
+    }
+
+    if (!targetUrl) {
+      throw new Error('Endereço da mídia indisponível.');
+    }
+
+    const res = await fetch(targetUrl, {
+      headers: targetUrl.startsWith('/api/') ? headers : undefined,
+    });
+
+    if (!res.ok) {
+      let errMsg = `Não foi possível baixar o arquivo (HTTP ${res.status}).`;
+      try {
+        const errJson = await res.json();
+        if (errJson?.error) errMsg = String(errJson.error);
+      } catch (_) {}
+      throw new Error(errMsg);
+    }
+
+    const contentType = String(res.headers.get('content-type') || '').toLowerCase();
+    if (contentType.includes('application/json') || contentType.includes('text/html')) {
+      let errMsg = 'O servidor retornou uma resposta inválida em vez do arquivo solicitado.';
+      try {
+        const errJson = await res.json();
+        if (errJson?.error) errMsg = String(errJson.error);
+      } catch (_) {}
+      throw new Error(errMsg);
+    }
+
+    const blob = await res.blob();
+    if (!blob || blob.size === 0) {
+      throw new Error('O arquivo retornado está vazio ou indisponível.');
+    }
+
+    const headerFileName = extractFilenameFromDisposition(res.headers.get('content-disposition'));
+    const resolvedFileName = sanitizeChatDownloadFilename(
+      headerFileName || fallbackName,
+      fallbackName
+    );
+
+    return {
+      blob,
+      fileName: resolvedFileName,
+      contentType: contentType || blob.type || 'application/octet-stream',
+    };
+  };
+
+  const handleDownloadChatMedia = async (
+    msg: any,
+    directUrl?: string,
+    fallbackName?: string
+  ) => {
+    const key = String(msg?.id || directUrl || 'media');
+    if (downloadingMediaIds[key]) return;
+    setDownloadingMediaIds((prev) => ({ ...prev, [key]: true }));
+    try {
+      const { blob, fileName } = await fetchChatMediaBlobAuthenticated(msg, {
+        download: true,
+        directUrl,
+        fallbackName,
+      });
+      const objectUrl = URL.createObjectURL(blob);
+      try {
+        const link = document.createElement('a');
+        link.href = objectUrl;
+        link.download = fileName;
+        link.rel = 'noopener noreferrer';
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+      } finally {
+        window.setTimeout(() => {
+          try {
+            URL.revokeObjectURL(objectUrl);
+          } catch (_) {}
+        }, 1500);
+      }
+    } catch (err: any) {
+      toast.error(err?.message || 'Não foi possível baixar o arquivo.');
+    } finally {
+      setDownloadingMediaIds((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+    }
+  };
+
+  const handlePreviewChatPdf = async (
+    msg: any,
+    directUrl?: string,
+    fallbackName?: string
+  ) => {
+    const key = `preview_${String(msg?.id || directUrl || 'pdf')}`;
+    if (downloadingMediaIds[key]) return;
+    setDownloadingMediaIds((prev) => ({ ...prev, [key]: true }));
+    try {
+      const { blob, fileName, contentType } = await fetchChatMediaBlobAuthenticated(msg, {
+        inline: true,
+        directUrl,
+        fallbackName,
+      });
+      const pdfBlob =
+        contentType.includes('application/pdf') || blob.type === 'application/pdf'
+          ? blob
+          : new Blob([blob], { type: 'application/pdf' });
+      const blobUrl = URL.createObjectURL(pdfBlob);
+      setPdfPreviewModal((prev) => {
+        if (prev?.blobUrl) {
+          try {
+            URL.revokeObjectURL(prev.blobUrl);
+          } catch (_) {}
+        }
+        return { blobUrl, fileName, msg };
+      });
+    } catch (err: any) {
+      toast.error(err?.message || 'Não foi possível visualizar o PDF.');
+    } finally {
+      setDownloadingMediaIds((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+    }
+  };
+
+  const closePdfPreviewModal = () => {
+    setPdfPreviewModal((prev) => {
+      if (prev?.blobUrl) {
+        try {
+          URL.revokeObjectURL(prev.blobUrl);
+        } catch (_) {}
+      }
+      return null;
+    });
   };
 
   const parseTimestampMs = (ts: any): number => {
@@ -1680,7 +1909,7 @@ export const ChatCentral = ({
               ? undefined
               : (rawInlineMediaUrl ||
                   (isMediaRow && row.id
-                    ? `/api/v1/chat/messages/${encodeURIComponent(String(row.id))}/media?tenantId=${encodeURIComponent(tenantId || 'default')}`
+                    ? `/api/v1/chat/messages/${encodeURIComponent(String(row.id))}/media?tenantId=${encodeURIComponent(tenantId || 'default')}${userId ? `&userId=${encodeURIComponent(userId)}` : ''}${cleanRole ? `&role=${encodeURIComponent(cleanRole)}` : ''}`
                     : undefined));
             const formattedMsg = {
               ...row,
@@ -3461,7 +3690,13 @@ export const ChatCentral = ({
                 media_url: targetMsg.media_url || targetMsg.mediaUrl,
                 mediaUrl: targetMsg.media_url || targetMsg.mediaUrl,
                 media_type: targetMsg.media_type || targetMsg.type,
-                type: targetMsg.media_type || targetMsg.type
+                type: targetMsg.media_type || targetMsg.type,
+                ...(targetMsg.fileName || targetMsg.file_name
+                  ? {
+                      fileName: targetMsg.fileName || targetMsg.file_name,
+                      file_name: targetMsg.fileName || targetMsg.file_name,
+                    }
+                  : {}),
               }
             : {})
         })
@@ -3483,6 +3718,10 @@ export const ChatCentral = ({
               mediaUrl: json.data.mediaUrl || json.data.media_url || targetMsg.mediaUrl,
               media_url: json.data.media_url || json.data.mediaUrl || targetMsg.media_url,
               type: json.data.type || json.data.media_type || targetMsg.type,
+              media_type: json.data.media_type || json.data.type || targetMsg.media_type,
+              fileName: json.data.fileName || json.data.file_name || targetMsg.fileName || targetMsg.file_name,
+              file_name: json.data.file_name || json.data.fileName || targetMsg.file_name || targetMsg.fileName,
+              fileSize: json.data.fileSize || targetMsg.fileSize,
               localStatus: 'sent'
             }
           : { ...json.data, localStatus: 'sent' };
@@ -3817,6 +4056,10 @@ export const ChatCentral = ({
     const hasImg = Boolean(product.image && product.image.trim().length > 0);
 
     if (hasImg) {
+      const safeImgName = sanitizeChatDownloadFilename(
+        `${product.name || 'produto'}.jpg`,
+        'produto.jpg'
+      );
       const tempImgMsg = {
         id: `temp_cat_img_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         conversation_id: convId,
@@ -3826,6 +4069,8 @@ export const ChatCentral = ({
         media_type: 'image',
         mediaUrl: product.image,
         media_url: product.image,
+        fileName: safeImgName,
+        file_name: safeImgName,
         is_private: false,
         localStatus: 'sending',
         created_at: new Date().toISOString(),
@@ -3833,15 +4078,12 @@ export const ChatCentral = ({
       upsertPendingLocalMessage(convId, tempImgMsg);
       setMessages((prev) => [...prev, tempImgMsg]);
 
-      const sentWithImg = await dispatchChatSendRequest(tempImgMsg, { suppressErrorToast: true });
+      const sentWithImg = await dispatchChatSendRequest(tempImgMsg);
       if (sentWithImg) {
         toast.success('Foto e preço enviados no chat!');
-        return;
       }
-
-      // Fallback automático para texto se a imagem externa falhar na Evolution API
-      removePendingLocalMessage(convId, tempImgMsg.id);
-      setMessages((prev) => prev.filter((m) => m.id !== tempImgMsg.id));
+      // Em caso de falha, mantém tempImgMsg com media_url/media_type preservados para "Tentar novamente" reenviar Foto + Preço
+      return;
     }
 
     const tempTextMsg = {
@@ -3858,7 +4100,7 @@ export const ChatCentral = ({
 
     const sentText = await dispatchChatSendRequest(tempTextMsg);
     if (sentText) {
-      toast.success(hasImg ? 'Imagem indisponível no envio; ficha e preço enviados em texto!' : 'Ficha e preço enviados no chat!');
+      toast.success('Ficha e preço enviados no chat!');
     }
   };
 
@@ -3888,6 +4130,10 @@ export const ChatCentral = ({
   };
 
   const handleSendMessage = async () => {
+    if (pendingAttachment) {
+      await handleSendPendingAttachment();
+      return;
+    }
     if (!messageInput.trim() || !selectedConversation) return;
     const textToSend = messageInput.trim();
     const isReengageSend = !isPrivateNote && pendingReengageConvId === selectedConversation.id;
@@ -4059,8 +4305,25 @@ export const ChatCentral = ({
 
   const handleRetryMessage = async (failedMsg: any) => {
     if (!failedMsg) return;
+    const preservedMediaUrl = failedMsg.media_url || failedMsg.mediaUrl || undefined;
+    const preservedMediaType = failedMsg.media_type || failedMsg.type || undefined;
+    const preservedFileName = failedMsg.fileName || failedMsg.file_name || undefined;
     const retryingMsg = {
       ...failedMsg,
+      ...(preservedMediaUrl
+        ? {
+            mediaUrl: preservedMediaUrl,
+            media_url: preservedMediaUrl,
+            type: preservedMediaType,
+            media_type: preservedMediaType,
+          }
+        : {}),
+      ...(preservedFileName
+        ? {
+            fileName: preservedFileName,
+            file_name: preservedFileName,
+          }
+        : {}),
       localStatus: 'sending',
       errorMessage: undefined
     };
@@ -4069,43 +4332,126 @@ export const ChatCentral = ({
     await dispatchChatSendRequest(retryingMsg);
   };
 
+  const stageAttachmentFile = (file: File) => {
+    if (!file || !selectedConversation) return;
+    const MAX_ATTACHMENT_BYTES = 15 * 1024 * 1024; // 15 MB
+    if (file.size > MAX_ATTACHMENT_BYTES) {
+      toast.error('Arquivo muito grande. O limite para envio no chat é de 15 MB.');
+      return;
+    }
+
+    const mime = String(file.type || '').toLowerCase();
+    const lowerName = String(file.name || '').toLowerCase();
+    const isImg = mime.startsWith('image/') || /\.(jpg|jpeg|png|webp|gif|bmp)$/i.test(lowerName);
+    const isAud = mime.startsWith('audio/') || /\.(ogg|oga|opus|mp3|wav|m4a|aac)$/i.test(lowerName);
+    const isVid = mime.startsWith('video/') || /\.(mp4|webm|mov)$/i.test(lowerName);
+    const mediaType: 'image' | 'video' | 'audio' | 'document' = isImg
+      ? 'image'
+      : isAud
+        ? 'audio'
+        : isVid
+          ? 'video'
+          : 'document';
+
+    const fallbackExt = isImg ? 'png' : isVid ? 'mp4' : isAud ? 'ogg' : 'pdf';
+    const safeName = sanitizeChatDownloadFilename(
+      file.name || `${mediaType === 'image' ? 'print' : 'arquivo'}_${Date.now()}.${fallbackExt}`,
+      `arquivo_${Date.now()}.${fallbackExt}`
+    );
+
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = String(reader.result || '');
+      if (!dataUrl) {
+        toast.error('Não foi possível ler o arquivo selecionado.');
+        return;
+      }
+      const initialCaption = messageInput.trim();
+      if (initialCaption) setMessageInput('');
+      setPendingAttachment({
+        fileName: safeName,
+        fileSize: file.size || 0,
+        mimeType: mime || 'application/octet-stream',
+        mediaType,
+        dataUrl,
+        caption: initialCaption,
+      });
+    };
+    reader.onerror = () => {
+      toast.error('Erro ao ler o arquivo para envio.');
+    };
+    reader.readAsDataURL(file);
+  };
+
   const handleFileAttachmentUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file || !selectedConversation) return;
     e.target.value = '';
+    stageAttachmentFile(file);
+  };
 
-    const isImg = file.type.startsWith('image/');
-    const isAud = file.type.startsWith('audio/');
-    const isVid = file.type.startsWith('video/');
-    const mediaType = isImg ? 'image' : isAud ? 'audio' : isVid ? 'video' : 'document';
-    const labelText = messageInput.trim() || (isImg ? '[Imagem]' : isAud ? '[Áudio]' : isVid ? '[Vídeo]' : file.name);
-    if (messageInput.trim()) setMessageInput('');
+  const handleComposerPaste = (e: React.ClipboardEvent<HTMLElement>) => {
+    if (!selectedConversation || otherUserViewing) return;
+    const clipboard = e.clipboardData;
+    if (!clipboard) return;
+    const items = Array.from(clipboard.items || []);
+    const fileItem = items.find((item) => item.kind === 'file');
+    const pastedFile = fileItem?.getAsFile() || clipboard.files?.[0];
+    if (pastedFile) {
+      e.preventDefault();
+      const normalizedFile =
+        pastedFile.name && pastedFile.name !== 'image.png'
+          ? pastedFile
+          : new File(
+              [pastedFile],
+              `print_${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}.${
+                pastedFile.type === 'image/jpeg' ? 'jpg' : 'png'
+              }`,
+              { type: pastedFile.type || 'image/png' }
+            );
+      stageAttachmentFile(normalizedFile);
+    }
+  };
 
+  const handleSendPendingAttachment = async () => {
+    if (!pendingAttachment || !selectedConversation) return;
+    const attachment = pendingAttachment;
     const convId = selectedConversation.id;
-    const reader = new FileReader();
-    reader.onload = async () => {
-      const dataUrl = String(reader.result || '');
-      if (!dataUrl) return;
+    const cleanCaption = attachment.caption.trim();
+    const contentText =
+      attachment.mediaType === 'document'
+        ? cleanCaption
+          ? `${attachment.fileName}\n${cleanCaption}`
+          : attachment.fileName
+        : cleanCaption ||
+          (attachment.mediaType === 'image'
+            ? '[Imagem]'
+            : attachment.mediaType === 'audio'
+              ? '[Áudio]'
+              : '[Vídeo]');
 
-      const tempMsg = {
-        id: `temp_media_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-        conversation_id: convId,
-        sender_type: 'USER',
-        content: labelText,
-        type: mediaType,
-        media_type: mediaType,
-        mediaUrl: dataUrl,
-        media_url: dataUrl,
-        is_private: isPrivateNote,
-        localStatus: 'sending',
-        created_at: new Date().toISOString()
-      };
+    setPendingAttachment(null);
 
-      upsertPendingLocalMessage(convId, tempMsg);
-      setMessages(prev => [...prev, tempMsg]);
-      await dispatchChatSendRequest(tempMsg);
+    const tempMsg = {
+      id: `temp_media_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      conversation_id: convId,
+      sender_type: 'USER',
+      content: contentText,
+      type: attachment.mediaType,
+      media_type: attachment.mediaType,
+      mediaUrl: attachment.dataUrl,
+      media_url: attachment.dataUrl,
+      fileName: attachment.fileName,
+      file_name: attachment.fileName,
+      fileSize: attachment.fileSize,
+      is_private: isPrivateNote,
+      localStatus: 'sending',
+      created_at: new Date().toISOString()
     };
-    reader.readAsDataURL(file);
+
+    upsertPendingLocalMessage(convId, tempMsg);
+    setMessages(prev => [...prev, tempMsg]);
+    await dispatchChatSendRequest(tempMsg);
   };
 
   const fetchCustomerContext = async (targetConv: any = selectedConversation, opts: { background?: boolean } = {}) => {
@@ -6338,8 +6684,46 @@ export const ChatCentral = ({
                   </div>
                 )}
 
-                {/* Messages Container: Sem rolagem horizontal, fundo com padrão sutil do WhatsApp Web */}
-                <div className="relative flex-1 min-h-0 flex flex-col overflow-hidden">
+                {/* Messages Container: Sem rolagem horizontal, fundo com padrão sutil do WhatsApp Web + Drag & Drop */}
+                <div
+                  className="relative flex-1 min-h-0 flex flex-col overflow-hidden"
+                  onDragOver={(e) => {
+                    if (!selectedIsAssignedToMe || otherUserViewing) return;
+                    if (Array.from(e.dataTransfer?.types || []).includes('Files')) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      if (!isDragOverChat) setIsDragOverChat(true);
+                    }
+                  }}
+                  onDragLeave={(e) => {
+                    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                      setIsDragOverChat(false);
+                    }
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setIsDragOverChat(false);
+                    if (!selectedIsAssignedToMe || otherUserViewing) return;
+                    const droppedFile = e.dataTransfer?.files?.[0];
+                    if (droppedFile) {
+                      stageAttachmentFile(droppedFile);
+                    }
+                  }}
+                >
+                {isDragOverChat && selectedIsAssignedToMe && !otherUserViewing && (
+                  <div className="absolute inset-0 z-40 bg-emerald-600/20 backdrop-blur-[2px] border-2 border-dashed border-[#00a884] rounded-lg m-2 flex flex-col items-center justify-center pointer-events-none">
+                    <div className="bg-white/95 dark:bg-[#202c33]/95 px-6 py-4 rounded-2xl shadow-xl border border-emerald-200 dark:border-[#00a884]/40 flex flex-col items-center gap-2 text-center">
+                      <Upload className="w-8 h-8 text-[#00a884]" />
+                      <p className="text-sm font-black text-gray-900 dark:text-white">
+                        Solte o arquivo aqui para anexar
+                      </p>
+                      <p className="text-xs text-gray-500 dark:text-[#aebac1]">
+                        Imagens, PDF, DOC, XLS, XML, TXT ou vídeos (até 15 MB)
+                      </p>
+                    </div>
+                  </div>
+                )}
                 <div
                   ref={messagesContainerRef}
                   onScroll={handleMessagesScroll}
@@ -6486,6 +6870,11 @@ export const ChatCentral = ({
                       ''
                     ).toLowerCase();
 
+                    const isSticker =
+                      !deleted &&
+                      (msgType === 'sticker' ||
+                        (!rawUrl?.startsWith('data:video') && msg.content === '[Figurinha]'));
+
                     const isImage =
                       !deleted &&
                       (msgType === 'image' ||
@@ -6493,7 +6882,7 @@ export const ChatCentral = ({
                         (rawUrl &&
                           (rawUrl.startsWith('data:image') ||
                             /\.(jpg|jpeg|png|webp|gif|bmp|svg)($|\?)/i.test(rawUrl))) ||
-                        (!msgType && msg.content === '[Imagem]'));
+                        (!msgType && (msg.content === '[Imagem]' || msg.content === '[Figurinha]')));
 
                     const isAudio =
                       !deleted &&
@@ -6514,7 +6903,7 @@ export const ChatCentral = ({
                       !deleted &&
                       (msgType === 'document' ||
                         (rawUrl &&
-                          /\.(pdf|doc|docx|xls|xlsx|txt)($|\?)/i.test(rawUrl)) ||
+                          /\.(pdf|doc|docx|xls|xlsx|xml|csv|txt)($|\?)/i.test(rawUrl)) ||
                         (!msgType && msg.content === '[Documento]'));
 
                     const renderLoadMediaCard = (fallbackLabel: string, kindIcon: React.ReactNode) => (
@@ -6700,10 +7089,14 @@ export const ChatCentral = ({
                                 {quotedPreviewUrl && (
                                   <button
                                     type="button"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      setSelectedImagePreview(quotedPreviewUrl);
-                                    }}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setSelectedImagePreview({
+                                          url: quotedPreviewUrl,
+                                          fileName: quotedData.isStatus ? 'Status do WhatsApp' : 'Miniatura citada',
+                                          msg,
+                                        });
+                                      }}
                                     title="Clique para ampliar a imagem"
                                     className="shrink-0 w-14 h-14 rounded overflow-hidden border border-black/10 bg-black/5 cursor-pointer hover:opacity-90 transition-opacity focus:outline-none"
                                   >
@@ -6741,12 +7134,30 @@ export const ChatCentral = ({
                               <div className="my-1">
                                 <img
                                   src={mediaUrl}
-                                  alt="Imagem da Conversa"
-                                  className="max-w-full sm:max-w-xs max-h-72 rounded-md cursor-pointer object-cover hover:opacity-95 transition-opacity border border-black/10 shadow-xs"
-                                  onClick={() => setSelectedImagePreview(mediaUrl)}
+                                  alt={isSticker ? 'Figurinha' : 'Imagem da Conversa'}
+                                  className={
+                                    isSticker
+                                      ? 'w-32 h-32 sm:w-36 sm:h-36 object-contain cursor-pointer select-none hover:scale-105 transition-transform'
+                                      : 'max-w-full sm:max-w-xs max-h-72 rounded-md cursor-pointer object-cover hover:opacity-95 transition-opacity border border-black/10 shadow-xs'
+                                  }
+                                  onClick={() =>
+                                    setSelectedImagePreview({
+                                      url: mediaUrl,
+                                      fileName: sanitizeChatDownloadFilename(
+                                        msg.fileName || msg.file_name || (isSticker ? 'figurinha.webp' : 'imagem.jpg'),
+                                        isSticker ? 'figurinha.webp' : 'imagem.jpg'
+                                      ),
+                                      msg,
+                                    })
+                                  }
                                   onError={() => {
                                     if (msgIdStr && !loadedOnDemandUrl) {
-                                      setFailedMediaIds((prev) => ({ ...prev, [msgIdStr]: true }));
+                                      if (!autoRetriedMediaIdsRef.current.has(msgIdStr) && !isTempClientMessage(msg)) {
+                                        autoRetriedMediaIdsRef.current.add(msgIdStr);
+                                        void handleLoadOnDemandMedia(msg);
+                                      } else {
+                                        setFailedMediaIds((prev) => ({ ...prev, [msgIdStr]: true }));
+                                      }
                                     }
                                   }}
                                 />
@@ -6758,21 +7169,32 @@ export const ChatCentral = ({
                               </div>
                             ) : (
                               renderLoadMediaCard(
-                                '[Imagem Recebida]',
+                                isSticker ? '[Figurinha]' : '[Imagem Recebida]',
                                 <ImageIcon className="w-4 h-4 text-[#00a884] shrink-0" />
                               )
                             )
                           ) : isAudio ? (
                             mediaUrl ? (
                               <div className="my-1">
-                                <audio
-                                  controls
+                                <ChatAudioPlayer
                                   src={mediaUrl}
-                                  className="my-1 max-w-full rounded-lg"
-                                  preload="metadata"
+                                  isDarkTheme={isDarkTheme}
+                                  isDownloading={Boolean(downloadingMediaIds[msgIdStr || mediaUrl])}
+                                  onDownload={() =>
+                                    void handleDownloadChatMedia(
+                                      msg,
+                                      mediaUrl,
+                                      sanitizeChatDownloadFilename(msg.fileName || msg.file_name, 'audio.ogg')
+                                    )
+                                  }
                                   onError={() => {
                                     if (msgIdStr && !loadedOnDemandUrl) {
-                                      setFailedMediaIds((prev) => ({ ...prev, [msgIdStr]: true }));
+                                      if (!autoRetriedMediaIdsRef.current.has(msgIdStr) && !isTempClientMessage(msg)) {
+                                        autoRetriedMediaIdsRef.current.add(msgIdStr);
+                                        void handleLoadOnDemandMedia(msg);
+                                      } else {
+                                        setFailedMediaIds((prev) => ({ ...prev, [msgIdStr]: true }));
+                                      }
                                     }
                                   }}
                                 />
@@ -6790,7 +7212,7 @@ export const ChatCentral = ({
                             )
                           ) : isVideo ? (
                             mediaUrl ? (
-                              <div className="my-1">
+                              <div className="my-1 space-y-1.5">
                                 <video
                                   controls
                                   preload="metadata"
@@ -6798,12 +7220,41 @@ export const ChatCentral = ({
                                   className="max-w-full sm:max-w-xs max-h-72 rounded-lg my-1 shadow-sm"
                                   onError={() => {
                                     if (msgIdStr && !loadedOnDemandUrl) {
-                                      setFailedMediaIds((prev) => ({ ...prev, [msgIdStr]: true }));
+                                      if (!autoRetriedMediaIdsRef.current.has(msgIdStr) && !isTempClientMessage(msg)) {
+                                        autoRetriedMediaIdsRef.current.add(msgIdStr);
+                                        void handleLoadOnDemandMedia(msg);
+                                      } else {
+                                        setFailedMediaIds((prev) => ({ ...prev, [msgIdStr]: true }));
+                                      }
                                     }
                                   }}
                                 />
+                                <div className="flex items-center justify-end">
+                                  <button
+                                    type="button"
+                                    disabled={Boolean(downloadingMediaIds[msgIdStr || mediaUrl])}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void handleDownloadChatMedia(
+                                        msg,
+                                        mediaUrl,
+                                        sanitizeChatDownloadFilename(msg.fileName || msg.file_name, 'video.mp4')
+                                      );
+                                    }}
+                                    className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-bold transition-colors cursor-pointer disabled:opacity-60 ${
+                                      isDarkTheme
+                                        ? 'bg-black/25 text-[#aebac1] hover:text-white'
+                                        : 'bg-black/[0.06] text-gray-700 hover:bg-black/10'
+                                    }`}
+                                  >
+                                    <Download className="w-3 h-3" />
+                                    <span>
+                                      {downloadingMediaIds[msgIdStr || mediaUrl] ? 'Baixando...' : 'Baixar vídeo'}
+                                    </span>
+                                  </button>
+                                </div>
                                 {displayTextContent && displayTextContent !== '[Vídeo]' && displayTextContent !== '[Video]' && (
-                                  <p className="text-[13.5px] leading-snug mt-1.5 whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
+                                  <p className="text-[13.5px] leading-snug mt-1 whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
                                     {renderWhatsAppFormattedText(displayTextContent)}
                                   </p>
                                 )}
@@ -6815,34 +7266,102 @@ export const ChatCentral = ({
                               )
                             )
                           ) : isDocument ? (
-                            mediaUrl ? (
-                              <div className="my-1">
-                                <a
-                                  href={mediaUrl}
-                                  target="_blank"
-                                  rel="noreferrer"
-                                  download={
-                                    msg.content && msg.content !== '[Documento]'
-                                      ? msg.content
-                                      : undefined
-                                  }
-                                  className="flex items-center gap-2 p-2 bg-emerald-50 text-emerald-800 rounded-lg hover:bg-emerald-100 transition-colors text-xs font-bold border border-emerald-200"
-                                >
-                                  <FileText className="w-4 h-4 text-emerald-600 shrink-0" />
-                                  <span className="truncate">
-                                    {msg.content && msg.content !== '[Documento]'
-                                      ? msg.content
-                                      : 'Visualizar / Baixar Documento'}
-                                  </span>
-                                  <Download className="w-3.5 h-3.5 ml-auto shrink-0" />
-                                </a>
-                              </div>
-                            ) : (
-                              renderLoadMediaCard(
-                                '[Documento]',
-                                <FileText className="w-4 h-4 text-[#00a884] shrink-0" />
-                              )
-                            )
+                            (() => {
+                              const docMeta = parseChatDocumentDisplay(
+                                displayTextContent,
+                                msg.fileName || msg.file_name
+                              );
+                              const docSizeLabel = formatChatFileSize(msg.fileSize || msg.file_size);
+                              const downloadKey = String(msgIdStr || mediaUrl || 'doc');
+                              const previewKey = `preview_${downloadKey}`;
+                              const isDownloadingDoc = Boolean(downloadingMediaIds[downloadKey]);
+                              const isPreviewingDoc = Boolean(downloadingMediaIds[previewKey]);
+                              const hasDocSource = Boolean(mediaUrl || (msgIdStr && !isTempClientMessage(msg)));
+
+                              return hasDocSource ? (
+                                <div className="my-1 space-y-1.5">
+                                  <div
+                                    className={`rounded-lg border p-2.5 space-y-2 ${
+                                      isDarkTheme
+                                        ? 'bg-black/25 border-white/10 text-[#e9edef]'
+                                        : 'bg-emerald-50/90 border-emerald-200 text-emerald-950'
+                                    }`}
+                                  >
+                                    <div className="flex items-center gap-2.5 min-w-0">
+                                      <div
+                                        className={`w-9 h-9 rounded-lg flex flex-col items-center justify-center shrink-0 font-black text-[9px] tracking-tight ${
+                                          docMeta.isPdf
+                                            ? 'bg-red-500/15 text-red-600 dark:text-red-400 border border-red-500/25'
+                                            : 'bg-emerald-600/15 text-emerald-700 dark:text-emerald-300 border border-emerald-600/25'
+                                        }`}
+                                      >
+                                        <FileText className="w-3.5 h-3.5 mb-0.5" />
+                                        <span>{docMeta.ext.slice(0, 4)}</span>
+                                      </div>
+                                      <div className="min-w-0 flex-1">
+                                        <p className="text-xs font-bold leading-snug truncate" title={docMeta.fileName}>
+                                          {docMeta.fileName}
+                                        </p>
+                                        <p
+                                          className={`text-[10.5px] leading-tight ${
+                                            isDarkTheme ? 'text-[#8696a0]' : 'text-emerald-800/75'
+                                          }`}
+                                        >
+                                          {docMeta.ext}
+                                          {docSizeLabel ? ` • ${docSizeLabel}` : ''}
+                                        </p>
+                                      </div>
+                                    </div>
+                                    <div className="flex items-center gap-1.5 flex-wrap">
+                                      {docMeta.isPdf && (
+                                        <button
+                                          type="button"
+                                          disabled={isPreviewingDoc || isDownloadingDoc}
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            void handlePreviewChatPdf(msg, mediaUrl, docMeta.fileName);
+                                          }}
+                                          className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-bold border transition-colors cursor-pointer disabled:opacity-60 ${
+                                            isDarkTheme
+                                              ? 'bg-[#202c33] border-white/15 text-[#e9edef] hover:bg-[#2a3942]'
+                                              : 'bg-white border-emerald-300 text-emerald-800 hover:bg-emerald-100'
+                                          }`}
+                                        >
+                                          <Eye className="w-3.5 h-3.5" />
+                                          <span>{isPreviewingDoc ? 'Abrindo...' : 'Visualizar'}</span>
+                                        </button>
+                                      )}
+                                      <button
+                                        type="button"
+                                        disabled={isDownloadingDoc || isPreviewingDoc}
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          void handleDownloadChatMedia(msg, mediaUrl, docMeta.fileName);
+                                        }}
+                                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-bold transition-colors cursor-pointer disabled:opacity-60 ${
+                                          isDarkTheme
+                                            ? 'bg-[#00a884] text-[#111b21] hover:bg-[#06cf9c]'
+                                            : 'bg-emerald-600 text-white hover:bg-emerald-700'
+                                        }`}
+                                      >
+                                        <Download className="w-3.5 h-3.5" />
+                                        <span>{isDownloadingDoc ? 'Baixando...' : 'Baixar'}</span>
+                                      </button>
+                                    </div>
+                                  </div>
+                                  {docMeta.caption && (
+                                    <p className="text-[13.5px] leading-snug whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
+                                      {renderWhatsAppFormattedText(docMeta.caption)}
+                                    </p>
+                                  )}
+                                </div>
+                              ) : (
+                                renderLoadMediaCard(
+                                  docMeta.fileName || '[Documento]',
+                                  <FileText className="w-4 h-4 text-[#00a884] shrink-0" />
+                                )
+                              );
+                            })()
                           ) : locationDisplay ? (
                             <div
                               className={`my-0.5 rounded-lg border p-2.5 space-y-1.5 ${
@@ -6920,15 +7439,39 @@ export const ChatCentral = ({
                                       <p className="text-[13px] font-bold leading-tight truncate">
                                         {entry.name}
                                       </p>
-                                      {entry.phone && (
-                                        <p
-                                          className={`text-[12px] leading-tight truncate ${
-                                            isDarkTheme ? 'text-[#aebac1]' : 'text-gray-600'
-                                          }`}
-                                        >
-                                          {entry.phone}
-                                        </p>
-                                      )}
+                                      {entry.phone && (() => {
+                                        const cleanTel = String(entry.phone).replace(/[^\d+]/g, '');
+                                        return (
+                                          <div className="flex items-center gap-1.5 mt-0.5 flex-wrap">
+                                            <a
+                                              href={`tel:${cleanTel || entry.phone}`}
+                                              onClick={(e) => e.stopPropagation()}
+                                              className={`inline-flex items-center gap-1 text-[12px] font-semibold leading-tight hover:underline ${
+                                                isDarkTheme ? 'text-[#53bdeb]' : 'text-emerald-700'
+                                              }`}
+                                            >
+                                              <Phone className="w-3 h-3 shrink-0" />
+                                              <span>{entry.phone}</span>
+                                            </a>
+                                            <button
+                                              type="button"
+                                              onClick={(e) => {
+                                                e.stopPropagation();
+                                                navigator.clipboard?.writeText(String(entry.phone)).then(
+                                                  () => toast.success('Telefone copiado!'),
+                                                  () => toast.error('Não foi possível copiar o telefone.')
+                                                );
+                                              }}
+                                              title="Copiar número"
+                                              className={`p-0.5 rounded hover:bg-black/10 transition-colors cursor-pointer ${
+                                                isDarkTheme ? 'text-[#8696a0] hover:text-white' : 'text-gray-500 hover:text-gray-800'
+                                              }`}
+                                            >
+                                              <Copy className="w-3 h-3" />
+                                            </button>
+                                          </div>
+                                        );
+                                      })()}
                                     </div>
                                   </div>
                                 ))}
@@ -7311,7 +7854,91 @@ export const ChatCentral = ({
                       />
                     </div>
 
-                    <div className="flex items-end gap-2">
+                    {/* Pré-visualização de anexo pendente (Arquivo, Print Ctrl+V ou Drag & Drop) com legenda */}
+                    {pendingAttachment && (
+                      <div
+                        className={`mb-2 p-2.5 rounded-xl border flex flex-col sm:flex-row sm:items-center gap-3 animate-in fade-in slide-in-from-bottom-2 duration-150 ${
+                          isDarkTheme
+                            ? 'bg-[#182229] border-[#00a884]/50 text-[#e9edef]'
+                            : 'bg-white border-emerald-200 text-gray-900 shadow-xs'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0 shrink-0">
+                          {pendingAttachment.mediaType === 'image' ? (
+                            <img
+                              src={pendingAttachment.dataUrl}
+                              alt={pendingAttachment.fileName}
+                              className="w-14 h-14 rounded-lg object-cover border border-black/10 shrink-0"
+                            />
+                          ) : pendingAttachment.mediaType === 'video' ? (
+                            <video
+                              src={pendingAttachment.dataUrl}
+                              className="w-14 h-14 rounded-lg object-cover border border-black/10 shrink-0"
+                            />
+                          ) : (
+                            <div className="w-12 h-12 rounded-lg bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30 flex items-center justify-center shrink-0">
+                              <FileText className="w-6 h-6" />
+                            </div>
+                          )}
+                          <div className="min-w-0 max-w-[200px]">
+                            <p className="text-xs font-bold truncate" title={pendingAttachment.fileName}>
+                              {pendingAttachment.fileName}
+                            </p>
+                            <p className="text-[11px] opacity-70">
+                              {formatChatFileSize(pendingAttachment.fileSize) || pendingAttachment.mediaType.toUpperCase()}
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="flex-1 flex items-center gap-2 min-w-0">
+                          <input
+                            type="text"
+                            value={pendingAttachment.caption}
+                            onChange={(e) =>
+                              setPendingAttachment((prev) =>
+                                prev ? { ...prev, caption: e.target.value } : null
+                              )
+                            }
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' && !e.shiftKey) {
+                                e.preventDefault();
+                                void handleSendPendingAttachment();
+                              } else if (e.key === 'Escape') {
+                                setPendingAttachment(null);
+                              }
+                            }}
+                            placeholder="Adicionar legenda (opcional)..."
+                            className={`flex-1 min-w-0 px-3 py-1.5 rounded-lg border text-xs outline-none ${
+                              isDarkTheme
+                                ? 'bg-[#2a3942] border-[#3b4a54] text-[#e9edef] placeholder-[#8696a0]'
+                                : 'bg-gray-50 border-gray-200 text-gray-800 placeholder-gray-500 focus:border-emerald-400'
+                            }`}
+                          />
+                          <button
+                            type="button"
+                            onClick={() => void handleSendPendingAttachment()}
+                            disabled={!!otherUserViewing}
+                            className="px-3 py-1.5 rounded-lg text-xs font-bold bg-[#00a884] hover:bg-[#008f6f] text-white transition-colors shrink-0 cursor-pointer disabled:opacity-50"
+                          >
+                            Enviar
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setPendingAttachment(null)}
+                            title="Cancelar anexo"
+                            className={`p-1.5 rounded-lg transition-colors shrink-0 cursor-pointer ${
+                              isDarkTheme
+                                ? 'text-[#8696a0] hover:bg-[#2a3942] hover:text-white'
+                                : 'text-gray-400 hover:bg-gray-100 hover:text-gray-700'
+                            }`}
+                          >
+                            <X className="w-4 h-4" />
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="flex items-end gap-2" onPaste={handleComposerPaste}>
                       <div
                         className={`flex-1 rounded-xl border flex items-end px-1.5 py-1 relative ${
                           isPrivateNote
@@ -7416,14 +8043,14 @@ export const ChatCentral = ({
                         <input
                           ref={fileInputRef}
                           type="file"
-                          accept="image/*,audio/*,video/*,.pdf,.doc,.docx,.xls,.xlsx,.txt"
+                          accept="image/*,audio/*,video/*,.pdf,.doc,.docx,.xls,.xlsx,.xml,.txt"
                           className="hidden"
                           onChange={handleFileAttachmentUpload}
                         />
                         <button
                           type="button"
                           onClick={() => fileInputRef.current?.click()}
-                          title="Anexar imagem, áudio ou documento"
+                          title="Anexar imagem, PDF, documento, áudio ou vídeo (ou cole print com Ctrl+V)"
                           className={`p-1.5 rounded-lg transition-colors cursor-pointer ${
                             isDarkTheme
                               ? 'text-[#8696a0] hover:text-[#e9edef]'
@@ -7436,12 +8063,13 @@ export const ChatCentral = ({
                           ref={messageTextareaRef}
                           value={messageInput}
                           onChange={handleMessageInputChange}
+                          onPaste={handleComposerPaste}
                           placeholder={
                             otherUserViewing
                               ? `Aguarde, ${otherUserViewing} está digitando...`
                               : isPrivateNote
                                 ? 'Digite uma nota interna...'
-                                : "Digite uma mensagem ou '/' para respostas rápidas"
+                                : "Digite uma mensagem, '/' para atalhos ou Ctrl+V para colar print"
                           }
                           disabled={!!otherUserViewing}
                           className={`flex-1 max-h-28 px-2 py-1.5 outline-none resize-none text-sm bg-transparent ${
@@ -7457,9 +8085,9 @@ export const ChatCentral = ({
                       <button
                         type="button"
                         onClick={handleSendMessage}
-                        disabled={!messageInput.trim() || !!otherUserViewing}
+                        disabled={(!messageInput.trim() && !pendingAttachment) || !!otherUserViewing}
                         className={`w-10 h-10 rounded-full flex items-center justify-center transition-all shadow-sm shrink-0 cursor-pointer ${
-                          messageInput.trim() && !otherUserViewing
+                          (messageInput.trim() || pendingAttachment) && !otherUserViewing
                             ? isPrivateNote
                               ? 'bg-amber-500 hover:bg-amber-600 text-white'
                               : 'bg-[#00a884] hover:bg-[#008f6f] text-white'
@@ -7684,7 +8312,9 @@ export const ChatCentral = ({
                   onSendPriceText={handleSendCatalogPriceText}
                   onAddToCart={handleAddProductToChatCart}
                   onUpdateCartQty={handleUpdateChatCartQty}
-                  onImagePreview={(url) => setSelectedImagePreview(url)}
+                  onImagePreview={(url) =>
+                    setSelectedImagePreview({ url, fileName: 'produto.jpg' })
+                  }
                   onGoToOrderTab={() => {
                     setSidebarTab('pedido');
                     setIsRightPanelOpen(true);
@@ -8124,28 +8754,37 @@ export const ChatCentral = ({
         </div>
       )}
 
-      {/* Modal de Pré-visualização de Imagem / Lightbox */}
-      {selectedImagePreview && (
-        <div 
-          className="fixed inset-0 z-50 bg-black/85 flex items-center justify-center p-4 backdrop-blur-xs animate-in fade-in duration-150"
-          onClick={() => setSelectedImagePreview(null)}
-        >
-          <div className="relative max-w-4xl max-h-[90vh] flex flex-col items-center" onClick={(e) => e.stopPropagation()}>
-            <button 
-              onClick={() => setSelectedImagePreview(null)}
-              className="absolute -top-10 right-0 text-white hover:text-gray-300 p-2 rounded-full bg-black/60 transition-colors shadow-lg cursor-pointer"
-              title="Fechar"
-            >
-              <X className="w-6 h-6" />
-            </button>
-            <img 
-              src={selectedImagePreview} 
-              alt="Visualização da Imagem" 
-              className="max-w-full max-h-[85vh] object-contain rounded-xl shadow-2xl border border-white/20" 
-            />
-          </div>
-        </div>
-      )}
+      {/* Modal de Pré-visualização de Imagem / Lightbox (Zoom, Rotação 90° e Download) */}
+      <ChatImageLightbox
+        image={selectedImagePreview}
+        onClose={() => setSelectedImagePreview(null)}
+        isDownloading={Boolean(
+          selectedImagePreview &&
+            downloadingMediaIds[String(selectedImagePreview.msg?.id || selectedImagePreview.url)]
+        )}
+        onDownload={(img) => {
+          void handleDownloadChatMedia(img.msg, img.url, img.fileName);
+        }}
+      />
+
+      {/* Modal de Visualização Autenticada de PDF */}
+      <ChatPdfPreviewModal
+        pdf={pdfPreviewModal}
+        onClose={closePdfPreviewModal}
+        isDownloading={Boolean(
+          pdfPreviewModal &&
+            downloadingMediaIds[String(pdfPreviewModal.msg?.id || pdfPreviewModal.blobUrl)]
+        )}
+        onDownload={() => {
+          if (pdfPreviewModal) {
+            void handleDownloadChatMedia(
+              pdfPreviewModal.msg,
+              pdfPreviewModal.blobUrl,
+              pdfPreviewModal.fileName
+            );
+          }
+        }}
+      />
       {/* Modal / Bottom Sheet Global de Motivo de Encerramento (Desktop + Mobile) */}
       {finalizeModalConversation && (
         <div

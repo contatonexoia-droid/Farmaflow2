@@ -2279,7 +2279,7 @@ class ChatStore {
     explicitInstanceName?: string,
     skipWhatsAppDispatch = false,
     assignedUserId?: string,
-    options?: { strictDelivery?: boolean; remoteId?: string | null; senderId?: string | null }
+    options?: { strictDelivery?: boolean; remoteId?: string | null; senderId?: string | null; fileName?: string | null }
   ): Promise<{ message: ChatMessage; conversation: ChatConversation; deduplicated?: boolean }> {
     const now = new Date().toISOString();
     const tempUuid = crypto.randomUUID();
@@ -2385,6 +2385,31 @@ class ChatStore {
             throw err;
           }
         } else {
+          const cleanContent = String(content || "").trim();
+          const explicitFileName = options?.fileName ? String(options.fileName).trim() : "";
+          const contentLines = cleanContent ? cleanContent.split(/\r?\n/) : [];
+          const firstLine = (contentLines[0] || "").trim();
+          const inferredDocFileName =
+            resolvedType === "document" && !explicitFileName && /\.[a-z0-9]{2,6}$/i.test(firstLine)
+              ? firstLine
+              : "";
+          const resolvedFileName = explicitFileName || inferredDocFileName || undefined;
+
+          let mediaCaption = "";
+          if (cleanContent && !/^\[(imagem|foto|figurinha|[aá]udio|v[ií]deo|video|documento|arquivo)\]$/i.test(cleanContent)) {
+            if (resolvedType === "document" && resolvedFileName) {
+              if (cleanContent === resolvedFileName) {
+                mediaCaption = "";
+              } else if (firstLine === resolvedFileName && contentLines.length > 1) {
+                mediaCaption = contentLines.slice(1).join("\n").trim();
+              } else {
+                mediaCaption = cleanContent;
+              }
+            } else {
+              mediaCaption = cleanContent;
+            }
+          }
+
           const dispatchPromise =
             actualMediaUrl && (resolvedType === "image" || resolvedType === "audio" || resolvedType === "video" || resolvedType === "document")
               ? evolutionApiService.sendMediaMessage(
@@ -2392,7 +2417,8 @@ class ChatStore {
                   phoneToSend,
                   actualMediaUrl,
                   resolvedType as any,
-                  content && !content.startsWith("[") ? content : ""
+                  mediaCaption,
+                  resolvedFileName
                 )
               : evolutionApiService.sendTextMessage(targetInstance, phoneToSend, content, {
                   delay: 1000,

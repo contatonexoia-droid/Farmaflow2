@@ -6160,6 +6160,7 @@ async function verifyOperatorConversationAccess(params: {
   headerUserId?: string;
   headerUserRole?: string;
   deniedErrorMessage?: string;
+  allowTenantQueueMediaRead?: boolean;
 }): Promise<{ allowed: boolean; status?: number; error?: string; conversation?: any; context?: OperatorAccessContext }> {
   const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   const deniedMsg = params.deniedErrorMessage || "Permissão negada para enviar mensagens nesta conversa.";
@@ -6245,6 +6246,11 @@ async function verifyOperatorConversationAccess(params: {
     if (extracted) assignedValues.push(extracted);
   }
   if (assignedValues.some((val) => opIdsLower.has(val))) {
+    return { allowed: true, conversation: convData, context: ctx };
+  }
+
+  // Leitura/download de mídias na fila de espera ("Aguardando atendimento") da mesma loja, antes de clicar em "Assumir"
+  if (params.allowTenantQueueMediaRead && assignedValues.length === 0) {
     return { allowed: true, conversation: convData, context: ctx };
   }
 
@@ -28194,6 +28200,7 @@ const messageMediaBinaryCache = new Map<
     isDeleted: boolean;
     mediaType: string;
     mimeType?: string;
+    fileName?: string;
     buffer?: Buffer;
     externalUrl?: string;
     rawDataUri?: string;
@@ -28289,7 +28296,8 @@ async function markConversationReadInDb(conversationId: string): Promise<{ ok: b
 
 async function authorizeChatReadOrMessagesAccess(
   req: express.Request,
-  conversationId: string
+  conversationId: string,
+  options?: { allowTenantQueueMediaRead?: boolean; requireAuthIdentity?: boolean }
 ): Promise<{ allowed: boolean; status?: number; error?: string; convStoreId?: string }> {
   const requestedStoreId = String(
     req.query.tenantId ||
@@ -28342,16 +28350,27 @@ async function authorizeChatReadOrMessagesAccess(
 
   const convStoreId = String(convRow.store_id || convRow.tenant_id || requestedStoreId || "default").trim();
 
-  // Identifica Super Admin pelo token/email ou role
+  // Identifica Super Admin e valida token Bearer quando fornecido
   let bearerActorEmail = "";
+  let hasValidBearerUser = false;
   let isSuperAdminActor = rawRole === "super_admin" || rawRole === "superadmin";
   if (authHeader && authHeader.toLowerCase().startsWith("bearer ")) {
     const token = authHeader.slice(7).trim();
     if (token && token !== "undefined" && token !== "null") {
       try {
-        const { data: authUserData } = await supabaseAdmin.auth.getUser(token);
-        const u = authUserData?.user;
+        const cachedAuth = operatorAuthTokenCache.get(token);
+        let u: any = null;
+        if (cachedAuth && Date.now() - cachedAuth.ts < OPERATOR_AUTH_TOKEN_CACHE_TTL_MS) {
+          u = cachedAuth.user;
+        } else {
+          const { data: authUserData } = await supabaseAdmin.auth.getUser(token);
+          u = authUserData?.user || null;
+          if (u) {
+            operatorAuthTokenCache.set(token, { ts: Date.now(), user: u });
+          }
+        }
         if (u) {
+          hasValidBearerUser = true;
           bearerActorEmail = String(u.email || "").toLowerCase().trim();
           const metaRole = String(u.user_metadata?.role || "").toLowerCase().trim();
           if (
@@ -28368,9 +28387,31 @@ async function authorizeChatReadOrMessagesAccess(
           if (OPERATOR_SUPER_ADMIN_EMAILS.has(bearerActorEmail) || metaRole === "super_admin") {
             isSuperAdminActor = true;
           }
+        } else if (options?.requireAuthIdentity) {
+          return {
+            allowed: false,
+            status: 401,
+            error: "Sessão expirada ou token inválido. Faça login novamente para acessar esta mídia.",
+          };
         }
-      } catch (_) {}
+      } catch (_) {
+        if (options?.requireAuthIdentity) {
+          return {
+            allowed: false,
+            status: 401,
+            error: "Não foi possível validar sua sessão para acessar esta mídia.",
+          };
+        }
+      }
     }
+  }
+
+  if (options?.requireAuthIdentity && !hasValidBearerUser && !userId) {
+    return {
+      allowed: false,
+      status: 401,
+      error: "Autenticação obrigatória para visualizar ou baixar mídias do chat.",
+    };
   }
 
   const [opCtx, convStoreCandidates, requestedStoreCandidates] = await Promise.all([
@@ -28499,6 +28540,7 @@ async function authorizeChatReadOrMessagesAccess(
       headerUserId: req.headers["x-user-id"] as string | undefined,
       headerUserRole: req.headers["x-user-role"] as string | undefined,
       deniedErrorMessage: "Permissão negada para acessar esta conversa.",
+      allowTenantQueueMediaRead: options?.allowTenantQueueMediaRead,
     });
     if (!opCheck.allowed) {
       return {
@@ -28792,10 +28834,14 @@ app.get("/api/v1/chat/messages/:messageId/media", async (req, res) => {
     }
 
     const storeId = (req.query.tenantId as string) || (req.query.storeId as string) || (req.headers["x-tenant-id"] as string) || "default";
-    const userId = (req.query.userId as string) || (req.headers["x-user-id"] as string) || undefined;
-    const userRole = (req.query.role as string) || (req.headers["x-user-role"] as string) || undefined;
-    const authHeader = req.headers["authorization"] as string | undefined;
     const wantJson = req.query.format === "json";
+    const forceDownload =
+      String(req.query.download || "").trim() === "1" ||
+      String(req.query.download || "").trim().toLowerCase() === "true";
+    const forceInline =
+      String(req.query.inline || "").trim() === "1" ||
+      String(req.query.inline || "").trim().toLowerCase() === "true";
+    const MAX_ON_DEMAND_BYTES = 25 * 1024 * 1024; // 25 MB RAM safety cap
 
     const sanitizeSafeMediaMime = (rawMime: string | undefined, mediaType: string): string => {
       const cleaned = String(rawMime || "").trim();
@@ -28806,6 +28852,7 @@ app.get("/api/v1/chat/messages/:messageId/media", async (req, res) => {
         "image/svg+xml",
         "text/javascript",
         "application/javascript",
+        "application/json",
       ]);
       if (baseMime && !blockedMimes.has(baseMime)) {
         if (
@@ -28814,6 +28861,9 @@ app.get("/api/v1/chat/messages/:messageId/media", async (req, res) => {
           baseMime.startsWith("audio/") ||
           baseMime === "application/pdf" ||
           baseMime === "text/plain" ||
+          baseMime === "text/csv" ||
+          baseMime === "text/xml" ||
+          baseMime === "application/xml" ||
           baseMime === "application/msword" ||
           baseMime === "application/vnd.ms-excel" ||
           baseMime.startsWith("application/vnd.openxmlformats-officedocument.") ||
@@ -28830,6 +28880,127 @@ app.get("/api/v1/chat/messages/:messageId/media", async (req, res) => {
       return "application/octet-stream";
     };
 
+    const mimeToDefaultExtension = (mime: string, mediaType: string): string => {
+      const base = String(mime || "").split(";")[0].trim().toLowerCase();
+      const map: Record<string, string> = {
+        "application/pdf": "pdf",
+        "application/msword": "doc",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
+        "application/vnd.ms-excel": "xls",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
+        "application/xml": "xml",
+        "text/xml": "xml",
+        "text/plain": "txt",
+        "text/csv": "csv",
+        "image/jpeg": "jpg",
+        "image/jpg": "jpg",
+        "image/png": "png",
+        "image/webp": "webp",
+        "image/gif": "gif",
+        "video/mp4": "mp4",
+        "video/webm": "webm",
+        "audio/ogg": "ogg",
+        "audio/mpeg": "mp3",
+        "audio/mp4": "m4a",
+        "audio/wav": "wav",
+      };
+      if (map[base]) return map[base];
+      if (mediaType === "document") return "pdf";
+      if (mediaType === "video") return "mp4";
+      if (mediaType === "audio") return "ogg";
+      if (mediaType === "sticker") return "webp";
+      if (mediaType === "image") return "jpg";
+      return "bin";
+    };
+
+    const extractSafeFileName = (rawContent: string | undefined, contentType: string, mediaType: string): string => {
+      const firstLine = String(rawContent || "")
+        .split(/\r?\n/)[0]
+        .trim();
+      const isPlaceholder =
+        !firstLine ||
+        /^\[(documento|arquivo|pdf|imagem|foto|figurinha|[aá]udio|v[ií]deo|video)\]$/i.test(firstLine);
+
+      const ext = mimeToDefaultExtension(contentType, mediaType);
+      let baseName = isPlaceholder ? "" : firstLine;
+
+      // Remove caminhos, caracteres de controle e quebras de cabeçalho HTTP
+      baseName = baseName
+        .replace(/[/\\:*?"<>|\r\n\t\x00-\x1f]/g, "_")
+        .replace(/\.json$/i, "")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 140);
+
+      // Se o texto parecer uma legenda longa sem extensão de arquivo, usa nome padrão seguro
+      const looksLikeFileWithExt = /\.[a-z0-9]{2,6}$/i.test(baseName);
+      if (!baseName || (baseName.length > 60 && !looksLikeFileWithExt)) {
+        const prefix =
+          mediaType === "document"
+            ? "documento"
+            : mediaType === "video"
+              ? "video"
+              : mediaType === "audio"
+                ? "audio"
+                : mediaType === "sticker"
+                  ? "figurinha"
+                  : "imagem";
+        return `${prefix}_${messageId.slice(0, 8)}.${ext}`;
+      }
+
+      if (!looksLikeFileWithExt) {
+        return `${baseName}.${ext}`;
+      }
+      return baseName;
+    };
+
+    const buildContentDisposition = (disposition: "inline" | "attachment", fileName: string): string => {
+      const asciiFallback = fileName
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .replace(/[^\x20-\x7e]/g, "_")
+        .replace(/["\\;]/g, "_");
+      const encodedUtf8 = encodeURIComponent(fileName).replace(
+        /['()]/g,
+        (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`
+      );
+      return `${disposition}; filename="${asciiFallback || "arquivo"}"; filename*=UTF-8''${encodedUtf8}`;
+    };
+
+    const sendMediaBufferResponse = (buf: Buffer, rawMime: string | undefined, mediaType: string, rawFileName?: string) => {
+      const totalLength = buf.length;
+      const contentType = sanitizeSafeMediaMime(rawMime, mediaType);
+      const safeFileName = extractSafeFileName(rawFileName, contentType, mediaType);
+      const dispositionType: "inline" | "attachment" =
+        forceDownload || (mediaType === "document" && !forceInline) || contentType === "application/octet-stream"
+          ? "attachment"
+          : "inline";
+
+      res.setHeader("Content-Type", contentType);
+      res.setHeader("X-Content-Type-Options", "nosniff");
+      res.setHeader("Content-Disposition", buildContentDisposition(dispositionType, safeFileName));
+      res.setHeader("Access-Control-Expose-Headers", "Content-Disposition, Content-Type");
+      res.setHeader("Accept-Ranges", "bytes");
+      res.setHeader("Cache-Control", "private, max-age=3600");
+
+      const rangeHeader = req.headers.range;
+      if (rangeHeader && typeof rangeHeader === "string" && rangeHeader.startsWith("bytes=")) {
+        const parts = rangeHeader.replace(/bytes=/, "").split("-");
+        const start = parseInt(parts[0], 10);
+        const end = parts[1] ? parseInt(parts[1], 10) : totalLength - 1;
+        if (!isNaN(start) && !isNaN(end) && start >= 0 && end < totalLength && start <= end) {
+          const chunkSize = end - start + 1;
+          res.status(206);
+          res.setHeader("Content-Range", `bytes ${start}-${end}/${totalLength}`);
+          res.setHeader("Content-Length", String(chunkSize));
+          return res.end(buf.subarray(start, end + 1));
+        }
+      }
+
+      res.setHeader("Content-Length", String(totalLength));
+      return res.status(200).end(buf);
+    };
+
     const cached = messageMediaBinaryCache.get(messageId);
     const hasFreshCache = Boolean(
       cached &&
@@ -28844,7 +29015,7 @@ app.get("/api/v1/chat/messages/:messageId/media", async (req, res) => {
       let row: any = null;
       const { data, error } = await supabaseAdmin
         .from("chat_messages")
-        .select("id, conversation_id, media_url, media_type, remote_id, sender_type, is_deleted")
+        .select("id, conversation_id, content, media_url, media_type, remote_id, sender_type, is_deleted")
         .eq("id", messageId)
         .maybeSingle();
 
@@ -28853,7 +29024,7 @@ app.get("/api/v1/chat/messages/:messageId/media", async (req, res) => {
       } else {
         const { data: fallbackData } = await supabaseAdmin
           .from("chat_messages")
-          .select("id, conversation_id, media_url, media_type, remote_id, sender_type")
+          .select("id, conversation_id, content, media_url, media_type, remote_id, sender_type")
           .eq("id", messageId)
           .maybeSingle();
         if (fallbackData) {
@@ -28861,7 +29032,7 @@ app.get("/api/v1/chat/messages/:messageId/media", async (req, res) => {
         } else {
           const { data: legacyData } = await supabaseAdmin
             .from("chat_messages")
-            .select("id, conversation_id, media_url, media_type")
+            .select("id, conversation_id, content, media_url, media_type")
             .eq("id", messageId)
             .maybeSingle();
           row = legacyData || null;
@@ -28874,18 +29045,14 @@ app.get("/api/v1/chat/messages/:messageId/media", async (req, res) => {
 
       const conversationId = String(row.conversation_id || "").trim();
       if (conversationId) {
-        const accessCheck = await verifyOperatorConversationAccess({
-          storeId,
-          conversationId,
-          userId,
-          userRole,
-          authHeader,
-          headerUserId: req.headers["x-user-id"] as string,
-          headerUserRole: req.headers["x-user-role"] as string,
-          deniedErrorMessage: "Permissão negada para acessar mídia desta conversa.",
+        const accessCheck = await authorizeChatReadOrMessagesAccess(req, conversationId, {
+          allowTenantQueueMediaRead: true,
+          requireAuthIdentity: true,
         });
         if (!accessCheck.allowed) {
-          return res.status(accessCheck.status || 403).json({ error: accessCheck.error });
+          return res.status(accessCheck.status || 403).json({
+            error: accessCheck.error || "Permissão negada para acessar mídia desta conversa.",
+          });
         }
         accessAlreadyVerified = true;
       }
@@ -28893,6 +29060,7 @@ app.get("/api/v1/chat/messages/:messageId/media", async (req, res) => {
       const isDeleted = row.is_deleted === true;
       const rawMediaUrl = isDeleted ? "" : String(row.media_url || "").trim();
       const mediaType = String(row.media_type || "image").toLowerCase();
+      const rawRowFileName = typeof row.content === "string" ? row.content : undefined;
 
       let mimeType: string | undefined;
       let buffer: Buffer | undefined;
@@ -28988,7 +29156,6 @@ app.get("/api/v1/chat/messages/:messageId/media", async (req, res) => {
 
             if (evoMedia.ok && evoMedia.base64) {
               const decoded = Buffer.from(evoMedia.base64, "base64");
-              const MAX_ON_DEMAND_BYTES = 25 * 1024 * 1024; // 25 MB RAM safety cap
               if (decoded.length > 0 && decoded.length <= MAX_ON_DEMAND_BYTES) {
                 buffer = decoded;
                 mimeType = sanitizeSafeMediaMime(evoMedia.mimetype, mediaType);
@@ -29010,6 +29177,7 @@ app.get("/api/v1/chat/messages/:messageId/media", async (req, res) => {
         isDeleted,
         mediaType,
         mimeType,
+        fileName: rawRowFileName,
         buffer,
         externalUrl,
         rawDataUri: wantJson && rawMediaUrl.startsWith("data:") ? rawMediaUrl : undefined,
@@ -29027,18 +29195,14 @@ app.get("/api/v1/chat/messages/:messageId/media", async (req, res) => {
     }
 
     if (!accessAlreadyVerified && entry.conversationId) {
-      const accessCheck = await verifyOperatorConversationAccess({
-        storeId,
-        conversationId: entry.conversationId,
-        userId,
-        userRole,
-        authHeader,
-        headerUserId: req.headers["x-user-id"] as string,
-        headerUserRole: req.headers["x-user-role"] as string,
-        deniedErrorMessage: "Permissão negada para acessar mídia desta conversa.",
+      const accessCheck = await authorizeChatReadOrMessagesAccess(req, entry.conversationId, {
+        allowTenantQueueMediaRead: true,
+        requireAuthIdentity: true,
       });
       if (!accessCheck.allowed) {
-        return res.status(accessCheck.status || 403).json({ error: accessCheck.error });
+        return res.status(accessCheck.status || 403).json({
+          error: accessCheck.error || "Permissão negada para acessar mídia desta conversa.",
+        });
       }
     }
 
@@ -29055,6 +29219,7 @@ app.get("/api/v1/chat/messages/:messageId/media", async (req, res) => {
           id: messageId,
           has_media: true,
           media_type: entry.mediaType,
+          file_name: entry.fileName || null,
           media_url:
             entry.externalUrl ||
             (entry.buffer && entry.mimeType
@@ -29064,41 +29229,40 @@ app.get("/api/v1/chat/messages/:messageId/media", async (req, res) => {
       });
     }
 
-    if (entry.externalUrl) {
-      res.setHeader("Cache-Control", "private, max-age=3600");
-      return res.redirect(302, entry.externalUrl);
+    if (entry.externalUrl && !entry.buffer) {
+      const safeExternal = await isSafeExternalHttpsUrl(entry.externalUrl);
+      if (!safeExternal) {
+        return res.status(403).json({ error: "URL externa de mídia bloqueada por política de segurança." });
+      }
+      try {
+        const extRes = await fetch(entry.externalUrl, {
+          redirect: "manual",
+          signal: AbortSignal.timeout(15000),
+        });
+        if (!extRes.ok) {
+          return res.status(404).json({ error: "Arquivo de mídia indisponível no servidor de origem." });
+        }
+        const remoteMime = String(extRes.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
+        if (remoteMime === "text/html" || remoteMime === "application/json") {
+          return res.status(502).json({ error: "A origem retornou um formato inválido em vez do arquivo de mídia." });
+        }
+        const arrBuf = await extRes.arrayBuffer();
+        const extBuf = Buffer.from(arrBuf);
+        if (extBuf.length === 0 || extBuf.length > MAX_ON_DEMAND_BYTES) {
+          return res.status(413).json({ error: "Arquivo de mídia vazio ou excede o limite de 25 MB." });
+        }
+        return sendMediaBufferResponse(extBuf, remoteMime || entry.mimeType, entry.mediaType, entry.fileName);
+      } catch (extErr: any) {
+        console.warn(`[Chat API][/messages/:id/media] Erro ao fazer proxy seguro da mídia (${messageId}):`, extErr?.message || extErr);
+        return res.status(502).json({ error: "Falha ao baixar arquivo de mídia externo." });
+      }
     }
 
     if (entry.buffer) {
-      const totalLength = entry.buffer.length;
-      const contentType = sanitizeSafeMediaMime(entry.mimeType, entry.mediaType);
-      res.setHeader("Content-Type", contentType);
-      res.setHeader("X-Content-Type-Options", "nosniff");
-      if (contentType === "application/octet-stream") {
-        res.setHeader("Content-Disposition", "attachment");
-      }
-      res.setHeader("Accept-Ranges", "bytes");
-      res.setHeader("Cache-Control", "private, max-age=3600");
-
-      const rangeHeader = req.headers.range;
-      if (rangeHeader && typeof rangeHeader === "string" && rangeHeader.startsWith("bytes=")) {
-        const parts = rangeHeader.replace(/bytes=/, "").split("-");
-        const start = parseInt(parts[0], 10);
-        const end = parts[1] ? parseInt(parts[1], 10) : totalLength - 1;
-        if (!isNaN(start) && !isNaN(end) && start >= 0 && end < totalLength && start <= end) {
-          const chunkSize = end - start + 1;
-          res.status(206);
-          res.setHeader("Content-Range", `bytes ${start}-${end}/${totalLength}`);
-          res.setHeader("Content-Length", String(chunkSize));
-          return res.end(entry.buffer.subarray(start, end + 1));
-        }
-      }
-
-      res.setHeader("Content-Length", String(totalLength));
-      return res.status(200).end(entry.buffer);
+      return sendMediaBufferResponse(entry.buffer, entry.mimeType, entry.mediaType, entry.fileName);
     }
 
-    return res.status(404).end();
+    return res.status(404).json({ error: "Mídia não encontrada." });
   } catch (err: any) {
     console.error("[Chat API][ERROR /messages/:id/media]:", err?.message || err);
     if (!res.headersSent) {
@@ -29118,6 +29282,8 @@ app.post("/api/v1/chat/send", requireChatEnabled, async (req, res) => {
       mediaUrl,
       media_type,
       type,
+      fileName,
+      file_name,
       sender_type,
       userId,
       role,
@@ -29126,6 +29292,10 @@ app.post("/api/v1/chat/send", requireChatEnabled, async (req, res) => {
     const storeId = (req.headers["x-tenant-id"] as string) || (req.body.storeId as string) || (req.body.tenantId as string) || "default";
     const resolvedMediaUrl = media_url || mediaUrl || undefined;
     const resolvedMediaType = media_type || type || undefined;
+    const rawFileName = String(fileName || file_name || "").trim();
+    const resolvedFileName = rawFileName
+      ? rawFileName.replace(/[/\\:*?"<>|\r\n\t\x00-\x1f]/g, "_").trim().slice(0, 180)
+      : undefined;
 
     if (!conversation_id || (!content && !resolvedMediaUrl)) {
       return res.status(400).json({ success: false, error: "conversation_id e conteúdo são obrigatórios." });
@@ -29205,7 +29375,7 @@ app.post("/api/v1/chat/send", requireChatEnabled, async (req, res) => {
       resolvedInstance,
       false,
       senderUserId,
-      { strictDelivery: !is_private, senderId: senderUserId || null }
+      { strictDelivery: !is_private, senderId: senderUserId || null, fileName: resolvedFileName }
     );
 
     if (!is_private && sender_type !== "BOT" && sender_type !== "SYSTEM") {
