@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
-import { Search, Send, FileText, Image as ImageIcon, Paperclip, User, Users, Clock, ShoppingBag, ShoppingCart, CreditCard, MessageSquare, Lock, AlertCircle, RefreshCw, RotateCcw, Smartphone, ChevronLeft, ChevronDown, ChevronUp, Info, BarChart2, CheckCircle2, UserPlus, Inbox, MoreVertical, Kanban, LayoutList, Columns, QrCode, Pill, Sparkles, Calendar, X, Download, Smile, Trash2, BellRing, Copy, SlidersHorizontal, Sun, Moon, CheckCheck, MapPin, ExternalLink, Eye, Phone, Upload, Mic, Reply, Forward, Pencil, Plus, MessageSquarePlus } from 'lucide-react';
+import { Search, Send, FileText, Image as ImageIcon, Paperclip, Camera, User, Users, Clock, ShoppingBag, ShoppingCart, CreditCard, MessageSquare, Lock, AlertCircle, RefreshCw, RotateCcw, Smartphone, ChevronLeft, ChevronDown, ChevronUp, Info, BarChart2, CheckCircle2, UserPlus, Inbox, MoreVertical, Kanban, LayoutList, Columns, QrCode, Pill, Sparkles, Calendar, X, Download, Smile, Trash2, BellRing, Copy, SlidersHorizontal, Sun, Moon, CheckCheck, MapPin, ExternalLink, Eye, Phone, Upload, Mic, Reply, Forward, Pencil, Plus, MessageSquarePlus } from 'lucide-react';
 import { toast } from 'sonner';
 import { ChatTransferModal } from './ChatTransferModal';
 import { AiChatCopilot } from './AiChatCopilot';
@@ -33,6 +33,7 @@ import {
 } from './ChatPhase2Controls';
 import { supabase } from '../services/supabase';
 import { calculateItemDepletionForecast, isProductContinuousUse } from '../utils/pharmaContext';
+import { optimizeCameraPhotoForChat } from '../utils/chatImageCompress';
 import { getStoreSlug, getStoreUrl } from '../lib/store';
 
 // Helper to determine active tenant logic for demo
@@ -752,11 +753,15 @@ export const ChatCentral = ({
   const [pendingAttachment, setPendingAttachment] = useState<{
     fileName: string;
     fileSize: number;
+    originalFileSize?: number;
     mimeType: string;
     mediaType: 'image' | 'video' | 'audio' | 'document';
     dataUrl: string;
     caption: string;
+    fromCamera?: boolean;
   } | null>(null);
+  const [isProcessingPhoto, setIsProcessingPhoto] = useState(false);
+  const [isAttachMenuOpen, setIsAttachMenuOpen] = useState(false);
   const [isDragOverChat, setIsDragOverChat] = useState(false);
   const autoRetriedMediaIdsRef = useRef<Set<string>>(new Set());
   // Estados da Fase 2 (Áudio PTT, Responder/Citar, Nova Conversa, Encaminhar, Editar, Busca Interna, Emojis)
@@ -796,6 +801,9 @@ export const ChatCentral = ({
   const messagesContainerRef = useRef<HTMLDivElement>(null);
   const messageTextareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const cameraInputRef = useRef<HTMLInputElement>(null);
+  const galleryInputRef = useRef<HTMLInputElement>(null);
+  const attachMenuContainerRef = useRef<HTMLDivElement>(null);
   const scrolledInitialConvIdRef = useRef<string | null>(null);
   const prevMessagesCountRef = useRef<number>(0);
 
@@ -899,6 +907,8 @@ export const ChatCentral = ({
 
   useEffect(() => {
     setPendingAttachment(null);
+    setIsProcessingPhoto(false);
+    setIsAttachMenuOpen(false);
     setIsDragOverChat(false);
     setIsRecordingAudio(false);
     setReplyingToMessage(null);
@@ -917,6 +927,29 @@ export const ChatCentral = ({
     longPressTouchOriginRef.current = null;
     messageBubbleRefs.current = {};
   }, [selectedConversationId]);
+
+  useEffect(() => {
+    if (!isAttachMenuOpen) return;
+    const handleOutside = (event: MouseEvent | TouchEvent) => {
+      const target = event.target as Node | null;
+      if (attachMenuContainerRef.current && target && !attachMenuContainerRef.current.contains(target)) {
+        setIsAttachMenuOpen(false);
+      }
+    };
+    const handleEsc = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setIsAttachMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('touchstart', handleOutside);
+    document.addEventListener('keydown', handleEsc);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('touchstart', handleOutside);
+      document.removeEventListener('keydown', handleEsc);
+    };
+  }, [isAttachMenuOpen]);
 
   useEffect(() => {
     return () => {
@@ -5161,11 +5194,101 @@ export const ChatCentral = ({
     reader.readAsDataURL(file);
   };
 
+  const stageCameraOrGalleryPhoto = async (file: File, fromCamera: boolean) => {
+    if (!file || !selectedConversation) return;
+    setIsAttachMenuOpen(false);
+    setIsProcessingPhoto(true);
+
+    try {
+      const optimized = await optimizeCameraPhotoForChat(file, {
+        maxDimension: 1600,
+        quality: 0.82,
+        skipIfSmallerBytes: 500 * 1024,
+        preferStorePhotoName: fromCamera,
+      });
+
+      const MAX_ATTACHMENT_BYTES = 15 * 1024 * 1024; // 15 MB
+      if (optimized.finalSize > MAX_ATTACHMENT_BYTES) {
+        toast.error('Foto muito grande mesmo após otimização. O limite para envio no chat é de 15 MB.');
+        return;
+      }
+
+      const safeName = sanitizeChatDownloadFilename(
+        optimized.file.name || `foto_loja_${Date.now()}.jpg`,
+        `foto_loja_${Date.now()}.jpg`
+      );
+
+      const preservedCaption = pendingAttachment?.caption || '';
+      const composerCaption = !preservedCaption ? messageInput.trim() : '';
+      if (composerCaption) {
+        setMessageInput('');
+      }
+
+      setPendingAttachment({
+        fileName: safeName,
+        fileSize: optimized.finalSize || optimized.file.size || 0,
+        originalFileSize: optimized.compressed ? optimized.originalSize : undefined,
+        mimeType: optimized.file.type || 'image/jpeg',
+        mediaType: 'image',
+        dataUrl: optimized.dataUrl,
+        caption: preservedCaption || composerCaption,
+        fromCamera,
+      });
+    } catch (err: any) {
+      toast.error(err?.message || 'Não foi possível ler ou processar a foto selecionada.');
+    } finally {
+      setIsProcessingPhoto(false);
+    }
+  };
+
+  const handleCameraPhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !selectedConversation) return;
+    await stageCameraOrGalleryPhoto(file, true);
+  };
+
+  const handleGalleryAttachmentUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !selectedConversation) return;
+    const mime = String(file.type || '').toLowerCase();
+    const lowerName = String(file.name || '').toLowerCase();
+    const isAnimatableGif = mime === 'image/gif' || /\.gif$/i.test(lowerName);
+    const isPhoto = !isAnimatableGif && (mime.startsWith('image/') || /\.(jpg|jpeg|png|webp|bmp|heic|heif)$/i.test(lowerName));
+    if (isPhoto) {
+      await stageCameraOrGalleryPhoto(file, false);
+      return;
+    }
+    stageAttachmentFile(file);
+  };
+
   const handleFileAttachmentUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file || !selectedConversation) return;
     e.target.value = '';
+    if (!file || !selectedConversation) return;
     stageAttachmentFile(file);
+  };
+
+  const triggerNativeCamera = () => {
+    if (otherUserViewing || isProcessingPhoto) return;
+    setIsAttachMenuOpen(false);
+    setIsPushInviteOpen(false);
+    cameraInputRef.current?.click();
+  };
+
+  const triggerGalleryPicker = () => {
+    if (otherUserViewing || isProcessingPhoto) return;
+    setIsAttachMenuOpen(false);
+    setIsPushInviteOpen(false);
+    galleryInputRef.current?.click();
+  };
+
+  const triggerDocumentPicker = () => {
+    if (otherUserViewing || isProcessingPhoto) return;
+    setIsAttachMenuOpen(false);
+    setIsPushInviteOpen(false);
+    fileInputRef.current?.click();
   };
 
   const handleComposerPaste = (e: React.ClipboardEvent<HTMLElement>) => {
@@ -9073,87 +9196,219 @@ export const ChatCentral = ({
                       );
                     })()}
 
-                    {/* Pré-visualização de anexo pendente (Arquivo, Print Ctrl+V ou Drag & Drop) com legenda */}
+                    {/* Indicador rápido enquanto otimiza foto da câmera/galeria */}
+                    {isProcessingPhoto && (
+                      <div
+                        className={`mb-2 px-3 py-2.5 rounded-xl border flex items-center gap-2.5 text-xs font-medium animate-in fade-in duration-150 ${
+                          isDarkTheme
+                            ? 'bg-[#182229] border-[#00a884]/50 text-[#e9edef]'
+                            : 'bg-emerald-50/80 border-emerald-200 text-emerald-900'
+                        }`}
+                      >
+                        <RefreshCw className="w-4 h-4 animate-spin text-[#00a884] shrink-0" />
+                        <span>Preparando foto com nitidez para envio...</span>
+                      </div>
+                    )}
+
+                    {/* Pré-visualização de anexo pendente (Câmera, Galeria, Documento, Print Ctrl+V ou Drag & Drop) com legenda */}
                     {pendingAttachment && (
                       <div
-                        className={`mb-2 p-2.5 rounded-xl border flex flex-col sm:flex-row sm:items-center gap-3 animate-in fade-in slide-in-from-bottom-2 duration-150 ${
+                        className={`mb-2 p-2.5 sm:p-3 rounded-xl border flex flex-col gap-2.5 animate-in fade-in slide-in-from-bottom-2 duration-150 ${
                           isDarkTheme
                             ? 'bg-[#182229] border-[#00a884]/50 text-[#e9edef]'
                             : 'bg-white border-emerald-200 text-gray-900 shadow-xs'
                         }`}
                       >
-                        <div className="flex items-center gap-2.5 min-w-0 shrink-0">
-                          {pendingAttachment.mediaType === 'image' ? (
-                            <img
-                              src={pendingAttachment.dataUrl}
-                              alt={pendingAttachment.fileName}
-                              className="w-14 h-14 rounded-lg object-cover border border-black/10 shrink-0"
-                            />
-                          ) : pendingAttachment.mediaType === 'video' ? (
-                            <video
-                              src={pendingAttachment.dataUrl}
-                              className="w-14 h-14 rounded-lg object-cover border border-black/10 shrink-0"
-                            />
-                          ) : (
-                            <div className="w-12 h-12 rounded-lg bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30 flex items-center justify-center shrink-0">
-                              <FileText className="w-6 h-6" />
-                            </div>
-                          )}
-                          <div className="min-w-0 max-w-[200px]">
-                            <p className="text-xs font-bold truncate" title={pendingAttachment.fileName}>
-                              {pendingAttachment.fileName}
-                            </p>
-                            <p className="text-[11px] opacity-70">
-                              {formatChatFileSize(pendingAttachment.fileSize) || pendingAttachment.mediaType.toUpperCase()}
-                            </p>
-                          </div>
-                        </div>
+                        {pendingAttachment.mediaType === 'image' ? (
+                          <>
+                            <div className="flex flex-col sm:flex-row sm:items-center gap-3">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setSelectedImagePreview({
+                                    url: pendingAttachment.dataUrl,
+                                    fileName: pendingAttachment.fileName,
+                                  })
+                                }
+                                title="Toque para ampliar e conferir a nitidez da foto"
+                                className={`w-full sm:w-36 h-44 sm:h-24 rounded-lg overflow-hidden border flex items-center justify-center shrink-0 cursor-zoom-in relative group ${
+                                  isDarkTheme
+                                    ? 'bg-[#0b141a] border-[#2a3942]'
+                                    : 'bg-gray-100 border-gray-200'
+                                }`}
+                              >
+                                <img
+                                  src={pendingAttachment.dataUrl}
+                                  alt={pendingAttachment.fileName}
+                                  className="w-full h-full object-contain"
+                                />
+                                <span className="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded bg-black/60 text-white text-[10px] font-medium flex items-center gap-1 opacity-90 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity">
+                                  <Eye className="w-3 h-3" />
+                                  Ampliar
+                                </span>
+                              </button>
 
-                        <div className="flex-1 flex items-center gap-2 min-w-0">
-                          <input
-                            type="text"
-                            value={pendingAttachment.caption}
-                            onChange={(e) =>
-                              setPendingAttachment((prev) =>
-                                prev ? { ...prev, caption: e.target.value } : null
-                              )
-                            }
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter' && !e.shiftKey) {
-                                e.preventDefault();
-                                void handleSendPendingAttachment();
-                              } else if (e.key === 'Escape') {
-                                setPendingAttachment(null);
-                              }
-                            }}
-                            placeholder="Adicionar legenda (opcional)..."
-                            className={`flex-1 min-w-0 px-3 py-1.5 rounded-lg border text-xs outline-none ${
-                              isDarkTheme
-                                ? 'bg-[#2a3942] border-[#3b4a54] text-[#e9edef] placeholder-[#8696a0]'
-                                : 'bg-gray-50 border-gray-200 text-gray-800 placeholder-gray-500 focus:border-emerald-400'
-                            }`}
-                          />
-                          <button
-                            type="button"
-                            onClick={() => void handleSendPendingAttachment()}
-                            disabled={!!otherUserViewing}
-                            className="px-3 py-1.5 rounded-lg text-xs font-bold bg-[#00a884] hover:bg-[#008f6f] text-white transition-colors shrink-0 cursor-pointer disabled:opacity-50"
-                          >
-                            Enviar
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setPendingAttachment(null)}
-                            title="Cancelar anexo"
-                            className={`p-1.5 rounded-lg transition-colors shrink-0 cursor-pointer ${
-                              isDarkTheme
-                                ? 'text-[#8696a0] hover:bg-[#2a3942] hover:text-white'
-                                : 'text-gray-400 hover:bg-gray-100 hover:text-gray-700'
-                            }`}
-                          >
-                            <X className="w-4 h-4" />
-                          </button>
-                        </div>
+                              <div className="flex-1 min-w-0 flex flex-col gap-2">
+                                <div className="flex items-start justify-between gap-2">
+                                  <div className="min-w-0">
+                                    <p className="text-xs font-bold truncate" title={pendingAttachment.fileName}>
+                                      {pendingAttachment.fileName}
+                                    </p>
+                                    <p className="text-[11px] opacity-75">
+                                      {formatChatFileSize(pendingAttachment.fileSize)}
+                                      {pendingAttachment.originalFileSize &&
+                                      pendingAttachment.originalFileSize > pendingAttachment.fileSize
+                                        ? ` · otimizada de ${formatChatFileSize(pendingAttachment.originalFileSize)}`
+                                        : ''}
+                                    </p>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={() => setPendingAttachment(null)}
+                                    title="Descartar foto"
+                                    aria-label="Descartar foto"
+                                    className={`p-1.5 rounded-lg transition-colors shrink-0 cursor-pointer ${
+                                      isDarkTheme
+                                        ? 'text-[#8696a0] hover:bg-[#2a3942] hover:text-white'
+                                        : 'text-gray-400 hover:bg-gray-100 hover:text-gray-700'
+                                    }`}
+                                  >
+                                    <X className="w-4 h-4" />
+                                  </button>
+                                </div>
+
+                                <input
+                                  type="text"
+                                  value={pendingAttachment.caption}
+                                  onChange={(e) =>
+                                    setPendingAttachment((prev) =>
+                                      prev ? { ...prev, caption: e.target.value } : null
+                                    )
+                                  }
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter' && !e.shiftKey) {
+                                      e.preventDefault();
+                                      void handleSendPendingAttachment();
+                                    } else if (e.key === 'Escape') {
+                                      setPendingAttachment(null);
+                                    }
+                                  }}
+                                  placeholder="Adicionar legenda (ex.: Qual desses você prefere?)..."
+                                  className={`w-full px-3 py-2 rounded-lg border text-xs outline-none ${
+                                    isDarkTheme
+                                      ? 'bg-[#2a3942] border-[#3b4a54] text-[#e9edef] placeholder-[#8696a0]'
+                                      : 'bg-gray-50 border-gray-200 text-gray-800 placeholder-gray-500 focus:border-emerald-400'
+                                  }`}
+                                />
+
+                                <div className="flex items-center justify-end gap-2 flex-wrap">
+                                  <button
+                                    type="button"
+                                    onClick={triggerNativeCamera}
+                                    disabled={!!otherUserViewing || isProcessingPhoto}
+                                    className={`px-3 py-1.5 min-h-[36px] rounded-lg text-xs font-semibold border flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50 ${
+                                      isDarkTheme
+                                        ? 'border-[#3b4a54] bg-[#202c33] text-[#e9edef] hover:bg-[#2a3942]'
+                                        : 'border-gray-200 bg-gray-50 text-gray-700 hover:bg-gray-100'
+                                    }`}
+                                  >
+                                    <Camera className="w-3.5 h-3.5" />
+                                    Tirar outra
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setPendingAttachment(null)}
+                                    className={`px-3 py-1.5 min-h-[36px] rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                                      isDarkTheme
+                                        ? 'text-[#aebac1] hover:bg-[#2a3942]'
+                                        : 'text-gray-600 hover:bg-gray-100'
+                                    }`}
+                                  >
+                                    Descartar
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleSendPendingAttachment()}
+                                    disabled={!!otherUserViewing || isProcessingPhoto}
+                                    className="px-4 py-1.5 min-h-[36px] rounded-lg text-xs font-bold bg-[#00a884] hover:bg-[#008f6f] text-white flex items-center gap-1.5 transition-colors shrink-0 cursor-pointer disabled:opacity-50"
+                                  >
+                                    <Send className="w-3.5 h-3.5" />
+                                    Enviar
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+                          </>
+                        ) : (
+                          <div className="flex flex-col sm:flex-row sm:items-center gap-3">
+                            <div className="flex items-center gap-2.5 min-w-0 shrink-0">
+                              {pendingAttachment.mediaType === 'video' ? (
+                                <video
+                                  src={pendingAttachment.dataUrl}
+                                  className="w-14 h-14 rounded-lg object-cover border border-black/10 shrink-0"
+                                />
+                              ) : (
+                                <div className="w-12 h-12 rounded-lg bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30 flex items-center justify-center shrink-0">
+                                  <FileText className="w-6 h-6" />
+                                </div>
+                              )}
+                              <div className="min-w-0 max-w-[200px]">
+                                <p className="text-xs font-bold truncate" title={pendingAttachment.fileName}>
+                                  {pendingAttachment.fileName}
+                                </p>
+                                <p className="text-[11px] opacity-70">
+                                  {formatChatFileSize(pendingAttachment.fileSize) || pendingAttachment.mediaType.toUpperCase()}
+                                </p>
+                              </div>
+                            </div>
+
+                            <div className="flex-1 flex items-center gap-2 min-w-0">
+                              <input
+                                type="text"
+                                value={pendingAttachment.caption}
+                                onChange={(e) =>
+                                  setPendingAttachment((prev) =>
+                                    prev ? { ...prev, caption: e.target.value } : null
+                                  )
+                                }
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter' && !e.shiftKey) {
+                                    e.preventDefault();
+                                    void handleSendPendingAttachment();
+                                  } else if (e.key === 'Escape') {
+                                    setPendingAttachment(null);
+                                  }
+                                }}
+                                placeholder="Adicionar legenda (opcional)..."
+                                className={`flex-1 min-w-0 px-3 py-1.5 rounded-lg border text-xs outline-none ${
+                                  isDarkTheme
+                                    ? 'bg-[#2a3942] border-[#3b4a54] text-[#e9edef] placeholder-[#8696a0]'
+                                    : 'bg-gray-50 border-gray-200 text-gray-800 placeholder-gray-500 focus:border-emerald-400'
+                                }`}
+                              />
+                              <button
+                                type="button"
+                                onClick={() => void handleSendPendingAttachment()}
+                                disabled={!!otherUserViewing}
+                                className="px-3 py-1.5 rounded-lg text-xs font-bold bg-[#00a884] hover:bg-[#008f6f] text-white transition-colors shrink-0 cursor-pointer disabled:opacity-50"
+                              >
+                                Enviar
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setPendingAttachment(null)}
+                                title="Cancelar anexo"
+                                className={`p-1.5 rounded-lg transition-colors shrink-0 cursor-pointer ${
+                                  isDarkTheme
+                                    ? 'text-[#8696a0] hover:bg-[#2a3942] hover:text-white'
+                                    : 'text-gray-400 hover:bg-gray-100 hover:text-gray-700'
+                                }`}
+                              >
+                                <X className="w-4 h-4" />
+                              </button>
+                            </div>
+                          </div>
+                        )}
                       </div>
                     )}
 
@@ -9267,25 +9522,132 @@ export const ChatCentral = ({
                           </div>
                         )}
 
+                        {/* Inputs dedicados: Câmera traseira nativa, Galeria e Documentos */}
+                        <input
+                          ref={cameraInputRef}
+                          type="file"
+                          accept="image/*"
+                          capture="environment"
+                          className="hidden"
+                          onChange={handleCameraPhotoUpload}
+                        />
+                        <input
+                          ref={galleryInputRef}
+                          type="file"
+                          accept="image/*,video/*"
+                          className="hidden"
+                          onChange={handleGalleryAttachmentUpload}
+                        />
                         <input
                           ref={fileInputRef}
                           type="file"
-                          accept="image/*,audio/*,video/*,.pdf,.doc,.docx,.xls,.xlsx,.xml,.txt"
+                          accept=".pdf,.doc,.docx,.xls,.xlsx,.xml,.txt,audio/*"
                           className="hidden"
                           onChange={handleFileAttachmentUpload}
                         />
-                        <button
-                          type="button"
-                          onClick={() => fileInputRef.current?.click()}
-                          title="Anexar imagem, PDF, documento, áudio ou vídeo (ou cole print com Ctrl+V)"
-                          className={`p-1.5 rounded-lg transition-colors cursor-pointer ${
-                            isDarkTheme
-                              ? 'text-[#8696a0] hover:text-[#e9edef]'
-                              : 'text-gray-500 hover:text-[#00a884]'
-                          }`}
-                        >
-                          <Paperclip className="w-5 h-5" />
-                        </button>
+
+                        <div ref={attachMenuContainerRef} className="relative flex items-center gap-0.5 shrink-0">
+                          {isAttachMenuOpen && (
+                            <div
+                              role="menu"
+                              aria-label="Opções de anexo"
+                              className={`absolute bottom-full left-0 mb-2 w-60 rounded-2xl border shadow-2xl z-50 p-1.5 space-y-0.5 animate-in fade-in slide-in-from-bottom-2 duration-150 ${
+                                isDarkTheme
+                                  ? 'bg-[#233138] border-[#374852] text-[#e9edef]'
+                                  : 'bg-white border-gray-200 text-gray-800'
+                              }`}
+                            >
+                              <button
+                                type="button"
+                                role="menuitem"
+                                onClick={triggerNativeCamera}
+                                className={`w-full px-2.5 py-2 min-h-[42px] rounded-xl flex items-center gap-2.5 text-left transition-colors cursor-pointer ${
+                                  isDarkTheme ? 'hover:bg-[#2a3942]' : 'hover:bg-gray-50'
+                                }`}
+                              >
+                                <span className="w-8 h-8 rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
+                                  <Camera className="w-4 h-4" />
+                                </span>
+                                <span className="min-w-0">
+                                  <span className="block text-xs font-bold leading-tight">Câmera</span>
+                                  <span className="block text-[10px] opacity-70 truncate">Tirar foto da gôndola ou produto</span>
+                                </span>
+                              </button>
+
+                              <button
+                                type="button"
+                                role="menuitem"
+                                onClick={triggerGalleryPicker}
+                                className={`w-full px-2.5 py-2 min-h-[42px] rounded-xl flex items-center gap-2.5 text-left transition-colors cursor-pointer ${
+                                  isDarkTheme ? 'hover:bg-[#2a3942]' : 'hover:bg-gray-50'
+                                }`}
+                              >
+                                <span className="w-8 h-8 rounded-full bg-sky-500/15 text-sky-600 dark:text-sky-400 flex items-center justify-center shrink-0">
+                                  <ImageIcon className="w-4 h-4" />
+                                </span>
+                                <span className="min-w-0">
+                                  <span className="block text-xs font-bold leading-tight">Galeria / Fotos e Vídeos</span>
+                                  <span className="block text-[10px] opacity-70 truncate">Escolher mídia salva no aparelho</span>
+                                </span>
+                              </button>
+
+                              <button
+                                type="button"
+                                role="menuitem"
+                                onClick={triggerDocumentPicker}
+                                className={`w-full px-2.5 py-2 min-h-[42px] rounded-xl flex items-center gap-2.5 text-left transition-colors cursor-pointer ${
+                                  isDarkTheme ? 'hover:bg-[#2a3942]' : 'hover:bg-gray-50'
+                                }`}
+                              >
+                                <span className="w-8 h-8 rounded-full bg-violet-500/15 text-violet-600 dark:text-violet-400 flex items-center justify-center shrink-0">
+                                  <FileText className="w-4 h-4" />
+                                </span>
+                                <span className="min-w-0">
+                                  <span className="block text-xs font-bold leading-tight">Documento (PDF / Arquivo)</span>
+                                  <span className="block text-[10px] opacity-70 truncate">PDF, receita, planilha, XML ou áudio</span>
+                                </span>
+                              </button>
+                            </div>
+                          )}
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (otherUserViewing || isProcessingPhoto) return;
+                              setIsPushInviteOpen(false);
+                              setIsAttachMenuOpen((prev) => !prev);
+                            }}
+                            disabled={!!otherUserViewing || isProcessingPhoto}
+                            aria-expanded={isAttachMenuOpen}
+                            aria-haspopup="menu"
+                            aria-label="Anexar mídia ou documento"
+                            title="Anexar câmera, galeria ou documento (ou cole print com Ctrl+V)"
+                            className={`w-[38px] h-[38px] sm:w-9 sm:h-9 rounded-lg flex items-center justify-center transition-colors cursor-pointer disabled:opacity-40 ${
+                              isAttachMenuOpen
+                                ? 'bg-[#00a884]/15 text-[#00a884]'
+                                : isDarkTheme
+                                  ? 'text-[#8696a0] hover:text-[#e9edef] hover:bg-[#202c33]'
+                                  : 'text-gray-500 hover:text-[#00a884] hover:bg-gray-100'
+                            }`}
+                          >
+                            <Paperclip className="w-5 h-5" />
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={triggerNativeCamera}
+                            disabled={!!otherUserViewing || isProcessingPhoto}
+                            aria-label="Tirar foto com a câmera"
+                            title="Câmera (1 toque): tirar foto da gôndola ou produto"
+                            className={`w-[38px] h-[38px] sm:w-9 sm:h-9 rounded-lg flex items-center justify-center transition-colors cursor-pointer disabled:opacity-40 ${
+                              isDarkTheme
+                                ? 'bg-[#00a884]/20 text-[#00a884] sm:bg-transparent sm:text-[#8696a0] hover:text-[#00a884] hover:bg-[#202c33]'
+                                : 'bg-emerald-50 text-[#00a884] sm:bg-transparent sm:text-gray-500 hover:text-[#00a884] hover:bg-emerald-50'
+                            }`}
+                          >
+                            <Camera className="w-5 h-5" />
+                          </button>
+                        </div>
                         <textarea
                           ref={messageTextareaRef}
                           value={messageInput}
