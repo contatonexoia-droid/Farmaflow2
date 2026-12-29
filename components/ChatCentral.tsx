@@ -18,6 +18,8 @@ import {
   sanitizeChatDownloadFilename,
 } from './ChatMediaControls';
 import {
+  ChatConversationContextMenu,
+  ChatDeleteConversationModal,
   ChatDesktopMessageContextMenu,
   ChatEditMessageModal,
   ChatFloatingReactionPill,
@@ -906,6 +908,8 @@ export const ChatCentral = ({
     setExpandedEmojiPickerMsgId(null);
     setSelectedMessageId(null);
     setDesktopContextMenu(null);
+    setIsDesktopHeaderMoreOpen(false);
+    setConversationContextMenu(null);
     if (longPressTimerRef.current !== null) {
       window.clearTimeout(longPressTimerRef.current);
       longPressTimerRef.current = null;
@@ -919,6 +923,10 @@ export const ChatCentral = ({
       if (longPressTimerRef.current !== null) {
         window.clearTimeout(longPressTimerRef.current);
         longPressTimerRef.current = null;
+      }
+      if (convLongPressTimerRef.current !== null) {
+        window.clearTimeout(convLongPressTimerRef.current);
+        convLongPressTimerRef.current = null;
       }
     };
   }, []);
@@ -1850,6 +1858,173 @@ export const ChatCentral = ({
 
   const isManagerOrAdmin = ['super_admin', 'owner', 'admin', 'pharmacy_admin', 'gerente', 'manager', 'matriz', 'admin_matriz', 'network_admin'].includes(cleanRole);
 
+  // Estado e controle de exclusão de conversa (apenas FarmaFlow — nunca apaga no WhatsApp)
+  const [deleteConversationTarget, setDeleteConversationTarget] = useState<any | null>(null);
+  const [isDeletingConversation, setIsDeletingConversation] = useState(false);
+  const [conversationContextMenu, setConversationContextMenu] = useState<{
+    conv: any;
+    x: number;
+    y: number;
+  } | null>(null);
+  const [isDesktopHeaderMoreOpen, setIsDesktopHeaderMoreOpen] = useState(false);
+  const [hoveredKanbanCard, setHoveredKanbanCard] = useState<{
+    conv: any;
+    top: number;
+    left: number;
+  } | null>(null);
+  const deletedConversationIdsRef = useRef<Map<string, number>>(new Map());
+  const convLongPressTimerRef = useRef<number | null>(null);
+  const convLongPressOriginRef = useRef<{ x: number; y: number } | null>(null);
+  const suppressConvClickUntilRef = useRef<number>(0);
+
+  const filterOutRecentlyDeletedConversations = (list: any[]): any[] => {
+    if (!Array.isArray(list) || deletedConversationIdsRef.current.size === 0) {
+      return list;
+    }
+    const now = Date.now();
+    // Limpa registros com mais de 60s
+    for (const [id, deletedAt] of deletedConversationIdsRef.current.entries()) {
+      if (now - deletedAt > 60_000) {
+        deletedConversationIdsRef.current.delete(id);
+      }
+    }
+    if (deletedConversationIdsRef.current.size === 0) return list;
+
+    return list.filter((item: any) => {
+      const cid = String(item?.id || '');
+      const deletedAt = deletedConversationIdsRef.current.get(cid);
+      if (!deletedAt) return true;
+      // Permite apenas se for uma conversa genuinamente nova criada após a exclusão
+      const createdMs = item?.created_at ? new Date(item.created_at).getTime() : 0;
+      if (Number.isFinite(createdMs) && createdMs > deletedAt + 1000) {
+        deletedConversationIdsRef.current.delete(cid);
+        return true;
+      }
+      return false;
+    });
+  };
+
+  const purgeConversationLocally = (rawConvId: string) => {
+    const convId = String(rawConvId || '').trim();
+    if (!convId) return;
+
+    deletedConversationIdsRef.current.set(convId, Date.now());
+    messagesCacheRef.current.delete(convId);
+    delete pendingLocalMessagesRef.current[convId];
+
+    setConversations((prev) => {
+      const next = prev.filter((c: any) => String(c.id) !== convId);
+      try {
+        localStorage.setItem(`chat_conversations_${tenantId}`, JSON.stringify(next));
+      } catch (_) {}
+      return next;
+    });
+
+    setConversationContextMenu((prev) =>
+      prev && String(prev.conv?.id) === convId ? null : prev
+    );
+    setHoveredKanbanCard((prev) =>
+      prev && String(prev.conv?.id) === convId ? null : prev
+    );
+
+    if (
+      String(selectedChatIdRef.current || '') === convId ||
+      String(selectedConversation?.id || '') === convId
+    ) {
+      userClosedChatRef.current = true;
+      selectedChatIdRef.current = null;
+      setSelectedConversation(null);
+      setMessages([]);
+      setSelectedMessageId(null);
+      setDesktopContextMenu(null);
+      setIsDesktopHeaderMoreOpen(false);
+      setIsMenuOpen(false);
+      setActiveView('LIST');
+    }
+  };
+
+  const handleRequestDeleteConversation = (conv: any) => {
+    if (!conv || !isManagerOrAdmin) return;
+    setConversationContextMenu(null);
+    setIsDesktopHeaderMoreOpen(false);
+    setIsMenuOpen(false);
+    setHoveredKanbanCard(null);
+    setDeleteConversationTarget(conv);
+  };
+
+  const handleConfirmDeleteConversation = async () => {
+    if (!deleteConversationTarget || isDeletingConversation || !isManagerOrAdmin) return;
+    const conv = deleteConversationTarget;
+    const convId = String(conv.id || '').trim();
+    if (!convId) return;
+
+    setIsDeletingConversation(true);
+    try {
+      const headers = await getAssignmentAuthHeaders(tenantId);
+      const res = await fetch(
+        `/api/v1/chat/conversations/${encodeURIComponent(convId)}?storeId=${encodeURIComponent(tenantId || '')}`,
+        {
+          method: 'DELETE',
+          headers,
+        }
+      );
+
+      let json: any = null;
+      try {
+        json = await res.json();
+      } catch (_) {}
+
+      if (!res.ok || json?.success === false) {
+        toast.error(json?.error || 'Não foi possível excluir a conversa.');
+        return;
+      }
+
+      purgeConversationLocally(convId);
+      setDeleteConversationTarget(null);
+      toast.success('Conversa excluída');
+    } catch (err: any) {
+      console.error('[ChatCentral] Falha ao excluir conversa:', err);
+      toast.error('Erro de conexão ao excluir a conversa. Tente novamente.');
+    } finally {
+      setIsDeletingConversation(false);
+    }
+  };
+
+  const cancelConversationLongPress = () => {
+    if (convLongPressTimerRef.current !== null) {
+      window.clearTimeout(convLongPressTimerRef.current);
+      convLongPressTimerRef.current = null;
+    }
+    convLongPressOriginRef.current = null;
+  };
+
+  const handleConvItemTouchStart = (e: React.TouchEvent, conv: any) => {
+    if (!isManagerOrAdmin) return;
+    const touch = e.touches[0];
+    if (!touch) return;
+    cancelConversationLongPress();
+    const startX = touch.clientX;
+    const startY = touch.clientY;
+    convLongPressOriginRef.current = { x: startX, y: startY };
+    convLongPressTimerRef.current = window.setTimeout(() => {
+      convLongPressTimerRef.current = null;
+      convLongPressOriginRef.current = null;
+      suppressConvClickUntilRef.current = Date.now() + 500;
+      setConversationContextMenu({ conv, x: startX, y: startY });
+    }, 380);
+  };
+
+  const handleConvItemTouchMove = (e: React.TouchEvent) => {
+    if (!convLongPressOriginRef.current || convLongPressTimerRef.current === null) return;
+    const touch = e.touches[0];
+    if (!touch) return;
+    const dx = touch.clientX - convLongPressOriginRef.current.x;
+    const dy = touch.clientY - convLongPressOriginRef.current.y;
+    if (Math.hypot(dx, dy) > 10) {
+      cancelConversationLongPress();
+    }
+  };
+
   const canDeleteMessage = (msg: any): boolean => {
     if (!msg || isMsgDeleted(msg) || msg.localStatus === 'sending') return false;
     if (msg.is_private) return true;
@@ -2221,9 +2396,23 @@ export const ChatCentral = ({
         'postgres_changes',
         { event: '*', schema: 'public', table: 'chat_conversations' },
         (payload) => {
+          if (payload?.eventType === 'DELETE') {
+            const deletedId = String((payload?.old as any)?.id || '').trim();
+            if (deletedId) {
+              purgeConversationLocally(deletedId);
+            }
+            return;
+          }
           const updatedConv: any = payload?.new;
+          if (payload?.eventType === 'INSERT' && updatedConv?.id) {
+            deletedConversationIdsRef.current.delete(String(updatedConv.id));
+          }
           if (payload?.eventType === 'UPDATE' && updatedConv?.id) {
             const convId = String(updatedConv.id);
+            const recentlyDeletedAt = deletedConversationIdsRef.current.get(convId);
+            if (recentlyDeletedAt && Date.now() - recentlyDeletedAt < 60_000) {
+              return;
+            }
             const patch: Record<string, any> = {};
             if (updatedConv.last_message_content !== undefined) {
               patch.last_message_content = updatedConv.last_message_content;
@@ -3309,12 +3498,17 @@ export const ChatCentral = ({
       if (res.ok) {
         const json = await res.json();
         if (json.data && Array.isArray(json.data)) {
-          const list = json.data.map(normalizeConvRecord);
+          const list = filterOutRecentlyDeletedConversations(json.data.map(normalizeConvRecord));
 
           if (list.length > 0) {
             setConversations((prev) => {
               const activeId = selectedChatIdRef.current;
-              if (activeId && !userClosedChatRef.current && !list.some((c: any) => String(c.id) === String(activeId))) {
+              if (
+                activeId &&
+                !userClosedChatRef.current &&
+                !deletedConversationIdsRef.current.has(String(activeId)) &&
+                !list.some((c: any) => String(c.id) === String(activeId))
+              ) {
                 const pinnedFromPrev = prev.find((c: any) => String(c.id) === String(activeId));
                 if (pinnedFromPrev) {
                   return [pinnedFromPrev, ...list];
@@ -3330,12 +3524,19 @@ export const ChatCentral = ({
             if (!isOperador || inboxes.length > 0) {
               setConversations((prev) => {
                 const activeId = selectedChatIdRef.current;
-                if (activeId && !userClosedChatRef.current) {
+                if (
+                  activeId &&
+                  !userClosedChatRef.current &&
+                  !deletedConversationIdsRef.current.has(String(activeId))
+                ) {
                   const pinnedFromPrev = prev.find((c: any) => String(c.id) === String(activeId));
                   if (pinnedFromPrev) return [pinnedFromPrev];
                 }
                 return [];
               });
+              try {
+                localStorage.setItem(`chat_conversations_${currentTenantId || tenantId}`, JSON.stringify([]));
+              } catch (_) {}
             }
           }
           return;
@@ -3346,7 +3547,9 @@ export const ChatCentral = ({
         const saved = localStorage.getItem(`chat_conversations_${currentTenantId || tenantId}`);
         if (saved) {
           try {
-            setConversations(JSON.parse(saved).map(normalizeConvRecord));
+            setConversations(
+              filterOutRecentlyDeletedConversations(JSON.parse(saved).map(normalizeConvRecord))
+            );
           } catch (_) {}
         }
         return;
@@ -3371,14 +3574,16 @@ export const ChatCentral = ({
       }
 
       if (!error && data && data.length > 0) {
-        const list = data.map(normalizeConvRecord);
+        const list = filterOutRecentlyDeletedConversations(data.map(normalizeConvRecord));
         setConversations(list);
         syncSelectedConversationSafely(list);
       } else {
         const saved = localStorage.getItem(`chat_conversations_${currentTenantId || tenantId}`);
         if (saved) {
           try {
-            const list = JSON.parse(saved).map(normalizeConvRecord);
+            const list = filterOutRecentlyDeletedConversations(
+              JSON.parse(saved).map(normalizeConvRecord)
+            );
             setConversations(list);
             syncSelectedConversationSafely(list);
           } catch (_) {}
@@ -6127,7 +6332,48 @@ export const ChatCentral = ({
       </div>
 
       {chatDisplayMode === 'KANBAN' ? (
-        <div className="flex-1 min-h-0 overflow-hidden">
+        <div
+          className="flex-1 min-h-0 overflow-hidden relative"
+          onContextMenu={(e) => {
+            if (!isManagerOrAdmin) return;
+            const target = e.target as HTMLElement | null;
+            const cardEl = target?.closest?.('[id^="kanban-card-"]') as HTMLElement | null;
+            if (!cardEl) return;
+            const convId = cardEl.id.slice('kanban-card-'.length);
+            const conv = conversations.find((c: any) => String(c.id) === convId);
+            if (!conv) return;
+            e.preventDefault();
+            e.stopPropagation();
+            setHoveredKanbanCard(null);
+            setConversationContextMenu({ conv, x: e.clientX, y: e.clientY });
+          }}
+          onMouseOver={(e) => {
+            if (!isManagerOrAdmin) return;
+            const target = e.target as HTMLElement | null;
+            if (target?.closest?.('[data-kanban-conv-trigger="true"]')) return;
+            const cardEl = target?.closest?.('[id^="kanban-card-"]') as HTMLElement | null;
+            if (!cardEl) {
+              if (hoveredKanbanCard) setHoveredKanbanCard(null);
+              return;
+            }
+            const convId = cardEl.id.slice('kanban-card-'.length);
+            if (hoveredKanbanCard && String(hoveredKanbanCard.conv?.id) === convId) return;
+            const conv = conversations.find((c: any) => String(c.id) === convId);
+            if (!conv) return;
+            const rect = cardEl.getBoundingClientRect();
+            setHoveredKanbanCard({
+              conv,
+              top: Math.max(8, rect.top + 6),
+              left: Math.max(8, rect.right - 30),
+            });
+          }}
+          onMouseLeave={() => {
+            if (hoveredKanbanCard) setHoveredKanbanCard(null);
+          }}
+          onScrollCapture={() => {
+            if (hoveredKanbanCard) setHoveredKanbanCard(null);
+          }}
+        >
           <ChatKanban
             tenantId={tenantId}
             currentUser={localUser}
@@ -6161,6 +6407,39 @@ export const ChatCentral = ({
             selectedTagId={selectedTagId}
             onSelectedTagIdChange={setSelectedTagId}
           />
+
+          {/* Gatilho discreto ⋮ no hover de cards do Kanban (apenas para gerentes/admins) */}
+          {isManagerOrAdmin && hoveredKanbanCard && !conversationContextMenu && (
+            <button
+              type="button"
+              data-kanban-conv-trigger="true"
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+                const conv = hoveredKanbanCard.conv;
+                setHoveredKanbanCard(null);
+                setConversationContextMenu({
+                  conv,
+                  x: rect.right,
+                  y: rect.bottom + 4,
+                });
+              }}
+              title="Mais ações da conversa"
+              aria-label="Mais ações da conversa"
+              style={{
+                top: hoveredKanbanCard.top,
+                left: hoveredKanbanCard.left,
+              }}
+              className={`fixed z-[80] w-6 h-6 rounded-md border shadow-sm flex items-center justify-center transition-colors cursor-pointer ${
+                isDarkTheme
+                  ? 'bg-[#202c33]/95 border-[#3b4a54] text-[#aebac1] hover:text-white hover:bg-[#2a3942]'
+                  : 'bg-white/95 border-gray-200 text-gray-500 hover:text-gray-800 hover:bg-gray-100'
+              }`}
+            >
+              <MoreVertical className="w-3.5 h-3.5" />
+            </button>
+          )}
         </div>
       ) : (
         <div className="flex flex-1 min-h-0 overflow-hidden relative">
@@ -6597,8 +6876,21 @@ export const ChatCentral = ({
                 return (
                   <div
                     key={conv.id}
-                    onClick={() => handleSelectConversation(conv)}
-                    className={`px-3 py-2.5 min-h-[64px] cursor-pointer transition-colors flex items-center gap-3 border-b ${
+                    onClick={() => {
+                      if (Date.now() < suppressConvClickUntilRef.current) return;
+                      handleSelectConversation(conv);
+                    }}
+                    onContextMenu={(e) => {
+                      if (!isManagerOrAdmin) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setConversationContextMenu({ conv, x: e.clientX, y: e.clientY });
+                    }}
+                    onTouchStart={(e) => handleConvItemTouchStart(e, conv)}
+                    onTouchMove={handleConvItemTouchMove}
+                    onTouchEnd={cancelConversationLongPress}
+                    onTouchCancel={cancelConversationLongPress}
+                    className={`group relative px-3 py-2.5 min-h-[64px] cursor-pointer transition-colors flex items-center gap-3 border-b select-none [-webkit-touch-callout:none] ${
                       isSelected
                         ? isDarkTheme
                           ? 'bg-[#2a3942] border-[#222d34]'
@@ -6621,7 +6913,7 @@ export const ChatCentral = ({
 
                     {/* Conteúdo em 2 linhas estilo WhatsApp Web */}
                     <div className="flex-1 min-w-0">
-                      {/* Linha 1: Nome em destaque + Horário à direita */}
+                      {/* Linha 1: Nome em destaque + Horário + Gatilho discreto ⋮ no hover */}
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-1.5 min-w-0">
                           <span
@@ -6643,18 +6935,43 @@ export const ChatCentral = ({
                             </span>
                           )}
                         </div>
-                        <span
-                          title={formatFullDateTimeTooltip(conv.last_message_at)}
-                          className={`text-[11px] whitespace-nowrap shrink-0 ${
-                            conv.unread_count > 0
-                              ? 'text-[#00a884] font-bold'
-                              : isDarkTheme
-                                ? 'text-[#8696a0]'
-                                : 'text-[#667781]'
-                          }`}
-                        >
-                          {formatConversationListTimestamp(conv.last_message_at)}
-                        </span>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <span
+                            title={formatFullDateTimeTooltip(conv.last_message_at)}
+                            className={`text-[11px] whitespace-nowrap ${
+                              conv.unread_count > 0
+                                ? 'text-[#00a884] font-bold'
+                                : isDarkTheme
+                                  ? 'text-[#8696a0]'
+                                  : 'text-[#667781]'
+                            }`}
+                          >
+                            {formatConversationListTimestamp(conv.last_message_at)}
+                          </span>
+                          {isManagerOrAdmin && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+                                setConversationContextMenu({
+                                  conv,
+                                  x: rect.right,
+                                  y: rect.bottom + 4,
+                                });
+                              }}
+                              title="Mais ações da conversa"
+                              aria-label="Mais ações da conversa"
+                              className={`p-0.5 rounded-md opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity cursor-pointer ${
+                                isDarkTheme
+                                  ? 'text-[#aebac1] hover:text-white hover:bg-[#2a3942]'
+                                  : 'text-gray-400 hover:text-gray-700 hover:bg-gray-200/70'
+                              }`}
+                            >
+                              <MoreVertical className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
                       </div>
 
                       {/* Linha 2: Prévia da última mensagem truncada + Badge verde de não lidas */}
@@ -7214,6 +7531,58 @@ export const ChatCentral = ({
                         )}
                       </button>
                     </div>
+
+                    {/* Menu ⋮ da conversa aberta (Desktop — apenas gerentes/administradores) */}
+                    {isManagerOrAdmin && (
+                      <div className="relative">
+                        <button
+                          type="button"
+                          onClick={() => setIsDesktopHeaderMoreOpen((prev) => !prev)}
+                          title="Mais ações da conversa"
+                          aria-label="Mais ações da conversa"
+                          className={`p-1.5 rounded-lg border transition-colors cursor-pointer shrink-0 ${
+                            isDesktopHeaderMoreOpen
+                              ? isDarkTheme
+                                ? 'bg-[#2a3942] border-[#3b4a54] text-white'
+                                : 'bg-gray-200 border-gray-300 text-gray-900'
+                              : isDarkTheme
+                                ? 'bg-[#111b21] border-[#2a3942] text-[#aebac1] hover:text-white hover:bg-[#2a3942]'
+                                : 'bg-white border-gray-200 text-gray-600 hover:text-gray-900 hover:bg-gray-100'
+                          }`}
+                        >
+                          <MoreVertical className="w-3.5 h-3.5" />
+                        </button>
+
+                        {isDesktopHeaderMoreOpen && (
+                          <>
+                            <div
+                              className="fixed inset-0 z-40"
+                              onClick={() => setIsDesktopHeaderMoreOpen(false)}
+                            />
+                            <div
+                              className={`absolute right-0 top-full mt-2 w-52 rounded-xl shadow-2xl border py-1.5 z-[100] origin-top-right animate-in fade-in zoom-in-95 ${
+                                isDarkTheme
+                                  ? 'bg-[#233138] border-[#2a3942] text-[#e9edef]'
+                                  : 'bg-white border-gray-200 text-gray-700'
+                              }`}
+                            >
+                              <button
+                                type="button"
+                                onClick={() => handleRequestDeleteConversation(selectedConversation)}
+                                className={`w-full text-left px-3.5 py-2.5 text-xs font-bold flex items-center gap-2 transition-colors cursor-pointer ${
+                                  isDarkTheme
+                                    ? 'text-red-400 hover:bg-red-500/15'
+                                    : 'text-red-600 hover:bg-red-50'
+                                }`}
+                              >
+                                <Trash2 className="w-4 h-4 shrink-0" />
+                                <span>Excluir conversa</span>
+                              </button>
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    )}
                   </div>
 
                   {/* Mobile Actions */}
@@ -7275,7 +7644,9 @@ export const ChatCentral = ({
                       >
                         <Lock className="w-3.5 h-3.5" /> <span>Puxar</span>
                       </button>
-                    ) : (
+                    ) : null}
+
+                    {(selectedIsAssignedToMe || isManagerOrAdmin) && (
                       <div className="relative">
                         <button
                           type="button"
@@ -7293,44 +7664,65 @@ export const ChatCentral = ({
                               onClick={() => setIsMenuOpen(false)}
                             />
                             <div className="absolute right-0 top-full mt-2 w-56 max-w-[calc(100vw-2rem)] bg-white rounded-xl shadow-2xl border border-gray-100 py-1.5 z-[100] origin-top-right animate-in fade-in zoom-in-95">
-                              <div className="px-4 py-2 text-[11px] font-bold text-emerald-700 bg-emerald-50/70 border-b border-gray-100">
-                                Atendido por você
-                              </div>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setIsTransferModalOpen(true);
-                                  setIsMenuOpen(false);
-                                }}
-                                className="w-full text-left px-4 py-2.5 text-xs font-bold text-gray-700 hover:bg-gray-50 flex items-center gap-2"
-                              >
-                                <UserPlus className="w-4 h-4 text-gray-500" />
-                                Transferir Atendimento
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  handleReturnToQueue();
-                                  setIsMenuOpen(false);
-                                }}
-                                className="w-full text-left px-4 py-2.5 text-xs font-bold text-amber-700 hover:bg-amber-50 flex items-center gap-2"
-                              >
-                                <RotateCcw className="w-4 h-4 text-amber-600" />
-                                Devolver para a fila
-                              </button>
-                              <button
-                                type="button"
-                                disabled={isFinalizing || isAssignmentActionLoading}
-                                onClick={(e) => handleRequestFinalize(selectedConversation, e)}
-                                className="w-full text-left px-4 py-2.5 text-xs font-bold text-red-600 hover:bg-red-50 flex items-center gap-2 disabled:opacity-60"
-                              >
-                                <CheckCircle2 className="w-4 h-4 text-red-500" />
-                                <span>
-                                  {isFinalizing && !finalizeModalConversation
-                                    ? 'Finalizando...'
-                                    : 'Finalizar Conversa'}
-                                </span>
-                              </button>
+                              {selectedIsAssignedToMe && (
+                                <>
+                                  <div className="px-4 py-2 text-[11px] font-bold text-emerald-700 bg-emerald-50/70 border-b border-gray-100">
+                                    Atendido por você
+                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setIsTransferModalOpen(true);
+                                      setIsMenuOpen(false);
+                                    }}
+                                    className="w-full text-left px-4 py-2.5 text-xs font-bold text-gray-700 hover:bg-gray-50 flex items-center gap-2"
+                                  >
+                                    <UserPlus className="w-4 h-4 text-gray-500" />
+                                    Transferir Atendimento
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      handleReturnToQueue();
+                                      setIsMenuOpen(false);
+                                    }}
+                                    className="w-full text-left px-4 py-2.5 text-xs font-bold text-amber-700 hover:bg-amber-50 flex items-center gap-2"
+                                  >
+                                    <RotateCcw className="w-4 h-4 text-amber-600" />
+                                    Devolver para a fila
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isFinalizing || isAssignmentActionLoading}
+                                    onClick={(e) => handleRequestFinalize(selectedConversation, e)}
+                                    className="w-full text-left px-4 py-2.5 text-xs font-bold text-red-600 hover:bg-red-50 flex items-center gap-2 disabled:opacity-60"
+                                  >
+                                    <CheckCircle2 className="w-4 h-4 text-red-500" />
+                                    <span>
+                                      {isFinalizing && !finalizeModalConversation
+                                        ? 'Finalizando...'
+                                        : 'Finalizar Conversa'}
+                                    </span>
+                                  </button>
+                                </>
+                              )}
+                              {isManagerOrAdmin && (
+                                <>
+                                  {selectedIsAssignedToMe && (
+                                    <div className="my-1 border-t border-gray-100" />
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleRequestDeleteConversation(selectedConversation)
+                                    }
+                                    className="w-full text-left px-4 py-2.5 text-xs font-bold text-red-600 hover:bg-red-50 flex items-center gap-2"
+                                  >
+                                    <Trash2 className="w-4 h-4 text-red-500" />
+                                    <span>Excluir conversa</span>
+                                  </button>
+                                </>
+                              )}
                             </div>
                           </>
                         )}
@@ -9791,6 +10183,55 @@ export const ChatCentral = ({
           </div>
         </div>
       )}
+
+      {/* Menu contextual de conversa (Lista Lateral e Cards do Kanban) */}
+      <ChatConversationContextMenu
+        isOpen={Boolean(conversationContextMenu)}
+        anchorX={conversationContextMenu?.x || 0}
+        anchorY={conversationContextMenu?.y || 0}
+        contactName={
+          conversationContextMenu?.conv?.contact?.name ||
+          conversationContextMenu?.conv?.contact?.phone_number ||
+          'Cliente'
+        }
+        contactPhone={conversationContextMenu?.conv?.contact?.phone_number || ''}
+        canDelete={isManagerOrAdmin}
+        isDarkTheme={isDarkTheme}
+        onClose={() => setConversationContextMenu(null)}
+        onOpenConversation={() => {
+          if (conversationContextMenu?.conv) {
+            if (chatDisplayMode === 'KANBAN') {
+              handleOpenFromKanban(conversationContextMenu.conv);
+            } else {
+              handleSelectConversation(conversationContextMenu.conv);
+            }
+          }
+        }}
+        onRequestDelete={() => {
+          if (conversationContextMenu?.conv) {
+            handleRequestDeleteConversation(conversationContextMenu.conv);
+          }
+        }}
+      />
+
+      {/* Modal de confirmação — Excluir conversa (somente FarmaFlow) */}
+      <ChatDeleteConversationModal
+        isOpen={Boolean(deleteConversationTarget)}
+        contactName={
+          deleteConversationTarget?.contact?.name ||
+          deleteConversationTarget?.contact?.phone_number ||
+          'Cliente'
+        }
+        contactPhone={deleteConversationTarget?.contact?.phone_number || ''}
+        isDeleting={isDeletingConversation}
+        isDarkTheme={isDarkTheme}
+        onCancel={() => {
+          if (!isDeletingConversation) {
+            setDeleteConversationTarget(null);
+          }
+        }}
+        onConfirm={() => void handleConfirmDeleteConversation()}
+      />
     </div>
   );
 };

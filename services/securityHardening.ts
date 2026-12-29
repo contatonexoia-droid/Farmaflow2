@@ -230,6 +230,9 @@ function extractTargetIdFromRequest(req: any): string | null {
   const tenantDeleteMatch = path.match(/^\/api\/v1\/tenants\/admin\/([^/]+)/);
   if (tenantDeleteMatch) return sanitizeAuditValue(tenantDeleteMatch[1], 120);
 
+  const chatConvMatch = path.match(/^\/api\/v1\/chat\/conversations\/([^/]+)/);
+  if (chatConvMatch) return sanitizeAuditValue(chatConvMatch[1], 120);
+
   const candidate =
     req?.params?.orderId ||
     req?.params?.userId ||
@@ -391,6 +394,16 @@ function classifySensitiveEvents(
     }
   } else if (/\/orders\/[^/]+\/cancel$/i.test(path)) {
     events.push({ event: "ORDER_CANCELLED" });
+  }
+
+  // 4b. Exclusão de conversa na Central de Chat
+  if (
+    method === "DELETE" &&
+    /^\/api\/v1\/chat\/conversations\/[^/]+$/.test(path) &&
+    status >= 200 &&
+    status < 300
+  ) {
+    events.push({ event: "CONVERSATION_DELETED" });
   }
 
   // 5. Alterações de configuração de integração ERP ou instância WhatsApp

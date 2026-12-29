@@ -7249,6 +7249,118 @@ class ChatStore {
       created: true,
     };
   }
+
+  /**
+   * Exclui uma conversa exclusivamente do FarmaFlow (Supabase + caches em memória),
+   * removendo registros dependentes em ordem segura contra violação de FK (23503)
+   * e preservando o cadastro do contato (chat_contacts) e o histórico no WhatsApp da loja.
+   */
+  public async deleteConversation(params: {
+    storeId: string;
+    conversationId: string;
+  }): Promise<{ deleted: boolean; notFound?: boolean; removedMessagesCount: number }> {
+    const cleanConvId = String(params.conversationId || "").trim();
+    if (!cleanConvId) {
+      return { deleted: false, notFound: true, removedMessagesCount: 0 };
+    }
+
+    const isMissingTableError = (err: any): boolean => {
+      if (!err) return false;
+      const code = String(err.code || "").trim().toUpperCase();
+      const msg = String(err.message || "").toLowerCase();
+      return (
+        code === "42P01" ||
+        code === "PGRST205" ||
+        msg.includes("does not exist") ||
+        msg.includes("could not find the table") ||
+        msg.includes("schema cache")
+      );
+    };
+
+    const existsInMemory = this.conversations.some((c) => String(c.id) === cleanConvId);
+    let existsInDb = false;
+
+    const { data: existingRow, error: lookupErr } = await supabaseAdmin
+      .from("chat_conversations")
+      .select("id")
+      .eq("id", cleanConvId)
+      .maybeSingle();
+
+    if (lookupErr) {
+      throw new Error(`Falha ao verificar conversa antes da exclusão: ${lookupErr.message}`);
+    }
+    existsInDb = Boolean(existingRow?.id);
+
+    if (!existsInDb && !existsInMemory) {
+      return { deleted: false, notFound: true, removedMessagesCount: 0 };
+    }
+
+    let removedMessagesCount = 0;
+
+    if (existsInDb) {
+      // 1. Remover mensagens dependentes (chat_messages)
+      const { error: msgDelErr, count: msgCount } = await supabaseAdmin
+        .from("chat_messages")
+        .delete({ count: "exact" })
+        .eq("conversation_id", cleanConvId);
+
+      if (msgDelErr && !isMissingTableError(msgDelErr)) {
+        throw new Error(`Falha ao excluir mensagens da conversa: ${msgDelErr.message}`);
+      }
+      if (typeof msgCount === "number") {
+        removedMessagesCount = msgCount;
+      }
+
+      // 2. Remover vínculos de etiquetas (chat_conversation_labels)
+      const { error: labelDelErr } = await supabaseAdmin
+        .from("chat_conversation_labels")
+        .delete()
+        .eq("conversation_id", cleanConvId);
+
+      if (labelDelErr && !isMissingTableError(labelDelErr)) {
+        throw new Error(`Falha ao excluir etiquetas da conversa: ${labelDelErr.message}`);
+      }
+
+      // 3. Remover pesquisas CSAT vinculadas (chat_csat_surveys)
+      const { error: csatDelErr } = await supabaseAdmin
+        .from("chat_csat_surveys")
+        .delete()
+        .eq("conversation_id", cleanConvId);
+
+      if (csatDelErr && !isMissingTableError(csatDelErr)) {
+        throw new Error(`Falha ao excluir pesquisas CSAT da conversa: ${csatDelErr.message}`);
+      }
+
+      // 4. Remover o registro principal da conversa (chat_conversations)
+      const { error: convDelErr } = await supabaseAdmin
+        .from("chat_conversations")
+        .delete()
+        .eq("id", cleanConvId);
+
+      if (convDelErr) {
+        throw new Error(`Falha ao excluir registro da conversa: ${convDelErr.message}`);
+      }
+    }
+
+    // 5. Limpar caches em memória do ChatStore para impedir ressurreição por leitura em cache
+    const memMsgsBefore = this.messages.length;
+    this.messages = this.messages.filter((m) => String(m.conversation_id) !== cleanConvId);
+    const memRemovedMsgs = memMsgsBefore - this.messages.length;
+    if (removedMessagesCount === 0 && memRemovedMsgs > 0) {
+      removedMessagesCount = memRemovedMsgs;
+    }
+
+    this.conversation_labels = this.conversation_labels.filter(
+      (cl) => String(cl.conversation_id) !== cleanConvId
+    );
+    this.conversations = this.conversations.filter((c) => String(c.id) !== cleanConvId);
+    inFlightOutboundSends.delete(cleanConvId);
+
+    return {
+      deleted: true,
+      removedMessagesCount,
+    };
+  }
 }
 
 export const chatStore = new ChatStore();

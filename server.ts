@@ -30483,6 +30483,162 @@ app.patch("/api/v1/chat/messages/:messageId", requireChatEnabled, async (req, re
   }
 });
 
+// =========================================================================
+// EXCLUIR CONVERSA DA CENTRAL DE CHAT (APENAS FARMAFLOW — NÃO APAGA NO WHATSAPP)
+// =========================================================================
+app.delete("/api/v1/chat/conversations/:conversationId", requireChatEnabled, async (req, res) => {
+  try {
+    const conversationId = String(req.params.conversationId || "").trim();
+    if (!conversationId || conversationId.length > 160) {
+      return res.status(400).json({
+        success: false,
+        error: "ID da conversa inválido.",
+      });
+    }
+
+    const rawStoreId = String(
+      (req.query.storeId as string) ||
+        (req.query.tenantId as string) ||
+        (req.headers["x-tenant-id"] as string) ||
+        (req.body?.storeId as string) ||
+        (req.body?.tenantId as string) ||
+        ""
+    ).trim();
+
+    const auth = await authenticateChatStoreMember(req, rawStoreId);
+    if (auth.ok === false) {
+      const authErr = auth as { ok: false; status: number; error: string };
+      return res.status(authErr.status).json({
+        success: false,
+        error: authErr.error,
+      });
+    }
+
+    // Disponibiliza identidade autenticada e tenant resolvido para trilha [AUDIT]
+    (req as any).user = auth.user;
+    (req as any).resolvedTenantId = auth.tenantRow.id;
+
+    // Apenas administradores e gerentes podem excluir conversas inteiras
+    const MANAGER_OR_ADMIN_ROLES = new Set([
+      "super_admin",
+      "owner",
+      "admin",
+      "pharmacy_admin",
+      "gerente",
+      "manager",
+      "matriz",
+      "admin_matriz",
+      "network_admin",
+    ]);
+    const normalizedRole = String(auth.role || "").toLowerCase().trim();
+    if (!MANAGER_OR_ADMIN_ROLES.has(normalizedRole)) {
+      return res.status(403).json({
+        success: false,
+        error: "Permissão negada: apenas administradores e gerentes podem excluir conversas.",
+      });
+    }
+
+    // Buscar conversa para validar existência e pertencimento estrito ao tenant
+    let convData: any = null;
+    try {
+      const { data } = await supabaseAdmin
+        .from("chat_conversations")
+        .select("id, store_id, tenant_id")
+        .eq("id", conversationId)
+        .maybeSingle();
+      convData = data || null;
+    } catch (_) {}
+
+    if (!convData) {
+      convData = await chatStore.getConversationById(conversationId);
+    }
+
+    if (!convData) {
+      return res.status(404).json({
+        success: false,
+        error: "Conversa não encontrada.",
+      });
+    }
+
+    const convStoreRaw = String(convData.store_id || convData.tenant_id || "").trim();
+    if (!convStoreRaw || convStoreRaw === "default") {
+      if (normalizedRole !== "super_admin") {
+        res.locals.auditCrossTenant = true;
+        return res.status(403).json({
+          success: false,
+          error: "Acesso negado: conversa sem vínculo válido com esta loja.",
+        });
+      }
+    } else {
+      const storeCandidates = new Set(
+        (await resolveStoreCandidateIds(auth.tenantRow.id)).map((s) => s.toLowerCase())
+      );
+      storeCandidates.add(String(auth.tenantRow.id).toLowerCase());
+      if (auth.tenantRow.slug) {
+        storeCandidates.add(String(auth.tenantRow.slug).toLowerCase());
+      }
+      const convCandidates = (await resolveStoreCandidateIds(convStoreRaw)).map((s) =>
+        s.toLowerCase()
+      );
+      const belongsToTenant =
+        storeCandidates.has(convStoreRaw.toLowerCase()) ||
+        convCandidates.some((c) => storeCandidates.has(c));
+
+      if (!belongsToTenant) {
+        res.locals.auditCrossTenant = true;
+        return res.status(403).json({
+          success: false,
+          error: "Acesso negado: conversa pertence a outra loja.",
+        });
+      }
+    }
+
+    // Exclusão segura no banco (ordem FK-safe) e nos caches em memória — SEM chamar Evolution API
+    const deleteResult = await chatStore.deleteConversation({
+      storeId: auth.tenantRow.id,
+      conversationId,
+    });
+
+    if (deleteResult.notFound) {
+      return res.status(404).json({
+        success: false,
+        error: "Conversa não encontrada.",
+      });
+    }
+
+    // Limpa eventual overlay de atribuição em memória
+    try {
+      setAssignmentOverlay(conversationId, {
+        assigned_user_id: null,
+        assigned_user_ids: [],
+        assigned_user_name: null,
+        assigned_at: null,
+        updated_at: new Date().toISOString(),
+      });
+    } catch (_) {}
+
+    // Notifica demais abas/operadores conectados à loja em tempo real
+    try {
+      realtimeHub.broadcastToStore(auth.tenantRow.id, "chat_conversation_deleted", {
+        conversationId,
+      });
+    } catch (_) {}
+
+    return res.status(200).json({
+      success: true,
+      deleted: true,
+      conversationId,
+      removedMessagesCount: deleteResult.removedMessagesCount,
+    });
+  } catch (error: any) {
+    console.error("[Chat API] Erro ao excluir conversa:", error?.message || error);
+    return res.status(500).json({
+      success: false,
+      error: "Não foi possível excluir a conversa no momento. Tente novamente.",
+    });
+  }
+});
+
 // --- PATIENT CONTEXT & CONTINUOUS USE FORECASTING ENDPOINT ---
 app.get("/api/v1/chat/patient-context", async (req, res) => {
   try {

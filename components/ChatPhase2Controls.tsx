@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowLeft,
   Check,
   ChevronDown,
@@ -9,6 +10,7 @@ import {
   FileText,
   Forward,
   Image as ImageIcon,
+  MessageSquare,
   MessageSquarePlus,
   Mic,
   MoreVertical,
@@ -1888,4 +1890,362 @@ export const ChatDesktopMessageContextMenu: React.FC<ChatDesktopMessageContextMe
     </>
   );
 };
+
+// =========================================================================
+// 11. MENU CONTEXTUAL DE CONVERSA (LISTA LATERAL E KANBAN)
+// =========================================================================
+
+export interface ChatConversationContextMenuProps {
+  isOpen: boolean;
+  anchorX: number;
+  anchorY: number;
+  contactName: string;
+  contactPhone?: string;
+  canDelete: boolean;
+  isDarkTheme: boolean;
+  onClose: () => void;
+  onOpenConversation: () => void;
+  onRequestDelete: () => void;
+}
+
+export const ChatConversationContextMenu: React.FC<ChatConversationContextMenuProps> = ({
+  isOpen,
+  anchorX,
+  anchorY,
+  contactName,
+  contactPhone,
+  canDelete,
+  isDarkTheme,
+  onClose,
+  onOpenConversation,
+  onRequestDelete,
+}) => {
+  const menuRef = useRef<HTMLDivElement>(null);
+  const [coords, setCoords] = useState<{ left: number; top: number }>({
+    left: anchorX,
+    top: anchorY,
+  });
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', handleKey);
+    return () => window.removeEventListener('keydown', handleKey);
+  }, [isOpen, onClose]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const updatePosition = () => {
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const rect = menuRef.current?.getBoundingClientRect();
+      const menuW = rect?.width || 224;
+      const menuH = rect?.height || 136;
+      const pad = 12;
+      let left = anchorX;
+      let top = anchorY;
+      if (left + menuW > vw - pad) left = Math.max(pad, anchorX - menuW);
+      if (top + menuH > vh - pad) top = Math.max(pad, vh - menuH - pad);
+      if (left < pad) left = pad;
+      if (top < pad) top = pad;
+      setCoords({ left, top });
+    };
+    updatePosition();
+    const raf = requestAnimationFrame(updatePosition);
+    return () => cancelAnimationFrame(raf);
+  }, [isOpen, anchorX, anchorY, canDelete]);
+
+  if (!isOpen) return null;
+
+  const cleanPhone = String(contactPhone || '').trim();
+  const displayPhone =
+    cleanPhone && !cleanPhone.toLowerCase().endsWith('@lid') ? cleanPhone : '';
+
+  return (
+    <>
+      <div
+        className="fixed inset-0 z-[130]"
+        onClick={onClose}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          onClose();
+        }}
+      />
+      <div
+        ref={menuRef}
+        role="menu"
+        style={{ left: coords.left, top: coords.top }}
+        className={`fixed z-[135] w-56 rounded-xl shadow-2xl border overflow-hidden animate-in fade-in zoom-in-95 ${
+          isDarkTheme
+            ? 'bg-[#233138] border-[#2a3942] text-[#e9edef]'
+            : 'bg-white border-gray-200 text-gray-800'
+        }`}
+      >
+        <div
+          className={`px-3.5 py-2 border-b ${
+            isDarkTheme ? 'border-[#2a3942] bg-[#182229]' : 'border-gray-100 bg-gray-50'
+          }`}
+        >
+          <p className="text-xs font-bold truncate">{contactName || 'Cliente'}</p>
+          {displayPhone && (
+            <p
+              className={`text-[10px] font-mono truncate ${
+                isDarkTheme ? 'text-[#8696a0]' : 'text-gray-500'
+              }`}
+            >
+              {displayPhone}
+            </p>
+          )}
+        </div>
+
+        <div className="py-1">
+          <button
+            type="button"
+            onClick={() => {
+              onClose();
+              onOpenConversation();
+            }}
+            className={`w-full text-left px-3.5 py-2.5 text-xs font-semibold flex items-center gap-2.5 transition-colors cursor-pointer ${
+              isDarkTheme
+                ? 'text-[#e9edef] hover:bg-[#2a3942]'
+                : 'text-gray-700 hover:bg-gray-100'
+            }`}
+          >
+            <MessageSquare className="w-4 h-4 text-[#00a884] shrink-0" />
+            <span>Abrir conversa</span>
+          </button>
+
+          {canDelete && (
+            <>
+              <div
+                className={`my-1 border-t ${
+                  isDarkTheme ? 'border-[#2a3942]' : 'border-gray-100'
+                }`}
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onRequestDelete();
+                }}
+                className={`w-full text-left px-3.5 py-2.5 text-xs font-bold flex items-center gap-2.5 transition-colors cursor-pointer ${
+                  isDarkTheme
+                    ? 'text-red-400 hover:bg-red-500/15'
+                    : 'text-red-600 hover:bg-red-50'
+                }`}
+              >
+                <Trash2 className="w-4 h-4 shrink-0" />
+                <span>Excluir conversa</span>
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+    </>
+  );
+};
+
+// =========================================================================
+// 12. MODAL DE CONFIRMAÇÃO — EXCLUIR CONVERSA (APENAS FARMAFLOW)
+// =========================================================================
+
+export interface ChatDeleteConversationModalProps {
+  isOpen: boolean;
+  contactName: string;
+  contactPhone?: string;
+  isDeleting: boolean;
+  isDarkTheme: boolean;
+  onCancel: () => void;
+  onConfirm: () => void;
+}
+
+export const ChatDeleteConversationModal: React.FC<ChatDeleteConversationModalProps> = ({
+  isOpen,
+  contactName,
+  contactPhone,
+  isDeleting,
+  isDarkTheme,
+  onCancel,
+  onConfirm,
+}) => {
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !isDeleting) {
+        onCancel();
+      }
+    };
+    window.addEventListener('keydown', handleKey);
+    return () => window.removeEventListener('keydown', handleKey);
+  }, [isOpen, isDeleting, onCancel]);
+
+  if (!isOpen) return null;
+
+  const cleanPhone = String(contactPhone || '').trim();
+  const displayPhone =
+    cleanPhone && !cleanPhone.toLowerCase().endsWith('@lid')
+      ? cleanPhone
+      : 'Contato WhatsApp';
+
+  return (
+    <div
+      className="fixed inset-0 z-[150] bg-black/60 backdrop-blur-xs flex items-center justify-center p-4 animate-in fade-in"
+      onClick={() => {
+        if (!isDeleting) onCancel();
+      }}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="chat-delete-conversation-title"
+        onClick={(e) => e.stopPropagation()}
+        className={`w-full max-w-md rounded-2xl shadow-2xl border overflow-hidden animate-in zoom-in-95 ${
+          isDarkTheme
+            ? 'bg-[#202c33] border-[#2a3942] text-[#e9edef]'
+            : 'bg-white border-gray-200 text-gray-800'
+        }`}
+      >
+        {/* Header */}
+        <div
+          className={`px-5 py-4 border-b flex items-center justify-between gap-3 ${
+            isDarkTheme ? 'border-[#2a3942] bg-[#182229]' : 'border-gray-100 bg-red-50/40'
+          }`}
+        >
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div
+              className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
+                isDarkTheme
+                  ? 'bg-red-500/20 text-red-400'
+                  : 'bg-red-100 text-red-600'
+              }`}
+            >
+              <Trash2 className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <h3
+                id="chat-delete-conversation-title"
+                className="text-sm font-bold leading-tight"
+              >
+                Excluir conversa?
+              </h3>
+              <p
+                className={`text-[11px] truncate ${
+                  isDarkTheme ? 'text-[#8696a0]' : 'text-gray-500'
+                }`}
+              >
+                Ação irreversível na Central do FarmaFlow
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            disabled={isDeleting}
+            onClick={onCancel}
+            aria-label="Fechar modal de exclusão"
+            className={`p-1.5 rounded-lg transition-colors cursor-pointer disabled:opacity-40 ${
+              isDarkTheme
+                ? 'text-[#8696a0] hover:bg-[#2a3942] hover:text-white'
+                : 'text-gray-400 hover:bg-gray-200/70 hover:text-gray-700'
+            }`}
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        {/* Body */}
+        <div className="p-5 space-y-4">
+          {/* Card do contato */}
+          <div
+            className={`px-3.5 py-2.5 rounded-xl border flex items-center gap-3 ${
+              isDarkTheme
+                ? 'bg-[#111b21] border-[#2a3942]'
+                : 'bg-gray-50 border-gray-200'
+            }`}
+          >
+            <div
+              className={`w-9 h-9 rounded-full flex items-center justify-center shrink-0 font-bold text-xs ${
+                isDarkTheme
+                  ? 'bg-[#2a3942] text-[#e9edef]'
+                  : 'bg-[#dfe5e7] text-gray-700'
+              }`}
+            >
+              {String(contactName || 'C').trim().charAt(0).toUpperCase() || (
+                <User className="w-4 h-4" />
+              )}
+            </div>
+            <div className="min-w-0 flex-1">
+              <p className="text-xs font-bold truncate">{contactName || 'Cliente'}</p>
+              <p
+                className={`text-[11px] font-mono truncate ${
+                  isDarkTheme ? 'text-[#8696a0]' : 'text-gray-500'
+                }`}
+              >
+                {displayPhone}
+              </p>
+            </div>
+          </div>
+
+          {/* Aviso explicativo obrigatório */}
+          <div
+            className={`p-3.5 rounded-xl border flex items-start gap-2.5 text-xs leading-relaxed ${
+              isDarkTheme
+                ? 'bg-amber-950/35 border-amber-800/50 text-amber-200'
+                : 'bg-amber-50 border-amber-200 text-amber-900'
+            }`}
+          >
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-500" />
+            <p>
+              Esta ação exclui a conversa e suas mensagens/notas apenas da Central do FarmaFlow. O
+              histórico no WhatsApp do celular da loja não será apagado. Se o cliente enviar uma
+              nova mensagem no futuro, uma nova conversa será aberta.
+            </p>
+          </div>
+        </div>
+
+        {/* Footer */}
+        <div
+          className={`px-5 py-3.5 border-t flex items-center justify-end gap-2.5 ${
+            isDarkTheme ? 'border-[#2a3942] bg-[#111b21]' : 'border-gray-100 bg-gray-50'
+          }`}
+        >
+          <button
+            type="button"
+            disabled={isDeleting}
+            onClick={onCancel}
+            className={`px-4 py-2 rounded-xl text-xs font-bold border transition-colors cursor-pointer disabled:opacity-50 ${
+              isDarkTheme
+                ? 'bg-[#202c33] border-[#2a3942] text-[#e9edef] hover:bg-[#2a3942]'
+                : 'bg-white border-gray-200 text-gray-700 hover:bg-gray-100'
+            }`}
+          >
+            Cancelar
+          </button>
+
+          <button
+            type="button"
+            disabled={isDeleting}
+            onClick={onConfirm}
+            className="px-4 py-2 rounded-xl text-xs font-bold bg-red-600 hover:bg-red-700 text-white shadow-sm transition-colors flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+          >
+            {isDeleting ? (
+              <>
+                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                <span>Excluindo...</span>
+              </>
+            ) : (
+              <>
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Excluir conversa</span>
+              </>
+            )}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
 
