@@ -283,6 +283,83 @@ const REVOKE_EXTERNAL_ID_COLUMNS = ["remote_id", "external_id", "whatsapp_messag
 const detectedMissingChatMessageCols = new Set<string>();
 const recentRemoteKeyToMsgId = new Map<string, { msgId: string; ts: number }>();
 
+interface MirroredOnlineOrderRemoteEntry {
+  storeId: string;
+  conversationId: string;
+  messageId: string;
+  orderId: string;
+  kind: "customer" | "store_copy";
+  expiresAt: number;
+}
+
+interface MirroredOnlineOrderSummaryEntry {
+  storeId: string;
+  conversationId: string;
+  messageId: string;
+  orderId: string;
+  customerPhone: string;
+  storeOwnPhones: string[];
+  expiresAt: number;
+}
+
+const MIRRORED_ORDER_TTL_MS = 10 * 60 * 1000; // 10 minutos
+const MAX_MIRRORED_ORDER_CACHE_ENTRIES = 500;
+const mirroredOnlineOrderRemoteIds = new Map<string, MirroredOnlineOrderRemoteEntry>();
+const mirroredOnlineOrdersByStoreOrderId = new Map<string, MirroredOnlineOrderSummaryEntry>();
+
+function normalizeBrPhoneDigits(raw: string): string {
+  const digits = String(raw || "").replace(/\D/g, "");
+  if (digits.length < 10) return "";
+  if (digits.length >= 12 && digits.startsWith("55")) return digits;
+  if (digits.length === 10 || digits.length === 11) return `55${digits}`;
+  return digits;
+}
+
+function isSameBrPhoneDigits(aRaw: string, bRaw: string): boolean {
+  const a = normalizeBrPhoneDigits(aRaw);
+  const b = normalizeBrPhoneDigits(bRaw);
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const aCore = a.startsWith("55") ? a.slice(2) : a;
+  const bCore = b.startsWith("55") ? b.slice(2) : b;
+  if (aCore.length >= 10 && bCore.length >= 10) {
+    return aCore.slice(0, 2) === bCore.slice(0, 2) && aCore.slice(-8) === bCore.slice(-8);
+  }
+  return false;
+}
+
+function extractOrderCustomerPhoneFromText(text: string): string {
+  if (!text || typeof text !== "string") return "";
+  const match =
+    text.match(/\*?(?:Tel|Telefone|WhatsApp|Celular):\*?\s*([+\d()\s.-]{8,25})/i) ||
+    text.match(/\*?Contato:\*?\s*([+\d()\s.-]{8,25})/i);
+  if (!match || !match[1]) return "";
+  return normalizeBrPhoneDigits(match[1]);
+}
+
+function pruneMirroredOrderCaches(nowMs: number): void {
+  if (mirroredOnlineOrderRemoteIds.size > MAX_MIRRORED_ORDER_CACHE_ENTRIES) {
+    for (const [k, v] of mirroredOnlineOrderRemoteIds.entries()) {
+      if (v.expiresAt <= nowMs) mirroredOnlineOrderRemoteIds.delete(k);
+    }
+    while (mirroredOnlineOrderRemoteIds.size > MAX_MIRRORED_ORDER_CACHE_ENTRIES) {
+      const oldest = mirroredOnlineOrderRemoteIds.keys().next().value;
+      if (!oldest) break;
+      mirroredOnlineOrderRemoteIds.delete(oldest);
+    }
+  }
+  if (mirroredOnlineOrdersByStoreOrderId.size > MAX_MIRRORED_ORDER_CACHE_ENTRIES) {
+    for (const [k, v] of mirroredOnlineOrdersByStoreOrderId.entries()) {
+      if (v.expiresAt <= nowMs) mirroredOnlineOrdersByStoreOrderId.delete(k);
+    }
+    while (mirroredOnlineOrdersByStoreOrderId.size > MAX_MIRRORED_ORDER_CACHE_ENTRIES) {
+      const oldest = mirroredOnlineOrdersByStoreOrderId.keys().next().value;
+      if (!oldest) break;
+      mirroredOnlineOrdersByStoreOrderId.delete(oldest);
+    }
+  }
+}
+
 const CHAT_MEDIA_BUCKET = "chat-media";
 let chatMediaBucketVerified = false;
 const quotedHighResUrlCache = new Map<string, { url: string; ts: number }>();
@@ -3191,8 +3268,172 @@ class ChatStore {
     }
 
     // Apenas considera fromMe se o WhatsApp marcou key.fromMe = true ou se o telefone emissor for o próprio número da instância
-    if (!isGroup && instancePhoneNumber && phone && phone === instancePhoneNumber) {
+    const isSelfChatPhone = Boolean(
+      !isGroup && instancePhoneNumber && phone && isSameBrPhoneDigits(phone, instancePhoneNumber)
+    );
+    if (isSelfChatPhone) {
       fromMe = true;
+    }
+
+    // BLINDAGEM DE PEDIDOS ONLINE (AUTO-ENVIO + SELF-CHAT / CÓPIA DA LOJA):
+    // 1. Suprime ecos de cópia enviada ao aparelho/self-chat da própria loja (ex.: "farmácia trevo")
+    // 2. Deduplica ecos do envio ao cliente (mesmo se a Evolution retornar @lid ou variante sem 9º dígito)
+    if (!isGroup) {
+      const nowMs = Date.now();
+      const earlyMsgKey =
+        (typeof msg.key?.id === "string" && msg.key.id.trim()) ||
+        (typeof msg.message?.key?.id === "string" && msg.message.key.id.trim()) ||
+        (typeof msg.id === "string" && !msg.id.startsWith("msg_") ? msg.id.trim() : "") ||
+        null;
+
+      const remoteOrderEntry = earlyMsgKey ? mirroredOnlineOrderRemoteIds.get(earlyMsgKey) : undefined;
+      if (remoteOrderEntry && remoteOrderEntry.expiresAt > nowMs) {
+        if (remoteOrderEntry.kind === "store_copy") {
+          console.log(
+            `[ChatStore] 🛡️ [SELF-CHAT ORDER DEDUP] Ignorando eco de cópia da loja (remote_id=${earlyMsgKey}, pedido=#${remoteOrderEntry.orderId}) para não poluir self-chat (${phone}).`
+          );
+          return null;
+        }
+        if (remoteOrderEntry.kind === "customer") {
+          try {
+            const existingConv = await this.getConversationById(remoteOrderEntry.conversationId);
+            const { data: existingMsgRow } = await supabaseAdmin
+              .from("chat_messages")
+              .select("*")
+              .eq("id", remoteOrderEntry.messageId)
+              .maybeSingle();
+            if (existingConv && existingMsgRow) {
+              if (earlyMsgKey && !existingMsgRow.remote_id) {
+                await this.safeUpdateChatMessage(existingMsgRow.id, {
+                  remote_id: earlyMsgKey,
+                  message_ack: "SENT",
+                });
+                existingMsgRow.remote_id = earlyMsgKey;
+              }
+              rememberRemoteKeyMapping(remoteOrderEntry.conversationId, earlyMsgKey, existingMsgRow.id);
+              console.log(
+                `[ChatStore] 🛡️ [ONLINE ORDER DEDUP] Eco do pedido #${remoteOrderEntry.orderId} (remote_id=${earlyMsgKey}) deduplicado na conversa do cliente (${remoteOrderEntry.conversationId}).`
+              );
+              return {
+                conversation: existingConv,
+                message: this.formatDbMessageRow(existingMsgRow),
+                deduplicated: true,
+              };
+            }
+          } catch (_) {}
+        }
+      }
+
+      const earlyOrderCheck = typeof text === "string" ? isWeblojaOrderMessage(text) : { isOrder: false };
+      if (earlyOrderCheck.isOrder) {
+        const orderKey = earlyOrderCheck.orderId
+          ? `${cleanStoreId}:${String(earlyOrderCheck.orderId).trim().toUpperCase()}`
+          : "";
+        const mirroredEntry = orderKey ? mirroredOnlineOrdersByStoreOrderId.get(orderKey) : undefined;
+        const activeMirrored =
+          mirroredEntry && mirroredEntry.expiresAt > nowMs ? mirroredEntry : null;
+
+        if (activeMirrored) {
+          const isTargetCustomer = isSameBrPhoneDigits(activeMirrored.customerPhone, phone);
+          const isTargetStoreOwn =
+            isSelfChatPhone ||
+            activeMirrored.storeOwnPhones.some((sp) => isSameBrPhoneDigits(sp, phone));
+
+          // Cópia enviada ao próprio número da loja / número extra de notificação: ignora no chat
+          if (isTargetStoreOwn && !isTargetCustomer) {
+            if (earlyMsgKey) {
+              mirroredOnlineOrderRemoteIds.set(earlyMsgKey, {
+                storeId: cleanStoreId,
+                conversationId: activeMirrored.conversationId,
+                messageId: activeMirrored.messageId,
+                orderId: activeMirrored.orderId,
+                kind: "store_copy",
+                expiresAt: nowMs + MIRRORED_ORDER_TTL_MS,
+              });
+            }
+            console.log(
+              `[ChatStore] 🛡️ [SELF-CHAT ORDER DEDUP] Cópia do pedido #${activeMirrored.orderId} recebida no self-chat/loja (${phone}) suprimida; pedido já registrado na conversa do cliente (${activeMirrored.conversationId}).`
+            );
+            return null;
+          }
+
+          // Eco do envio ao cliente (inclusive @lid, variante com/sem 9º dígito ou wa.me duplicado)
+          if (isTargetCustomer || isUnresolvedLid || fromMe) {
+            try {
+              const existingConv = await this.getConversationById(activeMirrored.conversationId);
+              const { data: existingMsgRow } = await supabaseAdmin
+                .from("chat_messages")
+                .select("*")
+                .eq("id", activeMirrored.messageId)
+                .maybeSingle();
+              if (existingConv && existingMsgRow) {
+                if (earlyMsgKey && !existingMsgRow.remote_id) {
+                  await this.safeUpdateChatMessage(existingMsgRow.id, {
+                    remote_id: earlyMsgKey,
+                    message_ack: "SENT",
+                  });
+                  existingMsgRow.remote_id = earlyMsgKey;
+                }
+                if (earlyMsgKey) {
+                  rememberRemoteKeyMapping(activeMirrored.conversationId, earlyMsgKey, existingMsgRow.id);
+                  mirroredOnlineOrderRemoteIds.set(earlyMsgKey, {
+                    storeId: cleanStoreId,
+                    conversationId: activeMirrored.conversationId,
+                    messageId: activeMirrored.messageId,
+                    orderId: activeMirrored.orderId,
+                    kind: "customer",
+                    expiresAt: nowMs + MIRRORED_ORDER_TTL_MS,
+                  });
+                }
+                console.log(
+                  `[ChatStore] 🛡️ [ONLINE ORDER DEDUP] Webhook do pedido #${activeMirrored.orderId} deduplicado na conversa do cliente (${activeMirrored.conversationId}, phone=${phone}, fromMe=${fromMe}).`
+                );
+                return {
+                  conversation: existingConv,
+                  message: this.formatDbMessageRow(existingMsgRow),
+                  deduplicated: true,
+                };
+              }
+            } catch (_) {}
+          }
+        } else if (isSelfChatPhone) {
+          // Fallback resiliente mesmo após reinício do servidor: se chegar um pedido Webloja no self-chat
+          // contendo *Tel:* de um cliente diferente da loja, redireciona para a conversa do cliente e ignora o self-chat!
+          const extractedCustomerPhone = extractOrderCustomerPhoneFromText(String(text || ""));
+          if (
+            extractedCustomerPhone.length >= 12 &&
+            !isSameBrPhoneDigits(extractedCustomerPhone, phone)
+          ) {
+            const fallbackOrderId = earlyOrderCheck.orderId || earlyMsgKey || `${Date.now()}`;
+            console.log(
+              `[ChatStore] 🔀 [SELF-CHAT ORDER REDIRECT] Pedido #${fallbackOrderId} chegou no self-chat (${phone}), mas pertence ao cliente ${extractedCustomerPhone}. Redirecionando para a conversa do cliente.`
+            );
+            try {
+              const redirected = await this.mirrorOnlineOrderToChat({
+                storeId: cleanStoreId,
+                orderId: fallbackOrderId,
+                customerPhone: extractedCustomerPhone,
+                customerName: earlyOrderCheck.customerName,
+                messageContent: String(text || ""),
+                senderType: "CUSTOMER",
+                preferredInstanceName: instanceName || instanceNameFromDb || null,
+                storeOwnPhones: [phone, instancePhoneNumber].filter(Boolean),
+              });
+              return {
+                conversation: redirected.conversation,
+                message: redirected.message,
+                deduplicated: redirected.deduplicated,
+              };
+            } catch (redirectErr: any) {
+              console.warn(
+                "[ChatStore] Aviso ao redirecionar pedido do self-chat para conversa do cliente:",
+                redirectErr?.message || redirectErr
+              );
+              return null;
+            }
+          }
+        }
+      }
     }
 
     // Em grupos WhatsApp, identifica visualmente o remetente no conteúdo salvo (sem alterar schema de chat_messages)
@@ -7248,6 +7489,551 @@ class ChatStore {
       },
       created: true,
     };
+  }
+
+  /**
+   * Espelha um pedido finalizado da Loja Online diretamente na conversa do CLIENTE na Central de Chat,
+   * sem depender de webhook/self-chat nem de o cliente enviar manualmente via wa.me.
+   * - Localiza conversa existente pelo telefone normalizado (tolerando 9º dígito BR) ou cria contato+conversa.
+   * - Mantém atribuição se a conversa já estiver aberta em atendimento; caso contrário coloca em Aguardando (topo da lista).
+   * - Atualiza last_message_at, last_customer_message_at e unread_count com o horário real do pedido (SLA zerado/atual).
+   */
+  public async mirrorOnlineOrderToChat(params: {
+    storeId: string;
+    orderId: string;
+    customerPhone: string;
+    customerName?: string;
+    messageContent: string;
+    senderType?: "BOT" | "CUSTOMER";
+    remoteId?: string | null;
+    preferredInstanceName?: string | null;
+    preferredInboxId?: string | null;
+    storeOwnPhones?: string[];
+  }): Promise<{
+    conversation: ChatConversation;
+    message: ChatMessage;
+    createdConversation: boolean;
+    deduplicated: boolean;
+  }> {
+    const cleanStoreId =
+      String(params.storeId || "default").trim().replace(/^store_/, "") || "default";
+    const cleanOrderId = String(params.orderId || "").trim();
+    const cleanPhone = normalizeBrPhoneDigits(params.customerPhone);
+    if (!cleanPhone || cleanPhone.length < 10 || cleanPhone.length > 15) {
+      throw new Error("Telefone do cliente inválido para espelhamento no chat.");
+    }
+
+    const cleanName = String(params.customerName || "").trim().slice(0, 120);
+    const content = String(params.messageContent || "").trim();
+    const senderType: "BOT" | "CUSTOMER" = params.senderType === "BOT" ? "BOT" : "CUSTOMER";
+    const remoteId = params.remoteId ? String(params.remoteId).trim() : null;
+    const now = new Date().toISOString();
+    const nowMs = Date.now();
+    const storeOwnPhones = Array.from(
+      new Set((params.storeOwnPhones || []).map((p) => normalizeBrPhoneDigits(p)).filter(Boolean))
+    );
+
+    // Variantes do telefone BR (com e sem 9º dígito) para localizar conversa existente sem duplicar
+    const phoneVariants = new Set<string>([cleanPhone]);
+    if (cleanPhone.startsWith("55") && cleanPhone.length === 13 && cleanPhone[4] === "9") {
+      phoneVariants.add(`${cleanPhone.slice(0, 4)}${cleanPhone.slice(5)}`);
+    } else if (cleanPhone.startsWith("55") && cleanPhone.length === 12) {
+      phoneVariants.add(`${cleanPhone.slice(0, 4)}9${cleanPhone.slice(4)}`);
+    }
+    const candidateStoreIds = Array.from(new Set([params.storeId, cleanStoreId].filter(Boolean)));
+    const variantArr = Array.from(phoneVariants);
+
+    // 1. Localiza contato existente na loja
+    let existingContact: any = null;
+    try {
+      const { data: contacts } = await supabaseAdmin
+        .from("chat_contacts")
+        .select("*")
+        .in("store_id", candidateStoreIds)
+        .in("phone_number", variantArr)
+        .limit(5);
+      if (Array.isArray(contacts) && contacts.length > 0) {
+        existingContact =
+          contacts.find((c: any) => String(c.phone_number) === cleanPhone) || contacts[0];
+      }
+    } catch (_) {}
+
+    // 2. Localiza conversa existente do cliente na loja
+    let existingConv: any = null;
+    if (existingContact?.id) {
+      try {
+        const { data: existingConvs } = await supabaseAdmin
+          .from("chat_conversations")
+          .select("*, contact:chat_contacts(*)")
+          .in("store_id", candidateStoreIds)
+          .eq("contact_id", existingContact.id)
+          .order("last_message_at", { ascending: false })
+          .limit(1);
+        if (Array.isArray(existingConvs) && existingConvs.length > 0) {
+          existingConv = existingConvs[0];
+        }
+      } catch (_) {}
+    }
+
+    const effectivePhone = String(existingContact?.phone_number || cleanPhone).trim() || cleanPhone;
+    const contactId =
+      existingContact?.id || stringToUuid(`contact_${effectivePhone}_${cleanStoreId}`);
+    const deterministicConvId = stringToUuid(`conv_${effectivePhone}_${cleanStoreId}`);
+    const convId = existingConv?.id || deterministicConvId;
+
+    if (!existingConv) {
+      try {
+        const { data: convById } = await supabaseAdmin
+          .from("chat_conversations")
+          .select("*, contact:chat_contacts(*)")
+          .eq("id", convId)
+          .maybeSingle();
+        if (convById) {
+          existingConv = convById;
+        }
+      } catch (_) {}
+    }
+
+    const existingContactName = String(
+      existingContact?.name || existingConv?.contact?.name || ""
+    ).trim();
+    const shouldUpgradeName =
+      Boolean(cleanName) &&
+      (!existingContactName || !isReadableContactLabel(existingContactName, effectivePhone));
+    const finalContactName = shouldUpgradeName
+      ? cleanName
+      : existingContactName || cleanName || effectivePhone;
+
+    if (!existingContact) {
+      const { error: contactErr } = await supabaseAdmin
+        .from("chat_contacts")
+        .upsert(
+          [
+            {
+              id: contactId,
+              store_id: cleanStoreId,
+              phone_number: effectivePhone,
+              name: finalContactName,
+              created_at: now,
+            },
+          ],
+          { onConflict: "id", ignoreDuplicates: true }
+        );
+      if (contactErr) {
+        console.warn("[ChatStore][mirrorOnlineOrderToChat] Aviso upsert chat_contacts:", contactErr.message);
+      }
+    } else if (shouldUpgradeName) {
+      try {
+        await supabaseAdmin
+          .from("chat_contacts")
+          .update({ name: finalContactName })
+          .eq("id", contactId);
+      } catch (_) {}
+    }
+
+    // 3. Resolve inbox_id (mantém existente se conversa aberta, ou resolve via instância/loja)
+    let resolvedInboxId: string | null = isValidUuid(existingConv?.inbox_id)
+      ? String(existingConv.inbox_id)
+      : isValidUuid(params.preferredInboxId)
+        ? String(params.preferredInboxId)
+        : null;
+
+    if (!resolvedInboxId && params.preferredInstanceName) {
+      try {
+        const { data: inst } = await supabaseAdmin
+          .from("whatsapp_instances")
+          .select("id, instance_name")
+          .eq("instance_name", params.preferredInstanceName)
+          .maybeSingle();
+        if (inst) {
+          const orFilters: string[] = [];
+          if (isValidUuid(inst.id)) orFilters.push(`whatsapp_instance_id.eq.${inst.id}`);
+          if (isValidUuid(inst.instance_name)) {
+            orFilters.push(`whatsapp_instance_id.eq.${inst.instance_name}`);
+          }
+          if (orFilters.length > 0) {
+            const { data: matchedInbox } = await supabaseAdmin
+              .from("inboxes")
+              .select("id")
+              .or(orFilters.join(","))
+              .maybeSingle();
+            if (isValidUuid(matchedInbox?.id)) {
+              resolvedInboxId = matchedInbox.id;
+            }
+          }
+        }
+      } catch (_) {}
+    }
+
+    if (!resolvedInboxId) {
+      try {
+        const { data: storeInboxes } = await supabaseAdmin
+          .from("inboxes")
+          .select("id, is_exclusive")
+          .in("store_id", candidateStoreIds)
+          .order("created_at", { ascending: true })
+          .limit(10);
+        const nonExclusive = (storeInboxes || []).find((ib: any) => ib?.is_exclusive !== true);
+        const firstValid = nonExclusive || (storeInboxes || [])[0];
+        if (isValidUuid(firstValid?.id)) {
+          resolvedInboxId = firstValid.id;
+        }
+      } catch (_) {}
+    }
+
+    // 4. Define estado da conversa:
+    // - Se já está aberta e atribuída a um atendente, mantém a atribuição (não interrompe atendimento)
+    // - Se é nova, estava livre ou finalizada, posiciona no topo em "Aguardando" (assigned_user_id = null)
+    const prevStatusLower = String(existingConv?.status || "").toLowerCase();
+    const prevStageLower = String(existingConv?.kanban_stage || existingConv?.stage || "").toLowerCase();
+    const isPreviouslyClosed = Boolean(
+      existingConv &&
+        ["closed", "finalizado", "finalizada", "resolved", "fechado", "resolvido"].some(
+          (s) => prevStatusLower === s || prevStageLower === s
+        )
+    );
+    const keepCurrentAssignee = Boolean(
+      existingConv && !isPreviouslyClosed && existingConv.assigned_user_id
+    );
+    const finalAssignedUserId = keepCurrentAssignee ? existingConv.assigned_user_id : null;
+    const finalStatus = keepCurrentAssignee
+      ? existingConv.status === "human" || existingConv.status === "human_takeover"
+        ? existingConv.status
+        : "em_separacao"
+      : "em_separacao";
+    const finalStage = keepCurrentAssignee
+      ? existingConv.kanban_stage || existingConv.stage || "em_atendimento"
+      : "saiu_entrega";
+    const nextUnreadCount = (Number(existingConv?.unread_count) || 0) + 1;
+
+    let createdConversation = false;
+    if (!existingConv) {
+      createdConversation = true;
+      const insertConvPayload: Record<string, any> = {
+        id: convId,
+        store_id: cleanStoreId,
+        contact_id: contactId,
+        inbox_id: resolvedInboxId,
+        status: finalStatus,
+        kanban_stage: finalStage,
+        stage: finalStage,
+        is_human_controlled: true,
+        is_bot_active: false,
+        assigned_user_id: null,
+        unread_count: 1,
+        last_message_content: content,
+        last_message_at: now,
+        last_customer_message_at: now,
+        reengaged_at: null,
+        bot_interaction_count: 0,
+        bot_handoff_reason: "WEBLOJA_ORDER_RECEIVED",
+        bot_handoff_at: now,
+        created_at: now,
+        updated_at: now,
+      };
+      const sanitizedInsert = sanitizeChatConversationPayload(insertConvPayload);
+      const { error: convInsertErr } = await supabaseAdmin
+        .from("chat_conversations")
+        .insert([sanitizedInsert]);
+      if (convInsertErr) {
+        // Fallback seguro caso alguma coluna opcional (ex.: last_customer_message_at) não exista
+        const minimalConv: Record<string, any> = {
+          id: convId,
+          store_id: cleanStoreId,
+          contact_id: contactId,
+          inbox_id: resolvedInboxId,
+          status: finalStatus,
+          is_human_controlled: true,
+          is_bot_active: false,
+          unread_count: 1,
+          last_message_content: content,
+          last_message_at: now,
+          created_at: now,
+          updated_at: now,
+        };
+        const { error: retryErr } = await supabaseAdmin
+          .from("chat_conversations")
+          .upsert([minimalConv], { onConflict: "id" });
+        if (retryErr) {
+          throw new Error(`Falha ao criar conversa do pedido online: ${retryErr.message}`);
+        }
+      }
+    }
+
+    // 5. Deduplicação e gravação da mensagem do pedido em chat_messages
+    const deterministicOrderMsgId = cleanOrderId
+      ? stringToUuid(`online_order_${cleanOrderId.toUpperCase()}_${convId}`)
+      : crypto.randomUUID();
+
+    let existingMsgRow: any = await this.findExistingMessageByRemoteId(
+      convId,
+      remoteId,
+      deterministicOrderMsgId
+    );
+    let deduplicated = false;
+    let savedMsg: ChatMessage;
+
+    if (existingMsgRow) {
+      deduplicated = true;
+      if (remoteId && !existingMsgRow.remote_id) {
+        await this.safeUpdateChatMessage(existingMsgRow.id, {
+          remote_id: remoteId,
+          message_ack: "SENT",
+        });
+        existingMsgRow = { ...existingMsgRow, remote_id: remoteId, message_ack: "SENT" };
+      }
+      savedMsg = this.formatDbMessageRow(existingMsgRow);
+    } else {
+      const msgInsertData: Record<string, any> = {
+        id: deterministicOrderMsgId,
+        conversation_id: convId,
+        sender_type: senderType,
+        content,
+        is_private: false,
+        media_type: "text",
+        remote_id: remoteId,
+        message_ack: remoteId ? "SENT" : undefined,
+        metadata: {
+          source: "online_store",
+          order_id: cleanOrderId || null,
+          origin_label: "Loja Online",
+        },
+        created_at: now,
+      };
+      const insertRes = await this.safeInsertChatMessage(msgInsertData);
+      if (insertRes.error) {
+        const dupRow = await this.findExistingMessageByRemoteId(
+          convId,
+          remoteId,
+          deterministicOrderMsgId
+        );
+        if (dupRow) {
+          deduplicated = true;
+          savedMsg = this.formatDbMessageRow(dupRow);
+        } else {
+          throw new Error(`Falha ao salvar mensagem do pedido online: ${insertRes.error.message}`);
+        }
+      } else {
+        savedMsg = {
+          id: deterministicOrderMsgId,
+          conversation_id: convId,
+          sender_type: senderType,
+          content,
+          is_private: false,
+          media_type: "text",
+          mediaType: "text",
+          type: "text",
+          remote_id: remoteId,
+          message_ack: remoteId ? "SENT" : undefined,
+          created_at: now,
+        } as any;
+      }
+    }
+
+    // 6. Atualiza a conversa existente (topo da lista, horário real do pedido e SLA atualizado)
+    if (!createdConversation) {
+      const convUpdate: Record<string, any> = {
+        last_message_at: now,
+        last_message_content: content,
+        unread_count: nextUnreadCount,
+        updated_at: now,
+        is_bot_active: false,
+        is_human_controlled: true,
+        status: finalStatus,
+        kanban_stage: finalStage,
+        stage: finalStage,
+        bot_handoff_reason: "WEBLOJA_ORDER_RECEIVED",
+        bot_handoff_at: now,
+        last_customer_message_at: now,
+        reengaged_at: null,
+      };
+      if (resolvedInboxId && !existingConv?.inbox_id) {
+        convUpdate.inbox_id = resolvedInboxId;
+      }
+      if (!keepCurrentAssignee) {
+        convUpdate.assigned_user_id = null;
+      }
+      if (isPreviouslyClosed) {
+        convUpdate.first_human_response_at = null;
+        convUpdate.bot_interaction_count = 0;
+      }
+
+      const sanitizedUpdate = sanitizeChatConversationPayload(convUpdate);
+      const { error: updErr } = await supabaseAdmin
+        .from("chat_conversations")
+        .update(sanitizedUpdate)
+        .eq("id", convId);
+      if (updErr) {
+        // Fallback sem colunas opcionais de SLA caso ainda não existam na tabela
+        const {
+          last_customer_message_at: _a,
+          reengaged_at: _b,
+          first_human_response_at: _c,
+          ...basicUpdate
+        } = sanitizedUpdate;
+        await supabaseAdmin
+          .from("chat_conversations")
+          .update(basicUpdate)
+          .eq("id", convId);
+      }
+    }
+
+    // 7. Registra nos caches de deduplicação (evita duplicação no webhook e suprime cópia no self-chat)
+    pruneMirroredOrderCaches(nowMs);
+    if (cleanOrderId) {
+      mirroredOnlineOrdersByStoreOrderId.set(`${cleanStoreId}:${cleanOrderId.toUpperCase()}`, {
+        storeId: cleanStoreId,
+        conversationId: convId,
+        messageId: savedMsg.id,
+        orderId: cleanOrderId,
+        customerPhone: effectivePhone,
+        storeOwnPhones,
+        expiresAt: nowMs + MIRRORED_ORDER_TTL_MS,
+      });
+    }
+    if (remoteId) {
+      rememberRemoteKeyMapping(convId, remoteId, savedMsg.id);
+      mirroredOnlineOrderRemoteIds.set(remoteId, {
+        storeId: cleanStoreId,
+        conversationId: convId,
+        messageId: savedMsg.id,
+        orderId: cleanOrderId,
+        kind: "customer",
+        expiresAt: nowMs + MIRRORED_ORDER_TTL_MS,
+      });
+    }
+
+    // 8. Atualiza caches em memória do ChatStore
+    const contactObj: ChatContact = {
+      id: contactId,
+      store_id: cleanStoreId,
+      name: finalContactName,
+      phone_number: effectivePhone,
+      created_at: existingContact?.created_at || now,
+    };
+
+    const updatedConv: ChatConversation = {
+      ...(existingConv || {}),
+      id: convId,
+      store_id: existingConv?.store_id || cleanStoreId,
+      contact_id: contactId,
+      inbox_id: resolvedInboxId,
+      status: finalStatus,
+      is_human_controlled: true,
+      is_bot_active: false,
+      kanban_stage: finalStage,
+      stage: finalStage,
+      assigned_user_id: finalAssignedUserId,
+      bot_handoff_reason: "WEBLOJA_ORDER_RECEIVED",
+      bot_handoff_at: now,
+      last_message_at: now,
+      last_message_content: content,
+      unread_count: createdConversation ? 1 : nextUnreadCount,
+      contact: contactObj,
+      created_at: existingConv?.created_at || now,
+      updated_at: now,
+    } as any;
+    (updatedConv as any).last_customer_message_at = now;
+    (updatedConv as any).reengaged_at = null;
+    if (isPreviouslyClosed) {
+      (updatedConv as any).first_human_response_at = null;
+    }
+
+    const memConvIdx = this.conversations.findIndex((c) => String(c.id) === String(convId));
+    if (memConvIdx >= 0) {
+      this.conversations[memConvIdx] = updatedConv;
+    } else {
+      this.conversations.unshift(updatedConv);
+    }
+
+    const memMsgIdx = this.messages.findIndex((m) => String(m.id) === String(savedMsg.id));
+    if (memMsgIdx >= 0) {
+      this.messages[memMsgIdx] = savedMsg;
+    } else {
+      this.messages.push(savedMsg);
+    }
+
+    return {
+      conversation: updatedConv,
+      message: savedMsg,
+      createdConversation,
+      deduplicated,
+    };
+  }
+
+  /**
+   * Registra os messageIds retornados pela Evolution API para o envio ao cliente (dedup)
+   * e para a cópia enviada ao aparelho/self-chat da loja (supressão no webhook).
+   */
+  public async registerOnlineOrderDispatchIds(params: {
+    storeId: string;
+    orderId: string;
+    conversationId: string;
+    messageId: string;
+    customerPhone: string;
+    customerMessageIds?: string[];
+    storeCopyMessageIds?: string[];
+    storeOwnPhones?: string[];
+  }): Promise<void> {
+    const cleanStoreId =
+      String(params.storeId || "default").trim().replace(/^store_/, "") || "default";
+    const cleanOrderId = String(params.orderId || "").trim();
+    const nowMs = Date.now();
+    pruneMirroredOrderCaches(nowMs);
+
+    const storeOwnPhones = Array.from(
+      new Set((params.storeOwnPhones || []).map((p) => normalizeBrPhoneDigits(p)).filter(Boolean))
+    );
+
+    if (cleanOrderId) {
+      mirroredOnlineOrdersByStoreOrderId.set(`${cleanStoreId}:${cleanOrderId.toUpperCase()}`, {
+        storeId: cleanStoreId,
+        conversationId: params.conversationId,
+        messageId: params.messageId,
+        orderId: cleanOrderId,
+        customerPhone: normalizeBrPhoneDigits(params.customerPhone),
+        storeOwnPhones,
+        expiresAt: nowMs + MIRRORED_ORDER_TTL_MS,
+      });
+    }
+
+    const cleanCustomerIds = (params.customerMessageIds || [])
+      .map((x) => String(x || "").trim())
+      .filter(Boolean);
+    for (const idStr of cleanCustomerIds) {
+      rememberRemoteKeyMapping(params.conversationId, idStr, params.messageId);
+      mirroredOnlineOrderRemoteIds.set(idStr, {
+        storeId: cleanStoreId,
+        conversationId: params.conversationId,
+        messageId: params.messageId,
+        orderId: cleanOrderId,
+        kind: "customer",
+        expiresAt: nowMs + MIRRORED_ORDER_TTL_MS,
+      });
+    }
+
+    if (cleanCustomerIds.length > 0 && params.messageId) {
+      try {
+        await this.safeUpdateChatMessage(params.messageId, {
+          remote_id: cleanCustomerIds[0],
+          message_ack: "SENT",
+        });
+      } catch (_) {}
+    }
+
+    const cleanStoreCopyIds = (params.storeCopyMessageIds || [])
+      .map((x) => String(x || "").trim())
+      .filter(Boolean);
+    for (const idStr of cleanStoreCopyIds) {
+      mirroredOnlineOrderRemoteIds.set(idStr, {
+        storeId: cleanStoreId,
+        conversationId: params.conversationId,
+        messageId: params.messageId,
+        orderId: cleanOrderId,
+        kind: "store_copy",
+        expiresAt: nowMs + MIRRORED_ORDER_TTL_MS,
+      });
+    }
   }
 
   /**

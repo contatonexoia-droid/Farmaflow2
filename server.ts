@@ -16448,7 +16448,11 @@ app.post(["/api/checkout/orders", "/api/orders"], publicOrderCreationLimiter, as
         ["connected", "open"].includes(String(st || "").trim().toLowerCase());
 
       let sharedInstanceRow: any = null;
-      if (autoSendEnabled && customerWaNumber.length >= 12 && allStoreIds.length > 0) {
+      let preferredInboxId: string | null = null;
+      let hasAnyStoreInstance = false;
+      let hasAnyStoreInbox = false;
+
+      if (customerWaNumber.length >= 12 && allStoreIds.length > 0) {
         const { data: instByStore } = await supabaseAdmin
           .from("whatsapp_instances")
           .select("id, store_id, instance_name, status, phone_number, updated_at")
@@ -16468,6 +16472,7 @@ app.post(["/api/checkout/orders", "/api/orders"], publicOrderCreationLimiter, as
             }
           }
         }
+        hasAnyStoreInstance = allInstances.length > 0;
 
         // Exclui APENAS instâncias exclusivas (inbox_ex_...) e UUIDs — mantém inbox_<hash> compartilhadas e store_<slug>
         const connectedSharedInstances = allInstances.filter((row: any) => {
@@ -16492,6 +16497,13 @@ app.post(["/api/checkout/orders", "/api/orders"], publicOrderCreationLimiter, as
           const nonExclusiveInboxes = (storeInboxes || []).filter(
             (ib: any) => ib?.is_exclusive !== true,
           );
+          hasAnyStoreInbox = (storeInboxes || []).length > 0;
+          if (nonExclusiveInboxes[0]?.id && isValidUuid(nonExclusiveInboxes[0].id)) {
+            preferredInboxId = String(nonExclusiveInboxes[0].id);
+          } else if (storeInboxes?.[0]?.id && isValidUuid(storeInboxes[0].id)) {
+            preferredInboxId = String(storeInboxes[0].id);
+          }
+
           for (const ib of nonExclusiveInboxes) {
             const ref = String(ib?.whatsapp_instance_id || "").trim();
             if (!ref) continue;
@@ -16500,6 +16512,9 @@ app.post(["/api/checkout/orders", "/api/orders"], publicOrderCreationLimiter, as
             );
             if (matched) {
               linkedSharedInstance = matched;
+              if (ib?.id && isValidUuid(ib.id)) {
+                preferredInboxId = String(ib.id);
+              }
               break;
             }
           }
@@ -16520,11 +16535,15 @@ app.post(["/api/checkout/orders", "/api/orders"], publicOrderCreationLimiter, as
       }
 
       const sharedInstanceName = String(sharedInstanceRow?.instance_name || "").trim();
+      const hasChatActive =
+        tenantRow?.chat_enabled !== false &&
+        (Boolean(sharedInstanceName) || hasAnyStoreInstance || hasAnyStoreInbox);
+
       console.log(
-        `[OrderWhatsAppAuto] tenant=${tenantId} instance=${sharedInstanceName || "NONE"} status=${sharedInstanceRow?.status || "N/A"} autoSendEnabled=${autoSendEnabled} explicit=${isExplicitlyConfigured} phone=${customerWaNumber || "INVALID"}`,
+        `[OrderWhatsAppAuto] tenant=${tenantId} instance=${sharedInstanceName || "NONE"} status=${sharedInstanceRow?.status || "N/A"} autoSendEnabled=${autoSendEnabled} chatActive=${hasChatActive} explicit=${isExplicitlyConfigured} phone=${customerWaNumber || "INVALID"}`,
       );
 
-      if (autoSendEnabled && customerWaNumber.length >= 12 && sharedInstanceName) {
+      if (customerWaNumber.length >= 12 && (hasChatActive || (autoSendEnabled && sharedInstanceName))) {
         const storeName = String(tenantRow?.name || "Farmácia").trim();
         const storeFullAddress = String(tenantRow?.full_address || "").trim();
         const pecProgramName =
@@ -16535,6 +16554,7 @@ app.post(["/api/checkout/orders", "/api/orders"], publicOrderCreationLimiter, as
           ).trim() || DEFAULT_PEC_LOYALTY_NAME;
 
         let autoMsg = `*🆕 PEDIDO #${order.id}*\n`;
+        autoMsg += `🛍️ _Origem: Loja Online_\n`;
         autoMsg += `🏪 *${storeName}*\n`;
         autoMsg += `📅 ${new Date().toLocaleString("pt-BR")}\n\n`;
         if (order.receiptFile) {
@@ -16619,6 +16639,94 @@ app.post(["/api/checkout/orders", "/api/orders"], publicOrderCreationLimiter, as
           autoMsg += `💵 *Troco para:* ${finalCustomerPayload.changeFor}\n`;
         }
 
+        const configuredExtraWhatsapp = String(
+          tenantRow?.order_notification_whatsapp ??
+            orderWhatsappMeta?.notificationWhatsapp ??
+            "",
+        ).trim();
+        const storeReceiveTargetRaw =
+          configuredExtraWhatsapp || String(tenantRow?.whatsapp || "").trim();
+        const storeReceiveWaNumber = normalizeBrWaNumber(storeReceiveTargetRaw);
+        const tenantMainWaNumber = normalizeBrWaNumber(String(tenantRow?.whatsapp || "").trim());
+        const connectedInstancePhone = normalizeBrWaNumber(
+          String(sharedInstanceRow?.phone_number || ""),
+        );
+        const storeOwnPhones = Array.from(
+          new Set([connectedInstancePhone, tenantMainWaNumber, storeReceiveWaNumber].filter(Boolean)),
+        );
+
+        const canonicalStoreId = String(tenantRow?.id || tenantId).trim();
+        const willAutoSendEvolution = Boolean(autoSendEnabled && sharedInstanceName);
+
+        // 0. ESPELHAMENTO NA CENTRAL DE CHAT (CONVERSA DO CLIENTE) — executado ANTES da Evolution API
+        // para eliminar race conditions com webhook/self-chat e garantir registro mesmo se a Evolution falhar.
+        let mirroredChatResult: {
+          conversation: any;
+          message: any;
+          createdConversation: boolean;
+          deduplicated: boolean;
+        } | null = null;
+
+        if (hasChatActive) {
+          try {
+            mirroredChatResult = await chatStore.mirrorOnlineOrderToChat({
+              storeId: canonicalStoreId,
+              orderId: String(order.id),
+              customerPhone: customerWaNumber,
+              customerName: resolvedName || undefined,
+              messageContent: autoMsg,
+              senderType: willAutoSendEvolution ? "BOT" : "CUSTOMER",
+              preferredInstanceName: sharedInstanceName || null,
+              preferredInboxId,
+              storeOwnPhones,
+            });
+
+            const mirroredConv = mirroredChatResult.conversation;
+            const mirroredMsg = mirroredChatResult.message;
+            const orderTs = mirroredMsg?.created_at || new Date().toISOString();
+
+            // Atualiza SLA da conversa com o horário real do pedido (não herda SLA antigo de self-chat)
+            void recordCustomerMessageTimestamp(supabaseAdmin, mirroredConv.id, orderTs);
+
+            // Dispara atualização em tempo real para a Central de Chat (sem precisar apertar F5)
+            const broadcastTargets = Array.from(new Set([canonicalStoreId, String(tenantId)].filter(Boolean)));
+            for (const targetStore of broadcastTargets) {
+              try {
+                realtimeHub.broadcastToStore(
+                  targetStore,
+                  mirroredChatResult.deduplicated ? "chat_message_updated" : "chat_message",
+                  {
+                    conversationId: mirroredConv.id,
+                    message: mirroredMsg,
+                    conversation: mirroredConv,
+                  },
+                );
+                realtimeHub.broadcastToStore(targetStore, "conversation_stage_changed", {
+                  conversationId: mirroredConv.id,
+                  stage: mirroredConv.kanban_stage || "saiu_entrega",
+                  kanban_stage: mirroredConv.kanban_stage || "saiu_entrega",
+                  status: mirroredConv.status || "em_separacao",
+                  is_bot_active: false,
+                  is_human_controlled: true,
+                  assigned_user_id: mirroredConv.assigned_user_id || null,
+                  bot_handoff_reason: "WEBLOJA_ORDER_RECEIVED",
+                  updated_at: mirroredConv.updated_at || orderTs,
+                });
+              } catch (_) {}
+            }
+
+            console.log(
+              `[OrderChatMirror] tenant=${canonicalStoreId} orderId=${order.id} convId=${mirroredConv.id} msgId=${mirroredMsg.id} createdConv=${mirroredChatResult.createdConversation} dedup=${mirroredChatResult.deduplicated}`,
+            );
+          } catch (mirrorErr: any) {
+            // Falha isolada: nunca bloqueia nem causa erro na finalização do pedido do cliente
+            console.error(
+              `[OrderChatMirror] Falha não-bloqueante ao espelhar pedido #${order.id} na Central de Chat (tenant=${canonicalStoreId}):`,
+              mirrorErr?.message || mirrorErr,
+            );
+          }
+        }
+
         const withSendTimeout = async <T,>(promise: Promise<T>, ms: number): Promise<T> => {
           let timer: ReturnType<typeof setTimeout> | null = null;
           try {
@@ -16633,8 +16741,8 @@ app.post(["/api/checkout/orders", "/api/orders"], publicOrderCreationLimiter, as
           }
         };
 
-        const collectAndRegisterSentIds = (sendRes: any, targetPhone: string) => {
-          const ids = [
+        const extractEvolutionSentIds = (sendRes: any): string[] => {
+          return [
             sendRes?.data?.key?.id,
             sendRes?.data?.message?.key?.id,
             sendRes?.data?.messages?.[0]?.key?.id,
@@ -16642,74 +16750,100 @@ app.post(["/api/checkout/orders", "/api/orders"], publicOrderCreationLimiter, as
             sendRes?.data?.messageId,
             sendRes?.key?.id,
             sendRes?.id,
-          ].filter(Boolean);
-          for (const idVal of ids) {
-            const idStr = String(idVal).trim();
-            if (!idStr) continue;
-            botSentMessageIds.add(idStr);
-            registerBotSentMessage(idStr, undefined, targetPhone);
-          }
+          ]
+            .map((v) => (v ? String(v).trim() : ""))
+            .filter(Boolean);
         };
 
-        // 1. Dispara para o WhatsApp do cliente (aparece no topo do WhatsApp da loja e Central de Chat)
-        const primaryRes = await withSendTimeout(
-          evolutionApiService.sendTextMessage(
-            sharedInstanceName,
-            customerWaNumber,
-            autoMsg,
-            { linkPreview: false, delay: 500 },
-          ),
-          6000,
-        );
+        const collectAndRegisterSentIds = (sendRes: any, targetPhone: string): string[] => {
+          const ids = extractEvolutionSentIds(sendRes);
+          for (const idStr of ids) {
+            botSentMessageIds.add(idStr);
+            registerBotSentMessage(
+              idStr,
+              mirroredChatResult?.conversation?.id,
+              targetPhone,
+            );
+          }
+          return ids;
+        };
 
-        console.log(
-          `[OrderWhatsAppAuto] tenant=${tenantId} instance=${sharedInstanceName} status=${primaryRes?.success ? "SENT" : "FAILED"} target=customer error=${primaryRes?.error || "none"}`,
-        );
-
-        if (primaryRes?.success) {
-          whatsappAutoSent = true;
-          collectAndRegisterSentIds(primaryRes, customerWaNumber);
-
-          // 2. Dispara cópia para order_notification_whatsapp (ou tenant.whatsapp se diferente do número conectado na instância)
-          const configuredExtraWhatsapp = String(
-            tenantRow?.order_notification_whatsapp ??
-              orderWhatsappMeta?.notificationWhatsapp ??
-              "",
-          ).trim();
-          const storeReceiveTargetRaw =
-            configuredExtraWhatsapp || String(tenantRow?.whatsapp || "").trim();
-          const storeReceiveWaNumber = normalizeBrWaNumber(storeReceiveTargetRaw);
-          const connectedInstancePhone = normalizeBrWaNumber(
-            String(sharedInstanceRow?.phone_number || ""),
+        if (willAutoSendEvolution) {
+          // 1. Dispara para o WhatsApp do cliente (mantido intacto)
+          const primaryRes = await withSendTimeout(
+            evolutionApiService.sendTextMessage(
+              sharedInstanceName,
+              customerWaNumber,
+              autoMsg,
+              { linkPreview: false, delay: 500 },
+            ),
+            6000,
           );
 
-          const shouldSendStoreCopy =
-            storeReceiveWaNumber.length >= 12 &&
-            !isSameBrPhone(storeReceiveWaNumber, customerWaNumber) &&
-            (!connectedInstancePhone || !isSameBrPhone(storeReceiveWaNumber, connectedInstancePhone));
+          console.log(
+            `[OrderWhatsAppAuto] tenant=${tenantId} instance=${sharedInstanceName} status=${primaryRes?.success ? "SENT" : "FAILED"} target=customer error=${primaryRes?.error || "none"}`,
+          );
 
-          if (shouldSendStoreCopy) {
-            try {
-              const copyRes = await withSendTimeout(
-                evolutionApiService.sendTextMessage(
-                  sharedInstanceName,
-                  storeReceiveWaNumber,
-                  autoMsg,
-                  { linkPreview: false, delay: 500 },
-                ),
-                3000,
-              );
-              console.log(
-                `[OrderWhatsAppAuto] tenant=${tenantId} instance=${sharedInstanceName} status=${copyRes?.success ? "SENT" : "FAILED"} target=store_copy error=${copyRes?.error || "none"}`,
-              );
-              if (copyRes?.success) {
-                collectAndRegisterSentIds(copyRes, storeReceiveWaNumber);
+          if (primaryRes?.success) {
+            whatsappAutoSent = true;
+            const customerSentIds = collectAndRegisterSentIds(primaryRes, customerWaNumber);
+
+            if (mirroredChatResult && customerSentIds.length > 0) {
+              void chatStore
+                .registerOnlineOrderDispatchIds({
+                  storeId: canonicalStoreId,
+                  orderId: String(order.id),
+                  conversationId: mirroredChatResult.conversation.id,
+                  messageId: mirroredChatResult.message.id,
+                  customerPhone: customerWaNumber,
+                  customerMessageIds: customerSentIds,
+                  storeOwnPhones,
+                })
+                .catch(() => {});
+            }
+
+            // 2. Dispara cópia para order_notification_whatsapp / tenant.whatsapp (mantido intacto para o aparelho da loja)
+            const shouldSendStoreCopy =
+              storeReceiveWaNumber.length >= 12 &&
+              !isSameBrPhone(storeReceiveWaNumber, customerWaNumber) &&
+              (!connectedInstancePhone || !isSameBrPhone(storeReceiveWaNumber, connectedInstancePhone));
+
+            if (shouldSendStoreCopy) {
+              try {
+                const copyRes = await withSendTimeout(
+                  evolutionApiService.sendTextMessage(
+                    sharedInstanceName,
+                    storeReceiveWaNumber,
+                    autoMsg,
+                    { linkPreview: false, delay: 500 },
+                  ),
+                  3000,
+                );
+                console.log(
+                  `[OrderWhatsAppAuto] tenant=${tenantId} instance=${sharedInstanceName} status=${copyRes?.success ? "SENT" : "FAILED"} target=store_copy error=${copyRes?.error || "none"}`,
+                );
+                if (copyRes?.success) {
+                  const copySentIds = collectAndRegisterSentIds(copyRes, storeReceiveWaNumber);
+                  if (mirroredChatResult && copySentIds.length > 0) {
+                    void chatStore
+                      .registerOnlineOrderDispatchIds({
+                        storeId: canonicalStoreId,
+                        orderId: String(order.id),
+                        conversationId: mirroredChatResult.conversation.id,
+                        messageId: mirroredChatResult.message.id,
+                        customerPhone: customerWaNumber,
+                        storeCopyMessageIds: copySentIds,
+                        storeOwnPhones,
+                      })
+                      .catch(() => {});
+                  }
+                }
+              } catch (copyErr: any) {
+                console.warn(
+                  `[OrderWhatsAppAuto] Cópia da loja não enviada (não bloqueante):`,
+                  copyErr?.message || copyErr,
+                );
               }
-            } catch (copyErr: any) {
-              console.warn(
-                `[OrderWhatsAppAuto] Cópia da loja não enviada (não bloqueante):`,
-                copyErr?.message || copyErr,
-              );
             }
           }
         }
@@ -24708,32 +24842,42 @@ app.post("/api/v1/chat/webhook", requireChatEnabled, async (req, res) => {
               const echoText = String(effectiveText || text || "");
               const isEcho = (msgKeyId && botSentMessageIds.has(msgKeyId)) || isBotSentOrEcho(msgKeyId, echoText, conversation?.id, remoteJid);
               if (isEcho) {
-                // Verifica se o eco é da própria mensagem de transferência para humano ou se a conversa já foi transferida para humano!
-                const isHandoffEcho = detectAiOutputHandoffIntent(echoText).isHandoffOutput;
+                // Verifica se o eco é da própria mensagem de transferência para humano, pedido da loja online ou se a conversa já foi transferida para humano!
+                const isHandoffEcho =
+                  detectAiOutputHandoffIntent(echoText).isHandoffOutput ||
+                  isWeblojaOrderMessage(echoText).isOrder;
                 let isAlreadyHumanInDb =
                   isHandoffEcho ||
                   conversation?.is_bot_active === false ||
                   conversation?.is_human_controlled === true ||
+                  conversation?.bot_handoff_reason === "WEBLOJA_ORDER_RECEIVED" ||
                   conversation?.kanban_stage === "em_atendimento" ||
+                  conversation?.kanban_stage === "saiu_entrega" ||
                   conversation?.stage === "em_atendimento" ||
+                  conversation?.stage === "saiu_entrega" ||
                   conversation?.status === "human" ||
-                  conversation?.status === "human_takeover";
+                  conversation?.status === "human_takeover" ||
+                  conversation?.status === "em_separacao";
 
                 if (!isAlreadyHumanInDb && conversation?.id) {
                   try {
                     const { data: dbConvCheck } = await supabaseAdmin
                       .from("chat_conversations")
-                      .select("is_bot_active, is_human_controlled, kanban_stage, stage, status")
+                      .select("is_bot_active, is_human_controlled, kanban_stage, stage, status, bot_handoff_reason")
                       .eq("id", conversation.id)
                       .maybeSingle();
                     if (
                       dbConvCheck &&
                       (dbConvCheck.is_bot_active === false ||
                         dbConvCheck.is_human_controlled === true ||
+                        dbConvCheck.bot_handoff_reason === "WEBLOJA_ORDER_RECEIVED" ||
                         dbConvCheck.kanban_stage === "em_atendimento" ||
+                        dbConvCheck.kanban_stage === "saiu_entrega" ||
                         dbConvCheck.stage === "em_atendimento" ||
+                        dbConvCheck.stage === "saiu_entrega" ||
                         dbConvCheck.status === "human" ||
-                        dbConvCheck.status === "human_takeover")
+                        dbConvCheck.status === "human_takeover" ||
+                        dbConvCheck.status === "em_separacao")
                     ) {
                       isAlreadyHumanInDb = true;
                     }
@@ -24741,14 +24885,18 @@ app.post("/api/v1/chat/webhook", requireChatEnabled, async (req, res) => {
                 }
 
                 if (isAlreadyHumanInDb) {
-                  console.log(`[WEBHOOK BLINDAGEM ANTI-ECO] 🤝 Eco de mensagem de transbordo/humano detectado (${msgKeyId}). Preservando conversa ${conversation?.id} em 'em_atendimento' (is_bot_active: false).`);
+                  console.log(`[WEBHOOK BLINDAGEM ANTI-ECO] 🤝 Eco de mensagem de transbordo/humano/pedido detectado (${msgKeyId}). Preservando conversa ${conversation?.id} em atendimento humano (is_bot_active: false).`);
                   if (conversation) {
                     conversation.is_bot_active = false;
                     conversation.ai_enabled = false;
                     conversation.is_human_controlled = true;
-                    conversation.status = "human";
-                    conversation.kanban_stage = "em_atendimento";
-                    conversation.stage = "em_atendimento";
+                    if (conversation.status !== "em_separacao") {
+                      conversation.status = "human";
+                    }
+                    if (conversation.kanban_stage !== "saiu_entrega") {
+                      conversation.kanban_stage = "em_atendimento";
+                      conversation.stage = "em_atendimento";
+                    }
                   }
                 } else {
                   console.log(`[WEBHOOK BLINDAGEM ANTI-ECO] 🤖 Mensagem fromMe identificada como eco normal do bot (${msgKeyId}). Garantindo que a IA permaneça ATIVA na conversa ${conversation?.id}.`);
