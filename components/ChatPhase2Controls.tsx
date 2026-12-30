@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -1899,6 +1900,7 @@ export interface ChatConversationContextMenuProps {
   isOpen: boolean;
   anchorX: number;
   anchorY: number;
+  openedAt?: number;
   contactName: string;
   contactPhone?: string;
   canDelete: boolean;
@@ -1912,6 +1914,7 @@ export const ChatConversationContextMenu: React.FC<ChatConversationContextMenuPr
   isOpen,
   anchorX,
   anchorY,
+  openedAt,
   contactName,
   contactPhone,
   canDelete,
@@ -1921,10 +1924,18 @@ export const ChatConversationContextMenu: React.FC<ChatConversationContextMenuPr
   onRequestDelete,
 }) => {
   const menuRef = useRef<HTMLDivElement>(null);
+  const openedAtRef = useRef<number>(0);
   const [coords, setCoords] = useState<{ left: number; top: number }>({
     left: anchorX,
     top: anchorY,
   });
+
+  // Registra instante de abertura para ignorar cliques/eventos sintéticos nos primeiros 480ms
+  useEffect(() => {
+    if (isOpen) {
+      openedAtRef.current = Math.max(openedAt || 0, Date.now());
+    }
+  }, [isOpen, openedAt, anchorX, anchorY]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -1959,25 +1970,160 @@ export const ChatConversationContextMenu: React.FC<ChatConversationContextMenuPr
 
   if (!isOpen) return null;
 
+  const isWithinOpenGuard = () => Date.now() - openedAtRef.current < 480;
+
+  const handleBackdropClick = (e: React.MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (isWithinOpenGuard()) return;
+    onClose();
+  };
+
   const cleanPhone = String(contactPhone || '').trim();
   const displayPhone =
     cleanPhone && !cleanPhone.toLowerCase().endsWith('@lid') ? cleanPhone : '';
 
-  return (
+  const content = (
     <>
+      {/* Backdrop: nunca fecha em contextmenu, touchstart, pointerdown nem nos primeiros 480ms após abertura */}
       <div
-        className="fixed inset-0 z-[130]"
-        onClick={onClose}
+        className="fixed inset-0 z-[9990] bg-black/50 backdrop-blur-[1px] md:bg-transparent md:backdrop-blur-none select-none [-webkit-touch-callout:none]"
+        onClick={handleBackdropClick}
+        onMouseDown={(e) => {
+          e.stopPropagation();
+        }}
+        onPointerDown={(e) => {
+          e.stopPropagation();
+        }}
+        onTouchStart={(e) => {
+          e.stopPropagation();
+        }}
+        onTouchEnd={(e) => {
+          e.stopPropagation();
+          if (isWithinOpenGuard()) {
+            e.preventDefault();
+          }
+        }}
         onContextMenu={(e) => {
           e.preventDefault();
-          onClose();
+          e.stopPropagation();
         }}
       />
+
+      {/* MOBILE (< md): Bottom Sheet confortável no rodapé com área de toque ampla */}
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={`Ações para ${contactName || 'Cliente'}`}
+        onClick={(e) => e.stopPropagation()}
+        onMouseDown={(e) => e.stopPropagation()}
+        onPointerDown={(e) => e.stopPropagation()}
+        onTouchStart={(e) => e.stopPropagation()}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+        }}
+        className={`md:hidden fixed inset-x-0 bottom-0 z-[9995] rounded-t-2xl shadow-2xl border-t overflow-hidden select-none [-webkit-touch-callout:none] pb-[max(1rem,env(safe-area-inset-bottom))] animate-in slide-in-from-bottom duration-200 ${
+          isDarkTheme
+            ? 'bg-[#202c33] border-[#2a3942] text-[#e9edef]'
+            : 'bg-white border-gray-200 text-gray-800'
+        }`}
+      >
+        <div className="flex justify-center pt-2.5 pb-1">
+          <div
+            className={`w-10 h-1 rounded-full ${
+              isDarkTheme ? 'bg-[#3b4a54]' : 'bg-gray-300'
+            }`}
+          />
+        </div>
+
+        <div
+          className={`px-5 py-3 border-b ${
+            isDarkTheme ? 'border-[#2a3942]' : 'border-gray-100'
+          }`}
+        >
+          <p className="text-sm font-bold truncate">{contactName || 'Cliente'}</p>
+          {displayPhone && (
+            <p
+              className={`text-xs font-mono truncate mt-0.5 ${
+                isDarkTheme ? 'text-[#8696a0]' : 'text-gray-500'
+              }`}
+            >
+              {displayPhone}
+            </p>
+          )}
+        </div>
+
+        <div className="p-3 space-y-2">
+          <button
+            type="button"
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              onClose();
+              onOpenConversation();
+            }}
+            className={`w-full min-h-[48px] px-4 py-3 rounded-xl text-sm font-semibold flex items-center gap-3 transition-colors cursor-pointer ${
+              isDarkTheme
+                ? 'bg-[#2a3942]/70 text-[#e9edef] active:bg-[#2a3942]'
+                : 'bg-gray-50 text-gray-800 active:bg-gray-100'
+            }`}
+          >
+            <MessageSquare className="w-5 h-5 text-[#00a884] shrink-0" />
+            <span>Abrir conversa</span>
+          </button>
+
+          {canDelete && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                onClose();
+                onRequestDelete();
+              }}
+              className={`w-full min-h-[48px] px-4 py-3 rounded-xl text-sm font-bold flex items-center gap-3 transition-colors cursor-pointer ${
+                isDarkTheme
+                  ? 'bg-red-500/15 text-red-400 active:bg-red-500/25 border border-red-500/25'
+                  : 'bg-red-50 text-red-600 active:bg-red-100 border border-red-200/80'
+              }`}
+            >
+              <Trash2 className="w-5 h-5 shrink-0" />
+              <span>Excluir conversa</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              onClose();
+            }}
+            className={`w-full min-h-[46px] px-4 py-2.5 rounded-xl text-sm font-semibold flex items-center justify-center transition-colors cursor-pointer mt-1 ${
+              isDarkTheme
+                ? 'text-[#aebac1] hover:bg-[#2a3942]/60 active:bg-[#2a3942]'
+                : 'text-gray-600 hover:bg-gray-100 active:bg-gray-200/70'
+            }`}
+          >
+            Cancelar
+          </button>
+        </div>
+      </div>
+
+      {/* DESKTOP (>= md): Menu contextual flutuante ancorado ao clique direito / botão ⋮ */}
       <div
         ref={menuRef}
         role="menu"
         style={{ left: coords.left, top: coords.top }}
-        className={`fixed z-[135] w-56 rounded-xl shadow-2xl border overflow-hidden animate-in fade-in zoom-in-95 ${
+        onClick={(e) => e.stopPropagation()}
+        onMouseDown={(e) => e.stopPropagation()}
+        onPointerDown={(e) => e.stopPropagation()}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+        }}
+        className={`hidden md:block fixed z-[9995] w-56 rounded-xl shadow-2xl border overflow-hidden animate-in fade-in zoom-in-95 ${
           isDarkTheme
             ? 'bg-[#233138] border-[#2a3942] text-[#e9edef]'
             : 'bg-white border-gray-200 text-gray-800'
@@ -2003,7 +2149,8 @@ export const ChatConversationContextMenu: React.FC<ChatConversationContextMenuPr
         <div className="py-1">
           <button
             type="button"
-            onClick={() => {
+            onClick={(e) => {
+              e.stopPropagation();
               onClose();
               onOpenConversation();
             }}
@@ -2026,7 +2173,8 @@ export const ChatConversationContextMenu: React.FC<ChatConversationContextMenuPr
               />
               <button
                 type="button"
-                onClick={() => {
+                onClick={(e) => {
+                  e.stopPropagation();
                   onClose();
                   onRequestDelete();
                 }}
@@ -2045,6 +2193,11 @@ export const ChatConversationContextMenu: React.FC<ChatConversationContextMenuPr
       </div>
     </>
   );
+
+  if (typeof document !== 'undefined' && document.body) {
+    return createPortal(content, document.body);
+  }
+  return content;
 };
 
 // =========================================================================
@@ -2070,6 +2223,14 @@ export const ChatDeleteConversationModal: React.FC<ChatDeleteConversationModalPr
   onCancel,
   onConfirm,
 }) => {
+  const modalOpenedAtRef = useRef<number>(0);
+
+  useEffect(() => {
+    if (isOpen) {
+      modalOpenedAtRef.current = Date.now();
+    }
+  }, [isOpen]);
+
   useEffect(() => {
     if (!isOpen) return;
     const handleKey = (e: KeyboardEvent) => {
@@ -2089,12 +2250,15 @@ export const ChatDeleteConversationModal: React.FC<ChatDeleteConversationModalPr
       ? cleanPhone
       : 'Contato WhatsApp';
 
-  return (
+  const modalContent = (
     <div
-      className="fixed inset-0 z-[150] bg-black/60 backdrop-blur-xs flex items-center justify-center p-4 animate-in fade-in"
-      onClick={() => {
+      className="fixed inset-0 z-[9998] bg-black/60 backdrop-blur-xs flex items-center justify-center p-4 animate-in fade-in"
+      onClick={(e) => {
+        e.stopPropagation();
+        if (Date.now() - modalOpenedAtRef.current < 350) return;
         if (!isDeleting) onCancel();
       }}
+      onTouchStart={(e) => e.stopPropagation()}
     >
       <div
         role="dialog"
@@ -2246,6 +2410,11 @@ export const ChatDeleteConversationModal: React.FC<ChatDeleteConversationModalPr
       </div>
     </div>
   );
+
+  if (typeof document !== 'undefined' && document.body) {
+    return createPortal(modalContent, document.body);
+  }
+  return modalContent;
 };
 
 

@@ -961,6 +961,10 @@ export const ChatCentral = ({
         window.clearTimeout(convLongPressTimerRef.current);
         convLongPressTimerRef.current = null;
       }
+      if (convLongPressResetTimerRef.current !== null) {
+        window.clearTimeout(convLongPressResetTimerRef.current);
+        convLongPressResetTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -1898,6 +1902,7 @@ export const ChatCentral = ({
     conv: any;
     x: number;
     y: number;
+    openedAt: number;
   } | null>(null);
   const [isDesktopHeaderMoreOpen, setIsDesktopHeaderMoreOpen] = useState(false);
   const [hoveredKanbanCard, setHoveredKanbanCard] = useState<{
@@ -1908,6 +1913,8 @@ export const ChatCentral = ({
   const deletedConversationIdsRef = useRef<Map<string, number>>(new Map());
   const convLongPressTimerRef = useRef<number | null>(null);
   const convLongPressOriginRef = useRef<{ x: number; y: number } | null>(null);
+  const convLongPressTriggeredRef = useRef<boolean>(false);
+  const convLongPressResetTimerRef = useRef<number | null>(null);
   const suppressConvClickUntilRef = useRef<number>(0);
 
   const filterOutRecentlyDeletedConversations = (list: any[]): any[] => {
@@ -2031,19 +2038,40 @@ export const ChatCentral = ({
     convLongPressOriginRef.current = null;
   };
 
+  const scheduleConvLongPressTriggeredReset = () => {
+    if (convLongPressResetTimerRef.current !== null) {
+      window.clearTimeout(convLongPressResetTimerRef.current);
+    }
+    convLongPressResetTimerRef.current = window.setTimeout(() => {
+      convLongPressTriggeredRef.current = false;
+      convLongPressResetTimerRef.current = null;
+    }, 550);
+  };
+
   const handleConvItemTouchStart = (e: React.TouchEvent, conv: any) => {
     if (!isManagerOrAdmin) return;
     const touch = e.touches[0];
     if (!touch) return;
     cancelConversationLongPress();
+    if (convLongPressResetTimerRef.current !== null) {
+      window.clearTimeout(convLongPressResetTimerRef.current);
+      convLongPressResetTimerRef.current = null;
+    }
+    convLongPressTriggeredRef.current = false;
     const startX = touch.clientX;
     const startY = touch.clientY;
     convLongPressOriginRef.current = { x: startX, y: startY };
     convLongPressTimerRef.current = window.setTimeout(() => {
       convLongPressTimerRef.current = null;
       convLongPressOriginRef.current = null;
-      suppressConvClickUntilRef.current = Date.now() + 500;
-      setConversationContextMenu({ conv, x: startX, y: startY });
+      convLongPressTriggeredRef.current = true;
+      suppressConvClickUntilRef.current = Date.now() + 900;
+      try {
+        if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+          navigator.vibrate(12);
+        }
+      } catch (_) {}
+      setConversationContextMenu({ conv, x: startX, y: startY, openedAt: Date.now() });
     }, 380);
   };
 
@@ -2053,8 +2081,27 @@ export const ChatCentral = ({
     if (!touch) return;
     const dx = touch.clientX - convLongPressOriginRef.current.x;
     const dy = touch.clientY - convLongPressOriginRef.current.y;
-    if (Math.hypot(dx, dy) > 10) {
+    if (Math.hypot(dx, dy) > 12) {
       cancelConversationLongPress();
+    }
+  };
+
+  const handleConvItemTouchEnd = (e: React.TouchEvent) => {
+    cancelConversationLongPress();
+    if (convLongPressTriggeredRef.current) {
+      e.preventDefault();
+      e.stopPropagation();
+      suppressConvClickUntilRef.current = Date.now() + 550;
+      scheduleConvLongPressTriggeredReset();
+    }
+  };
+
+  const handleConvItemTouchCancel = (e: React.TouchEvent) => {
+    cancelConversationLongPress();
+    if (convLongPressTriggeredRef.current) {
+      e.stopPropagation();
+      suppressConvClickUntilRef.current = Date.now() + 550;
+      scheduleConvLongPressTriggeredReset();
     }
   };
 
@@ -6468,7 +6515,7 @@ export const ChatCentral = ({
             e.preventDefault();
             e.stopPropagation();
             setHoveredKanbanCard(null);
-            setConversationContextMenu({ conv, x: e.clientX, y: e.clientY });
+            setConversationContextMenu({ conv, x: e.clientX, y: e.clientY, openedAt: Date.now() });
           }}
           onMouseOver={(e) => {
             if (!isManagerOrAdmin) return;
@@ -6546,6 +6593,7 @@ export const ChatCentral = ({
                   conv,
                   x: rect.right,
                   y: rect.bottom + 4,
+                  openedAt: Date.now(),
                 });
               }}
               title="Mais ações da conversa"
@@ -6999,20 +7047,33 @@ export const ChatCentral = ({
                 return (
                   <div
                     key={conv.id}
-                    onClick={() => {
-                      if (Date.now() < suppressConvClickUntilRef.current) return;
+                    onClick={(e) => {
+                      if (
+                        convLongPressTriggeredRef.current ||
+                        Date.now() < suppressConvClickUntilRef.current
+                      ) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        return;
+                      }
                       handleSelectConversation(conv);
                     }}
                     onContextMenu={(e) => {
                       if (!isManagerOrAdmin) return;
                       e.preventDefault();
                       e.stopPropagation();
-                      setConversationContextMenu({ conv, x: e.clientX, y: e.clientY });
+                      if (convLongPressTriggeredRef.current) return;
+                      setConversationContextMenu({
+                        conv,
+                        x: e.clientX,
+                        y: e.clientY,
+                        openedAt: Date.now(),
+                      });
                     }}
                     onTouchStart={(e) => handleConvItemTouchStart(e, conv)}
                     onTouchMove={handleConvItemTouchMove}
-                    onTouchEnd={cancelConversationLongPress}
-                    onTouchCancel={cancelConversationLongPress}
+                    onTouchEnd={handleConvItemTouchEnd}
+                    onTouchCancel={handleConvItemTouchCancel}
                     className={`group relative px-3 py-2.5 min-h-[64px] cursor-pointer transition-colors flex items-center gap-3 border-b select-none [-webkit-touch-callout:none] ${
                       isSelected
                         ? isDarkTheme
@@ -7081,6 +7142,7 @@ export const ChatCentral = ({
                                   conv,
                                   x: rect.right,
                                   y: rect.bottom + 4,
+                                  openedAt: Date.now(),
                                 });
                               }}
                               title="Mais ações da conversa"
@@ -10569,6 +10631,7 @@ export const ChatCentral = ({
         isOpen={Boolean(conversationContextMenu)}
         anchorX={conversationContextMenu?.x || 0}
         anchorY={conversationContextMenu?.y || 0}
+        openedAt={conversationContextMenu?.openedAt || 0}
         contactName={
           conversationContextMenu?.conv?.contact?.name ||
           conversationContextMenu?.conv?.contact?.phone_number ||
