@@ -3,6 +3,7 @@ import {
   Search,
   Pill,
   Camera,
+  ScanBarcode,
   MessageSquare,
   Plus,
   Minus,
@@ -23,6 +24,13 @@ import {
   isEligibleForCrossSell,
   isImageUrlValid,
 } from '../lib/productRecommendations';
+import ProductScanner from './ProductScanner';
+import {
+  isLikelyScannedCode,
+  playSubtleScanBeep,
+  sanitizeScannedBarcode,
+  useBarcodeWedge,
+} from '../hooks/useBarcodeWedge';
 
 export interface ChatCatalogProduct {
   id: string;
@@ -112,6 +120,19 @@ export const ChatCatalogTab: React.FC<ChatCatalogTabProps> = ({
   const [expandedMap, setExpandedMap] = useState<Record<string, boolean>>({});
   const [recsMap, setRecsMap] = useState<Record<string, ProductRecommendationsState>>({});
   const [brokenImgIds, setBrokenImgIds] = useState<Record<string, boolean>>({});
+  const [isScannerOpen, setIsScannerOpen] = useState(false);
+  const [lastScannedCode, setLastScannedCode] = useState<string | null>(null);
+  const [highlightedProductId, setHighlightedProductId] = useState<string | null>(null);
+
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const resultsTopRef = useRef<HTMLDivElement | null>(null);
+  const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const scanBadgeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingScanHighlightQueryRef = useRef<string | null>(null);
+  const debouncedQueryRef = useRef<string>(debouncedQuery);
+  debouncedQueryRef.current = debouncedQuery;
 
   const reqCounterRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
@@ -133,6 +154,15 @@ export const ChatCatalogTab: React.FC<ChatCatalogTabProps> = ({
   const outOfStockProductsRef = useRef<ChatCatalogProduct[]>(outOfStockProducts);
   outOfStockProductsRef.current = outOfStockProducts;
 
+  // Limpa timers ao desmontar
+  useEffect(() => {
+    return () => {
+      if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+      if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+      if (scanBadgeTimerRef.current) clearTimeout(scanBadgeTimerRef.current);
+    };
+  }, []);
+
   // Limpa cache de recomendações ao trocar de loja
   useEffect(() => {
     recsCacheRef.current.clear();
@@ -142,11 +172,109 @@ export const ChatCatalogTab: React.FC<ChatCatalogTabProps> = ({
   }, [tenantId]);
 
   useEffect(() => {
-    const timer = setTimeout(() => {
-      setDebouncedQuery(searchTerm.trim());
+    if (debounceTimerRef.current) {
+      clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+    const trimmed = searchTerm.trim();
+    if (trimmed === debouncedQueryRef.current) return;
+
+    debounceTimerRef.current = setTimeout(() => {
+      debounceTimerRef.current = null;
+      setDebouncedQuery(trimmed);
     }, 300);
-    return () => clearTimeout(timer);
+
+    return () => {
+      if (debounceTimerRef.current) {
+        clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+    };
   }, [searchTerm]);
+
+  const triggerImmediateSearch = useCallback(
+    (
+      rawValue: string,
+      options: { fromScan?: boolean; selectInput?: boolean; playBeep?: boolean } = {}
+    ) => {
+      const cleaned = options.fromScan
+        ? sanitizeScannedBarcode(rawValue)
+        : String(rawValue || '').trim();
+
+      if (debounceTimerRef.current) {
+        clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+
+      setSearchTerm(cleaned);
+
+      if (cleaned === debouncedQueryRef.current) {
+        setRetryTick((t) => t + 1);
+      } else {
+        setDebouncedQuery(cleaned);
+      }
+
+      if (options.fromScan && cleaned) {
+        pendingScanHighlightQueryRef.current = cleaned;
+        setLastScannedCode(cleaned);
+        if (scanBadgeTimerRef.current) clearTimeout(scanBadgeTimerRef.current);
+        scanBadgeTimerRef.current = setTimeout(() => {
+          setLastScannedCode(null);
+          scanBadgeTimerRef.current = null;
+        }, 5000);
+        if (options.playBeep !== false) {
+          playSubtleScanBeep();
+        }
+      }
+
+      if (options.selectInput) {
+        requestAnimationFrame(() => {
+          searchInputRef.current?.focus();
+          searchInputRef.current?.select();
+        });
+      }
+    },
+    []
+  );
+
+  const handleClearSearch = useCallback(() => {
+    if (debounceTimerRef.current) {
+      clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+    pendingScanHighlightQueryRef.current = null;
+    setSearchTerm('');
+    setDebouncedQuery('');
+    setLastScannedCode(null);
+    setHighlightedProductId(null);
+    searchInputRef.current?.focus();
+  }, []);
+
+  const handleCameraScan = useCallback(
+    (decodedText: string) => {
+      setIsScannerOpen(false);
+      triggerImmediateSearch(decodedText, {
+        fromScan: true,
+        selectInput: false,
+        playBeep: true,
+      });
+    },
+    [triggerImmediateSearch]
+  );
+
+  // Leitor USB / Bluetooth ativo somente quando a aba Catálogo está visível e o modal de câmera está fechado
+  useBarcodeWedge({
+    enabled: !isScannerOpen,
+    containerRef: rootRef,
+    searchInputRef,
+    onScan: (code) => {
+      triggerImmediateSearch(code, {
+        fromScan: true,
+        selectInput: true,
+        playBeep: true,
+      });
+    },
+  });
 
   const fetchRecommendationsForProduct = useCallback(
     async (productId: string, forceRefresh = false, productTenantId?: string) => {
@@ -386,6 +514,29 @@ export const ChatCatalogTab: React.FC<ChatCatalogTabProps> = ({
 
         setProducts(nextItems);
         setOutOfStockProducts(nextOosItems);
+
+        // Destaque discreto e rolagem ao topo quando uma bipagem encontra exatamente 1 produto
+        if (
+          pendingScanHighlightQueryRef.current &&
+          pendingScanHighlightQueryRef.current === debouncedQuery
+        ) {
+          pendingScanHighlightQueryRef.current = null;
+          const allReturned = [...nextItems, ...nextOosItems];
+          if (allReturned.length === 1) {
+            const matchedId = allReturned[0].id;
+            setHighlightedProductId(matchedId);
+            if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+            highlightTimerRef.current = setTimeout(() => {
+              setHighlightedProductId((curr) => (curr === matchedId ? null : curr));
+              highlightTimerRef.current = null;
+            }, 4000);
+            requestAnimationFrame(() => {
+              resultsTopRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            });
+          } else {
+            setHighlightedProductId(null);
+          }
+        }
 
         // Abertura automática:
         // 1) Primeiro produto sem estoque (fallback ou resultado zerado) já abre equivalentes em estoque
@@ -689,13 +840,17 @@ export const ChatCatalogTab: React.FC<ChatCatalogTabProps> = ({
         ? 'bg-amber-50 text-amber-800 border-amber-200'
         : 'bg-emerald-50 text-emerald-700 border-emerald-200';
 
+    const isScanHighlighted = highlightedProductId === prod.id;
+
     return (
       <div
         key={prod.id}
         className={`p-2.5 rounded-xl border transition-all shadow-2xs space-y-2 min-w-0 overflow-hidden ${
-          isOutOfStock
-            ? 'border-red-200/80 bg-gray-50/75'
-            : 'border-gray-200 bg-white hover:border-emerald-300'
+          isScanHighlighted
+            ? 'border-emerald-400 ring-2 ring-emerald-400/50 bg-emerald-50/25'
+            : isOutOfStock
+              ? 'border-red-200/80 bg-gray-50/75'
+              : 'border-gray-200 bg-white hover:border-emerald-300'
         }`}
       >
         <div className="flex gap-2.5 items-start min-w-0">
@@ -935,29 +1090,80 @@ export const ChatCatalogTab: React.FC<ChatCatalogTabProps> = ({
   const hasAnyResults = products.length > 0 || outOfStockProducts.length > 0;
 
   return (
-    <div className="flex flex-col gap-3 min-w-0">
+    <div ref={rootRef} className="flex flex-col gap-3 min-w-0">
       {/* Barra de Busca e Filtros */}
       <div className="space-y-2 sticky top-0 bg-white pt-0.5 pb-2 border-b border-gray-100 z-10">
-        <div className="relative">
-          <Search className="w-4 h-4 text-gray-400 absolute left-3 top-2.5 pointer-events-none" />
+        <div className="relative flex items-center">
+          <Search className="w-4 h-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
           <input
+            ref={searchInputRef}
             type="text"
             value={searchTerm}
             onChange={(e) => setSearchTerm(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                const trimmed = searchTerm.trim();
+                if (!trimmed) return;
+                const looksLikeCode = isLikelyScannedCode(trimmed);
+                triggerImmediateSearch(trimmed, {
+                  fromScan: looksLikeCode,
+                  selectInput: true,
+                  playBeep: looksLikeCode,
+                });
+              }
+            }}
             placeholder="Nome, princípio ativo, EAN ou código..."
-            className="w-full pl-9 pr-8 py-2 text-xs bg-gray-50 border border-gray-200 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500 transition-colors"
+            title="Digite o nome/código ou use a câmera / leitor USB"
+            className={`w-full pl-9 ${
+              searchTerm ? 'pr-[76px]' : 'pr-12'
+            } py-2.5 sm:py-2 min-h-[42px] sm:min-h-[38px] text-xs bg-gray-50 border border-gray-200 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500 transition-colors`}
           />
-          {searchTerm && (
+          <div className="absolute right-1 top-1/2 -translate-y-1/2 flex items-center gap-0.5">
+            {searchTerm && (
+              <button
+                type="button"
+                onClick={handleClearSearch}
+                title="Limpar busca"
+                aria-label="Limpar busca"
+                className="w-7 h-7 flex items-center justify-center rounded-lg text-gray-400 hover:text-gray-600 hover:bg-gray-200/70 transition-colors cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
             <button
               type="button"
-              onClick={() => setSearchTerm('')}
-              title="Limpar busca"
-              className="absolute right-2.5 top-2 text-gray-400 hover:text-gray-600 p-0.5 cursor-pointer"
+              onClick={() => setIsScannerOpen(true)}
+              title="Ler código de barras com a câmera"
+              aria-label="Ler código de barras com a câmera"
+              className="w-[36px] h-[36px] sm:w-8 sm:h-8 rounded-lg flex items-center justify-center bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200/80 transition-colors cursor-pointer shrink-0"
             >
-              <X className="w-3.5 h-3.5" />
+              <ScanBarcode className="w-4 h-4" />
             </button>
-          )}
+          </div>
         </div>
+
+        {lastScannedCode ? (
+          <div className="px-2.5 py-1 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-[10.5px] font-bold flex items-center justify-between gap-2 animate-in fade-in duration-150">
+            <span className="flex items-center gap-1.5 min-w-0 truncate">
+              <ScanBarcode className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+              <span className="truncate font-mono">Código lido: {lastScannedCode}</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => setLastScannedCode(null)}
+              aria-label="Dispensar aviso de código lido"
+              className="text-emerald-600 hover:text-emerald-800 p-0.5 cursor-pointer shrink-0"
+            >
+              <X className="w-3 h-3" />
+            </button>
+          </div>
+        ) : (
+          <div className="hidden md:flex items-center gap-1.5 text-[10px] text-gray-400 font-medium px-0.5">
+            <ScanBarcode className="w-3 h-3 text-emerald-600 shrink-0" />
+            <span>Câmera ou leitor USB pronto</span>
+          </div>
+        )}
 
         <div className="flex items-center justify-between gap-2 flex-wrap">
           <div className="flex items-center gap-1.5">
@@ -1000,6 +1206,9 @@ export const ChatCatalogTab: React.FC<ChatCatalogTabProps> = ({
         </div>
       </div>
 
+      {/* Marcador de topo para rolagem após bipagem */}
+      <div ref={resultsTopRef} className="-mt-3 h-0" aria-hidden="true" />
+
       {/* Lista de Resultados */}
       {isLoading ? (
         <div className="space-y-2.5 py-2">
@@ -1031,18 +1240,38 @@ export const ChatCatalogTab: React.FC<ChatCatalogTabProps> = ({
           </button>
         </div>
       ) : !hasAnyResults ? (
-        <div className="text-center py-8 px-4 bg-gray-50 rounded-xl border border-gray-100 space-y-1.5">
+        <div className="text-center py-8 px-4 bg-gray-50 rounded-xl border border-gray-100 space-y-2">
           <Pill className="w-8 h-8 text-gray-300 mx-auto" />
           <p className="text-xs font-bold text-gray-600">
             Nenhum produto encontrado
           </p>
           <p className="text-[11px] text-gray-400">
             {debouncedQuery
-              ? `Sem resultados para "${debouncedQuery}". Tente outro nome, princípio ativo ou código.`
+              ? onlyInStock || onlyPromotions
+                ? `Sem resultados para "${debouncedQuery}" com os filtros ativos (${[
+                    onlyInStock ? 'Em estoque' : null,
+                    onlyPromotions ? 'Promoções' : null,
+                  ]
+                    .filter(Boolean)
+                    .join(' + ')}).`
+                : `Sem resultados para "${debouncedQuery}". Tente outro nome, princípio ativo ou código.`
               : onlyPromotions
                 ? 'Nenhuma promoção ativa encontrada no momento.'
                 : 'Ajuste os filtros ou digite o nome de um item.'}
           </p>
+          {debouncedQuery && (onlyInStock || onlyPromotions) && (
+            <button
+              type="button"
+              onClick={() => {
+                pendingScanHighlightQueryRef.current = debouncedQuery;
+                setOnlyInStock(false);
+                setOnlyPromotions(false);
+              }}
+              className="mt-1 inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-[11px] font-bold bg-emerald-600 hover:bg-emerald-700 text-white transition-colors shadow-2xs cursor-pointer"
+            >
+              Buscar sem filtros
+            </button>
+          )}
         </div>
       ) : (
         <div className="space-y-2.5 pb-2 min-w-0">
@@ -1060,6 +1289,16 @@ export const ChatCatalogTab: React.FC<ChatCatalogTabProps> = ({
             </div>
           )}
         </div>
+      )}
+
+      {isScannerOpen && (
+        <ProductScanner
+          initialMode="camera"
+          title="Ler Código de Barras"
+          description="Aponte a câmera para o código do produto ou alterne para o leitor USB."
+          onScan={handleCameraScan}
+          onClose={() => setIsScannerOpen(false)}
+        />
       )}
     </div>
   );
