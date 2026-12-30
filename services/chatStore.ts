@@ -449,15 +449,57 @@ function extractPhoneFromVcard(vcard?: string | null): string {
   return "";
 }
 
-function extractStructuredTextFromUnwrappedMessage(unwrapped: Record<string, any>): string | null {
+/**
+ * Identifica saudações automáticas e mensagens de ausência enviadas pelo próprio
+ * aplicativo WhatsApp Business do aparelho da loja (fromMe = true).
+ * Essas mensagens DEVEM ser persistidas em chat_messages para aparecer na timeline,
+ * mas classificadas como automáticas (sender_type = "BOT") para não mascarar o SLA
+ * de primeira resposta humana nem zerar o contador de não lidas da fila Aguardando.
+ */
+export function isWhatsAppBusinessAutoMessage(text?: string | null): boolean {
+  const raw = String(text || "").trim();
+  if (!raw || raw.length < 12) return false;
+  const normalized = raw
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "");
+
+  return (
+    /\bseja[m]?\s+bem[\s-]?vind[oa]s?\b/.test(normalized) ||
+    /\bbem[\s-]?vind[oa]s?\s+[aà]\s+(?:nossa\s+)?(?:farmacia|drogaria|loja|rede)\b/.test(normalized) ||
+    /\bobrigad[oa]\s+por\s+entrar\s+em\s+contato\b/.test(normalized) ||
+    /\bagradecemos\s+(?:o\s+|seu\s+|pelo\s+)?(?:contato|sua\s+mensagem)\b/.test(normalized) ||
+    /\bmensagem\s+automatica\b/.test(normalized) ||
+    /\bresposta\s+automatica\b/.test(normalized) ||
+    /\bfora\s+do\s+horario\s+de\s+atendimento\b/.test(normalized) ||
+    /\bno\s+momento\s+(?:estamos\s+ausentes|nao\s+estamos\s+disponiveis|nao\s+podemos\s+responder|estamos\s+fora\s+do\s+horario)\b/.test(normalized) ||
+    /\bretornaremos\s+(?:assim\s+que\s+possivel|o\s+mais\s+breve|em\s+breve)\b/.test(normalized) ||
+    /\bem\s+breve\s+(?:retornaremos|responderemos|um\s+de\s+nossos\s+atendentes)\b/.test(normalized) ||
+    /\bacesse\s+(?:nossa|a)\s+(?:loja|farmacia)\s+online\b/.test(normalized) ||
+    /\bfaca\s+seu\s+pedido\s+(?:online|pelo\s+site|pelo\s+link)\b/.test(normalized)
+  );
+}
+
+export function extractStructuredTextFromUnwrappedMessage(unwrapped: Record<string, any>): string | null {
   if (!unwrapped || typeof unwrapped !== "object") return null;
 
-  // Texto direto / estendido
+  // Texto direto / estendido (inclui link preview do WhatsApp Business)
   if (typeof unwrapped.conversation === "string" && unwrapped.conversation.trim()) {
     return unwrapped.conversation.trim();
   }
-  if (typeof unwrapped.extendedTextMessage?.text === "string" && unwrapped.extendedTextMessage.text.trim()) {
-    return unwrapped.extendedTextMessage.text.trim();
+  if (unwrapped.extendedTextMessage && typeof unwrapped.extendedTextMessage === "object") {
+    const ext = unwrapped.extendedTextMessage;
+    if (typeof ext.text === "string" && ext.text.trim()) {
+      return ext.text.trim();
+    }
+    const fallbackParts = [
+      String(ext.title || "").trim(),
+      String(ext.description || "").trim(),
+      String(ext.canonicalUrl || ext.matchedText || "").trim(),
+    ].filter(Boolean);
+    if (fallbackParts.length > 0) {
+      return fallbackParts.join("\n");
+    }
   }
 
   // Localização e localização em tempo real
@@ -3760,16 +3802,22 @@ class ChatStore {
     }
 
     const currentUnreadCount = convInfo?.unread_count || 0;
-    const newUnreadCount = fromMe ? 0 : currentUnreadCount + 1;
 
-    // 0. BLINDAGEM ANTI-ECO: Verifica se a mensagem atual que chegou com fromMe já foi enviada pelo BOT/Sistema
-    // ou se é eco de webhook da Evolution API para balões de resposta, links e saudações
-    let isBotEcho = false;
+    // 0. CLASSIFICAÇÃO DE MENSAGEM AUTOMÁTICA vs ECO DO BOT FARMAFLOW vs OPERADOR HUMANO:
+    // - isConfirmedBotEcho: ID registrado pelo próprio bot do FarmaFlow ou já salvo como BOT/SYSTEM no banco.
+    // - isWhatsAppBusinessAuto: mensagem automática enviada pelo aparelho WhatsApp Business da farmácia
+    //   (saudação automática, mensagem de ausência, link da loja) que NÃO foi inserida pelo backend do FarmaFlow.
+    // IMPORTANTE: Mensagens automáticas do WhatsApp Business SEMPRE devem ser persistidas em chat_messages
+    // (com sender_type = "BOT") para aparecer na timeline, sem zerar unread_count nem mascarar SLA humano.
+    let isConfirmedBotEcho = false;
+    let isWhatsAppBusinessAuto = false;
     if (fromMe) {
-      const isRegisteredId = (rawMsgKey && botSentMessageIds.has(rawMsgKey)) || 
-                             (msg.key?.id && botSentMessageIds.has(msg.key.id));
-      if (isRegisteredId || isBotSentOrEcho(rawMsgKey, text, convId, phone) || isBotSentOrEcho(msg.key?.id, text, convId, phone)) {
-        isBotEcho = true;
+      const isRegisteredId = Boolean(
+        (rawMsgKey && botSentMessageIds.has(rawMsgKey)) ||
+        (msg.key?.id && botSentMessageIds.has(msg.key.id))
+      );
+      if (isRegisteredId) {
+        isConfirmedBotEcho = true;
       } else {
         try {
           const botLookupOr =
@@ -3786,15 +3834,35 @@ class ChatStore {
           if (botLookupErr && extractMissingColumnFromPgError(botLookupErr)) {
             detectedMissingChatMessageCols.add("remote_id");
           } else if (existingBotMsg && (existingBotMsg.sender_type === "BOT" || existingBotMsg.sender_type === "SYSTEM")) {
-            isBotEcho = true;
+            isConfirmedBotEcho = true;
           }
         } catch (_) {}
+
+        if (!isConfirmedBotEcho) {
+          const matchesHeuristicBotOrBusiness =
+            isBotSentOrEcho(rawMsgKey, text, convId, phone) ||
+            isBotSentOrEcho(msg.key?.id, text, convId, phone) ||
+            isWhatsAppBusinessAutoMessage(text);
+          if (matchesHeuristicBotOrBusiness) {
+            isWhatsAppBusinessAuto = true;
+          }
+        }
       }
 
-      if (isBotEcho) {
-        console.log(`[ChatStore] 🤖 [BLINDAGEM ANTI-ECO] Mensagem fromMe identificada como eco de resposta do BOT (não é atendente humano): "${typeof text === 'string' ? text.slice(0, 50) : ''}"`);
+      if (isConfirmedBotEcho) {
+        console.log(`[ChatStore] 🤖 [BLINDAGEM ANTI-ECO] Mensagem fromMe confirmada como eco do BOT FarmaFlow: "${typeof text === 'string' ? text.slice(0, 50) : ''}"`);
+      } else if (isWhatsAppBusinessAuto) {
+        console.log(`[ChatStore] 📲 [WHATSAPP BUSINESS AUTO] Mensagem automática do aparelho detectada (será persistida na timeline sem mascarar SLA): "${typeof text === 'string' ? text.slice(0, 50) : ''}"`);
       }
     }
+
+    const isAutomaticOutbound = isConfirmedBotEcho || isWhatsAppBusinessAuto;
+    const isBotEcho = isConfirmedBotEcho;
+
+    // Preserva unread_count quando a saída é automática (WhatsApp Business ou BOT) para não esconder cliente aguardando humano
+    const newUnreadCount = !fromMe
+      ? currentUnreadCount + 1
+      : (isAutomaticOutbound ? currentUnreadCount : 0);
 
     // 1. PRESERVAÇÃO E REABERTURA DE ESTÁGIO:
     // Verifica se a conversa anterior existia e estava finalizada/fechada.
@@ -3850,16 +3918,16 @@ class ChatStore {
       ? (isWaitingRouting
           ? (convInfo.kanban_stage || "novos_triagem")
           : (alreadyInHumanMode ? "em_atendimento" : (convInfo.kanban_stage || convInfo.stage || resolveConversationKanbanStage(convInfo))))
-      : (fromMe ? (isBotEcho ? "ia_atendendo" : "em_atendimento") : "ia_atendendo");
+      : (fromMe ? (isWhatsAppBusinessAuto ? "novos_triagem" : (isBotEcho ? "ia_atendendo" : "em_atendimento")) : "ia_atendendo");
     let isBotActive = convInfo
       ? (isWaitingRouting ? false : (alreadyInHumanMode ? false : (convInfo.is_bot_active ?? (finalStage === "ia_atendendo"))))
       : (!fromMe || isBotEcho);
     let isHuman = convInfo
       ? (isWaitingRouting ? false : (alreadyInHumanMode ? true : (convInfo.is_human_controlled ?? (finalStage === "em_atendimento" || Boolean(convInfo.assigned_user_id)))))
-      : (fromMe && !isBotEcho);
+      : (fromMe && !isAutomaticOutbound);
     let finalStatus = convInfo
       ? (isWaitingRouting ? "waiting_routing" : (alreadyInHumanMode ? (convInfo.status === "human" || convInfo.status === "human_takeover" ? convInfo.status : "human") : (convInfo.status || (isBotActive ? "bot" : (isHuman ? "human" : "OPEN")))))
-      : (fromMe && !isBotEcho ? "human" : "bot");
+      : (fromMe ? (isWhatsAppBusinessAuto ? "OPEN" : (isBotEcho ? "bot" : "human")) : "bot");
 
     if (fromMe && isBotEcho && !alreadyInHumanMode) {
       isHuman = false;
@@ -3892,7 +3960,7 @@ class ChatStore {
     }
 
     if (fromMe && isBotEcho) {
-      // Se for eco do próprio BOT: se a conversa já foi transferida para humano (alreadyInHumanMode), preserva em_atendimento!
+      // Se for eco confirmado do BOT FarmaFlow: se a conversa já foi transferida para humano (alreadyInHumanMode), preserva em_atendimento!
       if (alreadyInHumanMode) {
         isHuman = true;
         isBotActive = false;
@@ -3904,7 +3972,21 @@ class ChatStore {
         finalStage = convInfo?.kanban_stage || convInfo?.stage || "ia_atendendo";
         finalStatus = convInfo?.status || "bot";
       }
-    } else if (fromMe && !isBotEcho && (!convInfo || convInfo.is_bot_active === false || Boolean(convInfo.assigned_user_id))) {
+    } else if (fromMe && isWhatsAppBusinessAuto) {
+      // Saudação/ausência automática do aparelho WhatsApp Business:
+      // NÃO promove para atendimento humano nem força bot; preserva exatamente o estado atual da conversa (ex.: Aguardando / OPEN / waiting_routing).
+      if (convInfo) {
+        isHuman = Boolean(convInfo.is_human_controlled);
+        isBotActive = Boolean(convInfo.is_bot_active);
+        finalStage = convInfo.kanban_stage || convInfo.stage || resolveConversationKanbanStage(convInfo);
+        finalStatus = convInfo.status || "OPEN";
+      } else {
+        isHuman = false;
+        isBotActive = false;
+        finalStage = "novos_triagem";
+        finalStatus = "OPEN";
+      }
+    } else if (fromMe && !isAutomaticOutbound && (!convInfo || convInfo.is_bot_active === false || Boolean(convInfo.assigned_user_id))) {
       // Mensagem enviada manualmente por operador humano no WhatsApp
       isHuman = true;
       isBotActive = false;
@@ -3940,8 +4022,8 @@ class ChatStore {
       kanban_stage: finalStage,
       stage: finalStage,
       bot_interaction_count: (wasReopened || isWeblojaOrder || isNewSessionAfterInactivity) ? 0 : (convInfo?.bot_interaction_count || 0),
-      bot_handoff_reason: isGroup ? "GROUP_MANUAL_ONLY" : (isWeblojaOrder ? "WEBLOJA_ORDER_RECEIVED" : ((fromMe && !isBotEcho && isHuman) ? "HUMAN_OPERATOR_MESSAGE" : (wasReopened ? null : (convInfo?.bot_handoff_reason || null)))),
-      bot_handoff_at: (isWeblojaOrder || (fromMe && !isBotEcho && isHuman)) ? now : (wasReopened ? null : (convInfo?.bot_handoff_at || null)),
+      bot_handoff_reason: isGroup ? "GROUP_MANUAL_ONLY" : (isWeblojaOrder ? "WEBLOJA_ORDER_RECEIVED" : ((fromMe && !isAutomaticOutbound && isHuman) ? "HUMAN_OPERATOR_MESSAGE" : (wasReopened ? null : (convInfo?.bot_handoff_reason || null)))),
+      bot_handoff_at: (isWeblojaOrder || (fromMe && !isAutomaticOutbound && isHuman)) ? now : (wasReopened ? null : (convInfo?.bot_handoff_at || null)),
       assigned_user_id: wasReopened ? null : (isHuman ? (convInfo?.assigned_user_id || null) : (convInfo?.assigned_user_id || null)),
       last_message_at: now,
       last_message_content: text,
@@ -3953,6 +4035,8 @@ class ChatStore {
     (conv as any)._was_reopened = wasReopened;
     (conv as any)._is_webloja_order = isWeblojaOrder;
     (conv as any)._order_id = orderCheck.orderId;
+    (conv as any)._is_whatsapp_business_auto = isWhatsAppBusinessAuto;
+    (conv as any)._is_confirmed_bot_echo = isConfirmedBotEcho;
 
     // 3A. Garante que conversa nova exista antes de gravar chat_messages (FK obrigatória)
     if (!convInfo) {
@@ -3968,13 +4052,13 @@ class ChatStore {
           updated_at: now,
           created_at: now,
           is_bot_active: isGroup ? false : (isWeblojaOrder ? false : (fromMe ? isBotEcho : true)),
-          is_human_controlled: isGroup ? true : (isWeblojaOrder ? true : (fromMe ? !isBotEcho : false)),
-          status: isGroup ? "human" : (isWeblojaOrder ? "em_separacao" : (fromMe && !isBotEcho ? "human_takeover" : "bot")),
-          kanban_stage: isGroup ? "em_atendimento" : (isWeblojaOrder ? "saiu_entrega" : (fromMe && !isBotEcho ? "em_atendimento" : "ia_atendendo")),
-          stage: isGroup ? "em_atendimento" : (isWeblojaOrder ? "saiu_entrega" : (fromMe && !isBotEcho ? "em_atendimento" : "ia_atendendo")),
+          is_human_controlled: isGroup ? true : (isWeblojaOrder ? true : (fromMe ? !isAutomaticOutbound : false)),
+          status: isGroup ? "human" : (isWeblojaOrder ? "em_separacao" : (fromMe ? (isWhatsAppBusinessAuto ? "OPEN" : (isBotEcho ? "bot" : "human_takeover")) : "bot")),
+          kanban_stage: isGroup ? "em_atendimento" : (isWeblojaOrder ? "saiu_entrega" : (fromMe ? (isWhatsAppBusinessAuto ? "novos_triagem" : (isBotEcho ? "ia_atendendo" : "em_atendimento")) : "ia_atendendo")),
+          stage: isGroup ? "em_atendimento" : (isWeblojaOrder ? "saiu_entrega" : (fromMe ? (isWhatsAppBusinessAuto ? "novos_triagem" : (isBotEcho ? "ia_atendendo" : "em_atendimento")) : "ia_atendendo")),
           bot_interaction_count: 0,
-          bot_handoff_reason: isGroup ? "GROUP_MANUAL_ONLY" : (isWeblojaOrder ? "WEBLOJA_ORDER_RECEIVED" : (fromMe && !isBotEcho ? "HUMAN_OPERATOR_MESSAGE" : null)),
-          bot_handoff_at: (isWeblojaOrder || (fromMe && !isBotEcho)) ? now : null
+          bot_handoff_reason: isGroup ? "GROUP_MANUAL_ONLY" : (isWeblojaOrder ? "WEBLOJA_ORDER_RECEIVED" : (fromMe && !isAutomaticOutbound ? "HUMAN_OPERATOR_MESSAGE" : null)),
+          bot_handoff_at: (isWeblojaOrder || (fromMe && !isAutomaticOutbound)) ? now : null
         };
 
         const sanitizedInsert = sanitizeChatConversationPayload(convInsertData);
@@ -3991,7 +4075,7 @@ class ChatStore {
     }
 
     // 4. Deduplicação e Inserção da mensagem (chat_messages)
-    const senderType = fromMe ? (isBotEcho ? "BOT" : "USER") : "CUSTOMER";
+    const senderType = fromMe ? (isAutomaticOutbound ? "BOT" : "USER") : "CUSTOMER";
 
     // 4.1 Primeiro: deduplicação obrigatória por remote_id (data.key.id) ou id determinístico
     let existingMessageRow: any = null;
@@ -4101,7 +4185,9 @@ class ChatStore {
             convUpdateData.kanban_stage = "ia_atendendo";
             convUpdateData.stage = "ia_atendendo";
           }
-        } else if (fromMe && !isBotEcho && convInfo.is_human_controlled === true) {
+        } else if (fromMe && isWhatsAppBusinessAuto) {
+          // Mensagem automática do WhatsApp Business: atualiza apenas preview/horário mantendo fila, status e SLA intactos
+        } else if (fromMe && !isAutomaticOutbound && convInfo.is_human_controlled === true) {
           convUpdateData.is_human_controlled = true;
           convUpdateData.is_bot_active = false;
           convUpdateData.status = "human";
@@ -4196,7 +4282,16 @@ class ChatStore {
       }
     }
 
-    const messageMetadata = extractedQuoted ? { quoted: extractedQuoted } : undefined;
+    const messageSource = fromMe
+      ? (isWhatsAppBusinessAuto ? "whatsapp_business_auto" : (isConfirmedBotEcho ? "bot" : "whatsapp_device"))
+      : undefined;
+    const messageMetadata =
+      extractedQuoted || messageSource
+        ? {
+            ...(extractedQuoted ? { quoted: extractedQuoted } : {}),
+            ...(messageSource ? { source: messageSource } : {}),
+          }
+        : undefined;
 
     const newMsg: ChatMessage = {
       id: msgId,
@@ -4213,47 +4308,46 @@ class ChatStore {
       reaction: null,
       reactions: [],
       is_private: false,
-      ...(extractedQuoted ? { quoted: extractedQuoted, metadata: messageMetadata } : {}),
+      ...(extractedQuoted ? { quoted: extractedQuoted } : {}),
+      ...(messageMetadata ? { metadata: messageMetadata } : {}),
       created_at: now
     };
 
+    // SEMPRE persiste em chat_messages quando !existingMessageRow (mesmo se for mensagem automática do WhatsApp Business
+    // ou mensagem do bot ainda não persistida). Ecos reais de mensagens já gravadas pelo FarmaFlow são deduplicados antes
+    // por remote_id (passo 4.1), conteúdo recente sem remote_id (passo 4.2), in-flight claim ou constraint unique abaixo.
     let insertedAsDuplicate = false;
     let messagePersisted = false;
-    if (!isBotEcho) {
-      const msgInsertData: Record<string, any> = {
-        id: msgId,
-        conversation_id: convId,
-        sender_type: senderType,
-        content: text,
-        media_url: extractedMediaUrl || null,
-        media_type: extractedMediaType || "text",
-        remote_id: explicitMsgKey || rawMsgKey,
-        message_ack: fromMe ? "SENT" : undefined,
-        is_private: false,
-        ...(messageMetadata ? { metadata: messageMetadata } : {}),
-        created_at: now
-      };
+    const msgInsertData: Record<string, any> = {
+      id: msgId,
+      conversation_id: convId,
+      sender_type: senderType,
+      content: text,
+      media_url: extractedMediaUrl || null,
+      media_type: extractedMediaType || "text",
+      remote_id: explicitMsgKey || rawMsgKey,
+      message_ack: fromMe ? "SENT" : undefined,
+      is_private: false,
+      ...(messageMetadata ? { metadata: messageMetadata } : {}),
+      created_at: now
+    };
 
-      const insertRes = await this.safeInsertChatMessage(msgInsertData);
-      if (insertRes.duplicate) {
-        insertedAsDuplicate = true;
-        messagePersisted = true;
-        const dupRow = await this.findExistingMessageByRemoteId(convId, explicitMsgKey || rawMsgKey, msgId);
-        if (dupRow) {
-          Object.assign(newMsg, this.formatDbMessageRow(dupRow));
-        }
-      } else if (insertRes.inserted) {
-        messagePersisted = true;
-        rememberRemoteKeyMapping(convId, explicitMsgKey || rawMsgKey, newMsg.id);
-      } else {
-        console.error(
-          `[ChatStore] ❌ ERRO CRÍTICO NO WEBHOOK: Mensagem NÃO foi persistida em chat_messages (conv=${convId}, sender=${senderType}). chat_conversations não será atualizada para evitar divergência.`,
-          insertRes.error
-        );
-      }
-    } else {
+    const insertRes = await this.safeInsertChatMessage(msgInsertData);
+    if (insertRes.duplicate) {
       insertedAsDuplicate = true;
       messagePersisted = true;
+      const dupRow = await this.findExistingMessageByRemoteId(convId, explicitMsgKey || rawMsgKey, msgId);
+      if (dupRow) {
+        Object.assign(newMsg, this.formatDbMessageRow(dupRow));
+      }
+    } else if (insertRes.inserted) {
+      messagePersisted = true;
+      rememberRemoteKeyMapping(convId, explicitMsgKey || rawMsgKey, newMsg.id);
+    } else {
+      console.error(
+        `[ChatStore] ❌ ERRO CRÍTICO NO WEBHOOK: Mensagem NÃO foi persistida em chat_messages (conv=${convId}, sender=${senderType}). chat_conversations não será atualizada para evitar divergência.`,
+        insertRes.error
+      );
     }
 
     if (messagePersisted) {

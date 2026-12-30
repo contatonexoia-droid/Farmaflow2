@@ -53,7 +53,13 @@ import { continuousUseRefillManager } from "./services/continuousUseRefillManage
 import { csatManager } from "./services/csatManager.js";
 import { contactMergeManager } from "./services/contactMergeManager.js";
 import { inboxStore } from "./services/inboxStore.js";
-import { chatStore, resolveConversationKanbanStage, unwrapMessageContent } from "./services/chatStore.js";
+import {
+  chatStore,
+  extractStructuredTextFromUnwrappedMessage,
+  isWhatsAppBusinessAutoMessage,
+  resolveConversationKanbanStage,
+  unwrapMessageContent,
+} from "./services/chatStore.js";
 import {
   authenticateChatAssignmentUser,
   listEligibleChatAgents,
@@ -24268,7 +24274,9 @@ app.post("/api/v1/chat/webhook", requireChatEnabled, async (req, res) => {
         const isGroup = Boolean(remoteJid && remoteJid.endsWith("@g.us"));
 
         const unwrappedHookMsg = unwrapMessageContent(msg.message || msg.data?.message || {});
-        const text = unwrappedHookMsg.conversation || 
+        const structuredHookText = extractStructuredTextFromUnwrappedMessage(unwrappedHookMsg);
+        const text = structuredHookText ||
+                     unwrappedHookMsg.conversation || 
                      unwrappedHookMsg.extendedTextMessage?.text || 
                      unwrappedHookMsg.imageMessage?.caption || 
                      unwrappedHookMsg.videoMessage?.caption || 
@@ -24837,11 +24845,30 @@ app.post("/api/v1/chat/webhook", requireChatEnabled, async (req, res) => {
                 }
                 continue;
               }
-              // BLINDAGEM ANTI-ECO (mensagens com fromMe === true)
+              // BLINDAGEM ANTI-ECO & MENSAGEM AUTOMÁTICA WHATSAPP BUSINESS (mensagens com fromMe === true)
               const msgKeyId = msg.key?.id || msg.id;
               const echoText = String(effectiveText || text || "");
-              const isEcho = (msgKeyId && botSentMessageIds.has(msgKeyId)) || isBotSentOrEcho(msgKeyId, echoText, conversation?.id, remoteJid);
-              if (isEcho) {
+              const isConfirmedBotEcho =
+                Boolean(msgKeyId && botSentMessageIds.has(msgKeyId)) ||
+                Boolean((conversation as any)?._is_confirmed_bot_echo);
+              const isWhatsAppBusinessAuto =
+                !isConfirmedBotEcho && (
+                  Boolean((conversation as any)?._is_whatsapp_business_auto) ||
+                  isBotSentOrEcho(msgKeyId, echoText, conversation?.id, remoteJid) ||
+                  isWhatsAppBusinessAutoMessage(echoText)
+                );
+
+              if (isWhatsAppBusinessAuto) {
+                console.log(
+                  `[WEBHOOK WHATSAPP BUSINESS AUTO] 📲 Mensagem automática do aparelho persistida na timeline da conversa ${conversation?.id} (${msgKeyId || 'sem-id'}). Preservando fila/SLA sem forçar modo IA.`
+                );
+                if (!res.headersSent) {
+                  return res.status(200).json({ success: true, handled: "whatsapp_business_auto_recorded" });
+                }
+                continue;
+              }
+
+              if (isConfirmedBotEcho) {
                 // Verifica se o eco é da própria mensagem de transferência para humano, pedido da loja online ou se a conversa já foi transferida para humano!
                 const isHandoffEcho =
                   detectAiOutputHandoffIntent(echoText).isHandoffOutput ||
@@ -24898,7 +24925,7 @@ app.post("/api/v1/chat/webhook", requireChatEnabled, async (req, res) => {
                       conversation.stage = "em_atendimento";
                     }
                   }
-                } else {
+                } else if (tenantAutomation.aiEnabled) {
                   console.log(`[WEBHOOK BLINDAGEM ANTI-ECO] 🤖 Mensagem fromMe identificada como eco normal do bot (${msgKeyId}). Garantindo que a IA permaneça ATIVA na conversa ${conversation?.id}.`);
                   if (conversation) {
                     conversation.is_bot_active = true;
@@ -24921,6 +24948,8 @@ app.post("/api/v1/chat/webhook", requireChatEnabled, async (req, res) => {
                         .eq("id", conversation.id);
                     } catch (_) {}
                   }
+                } else {
+                  console.log(`[WEBHOOK BLINDAGEM ANTI-ECO] 🤖 Eco de mensagem automática/boas-vindas (${msgKeyId}) com IA desligada. Preservando fila atual da conversa ${conversation?.id}.`);
                 }
                 if (!res.headersSent) {
                   return res.status(200).json({ success: true, handled: 'bot_echo_ignored' });

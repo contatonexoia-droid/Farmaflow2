@@ -8342,6 +8342,24 @@ export const ChatCentral = ({
                             </div>
                           )}
 
+                          {!isCustomer &&
+                            !msg.is_private &&
+                            !deleted &&
+                            (msg.sender_type === 'BOT' || msg.metadata?.source === 'whatsapp_business_auto') && (
+                              <div
+                                className={`flex items-center gap-1 text-[10px] font-semibold mb-0.5 select-none ${
+                                  isDarkTheme ? 'text-[#8696a0]' : 'text-emerald-800/75'
+                                }`}
+                              >
+                                <Sparkles className="w-2.5 h-2.5 shrink-0" />
+                                <span>
+                                  {msg.metadata?.source === 'whatsapp_business_auto'
+                                    ? 'Automática • WhatsApp Business'
+                                    : 'Mensagem automática'}
+                                </span>
+                              </div>
+                            )}
+
                           {/* Bloco de citação / resposta ao Status estilo WhatsApp no topo interno da bolha */}
                           {!deleted && (() => {
                             const quotedData = extractQuotedFromMsg(msg);
