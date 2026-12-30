@@ -2018,7 +2018,7 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
             </div>
 
             {/* Status tabs */}
-            <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-gray-100">
+            <div className="flex flex-nowrap overflow-x-auto no-scrollbar md:flex-wrap items-center gap-1.5 md:gap-2 pt-2 border-t border-gray-100 pb-0.5 md:pb-0 -mx-1 px-1 md:mx-0 md:px-0">
               {[
                 { id: "preparing", label: "Em Separação" },
                 { id: "ready", label: "Prontos p/ Coleta" },
@@ -2040,7 +2040,7 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
                     key={st.id}
                     type="button"
                     onClick={() => setStatusFilter(st.id)}
-                    className={`px-3 py-2 rounded-xl text-xs font-black transition-all flex items-center gap-1.5 cursor-pointer ${
+                    className={`px-2.5 py-1.5 md:px-3 md:py-2 rounded-xl text-xs font-black transition-all flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 ${
                       isActive
                         ? isAlertFailed
                           ? "bg-red-600 text-white shadow-xs"
@@ -2158,10 +2158,16 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
                       ? { label: "PRONTO P/ COLETA", cls: "bg-emerald-100 text-emerald-800 border border-emerald-200" }
                       : { label: "EM SEPARAÇÃO", cls: "bg-amber-100 text-amber-900 border border-amber-200" };
 
+                  const pixState = getOrderPixPaymentState(order);
+                  const showReadyBtn =
+                    !order.readyForPickupAt &&
+                    !order.assignedRouteId &&
+                    order.hubStage === "preparing";
+
                   return (
                     <div
                       key={`${order.branchId}-${order.id}`}
-                      className={`bg-white rounded-3xl border-2 p-4 sm:p-5 transition-all shadow-2xs ${
+                      className={`bg-white rounded-2xl md:rounded-3xl border-2 p-3.5 sm:p-4 md:p-5 transition-all shadow-2xs ${
                         selected
                           ? "border-emerald-500 bg-emerald-50/20"
                           : isFailed || (!isDelivered && sla.isLate && statusFilter === "sla_alerts")
@@ -2173,7 +2179,175 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
                           : "border-gray-100 hover:border-gray-200"
                       }`}
                     >
-                      <div className="flex flex-wrap items-start justify-between gap-3">
+                      {/* MOBILE (< md): Layout vertical fluido ocupando 100% da largura */}
+                      <div className="flex flex-col gap-2.5 md:hidden">
+                        {/* 1. Linha superior: Checkbox + #Pedido + Filial (esquerda) | SLA/Status tempo (direita) */}
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                            {canSelect && (
+                              <label className="w-9 h-9 -ml-1.5 flex items-center justify-center shrink-0 cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={selected}
+                                  onChange={() => toggleSelectOrder(order)}
+                                  className="w-5 h-5 accent-emerald-600 rounded cursor-pointer"
+                                />
+                              </label>
+                            )}
+                            <span className="font-mono text-sm font-black text-gray-900 shrink-0">
+                              {formatShortOrderCode(order.id)}
+                            </span>
+                            <span
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11px] font-black text-white min-w-0 max-w-[155px] sm:max-w-[210px]"
+                              style={{ backgroundColor: order.branchColor || "#059669" }}
+                              title={order.branchName}
+                            >
+                              <Building2 size={10} className="shrink-0" />
+                              <span className="truncate">{order.branchName}</span>
+                            </span>
+                          </div>
+
+                          <div className="shrink-0 ml-auto">
+                            {isDelivered && deliveredBadge ? (
+                              <div
+                                className="px-2.5 py-1 rounded-xl text-[11px] font-black tabular-nums whitespace-nowrap flex items-center gap-1 bg-green-100 text-green-800 border border-green-200"
+                                title={
+                                  deliveredBadge.timeLabel
+                                    ? `Entrega confirmada às ${deliveredBadge.timeLabel}`
+                                    : "Entrega confirmada"
+                                }
+                              >
+                                <CheckCircle2 size={12} className="text-green-700 shrink-0" />
+                                <span>
+                                  {deliveredBadge.label}
+                                  {deliveredBadge.timeLabel && !deliveredBadge.label.includes(deliveredBadge.timeLabel)
+                                    ? ` · ${deliveredBadge.timeLabel}`
+                                    : ""}
+                                </span>
+                              </div>
+                            ) : isFailed ? (
+                              <div className="px-2.5 py-1 rounded-xl text-[11px] font-black tabular-nums whitespace-nowrap flex items-center gap-1 bg-red-100 text-red-700 border border-red-200">
+                                <AlertTriangle size={12} className="shrink-0" />
+                                <span>Ocorrência ({sla.elapsedText})</span>
+                              </div>
+                            ) : (
+                              <div
+                                className={`px-2.5 py-1 rounded-xl text-[11px] font-black tabular-nums whitespace-nowrap flex items-center gap-1 ${
+                                  sla.isLate
+                                    ? "bg-red-100 text-red-700"
+                                    : sla.isWarning
+                                    ? "bg-amber-100 text-amber-800"
+                                    : "bg-gray-100 text-gray-700"
+                                }`}
+                              >
+                                <Clock size={12} className="shrink-0" />
+                                <span>
+                                  {sla.elapsedText} · {sla.remainingText}
+                                </span>
+                              </div>
+                            )}
+                          </div>
+                        </div>
+
+                        {/* 2. Faixa de status e pagamento lado a lado sem quebrar palavras */}
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span
+                            className={`text-[10px] font-black px-2 py-0.5 rounded-md uppercase tracking-wide whitespace-nowrap ${stageBadge.cls}`}
+                          >
+                            {stageBadge.label}
+                          </span>
+                          {!isDelivered && !isFailed && sla.isLate && (
+                            <span className="bg-red-600 text-white text-[10px] font-black px-2 py-0.5 rounded-md uppercase whitespace-nowrap flex items-center gap-1">
+                              <AlertTriangle size={10} className="shrink-0" /> SLA Estourado
+                            </span>
+                          )}
+                          {order.requiresPrescription && (
+                            <span className="bg-red-600 text-white text-[10px] font-black px-2 py-0.5 rounded-md uppercase whitespace-nowrap flex items-center gap-1">
+                              <AlertTriangle size={10} className="shrink-0" /> EXIGE RECEITA (SNGPC)
+                            </span>
+                          )}
+                          {pixState.isPix && pixState.isOnDelivery ? (
+                            <span className="bg-amber-100 text-amber-950 border border-amber-300 text-[11px] font-black px-2 py-0.5 rounded-md whitespace-nowrap tabular-nums">
+                              PIX NA ENTREGA • COBRAR · {formatBRL(order.total)}
+                            </span>
+                          ) : pixState.isPix && pixState.isPaid ? (
+                            <span className="bg-emerald-100 text-emerald-900 border border-emerald-200 text-[11px] font-black px-2 py-0.5 rounded-md whitespace-nowrap tabular-nums">
+                              PIX • PAGO · {formatBRL(order.total)}
+                            </span>
+                          ) : (
+                            <span className="bg-gray-100 text-gray-800 text-[11px] font-bold px-2 py-0.5 rounded-md whitespace-nowrap tabular-nums">
+                              {order.customer?.paymentMethod || "Pix"} · {formatBRL(order.total)}
+                            </span>
+                          )}
+                          {order.customer?.changeFor && (
+                            <span className="bg-amber-100 text-amber-900 text-[11px] font-black px-2 py-0.5 rounded-md whitespace-nowrap">
+                              Troco p/ {order.customer.changeFor}
+                            </span>
+                          )}
+                          {order.assignedCourierName && (
+                            <span className="bg-blue-50 text-blue-800 text-[11px] font-bold px-2 py-0.5 rounded-md whitespace-nowrap flex items-center gap-1">
+                              <Bike size={11} className="shrink-0" /> {order.assignedCourierName}
+                            </span>
+                          )}
+                          {order.deliveryFailureReason && (
+                            <span className="bg-red-50 text-red-700 text-[11px] font-bold px-2 py-0.5 rounded-md border border-red-200">
+                              Ocorrência: {order.deliveryFailureReason}
+                            </span>
+                          )}
+                        </div>
+
+                        {/* 3. Bloco do cliente e endereço ocupando 100% da largura interna */}
+                        <div className="w-full space-y-1">
+                          <div className="font-black text-gray-900 text-[15px] leading-snug break-words">
+                            {order.customer?.name || "Cliente"}
+                          </div>
+                          <div className="text-xs text-gray-600 font-medium flex items-start gap-1.5 leading-relaxed">
+                            <MapPin size={14} className="text-gray-400 shrink-0 mt-0.5" />
+                            <span className="min-w-0 flex-1 break-words">
+                              {order.customer?.address || "Endereço não informado"}
+                              {order.customer?.addressNumber ? `, ${order.customer.addressNumber}` : ""}
+                              {order.customer?.neighborhood ? ` - ${order.customer.neighborhood}` : ""}
+                              {order.customer?.city ? `, ${order.customer.city}` : ""}
+                            </span>
+                          </div>
+                        </div>
+
+                        {/* 4. Rodapé de ações em largura total (grid 2 colunas quando ambos visíveis) */}
+                        {(showReadyBtn || canSelect) && (
+                          <div
+                            className={`grid ${
+                              showReadyBtn && canSelect ? "grid-cols-2" : "grid-cols-1"
+                            } gap-2 pt-2.5 border-t border-gray-100`}
+                          >
+                            {showReadyBtn && (
+                              <button
+                                type="button"
+                                onClick={() => void handleMarkReady(order)}
+                                className="min-h-[42px] px-2.5 py-2 bg-amber-500 hover:bg-amber-600 text-white rounded-xl text-[11px] sm:text-xs font-black uppercase tracking-tight flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer"
+                              >
+                                <Package size={13} className="shrink-0" />
+                                <span>Pronto p/ Coleta</span>
+                              </button>
+                            )}
+                            {canSelect && (
+                              <button
+                                type="button"
+                                onClick={() => toggleSelectOrder(order)}
+                                className={`min-h-[42px] px-2.5 py-2 rounded-xl text-[11px] sm:text-xs font-black uppercase tracking-tight flex items-center justify-center whitespace-nowrap transition-colors cursor-pointer ${
+                                  selected
+                                    ? "bg-emerald-600 text-white"
+                                    : "bg-gray-900 hover:bg-gray-800 text-white"
+                                }`}
+                              >
+                                {selected ? "Na Rota ✓" : "+ Incluir na Rota"}
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* DESKTOP (>= md): Layout original preservado integralmente */}
+                      <div className="hidden md:flex flex-wrap items-start justify-between gap-3">
                         <div className="flex items-start gap-3 min-w-0 flex-1">
                           {canSelect && (
                             <input
@@ -2227,28 +2401,19 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
                             </div>
 
                             <div className="flex flex-wrap items-center gap-2 pt-1 text-xs">
-                              {(() => {
-                                const pixState = getOrderPixPaymentState(order);
-                                if (pixState.isPix && pixState.isOnDelivery) {
-                                  return (
-                                    <span className="bg-amber-100 text-amber-950 border border-amber-300 font-black px-2.5 py-1 rounded-lg">
-                                      PIX NA ENTREGA • COBRAR · {formatBRL(order.total)}
-                                    </span>
-                                  );
-                                }
-                                if (pixState.isPix && pixState.isPaid) {
-                                  return (
-                                    <span className="bg-emerald-100 text-emerald-900 border border-emerald-200 font-black px-2.5 py-1 rounded-lg">
-                                      PIX • PAGO · {formatBRL(order.total)}
-                                    </span>
-                                  );
-                                }
-                                return (
-                                  <span className="bg-gray-100 text-gray-800 font-bold px-2.5 py-1 rounded-lg">
-                                    {order.customer?.paymentMethod || "Pix"} · {formatBRL(order.total)}
-                                  </span>
-                                );
-                              })()}
+                              {pixState.isPix && pixState.isOnDelivery ? (
+                                <span className="bg-amber-100 text-amber-950 border border-amber-300 font-black px-2.5 py-1 rounded-lg">
+                                  PIX NA ENTREGA • COBRAR · {formatBRL(order.total)}
+                                </span>
+                              ) : pixState.isPix && pixState.isPaid ? (
+                                <span className="bg-emerald-100 text-emerald-900 border border-emerald-200 font-black px-2.5 py-1 rounded-lg">
+                                  PIX • PAGO · {formatBRL(order.total)}
+                                </span>
+                              ) : (
+                                <span className="bg-gray-100 text-gray-800 font-bold px-2.5 py-1 rounded-lg">
+                                  {order.customer?.paymentMethod || "Pix"} · {formatBRL(order.total)}
+                                </span>
+                              )}
                               {order.customer?.changeFor && (
                                 <span className="bg-amber-100 text-amber-900 font-black px-2.5 py-1 rounded-lg">
                                   Troco p/ {order.customer.changeFor}
@@ -2309,17 +2474,15 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
                             </div>
                           )}
 
-                          {!order.readyForPickupAt &&
-                            !order.assignedRouteId &&
-                            order.hubStage === "preparing" && (
-                              <button
-                                type="button"
-                                onClick={() => void handleMarkReady(order)}
-                                className="px-3 py-2 bg-amber-500 hover:bg-amber-600 text-white rounded-xl text-[11px] font-black uppercase tracking-wider flex items-center gap-1.5 transition-colors cursor-pointer"
-                              >
-                                <Package size={13} /> Pronto p/ Coleta
-                              </button>
-                            )}
+                          {showReadyBtn && (
+                            <button
+                              type="button"
+                              onClick={() => void handleMarkReady(order)}
+                              className="px-3 py-2 bg-amber-500 hover:bg-amber-600 text-white rounded-xl text-[11px] font-black uppercase tracking-wider flex items-center gap-1.5 transition-colors cursor-pointer"
+                            >
+                              <Package size={13} /> Pronto p/ Coleta
+                            </button>
+                          )}
 
                           {canSelect && (
                             <button
@@ -2621,30 +2784,32 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
 
                 {/* Filtro rápido de período (padrão = Hoje em America/Sao_Paulo) */}
                 <div className="flex flex-wrap items-center gap-1.5">
-                  {(
-                    [
-                      { id: "today", label: "Hoje" },
-                      { id: "yesterday", label: "Ontem" },
-                      { id: "7d", label: "7 dias" },
-                    ] as const
-                  ).map((p) => (
-                    <button
-                      key={p.id}
-                      type="button"
-                      onClick={() => {
-                        setRoutePeriod(p.id);
-                        void loadRoutesOnly(p.id, routeCustomDate);
-                      }}
-                      className={`px-2.5 py-1.5 rounded-xl text-[11px] font-black transition-all cursor-pointer ${
-                        routePeriod === p.id
-                          ? "bg-gray-900 text-white shadow-2xs"
-                          : "bg-gray-100 text-gray-600 hover:bg-gray-200"
-                      }`}
-                    >
-                      {p.label}
-                    </button>
-                  ))}
-                  <div className="relative flex items-center ml-auto">
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {(
+                      [
+                        { id: "today", label: "Hoje" },
+                        { id: "yesterday", label: "Ontem" },
+                        { id: "7d", label: "7 dias" },
+                      ] as const
+                    ).map((p) => (
+                      <button
+                        key={p.id}
+                        type="button"
+                        onClick={() => {
+                          setRoutePeriod(p.id);
+                          void loadRoutesOnly(p.id, routeCustomDate);
+                        }}
+                        className={`px-2.5 py-1.5 rounded-xl text-[11px] font-black whitespace-nowrap shrink-0 transition-all cursor-pointer ${
+                          routePeriod === p.id
+                            ? "bg-gray-900 text-white shadow-2xs"
+                            : "bg-gray-100 text-gray-600 hover:bg-gray-200"
+                        }`}
+                      >
+                        {p.label}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="relative flex items-center flex-1 min-w-[126px] sm:flex-initial sm:ml-auto">
                     <input
                       type="date"
                       value={routeCustomDate}
@@ -2657,7 +2822,7 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
                         void loadRoutesOnly("custom", val);
                       }}
                       aria-label="Filtrar rotas por data específica"
-                      className={`px-2.5 py-1 rounded-xl text-[11px] font-bold border outline-none cursor-pointer ${
+                      className={`w-full sm:w-auto max-w-full min-w-0 px-2.5 py-1.5 md:py-1 rounded-xl text-[11px] font-bold border outline-none cursor-pointer ${
                         routePeriod === "custom"
                           ? "bg-emerald-50 border-emerald-400 text-emerald-900"
                           : "bg-gray-50 border-gray-200 text-gray-700 hover:bg-gray-100"
@@ -2680,7 +2845,7 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
                         key={st.id}
                         type="button"
                         onClick={() => setRouteStatusFilter(st.id)}
-                        className={`px-2.5 py-1 rounded-lg text-[11px] font-black transition-all cursor-pointer flex items-center gap-1 ${
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-black whitespace-nowrap shrink-0 transition-all cursor-pointer flex items-center gap-1 ${
                           routeStatusFilter === st.id
                             ? st.id === "active"
                               ? "bg-blue-600 text-white"
@@ -2698,7 +2863,7 @@ export const DeliveryHubManager: React.FC<DeliveryHubManagerProps> = ({
                     value={routeCourierFilter}
                     onChange={(e) => setRouteCourierFilter(e.target.value)}
                     aria-label="Filtrar rotas por motoboy"
-                    className="px-2.5 py-1.5 bg-gray-50 border border-gray-200 rounded-xl text-[11px] font-bold text-gray-700 outline-none focus:border-emerald-500 max-w-[170px]"
+                    className="w-full sm:w-auto sm:max-w-[170px] px-2.5 py-1.5 bg-gray-50 border border-gray-200 rounded-xl text-[11px] font-bold text-gray-700 outline-none focus:border-emerald-500"
                   >
                     <option value="all">Todos os motoboys</option>
                     {routeCourierOptions.map((c) => (
