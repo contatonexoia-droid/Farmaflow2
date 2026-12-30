@@ -1473,15 +1473,17 @@ const ScrollableRow: React.FC<{
 
       {/* Navigation Arrows (Desktop Only) */}
       <button
+        type="button"
         onClick={() => scrollBy("left")}
-        className={`hidden md:flex absolute top-1/2 left-2 -translate-y-1/2 z-20 w-8 h-8 items-center justify-center rounded-full bg-white text-gray-700 shadow-md border border-gray-100 opacity-0 group-hover:opacity-100 hover:scale-110 hover:bg-gray-50 transition-all ${!showLeftArrow && "pointer-events-none !opacity-0"}`}
+        className={`hidden lg:flex absolute top-1/2 left-1 -translate-y-1/2 z-20 w-8 h-8 items-center justify-center rounded-full bg-white/95 text-gray-700 shadow-md border border-gray-200/80 opacity-85 hover:opacity-100 hover:scale-105 hover:bg-white transition-all cursor-pointer ${!showLeftArrow && "pointer-events-none !opacity-0"}`}
         aria-label="Scroll left"
       >
         <ChevronLeft size={18} />
       </button>
       <button
+        type="button"
         onClick={() => scrollBy("right")}
-        className={`hidden md:flex absolute top-1/2 right-2 -translate-y-1/2 z-20 w-8 h-8 items-center justify-center rounded-full bg-white text-gray-700 shadow-md border border-gray-100 opacity-0 group-hover:opacity-100 hover:scale-110 hover:bg-gray-50 transition-all ${!showRightArrow && "pointer-events-none !opacity-0"}`}
+        className={`hidden lg:flex absolute top-1/2 right-1 -translate-y-1/2 z-20 w-8 h-8 items-center justify-center rounded-full bg-white/95 text-gray-700 shadow-md border border-gray-200/80 opacity-85 hover:opacity-100 hover:scale-105 hover:bg-white transition-all cursor-pointer ${!showRightArrow && "pointer-events-none !opacity-0"}`}
         aria-label="Scroll right"
       >
         <ChevronRight size={18} />
@@ -4603,11 +4605,11 @@ const StorefrontComponent: React.FC<StorefrontProps> = ({
         </div>
       )}
 
-      {/* 1. Header Fixo Unificado (Fluxo Sequencial) */}
+      {/* 1. Header Fixo Unificado (2 linhas no Mobile, 1 linha no Desktop lg+) */}
       <header className="sticky top-0 z-50 w-full bg-white shadow-sm border-b border-slate-100 flex flex-col">
-        {/* Nível 1 (Topo): Menu hambúrguer, logotipo/nome da farmácia e ícone do carrinho */}
-        <div className="h-14 flex items-center justify-between px-4 max-w-[1600px] w-full mx-auto bg-white">
-          <div className="flex items-center gap-2.5 min-w-0">
+        <div className="w-full max-w-7xl mx-auto px-4 lg:px-6 bg-white flex flex-wrap lg:flex-nowrap items-center justify-between lg:gap-4 lg:h-16">
+          {/* Esquerda: Menu hambúrguer, logotipo/nome da farmácia e status */}
+          <div className="h-14 lg:h-auto flex items-center gap-2.5 min-w-0 flex-1 lg:flex-initial lg:shrink-0 lg:max-w-[360px] order-1">
             <button
               type="button"
               onClick={(e) => {
@@ -4642,15 +4644,15 @@ const StorefrontComponent: React.FC<StorefrontProps> = ({
               <span className="text-sm sm:text-base font-black text-gray-900 leading-tight truncate">
                 {tenant.name || "FarmaFlow"}
               </span>
-              <div className="flex items-center gap-1.5 flex-wrap mt-0.5">
+              <div className="flex items-center gap-1.5 flex-wrap lg:flex-nowrap mt-0.5">
                 <span
-                  className="text-[9px] sm:text-[10px] font-black uppercase tracking-widest leading-none flex items-center gap-1"
+                  className="text-[9px] sm:text-[10px] font-black uppercase tracking-widest leading-none flex items-center gap-1 whitespace-nowrap"
                   style={{ color: tenant.primaryColor }}
                 >
                   <ShoppingBag size={10} /> Catálogo Digital
                 </span>
                 <span
-                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[9px] sm:text-[10px] font-bold leading-none border ${
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[9px] sm:text-[10px] font-bold leading-none border whitespace-nowrap ${
                     operatingStatus.isOpen
                       ? "bg-emerald-50 text-emerald-700 border-emerald-200"
                       : "bg-red-50 text-red-700 border-red-200"
@@ -4667,7 +4669,8 @@ const StorefrontComponent: React.FC<StorefrontProps> = ({
             </div>
           </div>
 
-          <div className="flex items-center gap-1 sm:gap-2 shrink-0">
+          {/* Direita: Voltar ao Painel (se houver) e ícone do carrinho */}
+          <div className="h-14 lg:h-auto flex items-center gap-1 sm:gap-2 shrink-0 order-2 lg:order-3">
             {onBack && (
               <button
                 onClick={onBack}
@@ -4681,7 +4684,7 @@ const StorefrontComponent: React.FC<StorefrontProps> = ({
 
             <button
               onClick={onOpenCart}
-              className="flex items-center justify-center p-2 text-gray-700 hover:bg-gray-100 hover:text-red-600 rounded-xl transition-colors relative"
+              className="flex items-center justify-center p-2 text-gray-700 hover:bg-gray-100 hover:text-red-600 rounded-xl transition-colors relative cursor-pointer"
               aria-label="Ver carrinho"
             >
               <ShoppingCart size={22} />
@@ -4692,18 +4695,17 @@ const StorefrontComponent: React.FC<StorefrontProps> = ({
               )}
             </button>
           </div>
-        </div>
 
-        {/* Nível 2 (Barra de Busca): O input de pesquisa em fluxo normal */}
-        <div className="w-full px-4 pb-2 bg-white" ref={searchRef}>
-          <div className="max-w-3xl mx-auto w-full relative">
-            <SearchInput
-                    initialValue={searchTerm}
-                    isSearching={isPendingFilter || isRemoteSearching}
-                    onChange={(val) => {
-                      startFilterTransition(() => {
-                        setFilters((prev) => {
-                          const newFilters = { ...prev, termo_busca: val };
+          {/* Centro no Desktop (lg:order-2 flex-1 max-w-xl mx-6), 2ª linha no Mobile (order-3 w-full) */}
+          <div className="order-3 lg:order-2 w-full lg:w-auto lg:flex-1 lg:max-w-xl lg:mx-6 pb-2 lg:pb-0 bg-white relative" ref={searchRef}>
+            <div className="max-w-3xl lg:max-w-none mx-auto w-full relative">
+              <SearchInput
+                      initialValue={searchTerm}
+                      isSearching={isPendingFilter || isRemoteSearching}
+                      onChange={(val) => {
+                        startFilterTransition(() => {
+                          setFilters((prev) => {
+                            const newFilters = { ...prev, termo_busca: val };
                           if (val.trim() !== "") {
                             newFilters.promocao_id = null;
                             newFilters.cupom_id = null;
@@ -4884,99 +4886,106 @@ const StorefrontComponent: React.FC<StorefrontProps> = ({
                       </div>
                     </div>
                   )}
+            </div>
           </div>
         </div>
 
         {/* Nível 3 (Faixa de Oferta Relâmpago / Alerta Promocional) */}
         {selectedPromotion && !activeCouponFilter ? (
-          <div className="bg-gradient-to-r from-amber-500 to-red-600 text-white px-4 py-1.5 flex items-center justify-between text-xs font-medium shadow-inner">
-            <div className="flex items-center gap-2 min-w-0 truncate">
-              <span className="truncate">
-                {selectedPromotion.type === "LIGHTNING_OFFER" ? (
-                  selectedPromotion.lightningDiscountPercentage ? (
-                    `⚡ Oferta Relâmpago: ${selectedPromotion.lightningDiscountPercentage}% OFF`
+          <div className="bg-gradient-to-r from-amber-500 to-red-600 text-white px-4 lg:px-6 py-1.5 text-xs font-medium shadow-inner">
+            <div className="max-w-7xl mx-auto w-full flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0 truncate">
+                <span className="truncate">
+                  {selectedPromotion.type === "LIGHTNING_OFFER" ? (
+                    selectedPromotion.lightningDiscountPercentage ? (
+                      `⚡ Oferta Relâmpago: ${selectedPromotion.lightningDiscountPercentage}% OFF`
+                    ) : (
+                      `⚡ ${selectedPromotion.name}`
+                    )
+                  ) : selectedPromotion.type === "VARIABLE_COMBO" ? (
+                    `🏷️ Combo: Leve por R$ ${Number(
+                      selectedPromotion.comboPrice ?? selectedPromotion.payY ?? 0,
+                    )
+                      .toFixed(2)
+                      .replace(".", ",")}`
+                  ) : selectedPromotion.type === "BUY_X_PAY_Y" ? (
+                    `🔥 Leve ${selectedPromotion.buyX} Pague ${selectedPromotion.payY}`
                   ) : (
-                    `⚡ ${selectedPromotion.name}`
-                  )
-                ) : selectedPromotion.type === "VARIABLE_COMBO" ? (
-                  `🏷️ Combo: Leve por R$ ${Number(
-                    selectedPromotion.comboPrice ?? selectedPromotion.payY ?? 0,
-                  )
-                    .toFixed(2)
-                    .replace(".", ",")}`
-                ) : selectedPromotion.type === "BUY_X_PAY_Y" ? (
-                  `🔥 Leve ${selectedPromotion.buyX} Pague ${selectedPromotion.payY}`
-                ) : (
-                  `🏷️ ${selectedPromotion.name}`
-                )}
-              </span>
-            </div>
-
-            <div className="flex items-center gap-2 shrink-0">
-              {selectedPromotion.type === "LIGHTNING_OFFER" && lightningTimeRemaining && (
-                <span className="flex items-center gap-1 font-mono font-bold bg-black/20 px-2 py-0.5 rounded-full text-[11px]">
-                  <Timer size={11} className="animate-pulse" />
-                  {lightningTimeRemaining}
+                    `🏷️ ${selectedPromotion.name}`
+                  )}
                 </span>
-              )}
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                {selectedPromotion.type === "LIGHTNING_OFFER" && lightningTimeRemaining && (
+                  <span className="flex items-center gap-1 font-mono font-bold bg-black/20 px-2 py-0.5 rounded-full text-[11px]">
+                    <Timer size={11} className="animate-pulse" />
+                    {lightningTimeRemaining}
+                  </span>
+                )}
+                <button
+                  onClick={() => selectPromotion(null)}
+                  disabled={isPendingFilter}
+                  className="px-2 py-0.5 bg-white/20 hover:bg-white/30 rounded-lg text-[11px] font-bold transition-all flex items-center gap-1 active:scale-95 disabled:opacity-50"
+                  title="Ver todos os produtos"
+                >
+                  <span>Ver Todos</span>
+                  <X size={12} />
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : activeCouponFilter ? (
+          <div className="bg-gradient-to-r from-blue-600 to-indigo-600 text-white px-4 lg:px-6 py-1.5 text-xs font-medium shadow-inner">
+            <div className="max-w-7xl mx-auto w-full flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0 truncate">
+                <Tag size={13} className="shrink-0" />
+                <span className="truncate">
+                  Cupom: <strong className="underline">{activeCouponFilter.code}</strong>
+                  {activeCouponFilter.discountType === "PERCENTAGE"
+                    ? ` (${activeCouponFilter.discountValue}% OFF)`
+                    : activeCouponFilter.discountValue
+                      ? ` (R$ ${activeCouponFilter.discountValue.toFixed(2)} OFF)`
+                      : ""}
+                </span>
+              </div>
+
               <button
-                onClick={() => selectPromotion(null)}
-                disabled={isPendingFilter}
-                className="px-2 py-0.5 bg-white/20 hover:bg-white/30 rounded-lg text-[11px] font-bold transition-all flex items-center gap-1 active:scale-95 disabled:opacity-50"
-                title="Ver todos os produtos"
+                onClick={() => resetFilters()}
+                className="px-2 py-0.5 bg-white/20 hover:bg-white/30 rounded-lg text-[11px] font-bold transition-all flex items-center gap-1 shrink-0 active:scale-95"
+                title="Remover filtro de cupom"
               >
                 <span>Ver Todos</span>
                 <X size={12} />
               </button>
             </div>
           </div>
-        ) : activeCouponFilter ? (
-          <div className="bg-gradient-to-r from-blue-600 to-indigo-600 text-white px-4 py-1.5 flex items-center justify-between text-xs font-medium shadow-inner">
-            <div className="flex items-center gap-2 min-w-0 truncate">
-              <Tag size={13} className="shrink-0" />
-              <span className="truncate">
-                Cupom: <strong className="underline">{activeCouponFilter.code}</strong>
-                {activeCouponFilter.discountType === "PERCENTAGE"
-                  ? ` (${activeCouponFilter.discountValue}% OFF)`
-                  : activeCouponFilter.discountValue
-                    ? ` (R$ ${activeCouponFilter.discountValue.toFixed(2)} OFF)`
-                    : ""}
-              </span>
-            </div>
-
-            <button
-              onClick={() => resetFilters()}
-              className="px-2 py-0.5 bg-white/20 hover:bg-white/30 rounded-lg text-[11px] font-bold transition-all flex items-center gap-1 shrink-0 active:scale-95"
-              title="Remover filtro de cupom"
-            >
-              <span>Ver Todos</span>
-              <X size={12} />
-            </button>
-          </div>
         ) : activeLightningOffer ? (
           <div
             onClick={() => selectPromotion(activeLightningOffer.id)}
-            className="bg-gradient-to-r from-amber-500 to-red-600 text-white px-4 py-1.5 flex items-center justify-between text-xs font-medium shadow-inner cursor-pointer hover:brightness-105 transition-all"
+            className="bg-gradient-to-r from-amber-500 to-red-600 text-white px-4 lg:px-6 py-1.5 text-xs font-medium shadow-inner cursor-pointer hover:brightness-105 transition-all"
           >
-            <div className="flex items-center gap-2 min-w-0 truncate">
-              <span className="truncate font-semibold">
-                ⚡ Oferta Relâmpago:{" "}
-                {activeLightningOffer.lightningDiscountPercentage
-                  ? `${activeLightningOffer.lightningDiscountPercentage}% OFF`
-                  : activeLightningOffer.name}
-              </span>
-            </div>
-
-            <div className="flex items-center gap-2 shrink-0">
-              {lightningTimeRemaining && (
-                <span className="flex items-center gap-1 font-mono font-bold bg-black/20 px-2 py-0.5 rounded-full text-[11px]">
-                  <Timer size={11} className="animate-pulse" />
-                  {lightningTimeRemaining}
+            <div className="max-w-7xl mx-auto w-full flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0 truncate">
+                <span className="truncate font-semibold">
+                  ⚡ Oferta Relâmpago:{" "}
+                  {activeLightningOffer.lightningDiscountPercentage
+                    ? `${activeLightningOffer.lightningDiscountPercentage}% OFF`
+                    : activeLightningOffer.name}
                 </span>
-              )}
-              <span className="px-2 py-0.5 bg-white/20 hover:bg-white/30 rounded-lg text-[11px] font-bold transition-all flex items-center gap-1">
-                Ver Ofertas <ChevronRight size={12} />
-              </span>
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                {lightningTimeRemaining && (
+                  <span className="flex items-center gap-1 font-mono font-bold bg-black/20 px-2 py-0.5 rounded-full text-[11px]">
+                    <Timer size={11} className="animate-pulse" />
+                    {lightningTimeRemaining}
+                  </span>
+                )}
+                <span className="px-2 py-0.5 bg-white/20 hover:bg-white/30 rounded-lg text-[11px] font-bold transition-all flex items-center gap-1">
+                  Ver Ofertas <ChevronRight size={12} />
+                </span>
+              </div>
             </div>
           </div>
         ) : ((topBannerCoupons && topBannerCoupons.length > 0) ||
@@ -4999,7 +5008,7 @@ const StorefrontComponent: React.FC<StorefrontProps> = ({
       </header>
 
       {repeatOrderBanner && (
-        <div className="w-full max-w-[1600px] mx-auto px-4 md:px-8 mt-4">
+        <div className="w-full max-w-[1600px] lg:max-w-7xl mx-auto px-4 md:px-8 lg:px-6 mt-4">
           <div className="rounded-2xl border border-emerald-200 bg-emerald-50 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div className="flex items-start gap-3 min-w-0">
               <CheckCircle2 size={20} className="text-emerald-600 shrink-0 mt-0.5" />
@@ -5045,30 +5054,30 @@ const StorefrontComponent: React.FC<StorefrontProps> = ({
         </div>
       )}
 
-      <section className="w-full max-w-[1600px] lg:max-w-none mx-auto lg:mx-0 px-4 md:px-8 lg:px-0 mt-6 md:mt-8 [content-visibility:auto] [contain-intrinsic-size:300px]">
+      <section className="w-full max-w-[1600px] lg:max-w-7xl mx-auto px-4 md:px-8 lg:px-6 mt-6 md:mt-8 lg:mt-4 [content-visibility:auto] [contain-intrinsic-size:220px]">
         <div
-          className="relative overflow-hidden rounded-[2rem] md:rounded-[3rem] lg:rounded-none p-8 md:p-12 text-center text-white shadow-xl flex flex-col items-center justify-center gap-4 md:gap-6 animate-in zoom-in-95 duration-700"
+          className="relative overflow-hidden rounded-[2rem] md:rounded-[3rem] lg:rounded-2xl p-8 md:p-12 lg:px-10 lg:py-6 lg:min-h-[190px] lg:max-h-[225px] text-center text-white shadow-xl flex flex-col items-center justify-center gap-4 md:gap-6 lg:gap-2.5 animate-in zoom-in-95 duration-700"
           style={{
             background: `linear-gradient(135deg, #1a0505 0%, ${tenant.primaryColor} 100%)`,
           }}
         >
-          <div className="bg-white/10 backdrop-blur-xl border border-white/20 px-6 py-2 rounded-full flex items-center gap-2 mb-1 shadow-md">
+          <div className="bg-white/10 backdrop-blur-xl border border-white/20 px-6 lg:px-4 py-2 lg:py-1 rounded-full flex items-center gap-2 mb-1 lg:mb-0 shadow-md">
             <Sparkles size={16} className="text-yellow-400 animate-pulse" />
             <span className="text-[10px] font-black uppercase tracking-[0.2em]">
               OFERTAS DO MÊS
             </span>
           </div>
           {selectedProduct ? (
-            <h2 className="text-3xl md:text-5xl lg:text-6xl font-black tracking-tighter leading-[0.9] lg:max-w-none w-full drop-shadow-2xl">
+            <h2 className="text-3xl md:text-5xl lg:text-4xl xl:text-[2.6rem] font-black tracking-tighter leading-[0.9] lg:leading-tight max-w-3xl mx-auto w-full drop-shadow-2xl">
               {tenant.bannerTitle || tenant.name}
             </h2>
           ) : (
-            <h1 className="text-3xl md:text-5xl lg:text-6xl font-black tracking-tighter leading-[0.9] lg:max-w-none w-full drop-shadow-2xl">
+            <h1 className="text-3xl md:text-5xl lg:text-4xl xl:text-[2.6rem] font-black tracking-tighter leading-[0.9] lg:leading-tight max-w-3xl mx-auto w-full drop-shadow-2xl">
               {tenant.bannerTitle || tenant.name}
             </h1>
           )}
           {tenant.bannerSubtitle && (
-            <p className="text-white/70 font-bold text-sm md:text-lg lg:text-xl lg:max-w-none w-full leading-relaxed uppercase tracking-widest mt-0">
+            <p className="text-white/75 font-bold text-sm md:text-lg lg:text-sm xl:text-base max-w-2xl mx-auto w-full leading-relaxed uppercase tracking-widest mt-0">
               {tenant.bannerSubtitle}
             </p>
           )}
@@ -5078,10 +5087,10 @@ const StorefrontComponent: React.FC<StorefrontProps> = ({
         </div>
       </section>
 
-      <section className="bg-white py-6 mt-6 border-b relative shadow-sm z-10 w-full lg:px-4 [content-visibility:auto] [contain-intrinsic-size:200px]">
+      <section className="bg-white py-6 lg:py-3.5 mt-6 lg:mt-3 border-b relative shadow-sm z-10 w-full [content-visibility:auto] [contain-intrinsic-size:150px]">
         <ScrollableRow
-          wrapperClassName="w-full max-w-[1600px] lg:max-w-none mx-auto lg:mx-0"
-          innerClassName="flex gap-5 md:gap-8 lg:gap-12 justify-start px-4 md:px-8 lg:px-12 pb-4"
+          wrapperClassName="w-full max-w-[1600px] lg:max-w-7xl mx-auto lg:px-6"
+          innerClassName="flex gap-4 sm:gap-5 md:gap-6 lg:gap-4 justify-start px-4 md:px-8 lg:px-1 pb-4 lg:pb-1"
         >
           {activePromotions
             ?.filter((p) => p.highlightInCategoriesBar)
@@ -5111,13 +5120,13 @@ const StorefrontComponent: React.FC<StorefrontProps> = ({
                       selectPromotion(promo.id);
                     }
                   }}
-                  className={`relative flex flex-col items-center gap-3 group w-[100px] shrink-0 transition-all snap-start`}
+                  className={`relative flex flex-col items-center gap-2.5 lg:gap-2 group min-w-[104px] max-w-[132px] lg:min-w-[114px] lg:max-w-[144px] shrink-0 transition-all snap-start cursor-pointer`}
                 >
                   <div
-                    className={`w-16 h-16 shrink-0 rounded-[1.5rem] flex items-center justify-center transition-all duration-300 relative ${isSelected ? "text-white shadow-[0_15px_30px_-5px_rgba(0,0,0,0.1)] scale-110 " + bgClass : "bg-gray-50 text-gray-400 hover:bg-gray-100"}`}
+                    className={`w-16 h-16 lg:w-14 lg:h-14 shrink-0 rounded-[1.5rem] lg:rounded-2xl flex items-center justify-center transition-all duration-300 relative ${isSelected ? "text-white shadow-[0_15px_30px_-5px_rgba(0,0,0,0.1)] scale-110 " + bgClass : "bg-gray-50 text-gray-400 hover:bg-gray-100"}`}
                   >
                     <div
-                      className={`absolute inset-0 rounded-[1.5rem] opacity-20 bg-gradient-to-tr from-transparent to-white/50 ${isSelected ? "hidden" : "block"}`}
+                      className={`absolute inset-0 rounded-[1.5rem] lg:rounded-2xl opacity-20 bg-gradient-to-tr from-transparent to-white/50 ${isSelected ? "hidden" : "block"}`}
                     />
                     <div
                       className={
@@ -5141,7 +5150,7 @@ const StorefrontComponent: React.FC<StorefrontProps> = ({
                     </div>
                   </div>
                   <span
-                    className={`text-[10px] font-black uppercase tracking-widest text-center leading-tight transition-colors w-full break-words line-clamp-2 px-1 ${isSelected ? bgClass.split(" ")[0].replace("bg-", "text-") : "text-gray-400 group-hover:text-gray-600"}`}
+                    className={`text-[10px] lg:text-[11px] font-black uppercase tracking-tight lg:tracking-normal text-center leading-tight transition-colors w-full break-normal hyphens-none line-clamp-2 px-0.5 ${isSelected ? bgClass.split(" ")[0].replace("bg-", "text-") : "text-gray-500 group-hover:text-gray-700"}`}
                     title={promo.name}
                   >
                     {promo.name}
@@ -5161,10 +5170,10 @@ const StorefrontComponent: React.FC<StorefrontProps> = ({
                 key={dept}
                 id={isFirstPromo ? "promo-category-target" : undefined}
                 onClick={() => selectDepartment(dept)}
-                className={`relative flex flex-col items-center gap-3 group w-[100px] shrink-0 transition-all snap-start ${index === 0 ? "ml-2" : ""} ${index === Object.keys(departments).length - 1 ? "mr-6" : ""}`}
+                className={`relative flex flex-col items-center gap-2.5 lg:gap-2 group min-w-[104px] max-w-[132px] lg:min-w-[114px] lg:max-w-[144px] shrink-0 transition-all snap-start cursor-pointer ${index === 0 ? "ml-1 lg:ml-0" : ""} ${index === departments.length - 1 ? "mr-4 lg:mr-0" : ""}`}
               >
                 <div
-                  className={`w-16 h-16 shrink-0 rounded-[1.5rem] flex items-center justify-center transition-all duration-300 ${isDeptSelected ? "text-white shadow-[0_15px_30px_-5px_rgba(0,0,0,0.1)] scale-110" : "bg-gray-50 text-gray-400 hover:bg-gray-100 hover:text-gray-600"}`}
+                  className={`w-16 h-16 lg:w-14 lg:h-14 shrink-0 rounded-[1.5rem] lg:rounded-2xl flex items-center justify-center transition-all duration-300 ${isDeptSelected ? "text-white shadow-[0_15px_30px_-5px_rgba(0,0,0,0.1)] scale-110" : "bg-gray-50 text-gray-400 hover:bg-gray-100 hover:text-gray-600"}`}
                   style={
                     isDeptSelected
                       ? { backgroundColor: tenant.primaryColor }
@@ -5174,7 +5183,7 @@ const StorefrontComponent: React.FC<StorefrontProps> = ({
                   {getDepartmentIcon(dept)}
                 </div>
                 <span
-                  className={`text-[10px] font-black uppercase tracking-widest text-center leading-tight transition-colors w-full break-words line-clamp-2 px-1 ${isDeptSelected ? "text-gray-900" : "text-gray-400 group-hover:text-gray-600"}`}
+                  className={`text-[10px] lg:text-[11px] font-black uppercase tracking-tight lg:tracking-normal text-center leading-tight transition-colors w-full break-normal hyphens-none line-clamp-2 px-0.5 ${isDeptSelected ? "text-gray-900" : "text-gray-500 group-hover:text-gray-700"}`}
                   title={dept}
                 >
                   {dept}
@@ -5186,7 +5195,7 @@ const StorefrontComponent: React.FC<StorefrontProps> = ({
 
         {subCategories.length > 1 && (
           <ScrollableRow
-            wrapperClassName="w-full max-w-[1600px] mx-auto px-4 md:px-8 mt-2"
+            wrapperClassName="w-full max-w-[1600px] lg:max-w-7xl mx-auto px-4 md:px-8 lg:px-6 mt-2"
             innerClassName="flex gap-2 justify-start pb-2"
           >
             {subCategories.map((cat) => {
@@ -5215,7 +5224,7 @@ const StorefrontComponent: React.FC<StorefrontProps> = ({
 
       <main
         ref={productsContainerRef}
-        className="w-full lg:max-w-none mx-auto lg:mx-0 px-4 md:px-8 lg:px-6 py-8 scroll-mt-32"
+        className="w-full max-w-[1600px] lg:max-w-7xl mx-auto px-4 md:px-8 lg:px-6 py-8 lg:py-5 scroll-mt-32 lg:scroll-mt-24"
       >
         {activeGlobalCoupon &&
           activeGlobalCoupon?.id !== activeCouponFilter?.id && (
@@ -5374,7 +5383,7 @@ const StorefrontComponent: React.FC<StorefrontProps> = ({
                 </div>
               </div>
             )}
-            <div className={`grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 2xl:grid-cols-7 gap-5 md:gap-8 pb-5 md:pb-8 transition-opacity duration-200 ${isPendingFilter ? "opacity-60 pointer-events-none" : "opacity-100"}`}>
+            <div className={`grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-4 xl:grid-cols-5 gap-5 md:gap-6 lg:gap-5 pb-5 md:pb-8 transition-opacity duration-200 ${isPendingFilter ? "opacity-60 pointer-events-none" : "opacity-100"}`}>
               {paginatedProducts.map((p, index) => (
                 <ProductCard
                   key={p.id}
@@ -5463,10 +5472,10 @@ const StorefrontComponent: React.FC<StorefrontProps> = ({
       {/* Botão de Avaliação Discreto */}
       <button
         onClick={() => setIsReviewOpen(true)}
-        className="fixed bottom-6 left-6 z-[100] p-3 rounded-full bg-white text-gray-400 hover:text-emerald-600 shadow-lg border border-gray-100 transition-all"
+        className="fixed bottom-6 left-6 lg:bottom-3.5 lg:left-2.5 z-[100] p-3 lg:p-2 rounded-full bg-white text-gray-400 hover:text-emerald-600 lg:opacity-75 lg:hover:opacity-100 shadow-lg border border-gray-100 transition-all cursor-pointer"
         title="Avaliar o App"
       >
-        <Smile size={24} />
+        <Smile className="w-6 h-6 lg:w-5 lg:h-5" />
       </button>
 
       {/* Modal de Avaliação */}
@@ -5656,15 +5665,16 @@ const StorefrontComponent: React.FC<StorefrontProps> = ({
       <button
         id="floating-cart-btn"
         onClick={onOpenCart}
-        className={`fixed bottom-6 right-4 sm:right-6 z-[100] p-4 rounded-full text-white shadow-[0_8px_30px_rgba(0,0,0,0.3)] hover:scale-110 active:scale-95 transition-all duration-300 flex items-center justify-center border-4 border-white/20 backdrop-blur-sm ${cartBounce ? "scale-125" : ""}`}
+        className={`fixed bottom-6 right-4 sm:right-6 lg:bottom-5 lg:right-5 z-[100] p-4 lg:p-3 rounded-full text-white shadow-[0_8px_30px_rgba(0,0,0,0.3)] hover:scale-110 active:scale-95 transition-all duration-300 flex items-center justify-center border-4 border-white/20 backdrop-blur-sm cursor-pointer ${cartCount === 0 ? "lg:hidden" : ""} ${cartBounce ? "scale-125" : ""}`}
         style={{
           background: `linear-gradient(135deg, ${tenant.primaryColor}, ${tenant.secondaryColor || tenant.primaryColor})`,
         }}
+        aria-label="Abrir carrinho"
       >
-        <ShoppingCart size={28} strokeWidth={2.5} />
+        <ShoppingCart className="w-7 h-7 lg:w-5 lg:h-5" strokeWidth={2.5} />
         {cartCount > 0 && (
           <span
-            className={`absolute -top-1 -right-1 bg-red-600 text-white w-6 h-6 rounded-full flex items-center justify-center text-[10px] font-black shadow-lg border-2 border-white animate-in zoom-in ${cartBounce ? "animate-bounce" : ""}`}
+            className={`absolute -top-1 -right-1 bg-red-600 text-white w-6 h-6 lg:w-5 lg:h-5 rounded-full flex items-center justify-center text-[10px] font-black shadow-lg border-2 border-white animate-in zoom-in ${cartBounce ? "animate-bounce" : ""}`}
           >
             {cartCount}
           </span>
